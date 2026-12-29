@@ -639,10 +639,7 @@ impl Destruction {
             .filter(|(_, c)| c.object == object)
             .map(|(&id, _)| id)
             .collect();
-        for body in mine {
-            self.drop_body(world, body)?;
-        }
-        Ok(())
+        self.drop_bodies(world, &mine)
     }
 
     /// Strikes whatever is near `at` with `impulse` newton seconds at the next
@@ -1478,16 +1475,21 @@ impl Destruction {
         Ok(())
     }
 
-    fn drop_body(&mut self, world: &mut World, body: Id) -> Result<(), Error> {
-        if let Some(cluster) = self.clusters.remove(&body) {
-            world.remove(body)?;
-            self.unchecked.remove(&body);
-            self.checks.remove(&body);
-            if self.waiting.remove(&body).is_some() {
-                self.order.retain(|&waits| waits != body);
+    /// Together, as the world looks through its touching pairs once for all.
+    fn drop_bodies(&mut self, world: &mut World, bodies: &[Id]) -> Result<(), Error> {
+        let mut dropped = Vec::new();
+        for &body in bodies {
+            if let Some(cluster) = self.clusters.remove(&body) {
+                self.unchecked.remove(&body);
+                self.checks.remove(&body);
+                if self.waiting.remove(&body).is_some() {
+                    self.order.retain(|&waits| waits != body);
+                }
+                self.removed.push((cluster.object, body));
+                dropped.push(body);
             }
-            self.removed.push((cluster.object, body));
         }
+        world.remove_all(&dropped)?;
         Ok(())
     }
 
@@ -1544,9 +1546,6 @@ impl Destruction {
             let excess = loose.len() - limits.max_loose;
             gone.extend(loose.iter().take(excess).map(|l| l.2));
         }
-        for body in gone {
-            self.drop_body(world, body)?;
-        }
-        Ok(())
+        self.drop_bodies(world, &gone)
     }
 }

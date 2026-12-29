@@ -466,10 +466,13 @@ impl Hiding {
         if self.pipelines.is_some() {
             return;
         }
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("hidden"),
-            source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "hidden").into()),
-        });
+        let module = super::pipelines::trusted(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("hidden"),
+                source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "hidden").into()),
+            },
+        );
         let pipeline = |entry, groups: &[&wgpu::BindGroupLayout]| {
             let groups: Vec<_> = groups.iter().map(|group| Some(*group)).collect();
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

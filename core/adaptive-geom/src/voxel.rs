@@ -112,6 +112,7 @@ impl VoxelBrickLod {
             let e2 = len3(sub3(pa, pc));
             let max_edge = e0.max(e1).max(e2);
             let steps = ((max_edge * inv_cell * 2.5).ceil() as usize).clamp(2, 16);
+            let inv_steps = 1.0 / steps as f32;
 
             let tri_n = normalize3_or(
                 add3(add3(na, nb), nc),
@@ -123,13 +124,15 @@ impl VoxelBrickLod {
             sample_weight += 1.0;
 
             for i in 0..=steps {
-                let u = i as f32 / steps as f32;
+                let u = i as f32 * inv_steps;
+                let pa_u = [pa[0] * u, pa[1] * u, pa[2] * u];
+                let na_u = [na[0] * u, na[1] * u, na[2] * u];
                 for j in 0..=(steps - i) {
-                    let v = j as f32 / steps as f32;
+                    let v = j as f32 * inv_steps;
                     let w = (1.0 - u - v).max(0.0);
-                    let px = pa[0] * u + pb[0] * v + pc[0] * w;
-                    let py = pa[1] * u + pb[1] * v + pc[1] * w;
-                    let pz = pa[2] * u + pb[2] * v + pc[2] * w;
+                    let px = pa_u[0] + pb[0] * v + pc[0] * w;
+                    let py = pa_u[1] + pb[1] * v + pc[1] * w;
+                    let pz = pa_u[2] + pb[2] * v + pc[2] * w;
 
                     let vx = (((px - brick_min[0]) * inv_cell).floor() as isize).clamp(0, 3) as usize;
                     let vy = (((py - brick_min[1]) * inv_cell).floor() as isize).clamp(0, 3) as usize;
@@ -139,9 +142,9 @@ impl VoxelBrickLod {
                     occupancy |= 1u64 << bit;
 
                     let sn = [
-                        na[0] * u + nb[0] * v + nc[0] * w,
-                        na[1] * u + nb[1] * v + nc[1] * w,
-                        na[2] * u + nb[2] * v + nc[2] * w,
+                        na_u[0] + nb[0] * v + nc[0] * w,
+                        na_u[1] + nb[1] * v + nc[1] * w,
+                        na_u[2] + nb[2] * v + nc[2] * w,
                     ];
                     cell_normals[bit] = add3(cell_normals[bit], sn);
                 }
@@ -214,6 +217,29 @@ impl VoxelBrickLod {
         }
     }
 
+    /// Builds a `VoxelBrickLod` from already-decoded positions/normals and `u8` local triangles.
+    pub(crate) fn from_triangles_u8(
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        colors: &[[f32; 3]],
+        tris: &[[u8; 3]],
+        is_foliage: bool,
+    ) -> Self {
+        let mut tris_u32 = [[0_u32; 3]; crate::cluster::MAX_CLUSTER_TRIS];
+        if tris.len() <= tris_u32.len() {
+            for (dst, &[a, b, c]) in tris_u32.iter_mut().zip(tris) {
+                *dst = [u32::from(a), u32::from(b), u32::from(c)];
+            }
+            Self::from_triangles(positions, normals, colors, &tris_u32[..tris.len()], is_foliage)
+        } else {
+            let vec: Vec<[u32; 3]> = tris
+                .iter()
+                .map(|&[a, b, c]| [u32::from(a), u32::from(b), u32::from(c)])
+                .collect();
+            Self::from_triangles(positions, normals, colors, &vec, is_foliage)
+        }
+    }
+
     /// Builds a `VoxelBrickLod` directly from a quantized `Cluster`.
     pub fn from_cluster(cluster: &Cluster) -> Self {
         let n = cluster.verts_q.len();
@@ -223,12 +249,7 @@ impl VoxelBrickLod {
             positions.push(cluster.decode_vertex_pos(i));
             normals.push(cluster.decode_vertex_normal(i));
         }
-        let tris: Vec<[u32; 3]> = cluster
-            .tris
-            .iter()
-            .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
-            .collect();
-        Self::from_triangles(&positions, &normals, &cluster.colors, &tris, cluster.is_foliage)
+        Self::from_triangles_u8(&positions, &normals, &cluster.colors, &cluster.tris, cluster.is_foliage)
     }
 }
 

@@ -22,6 +22,8 @@ pub fn hann_window(len: usize) -> Result<Vec<f32>, DspError> {
 /// Real-time spectral analyzer with pre-allocated scratch buffers (supports arbitrary non-zero FFT sizes).
 pub struct SpectralAnalyzer {
     plan: FftPlanF32,
+    half_plan: Option<FftPlanF32>,
+    half_twiddles: Vec<FftComplex<f32>>,
     window: Vec<f32>,
     buf: Vec<FftComplex<f32>>,
     scratch: Vec<FftComplex<f32>>,
@@ -31,11 +33,34 @@ impl SpectralAnalyzer {
     pub fn new(fft_size: usize) -> Result<Self, DspError> {
         let plan = FftPlanF32::new(fft_size)
             .map_err(|e| DspError::InvalidConfig(format!("invalid FFT size {fft_size}: {e}")))?;
+        let (half_plan, half_twiddles) = if fft_size >= 4 && fft_size.is_multiple_of(2) {
+            let m = fft_size / 2;
+            let hp = FftPlanF32::new(m)
+                .map_err(|e| DspError::InvalidConfig(format!("invalid half FFT size {m}: {e}")))?;
+            let tw_len = m / 2 + 1;
+            let mut tw = Vec::with_capacity(tw_len);
+            let step = -2.0 * core::f64::consts::PI / (fft_size as f64);
+            for k in 0..tw_len {
+                let (s, c) = (step * (k as f64)).sin_cos();
+                tw.push(FftComplex::new(c as f32, s as f32));
+            }
+            (Some(hp), tw)
+        } else {
+            (None, Vec::new())
+        };
         let window = hann_window(fft_size)?;
         let buf = vec![FftComplex::new(0.0, 0.0); fft_size];
-        let scratch = plan.alloc_scratch();
+        let mut scratch = plan.alloc_scratch();
+        if let Some(ref hp) = half_plan {
+            let half_scratch = hp.alloc_scratch();
+            if half_scratch.len() > scratch.len() {
+                scratch = half_scratch;
+            }
+        }
         Ok(Self {
             plan,
+            half_plan,
+            half_twiddles,
             window,
             buf,
             scratch,
@@ -75,7 +100,56 @@ impl SpectralAnalyzer {
                 out_magnitudes.len()
             )));
         }
-        for ((dst, &s), &w) in self.buf.iter_mut().zip(input.iter()).zip(self.window.iter()) {
+        if let Some(ref half_plan) = self.half_plan {
+            let m = n / 2;
+            let half_buf = &mut self.buf[..m];
+            let (in_pairs, _) = input.as_chunks::<2>();
+            let (win_pairs, _) = self.window.as_chunks::<2>();
+            for ((dst, &[s0, s1]), &[w0, w1]) in half_buf.iter_mut().zip(in_pairs).zip(win_pairs) {
+                dst.re = s0 * w0;
+                dst.im = s1 * w1;
+            }
+            half_plan
+                .forward_in_place_with_scratch(half_buf, &mut self.scratch)
+                .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
+            let z0 = half_buf[0];
+            out_magnitudes[0] = (z0.re + z0.im).abs();
+            out_magnitudes[m] = (z0.re - z0.im).abs();
+            let half_m = m / 2;
+            for k in 1..=half_m {
+                let zk = half_buf[k];
+                let zmk = half_buf[m - k];
+                let e_re = 0.5 * (zk.re + zmk.re);
+                let e_im = 0.5 * (zk.im - zmk.im);
+                let o_re = 0.5 * (zk.im + zmk.im);
+                let o_im = 0.5 * (zmk.re - zk.re);
+                let tw = self.half_twiddles[k];
+                let wo_re = tw.re * o_re - tw.im * o_im;
+                let wo_im = tw.re * o_im + tw.im * o_re;
+
+                let xk_re = e_re + wo_re;
+                let xk_im = e_im + wo_im;
+                let mag_k = (xk_re * xk_re + xk_im * xk_im).sqrt();
+                out_magnitudes[k] = mag_k;
+                out_magnitudes[n - k] = mag_k;
+
+                let mk = m - k;
+                if mk != k {
+                    let xmk_re = e_re - wo_re;
+                    let xmk_im = e_im - wo_im;
+                    let mag_mk = (xmk_re * xmk_re + xmk_im * xmk_im).sqrt();
+                    out_magnitudes[mk] = mag_mk;
+                    out_magnitudes[m + k] = mag_mk;
+                }
+            }
+            return Ok(());
+        }
+        for ((dst, &s), &w) in self
+            .buf
+            .iter_mut()
+            .zip(input.iter())
+            .zip(self.window.iter())
+        {
             dst.re = s * w;
             dst.im = 0.0;
         }
@@ -83,7 +157,7 @@ impl SpectralAnalyzer {
             .forward_in_place_with_scratch(&mut self.buf, &mut self.scratch)
             .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
         for (dst, c) in out_magnitudes.iter_mut().zip(self.buf.iter()) {
-            *dst = c.norm();
+            *dst = (c.re * c.re + c.im * c.im).sqrt();
         }
         Ok(())
     }
@@ -99,7 +173,6 @@ pub struct FftConvolver {
     time_buf: Vec<FftComplex<f32>>,
     scratch: Vec<FftComplex<f32>>,
     overlap: Vec<Vec<f32>>,
-    chunk_in: Vec<f32>,
     prepared: bool,
 }
 
@@ -121,9 +194,9 @@ impl FftConvolver {
                 "convolution block_size must be > 0".into(),
             ));
         }
-        let min_fft = block_size
-            .checked_add(ir.len() - 1)
-            .ok_or_else(|| DspError::InvalidConfig("convolution FFT length overflows usize".into()))?;
+        let min_fft = block_size.checked_add(ir.len() - 1).ok_or_else(|| {
+            DspError::InvalidConfig("convolution FFT length overflows usize".into())
+        })?;
         let fft_len = min_fft.next_power_of_two();
         let plan = FftPlanF32::new(fft_len)
             .map_err(|e| DspError::InvalidConfig(format!("invalid FFT size {fft_len}: {e}")))?;
@@ -136,7 +209,6 @@ impl FftConvolver {
             .map_err(|e| DspError::InvalidConfig(e.to_string()))?;
 
         let time_buf = vec![FftComplex::new(0.0, 0.0); fft_len];
-        let chunk_in = vec![0.0_f32; block_size];
         Ok(Self {
             ir,
             block_size,
@@ -146,7 +218,6 @@ impl FftConvolver {
             time_buf,
             scratch,
             overlap: Vec::new(),
-            chunk_in,
             prepared: false,
         })
     }
@@ -209,14 +280,100 @@ impl Processor for FftConvolver {
         while offset < frames {
             let chunk = (frames - offset).min(self.block_size);
             let samples = block.samples_mut();
-            for ch in 0..channels {
+            let mut ch = 0usize;
+            // Pack pairs of real channels into `re + i * im` for a single complex FFT/IFFT
+            // since the impulse response is real-valued.
+            while ch + 1 < channels {
+                if channels == 2 {
+                    let base = offset * 2;
+                    let (src_pairs, _) = samples[base..base + chunk * 2].as_chunks::<2>();
+                    for (dst, &[l, r]) in self.time_buf[..chunk].iter_mut().zip(src_pairs) {
+                        dst.re = l;
+                        dst.im = r;
+                    }
+                } else {
+                    for (f, dst) in self.time_buf[..chunk].iter_mut().enumerate() {
+                        let base = (offset + f) * channels + ch;
+                        *dst = FftComplex::new(samples[base], samples[base + 1]);
+                    }
+                }
+                self.time_buf[chunk..].fill(FftComplex::new(0.0, 0.0));
+                self.plan
+                    .forward_in_place_with_scratch(&mut self.time_buf, &mut self.scratch)
+                    .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
+                for (x, &h) in self.time_buf.iter_mut().zip(self.ir_spectrum.iter()) {
+                    *x *= h;
+                }
+                self.plan
+                    .inverse_in_place_with_scratch(&mut self.time_buf, &mut self.scratch)
+                    .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
+
+                let (ov_left, ov_right) = self.overlap.split_at_mut(ch + 1);
+                let ov0 = &mut ov_left[ch];
+                let ov1 = &mut ov_right[0];
+                let ov_use = chunk.min(overlap_len);
+                if channels == 2 {
+                    let base = offset * 2;
+                    let (dst_pairs, _) = samples[base..base + chunk * 2].as_chunks_mut::<2>();
+                    for ((dst, &c), (&o0, &o1)) in dst_pairs[..ov_use]
+                        .iter_mut()
+                        .zip(&self.time_buf[..ov_use])
+                        .zip(ov0[..ov_use].iter().zip(&ov1[..ov_use]))
+                    {
+                        dst[0] = c.re + o0;
+                        dst[1] = c.im + o1;
+                    }
+                    for (dst, &c) in dst_pairs[ov_use..chunk]
+                        .iter_mut()
+                        .zip(&self.time_buf[ov_use..chunk])
+                    {
+                        dst[0] = c.re;
+                        dst[1] = c.im;
+                    }
+                } else {
+                    for (f, (&c, (&o0, &o1))) in self.time_buf[..ov_use]
+                        .iter()
+                        .zip(ov0[..ov_use].iter().zip(&ov1[..ov_use]))
+                        .enumerate()
+                    {
+                        let base = (offset + f) * channels + ch;
+                        samples[base] = c.re + o0;
+                        samples[base + 1] = c.im + o1;
+                    }
+                    for (f, &c) in self.time_buf[ov_use..chunk].iter().enumerate() {
+                        let base = (offset + ov_use + f) * channels + ch;
+                        samples[base] = c.re;
+                        samples[base + 1] = c.im;
+                    }
+                }
+                if overlap_len > 0 {
+                    if chunk < overlap_len {
+                        let keep = overlap_len - chunk;
+                        for k in 0..keep {
+                            let c = self.time_buf[chunk + k];
+                            ov0[k] = ov0[k + chunk] + c.re;
+                            ov1[k] = ov1[k + chunk] + c.im;
+                        }
+                        for k in keep..overlap_len {
+                            let c = self.time_buf[chunk + k];
+                            ov0[k] = c.re;
+                            ov1[k] = c.im;
+                        }
+                    } else {
+                        for k in 0..overlap_len {
+                            let c = self.time_buf[chunk + k];
+                            ov0[k] = c.re;
+                            ov1[k] = c.im;
+                        }
+                    }
+                }
+                ch += 2;
+            }
+            if ch < channels {
                 for f in 0..chunk {
-                    self.chunk_in[f] = samples[(offset + f) * channels + ch];
+                    self.time_buf[f] = FftComplex::new(samples[(offset + f) * channels + ch], 0.0);
                 }
-                self.time_buf.fill(FftComplex::new(0.0, 0.0));
-                for (dst, &x) in self.time_buf.iter_mut().zip(self.chunk_in[..chunk].iter()) {
-                    dst.re = x;
-                }
+                self.time_buf[chunk..].fill(FftComplex::new(0.0, 0.0));
                 self.plan
                     .forward_in_place_with_scratch(&mut self.time_buf, &mut self.scratch)
                     .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
@@ -228,20 +385,26 @@ impl Processor for FftConvolver {
                     .map_err(|e| DspError::BlockMismatch(e.to_string()))?;
 
                 let ov = &mut self.overlap[ch];
-                for f in 0..chunk {
-                    let prev_ov = if f < overlap_len { ov[f] } else { 0.0 };
-                    samples[(offset + f) * channels + ch] = self.time_buf[f].re + prev_ov;
+                let ov_use = chunk.min(overlap_len);
+                for f in 0..ov_use {
+                    samples[(offset + f) * channels + ch] = self.time_buf[f].re + ov[f];
                 }
-                // Shift remaining overlap tail and accumulate new tail from `chunk..chunk+overlap_len`.
+                for f in ov_use..chunk {
+                    samples[(offset + f) * channels + ch] = self.time_buf[f].re;
+                }
                 if overlap_len > 0 {
                     if chunk < overlap_len {
-                        ov.copy_within(chunk..overlap_len, 0);
-                        ov[overlap_len - chunk..].fill(0.0);
+                        let keep = overlap_len - chunk;
+                        for k in 0..keep {
+                            ov[k] = ov[k + chunk] + self.time_buf[chunk + k].re;
+                        }
+                        for k in keep..overlap_len {
+                            ov[k] = self.time_buf[chunk + k].re;
+                        }
                     } else {
-                        ov.fill(0.0);
-                    }
-                    for k in 0..overlap_len {
-                        ov[k] += self.time_buf[chunk + k].re;
+                        for k in 0..overlap_len {
+                            ov[k] = self.time_buf[chunk + k].re;
+                        }
                     }
                 }
             }

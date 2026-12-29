@@ -51,6 +51,11 @@ impl Sampling {
     }
 }
 
+/// The switch in light.wgsl for pictures that add up, which have one sample.
+fn adds_up(samples: u32) -> (&'static str, f64) {
+    ("adds_up", f64::from(u8::from(samples == 1)))
+}
+
 /// Something for each [`Sampling`], made when it is first needed.
 pub(super) struct Each<T> {
     now: Sampling,
@@ -1053,11 +1058,28 @@ const SAMPLED: [&str; 10] = [
     "resolve",
 ];
 
+/// A module of ours, without the counters that would end a loop which has no end: they cost time in every loop. Text that a game brings along goes through `create_shader_module`.
+pub(super) fn trusted(
+    device: &wgpu::Device,
+    text: wgpu::ShaderModuleDescriptor,
+) -> wgpu::ShaderModule {
+    let checks = wgpu::ShaderRuntimeChecks {
+        force_loop_bounding: false,
+        ..wgpu::ShaderRuntimeChecks::checked()
+    };
+    // SAFETY: the shaders are ours, and all of their loops count to a limit, go through the bits of a number, which get
+    // fewer, or go up through levels to the last. All other checks stay.
+    unsafe { device.create_shader_module_trusted(text, checks) }
+}
+
 pub(super) fn module(device: &wgpu::Device, sampling: Sampling, name: &str) -> wgpu::ShaderModule {
-    device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some(name),
-        source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
-    })
+    trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some(name),
+            source: wgpu::ShaderSource::Wgsl(source(sampling, name).into()),
+        },
+    )
 }
 
 /// What finds the triangles that rays meet.
@@ -1197,7 +1219,10 @@ impl Fitted {
                 samples,
                 cull,
                 front,
-                switches: &[("without", f64::from(without | without::UNSEEN))],
+                switches: &[
+                    ("without", f64::from(without | without::UNSEEN)),
+                    adds_up(samples),
+                ],
                 wire: false,
             }
             .build(&device)
@@ -1934,6 +1959,7 @@ impl ModelPipelines {
         let switches = [
             ("features", f64::from(key.features)),
             ("without", f64::from(key.without)),
+            adds_up(sampling.count()),
         ];
         let nodes = match key.graph.module {
             0 => None,

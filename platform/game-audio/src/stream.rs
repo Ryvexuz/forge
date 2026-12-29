@@ -20,7 +20,7 @@ use audio_device::ring::{SpscConsumer, SpscProducer, SpscRing};
 use mediaio::audio::{AudioBuffer, AudioSampleFormat};
 
 use crate::compressed::CompressedReader;
-use crate::decode::{AudioFileFormat, append_audio_buffer_as_f32, probe_audio_file};
+use crate::decode::{AudioFileFormat, append_audio_buffer_as_f32, probe_audio_file_open};
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
 use crate::resampler::LoopRegion;
@@ -177,14 +177,8 @@ struct WavStreamDecoder {
 }
 
 impl WavStreamDecoder {
-    fn open(path: &Path, limits: &AudioLimits) -> Result<Self, AudioError> {
-        let mut file =
-            File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
-        let file_len = file
-            .metadata()
-            .map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?
-            .len();
-        limits.check_file_size(file_len)?;
+    fn open_file(mut file: File, file_len: u64, limits: &AudioLimits) -> Result<Self, AudioError> {
+        file.rewind().map_err(|e| AudioError::Io(e.to_string()))?;
 
         let mut riff_hdr = [0u8; 12];
         file.read_exact(&mut riff_hdr)
@@ -375,12 +369,14 @@ enum BackendStreamDecoder {
 
 impl BackendStreamDecoder {
     fn open(path: &Path, limits: &AudioLimits) -> Result<Self, AudioError> {
-        let (fmt, _) = probe_audio_file(path, limits)?;
+        let (fmt, file_len, file) = probe_audio_file_open(path, limits)?;
         if fmt == AudioFileFormat::Wav {
-            return Ok(Self::Wav(WavStreamDecoder::open(path, limits)?));
+            return Ok(Self::Wav(WavStreamDecoder::open_file(
+                file, file_len, limits,
+            )?));
         }
         Ok(Self::Compressed {
-            reader: Box::new(CompressedReader::open(path, limits)?),
+            reader: Box::new(CompressedReader::open_file(file, fmt, limits)?),
             limits: *limits,
         })
     }

@@ -1,6 +1,9 @@
 //! Type and field description module.
 
+use crate::schema::SchemaError;
 use crate::value::Value;
+use std::fmt;
+use std::sync::OnceLock;
 
 /// Field shapes, including full descriptors for nested structs.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,11 +124,52 @@ impl FieldDesc {
 }
 
 /// A descriptor validated at construction, with no mutable access to its fields.
-#[derive(Clone, Debug, PartialEq)]
 pub struct TypeDesc {
     name: String,
     version: u32,
     fields: Vec<FieldDesc>,
+    has_readonly_tree: bool,
+    cached_hash: OnceLock<Result<u64, SchemaError>>,
+}
+
+impl Clone for TypeDesc {
+    fn clone(&self) -> Self {
+        let cached_hash = OnceLock::new();
+        if let Some(h) = self.cached_hash.get() {
+            let _ = cached_hash.set(h.clone());
+        }
+        Self {
+            name: self.name.clone(),
+            version: self.version,
+            fields: self.fields.clone(),
+            has_readonly_tree: self.has_readonly_tree,
+            cached_hash,
+        }
+    }
+}
+
+impl fmt::Debug for TypeDesc {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TypeDesc")
+            .field("name", &self.name)
+            .field("version", &self.version)
+            .field("fields", &self.fields)
+            .finish()
+    }
+}
+
+impl PartialEq for TypeDesc {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.version == other.version && self.fields == other.fields
+    }
+}
+
+fn kind_has_readonly(kind: &Kind) -> bool {
+    match kind {
+        Kind::Struct(desc) => desc.has_readonly_tree,
+        Kind::List(k) | Kind::Array(k, _) | Kind::Option(k) => kind_has_readonly(k),
+        _ => false,
+    }
 }
 
 impl TypeDesc {
@@ -199,7 +243,11 @@ impl TypeDesc {
                     field: field.name.clone(),
                 });
             }
-            if field.default.as_ref().is_some_and(|v| !field.kind.accepts(v)) {
+            if field
+                .default
+                .as_ref()
+                .is_some_and(|v| !field.kind.accepts(v))
+            {
                 return Err(DescError::BadDefault {
                     field: field.name.clone(),
                 });
@@ -223,7 +271,10 @@ impl TypeDesc {
                     });
                 }
             }
-            for text in [&field.label, &field.help, &field.unit].into_iter().flatten() {
+            for text in [&field.label, &field.help, &field.unit]
+                .into_iter()
+                .flatten()
+            {
                 if text.is_empty() || text.chars().any(char::is_control) {
                     return Err(DescError::BadText {
                         field: field.name.clone(),
@@ -238,11 +289,40 @@ impl TypeDesc {
                 });
             }
         }
+        let has_readonly_tree = fields
+            .iter()
+            .any(|f| f.readonly || kind_has_readonly(&f.kind));
         Ok(Self {
             name: name.into(),
             version,
             fields,
+            has_readonly_tree,
+            cached_hash: OnceLock::new(),
         })
+    }
+
+    pub(crate) fn has_readonly_tree(&self) -> bool {
+        self.has_readonly_tree
+    }
+
+    pub(crate) fn accepts_struct(&self, value: &Value) -> bool {
+        match value {
+            Value::Struct(values) => {
+                values.len() == self.fields.len()
+                    && self
+                        .fields
+                        .iter()
+                        .zip(values)
+                        .all(|(f, v)| f.kind.accepts(v))
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn cached_schema_hash(&self) -> Result<u64, SchemaError> {
+        self.cached_hash
+            .get_or_init(|| crate::schema::compute_schema_hash(self))
+            .clone()
     }
 
     pub fn name(&self) -> &str {
@@ -268,35 +348,15 @@ impl TypeDesc {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DescError {
-    BadName {
-        name: String,
-    },
-    DuplicateField {
-        name: String,
-    },
-    DuplicateVariant {
-        enum_name: String,
-        variant: String,
-    },
-    Empty {
-        field: String,
-    },
-    BadVersion {
-        field: Option<String>,
-        version: u32,
-    },
-    BadRange {
-        field: String,
-    },
-    BadDefault {
-        field: String,
-    },
-    BadRename {
-        field: String,
-    },
-    BadText {
-        field: String,
-    },
+    BadName { name: String },
+    DuplicateField { name: String },
+    DuplicateVariant { enum_name: String, variant: String },
+    Empty { field: String },
+    BadVersion { field: Option<String>, version: u32 },
+    BadRange { field: String },
+    BadDefault { field: String },
+    BadRename { field: String },
+    BadText { field: String },
 }
 
 impl std::fmt::Display for DescError {
@@ -335,6 +395,10 @@ pub trait Reflect {
     where
         Self: Sized;
     fn dyn_desc(&self) -> TypeDesc;
+    /// Returns a reference to a cached descriptor when available, avoiding rebuilding `TypeDesc`.
+    fn dyn_desc_ref(&self) -> Option<&TypeDesc> {
+        None
+    }
     fn get(&self, index: usize) -> Option<Value>;
     fn set(&mut self, index: usize, value: Value) -> Result<(), SetError>;
 }

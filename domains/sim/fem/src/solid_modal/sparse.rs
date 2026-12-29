@@ -20,10 +20,10 @@
 //! `K - sigma M` nearly singular and the solve may not reach `tol`. For the same reason
 //! [`SolidModalOptions::free_free`] uses `tol = 1e-8` rather than the clamped `1e-10`.
 
-use super::{SolidMaterial, SolidMode, enrich_tet10, tet10_stiffness, tet10_unit_mass};
+use super::{SolidMaterial, SolidMode, assemble_tet10_km_free, enrich_tet10};
 use crate::FemConfig;
 use crate::mesh::{TetMesh, Vec3};
-use crate::solver::{CsrBuilder, CsrMatrix, SolverError};
+use crate::solver::{CsrMatrix, SolverError};
 use numerics::NumericsError;
 use numerics::sparse::CsrMatrix as NumericsCsr;
 use numerics::sparse_eigen::{SparseEigenConfig, sparse_generalized_eigen_smallest};
@@ -163,48 +163,33 @@ pub fn assemble_solid_tet10(
     let (nodes, elements) = enrich_tet10(mesh, cfg.max_dofs / 3)?;
 
     let mut free_index = vec![None; 3 * nodes.len()];
-    let mut n_free = 0;
+    let mut free_node = vec![usize::MAX; nodes.len()];
+    let mut n_free_nodes = 0;
     for (i, &p) in nodes.iter().enumerate() {
         if !fixed(p) {
+            free_node[i] = n_free_nodes;
             for d in 0..3 {
-                free_index[3 * i + d] = Some(n_free);
-                n_free += 1;
+                free_index[3 * i + d] = Some(3 * n_free_nodes + d);
             }
+            n_free_nodes += 1;
         }
     }
-    if n_free == 0 {
+    if n_free_nodes == 0 {
         return Err(SolverError::InvalidInput("every DOF is clamped"));
     }
 
     let mu = youngs / (2.0 * (1.0 + nu));
     let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu);
-    let unit_mass = tet10_unit_mass();
-    let mut k_builder = CsrBuilder::new(n_free, cfg.max_dofs)?;
-    let mut m_builder = CsrBuilder::new(n_free, cfg.max_dofs)?;
-    for ids in &elements {
-        let (volume, stiffness) = tet10_stiffness(&nodes, ids, lambda, mu);
-        let dofs: [Option<usize>; 30] = std::array::from_fn(|i| free_index[3 * ids[i / 3] + i % 3]);
-        for (r, dr) in dofs.iter().enumerate() {
-            let Some(dr) = *dr else { continue };
-            for (c, dc) in dofs.iter().enumerate() {
-                let Some(dc) = *dc else { continue };
-                k_builder.add_entry(dr, dc, stiffness[30 * r + c]);
-                if r % 3 == c % 3 {
-                    m_builder.add_entry(dr, dc, density * volume * unit_mass[r / 3][c / 3]);
-                }
-            }
-        }
-    }
-    let stiffness = k_builder.finish();
-    let mass = m_builder.finish();
-    if stiffness
-        .values
-        .iter()
-        .chain(&mass.values)
-        .any(|v| !v.is_finite())
-    {
-        return Err(SolverError::InvalidInput("non-finite stiffness or mass"));
-    }
+    let (stiffness, mass) = assemble_tet10_km_free(
+        &nodes,
+        &elements,
+        &free_node,
+        n_free_nodes,
+        lambda,
+        mu,
+        density,
+        cfg.max_dofs,
+    )?;
     Ok(SolidModalSystem {
         nodes,
         vertex_count: mesh.nodes.len(),

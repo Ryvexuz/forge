@@ -43,6 +43,16 @@ pub fn frame() {}
 #[inline(always)]
 pub fn step() {}
 
+/// Begins to add up from nothing.
+#[inline(always)]
+pub fn begin() {}
+
+/// What each zone took since [`begin`], divided by `parts`. Only with the feature `sums`.
+#[inline(always)]
+pub fn summed(_: usize) -> Option<String> {
+    None
+}
+
 /// Shows what a GPU does.
 #[derive(Default)]
 pub struct Gpu(());

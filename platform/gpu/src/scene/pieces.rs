@@ -224,10 +224,13 @@ impl Pieces {
     }
 
     fn compile(&self, device: &wgpu::Device) -> Pipelines {
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("pieces"),
-            source: wgpu::ShaderSource::Wgsl(self.source.as_str().into()),
-        });
+        let module = super::pipelines::trusted(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some("pieces"),
+                source: wgpu::ShaderSource::Wgsl(self.source.as_str().into()),
+            },
+        );
         let pipeline = |entry, own: &wgpu::BindGroupLayout| {
             let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(entry),

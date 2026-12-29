@@ -91,7 +91,12 @@ pub struct DawSession {
 
 impl DawSession {
     #[must_use]
-    pub fn new(sample_rate: u32, max_tracks: usize, max_buses: usize, limiter_ceiling: f64) -> Self {
+    pub fn new(
+        sample_rate: u32,
+        max_tracks: usize,
+        max_buses: usize,
+        limiter_ceiling: f64,
+    ) -> Self {
         let mut buses = BTreeMap::new();
         buses.insert(
             MASTER_BUS,
@@ -117,7 +122,13 @@ impl DawSession {
         }
     }
 
-    pub fn add_bus(&mut self, name: &str, gain: f64, delay_samples: usize, delay_feedback: f64) -> Result<usize, SessionError> {
+    pub fn add_bus(
+        &mut self,
+        name: &str,
+        gain: f64,
+        delay_samples: usize,
+        delay_feedback: f64,
+    ) -> Result<usize, SessionError> {
         if self.buses.len() >= self.max_buses {
             return Err(SessionError::BusLimitExceeded);
         }
@@ -152,7 +163,11 @@ impl DawSession {
             if cur == bus_id || !seen.insert(cur) {
                 return Err(SessionError::RoutingCycle);
             }
-            cur = self.buses.get(&cur).ok_or(SessionError::MissingBus(cur))?.output_bus;
+            cur = self
+                .buses
+                .get(&cur)
+                .ok_or(SessionError::MissingBus(cur))?
+                .output_bus;
         }
         self.buses.get_mut(&bus_id).unwrap().output_bus = target_bus;
         Ok(())
@@ -187,7 +202,10 @@ impl DawSession {
         if !self.buses.contains_key(&send.target_bus) {
             return Err(SessionError::MissingBus(send.target_bus));
         }
-        let t = self.tracks.get_mut(&track_id).ok_or(SessionError::MissingTrack(track_id))?;
+        let t = self
+            .tracks
+            .get_mut(&track_id)
+            .ok_or(SessionError::MissingTrack(track_id))?;
         t.sends.push(send);
         Ok(())
     }
@@ -200,7 +218,10 @@ impl DawSession {
         punch_out: usize,
         incoming: &[[f64; 2]],
     ) -> Result<(), SessionError> {
-        let t = self.tracks.get_mut(&track_id).ok_or(SessionError::MissingTrack(track_id))?;
+        let t = self
+            .tracks
+            .get_mut(&track_id)
+            .ok_or(SessionError::MissingTrack(track_id))?;
         if !t.armed {
             return Err(SessionError::TrackNotArmed(track_id));
         }
@@ -215,7 +236,11 @@ impl DawSession {
         Ok(())
     }
 
-    pub fn mixdown_stereo(&self, total_frames: usize, bpm: f64) -> Result<(Vec<[f64; 2]>, MixStats), SessionError> {
+    pub fn mixdown_stereo(
+        &self,
+        total_frames: usize,
+        bpm: f64,
+    ) -> Result<(Vec<[f64; 2]>, MixStats), SessionError> {
         if !bpm.is_finite() || bpm <= 0.0 {
             return Err(SessionError::InvalidRange);
         }
@@ -251,7 +276,10 @@ impl DawSession {
     where
         F: Fn(&MidiClip) -> Result<Vec<[f64; 2]>, SessionError>,
     {
-        let master_bus = self.buses.get(&MASTER_BUS).ok_or(SessionError::MissingBus(MASTER_BUS))?;
+        let master_bus = self
+            .buses
+            .get(&MASTER_BUS)
+            .ok_or(SessionError::MissingBus(MASTER_BUS))?;
         if total_frames == 0
             || !master_bus.gain.is_finite()
             || !self.limiter_ceiling.is_finite()
@@ -260,18 +288,31 @@ impl DawSession {
             return Err(SessionError::InvalidRange);
         }
         let any_solo = self.tracks.values().any(|t| t.solo);
-        let mut bus_bufs: BTreeMap<usize, Vec<[f64; 2]>> = self
-            .buses
-            .keys()
-            .map(|&id| (id, vec![[0.0_f64; 2]; total_frames]))
+        // Map bus IDs to dense Vec indices once so hot inner loops never touch a BTreeMap.
+        let bus_ids: Vec<usize> = self.buses.keys().copied().collect();
+        let bus_idx_of = |id: usize| -> Result<usize, SessionError> {
+            bus_ids
+                .binary_search(&id)
+                .map_err(|_| SessionError::MissingBus(id))
+        };
+        let master_idx = bus_idx_of(MASTER_BUS)?;
+        let mut bus_bufs: Vec<Vec<[f64; 2]>> = bus_ids
+            .iter()
+            .map(|_| vec![[0.0_f64; 2]; total_frames])
             .collect();
+
+        const TILE: usize = 1024;
+        let mut pre_tile = [[0.0_f64; 2]; TILE];
+        let mut post_tile = [[0.0_f64; 2]; TILE];
 
         for tr in self.tracks.values() {
             if tr.mute || (any_solo && !tr.solo) {
                 continue;
             }
-            if !bus_bufs.contains_key(&tr.output_bus) {
-                return Err(SessionError::MissingBus(tr.output_bus));
+            let main_bus_idx = bus_idx_of(tr.output_bus)?;
+            let mut resolved_sends: Vec<(usize, f64, bool)> = Vec::with_capacity(tr.sends.len());
+            for s in &tr.sends {
+                resolved_sends.push((bus_idx_of(s.target_bus)?, s.gain, s.pre_fader));
             }
             let midi_buf = match tr.midi_clip.as_ref() {
                 Some(m) => Some(render_midi(m)?),
@@ -279,82 +320,191 @@ impl DawSession {
             };
             let angle = (tr.pan.clamp(-1.0, 1.0) + 1.0) * std::f64::consts::FRAC_PI_4;
             let (pan_l, pan_r) = (angle.cos(), angle.sin());
+            let audio_clip = tr.audio_clip.as_slice();
+            let midi_slice = midi_buf.as_deref();
+            let pts = tr.gain_lane.points();
+            let default_gain = tr.gain_lane.default_value;
+            let mut seg_idx = 0usize;
 
-            for i in 0..total_frames {
-                let mut pre = [0.0_f64; 2];
-                if let Some(s) = tr.audio_clip.get(i) {
-                    pre[0] += s[0];
-                    pre[1] += s[1];
+            let mut base = 0usize;
+            while base < total_frames {
+                let len = (total_frames - base).min(TILE);
+                // 1. Assemble `pre_tile[..len]` from audio clip and/or MIDI clip
+                let audio_avail = audio_clip.len().saturating_sub(base).min(len);
+                if let Some(mb) = midi_slice {
+                    let mb_chunk = &mb[base..base + len];
+                    if audio_avail > 0 {
+                        let ac = &audio_clip[base..base + audio_avail];
+                        for k in 0..audio_avail {
+                            pre_tile[k][0] = ac[k][0] + mb_chunk[k][0];
+                            pre_tile[k][1] = ac[k][1] + mb_chunk[k][1];
+                        }
+                    }
+                    if audio_avail < len {
+                        pre_tile[audio_avail..len].copy_from_slice(&mb_chunk[audio_avail..len]);
+                    }
+                } else {
+                    if audio_avail > 0 {
+                        pre_tile[..audio_avail]
+                            .copy_from_slice(&audio_clip[base..base + audio_avail]);
+                    }
+                    if audio_avail < len {
+                        pre_tile[audio_avail..len].fill([0.0, 0.0]);
+                    }
                 }
-                if let Some(ref mb) = midi_buf {
-                    pre[0] += mb[i][0];
-                    pre[1] += mb[i][1];
-                }
-                let auto_g = tr.gain_lane.value_at(i as u64);
-                let gain_sq = auto_g * std::f64::consts::SQRT_2;
-                let post = [pre[0] * gain_sq * pan_l, pre[1] * gain_sq * pan_r];
 
-                let main_dst = bus_bufs.get_mut(&tr.output_bus).unwrap();
-                main_dst[i][0] += post[0];
-                main_dst[i][1] += post[1];
-
-                for s in &tr.sends {
-                    let send_src = if s.pre_fader { pre } else { post };
-                    let dst = bus_bufs.get_mut(&s.target_bus).ok_or(SessionError::MissingBus(s.target_bus))?;
-                    dst[i][0] += send_src[0] * s.gain;
-                    dst[i][1] += send_src[1] * s.gain;
+                // 2. Apply gain automation lane (segment walk, no per-frame binary search) + pan
+                let mut k = 0usize;
+                while k < len {
+                    let sample_i = (base + k) as u64;
+                    if pts.is_empty() {
+                        let gain_sq = default_gain * std::f64::consts::SQRT_2;
+                        let gl = gain_sq * pan_l;
+                        let gr = gain_sq * pan_r;
+                        for j in k..len {
+                            post_tile[j][0] = pre_tile[j][0] * gl;
+                            post_tile[j][1] = pre_tile[j][1] * gr;
+                        }
+                        break;
+                    } else if sample_i <= pts[0].sample {
+                        let take = ((pts[0].sample - sample_i + 1) as usize).min(len - k);
+                        let gain_sq = pts[0].value * std::f64::consts::SQRT_2;
+                        let gl = gain_sq * pan_l;
+                        let gr = gain_sq * pan_r;
+                        for j in k..k + take {
+                            post_tile[j][0] = pre_tile[j][0] * gl;
+                            post_tile[j][1] = pre_tile[j][1] * gr;
+                        }
+                        k += take;
+                    } else if sample_i >= pts[pts.len() - 1].sample {
+                        let gain_sq = pts[pts.len() - 1].value * std::f64::consts::SQRT_2;
+                        let gl = gain_sq * pan_l;
+                        let gr = gain_sq * pan_r;
+                        for j in k..len {
+                            post_tile[j][0] = pre_tile[j][0] * gl;
+                            post_tile[j][1] = pre_tile[j][1] * gr;
+                        }
+                        break;
+                    } else {
+                        while seg_idx + 1 < pts.len() && pts[seg_idx + 1].sample <= sample_i {
+                            seg_idx += 1;
+                        }
+                        let p0 = pts[seg_idx];
+                        let p1 = pts[seg_idx + 1];
+                        let span = (p1.sample - p0.sample) as f64;
+                        let dv = p1.value - p0.value;
+                        let take = ((p1.sample - sample_i) as usize).min(len - k);
+                        for off in 0..take {
+                            let u = ((sample_i + off as u64) - p0.sample) as f64 / span;
+                            let auto_g = p0.value + dv * u;
+                            let gain_sq = auto_g * std::f64::consts::SQRT_2;
+                            let j = k + off;
+                            post_tile[j][0] = pre_tile[j][0] * gain_sq * pan_l;
+                            post_tile[j][1] = pre_tile[j][1] * gain_sq * pan_r;
+                        }
+                        k += take;
+                    }
                 }
+
+                // 3. Accumulate into main bus and send buses
+                let main_dst = &mut bus_bufs[main_bus_idx][base..base + len];
+                for j in 0..len {
+                    main_dst[j][0] += post_tile[j][0];
+                    main_dst[j][1] += post_tile[j][1];
+                }
+                for &(target_idx, send_gain, pre_fader) in &resolved_sends {
+                    let src_tile = if pre_fader {
+                        &pre_tile[..len]
+                    } else {
+                        &post_tile[..len]
+                    };
+                    let dst = &mut bus_bufs[target_idx][base..base + len];
+                    for j in 0..len {
+                        dst[j][0] += src_tile[j][0] * send_gain;
+                        dst[j][1] += src_tile[j][1] * send_gain;
+                    }
+                }
+                base += len;
             }
         }
 
-        // Topological bus propagation to MASTER_BUS
+        // Topological bus propagation to MASTER_BUS (in-place feedback, zero full-buffer clones)
         let order = self.topo_aux_buses()?;
         for bid in order {
             let bus = &self.buses[&bid];
             if bus.mute {
                 continue;
             }
-            let mut processed = bus_bufs[&bid].clone();
+            let src_idx = bus_idx_of(bid)?;
+            let target_idx = bus_idx_of(bus.output_bus)?;
             if bus.delay_samples > 0 && bus.delay_feedback > 0.0 {
-                for i in bus.delay_samples..total_frames {
-                    processed[i][0] += processed[i - bus.delay_samples][0] * bus.delay_feedback;
-                    processed[i][1] += processed[i - bus.delay_samples][1] * bus.delay_feedback;
+                let delay = bus.delay_samples;
+                let fb = bus.delay_feedback;
+                let buf = &mut bus_bufs[src_idx];
+                for i in delay..total_frames {
+                    let prev = buf[i - delay];
+                    buf[i][0] += prev[0] * fb;
+                    buf[i][1] += prev[1] * fb;
                 }
             }
-            let target = bus.output_bus;
-            let dst = bus_bufs.get_mut(&target).unwrap();
-            for (i, d) in dst.iter_mut().enumerate() {
-                d[0] += processed[i][0] * bus.gain;
-                d[1] += processed[i][1] * bus.gain;
+            let bus_gain = bus.gain;
+            let (src_buf, dst_buf) = if src_idx < target_idx {
+                let (left, right) = bus_bufs.split_at_mut(target_idx);
+                (left[src_idx].as_slice(), right[0].as_mut_slice())
+            } else {
+                let (left, right) = bus_bufs.split_at_mut(src_idx);
+                (right[0].as_slice(), left[target_idx].as_mut_slice())
+            };
+            for (d, s) in dst_buf.iter_mut().zip(src_buf.iter()) {
+                d[0] += s[0] * bus_gain;
+                d[1] += s[1] * bus_gain;
             }
         }
 
         // Master bus gain + smooth limiter within ceiling
-        let mut master = bus_bufs.remove(&MASTER_BUS).ok_or(SessionError::MissingBus(MASTER_BUS))?;
+        let mut master = std::mem::take(&mut bus_bufs[master_idx]);
         let ceil = self.limiter_ceiling;
+        let inv_ceil = 1.0 / ceil;
         let mut peak = 0.0_f64;
         let mut sq_sum = 0.0_f64;
-        for sample in master.iter_mut() {
-            for ch in sample.iter_mut() {
-                *ch = if master_bus.mute { 0.0 } else { *ch * master_bus.gain };
-                if !ch.is_finite() {
-                    return Err(SessionError::InvalidRange);
+        if master_bus.mute {
+            master.fill([0.0, 0.0]);
+        } else {
+            let mg = master_bus.gain;
+            for sample in master.iter_mut() {
+                for ch in sample.iter_mut() {
+                    let mut v = *ch * mg;
+                    if !v.is_finite() {
+                        return Err(SessionError::InvalidRange);
+                    }
+                    let abs_v = v.abs();
+                    if abs_v > ceil {
+                        v = (v.signum() * ceil * (abs_v * inv_ceil).tanh()).clamp(-ceil, ceil);
+                    }
+                    *ch = v;
+                    peak = peak.max(v.abs());
+                    sq_sum += v * v;
                 }
-                let abs_v = ch.abs();
-                if abs_v > ceil {
-                    *ch = ch.signum() * ceil * (abs_v / ceil).tanh();
-                }
-                *ch = ch.clamp(-ceil, ceil);
-                peak = peak.max(ch.abs());
-                sq_sum += (*ch) * (*ch);
             }
         }
         let rms = (sq_sum / (2.0 * total_frames as f64)).sqrt();
-        Ok((master, MixStats { frames: total_frames, peak, rms }))
+        Ok((
+            master,
+            MixStats {
+                frames: total_frames,
+                peak,
+                rms,
+            },
+        ))
     }
 
     fn topo_aux_buses(&self) -> Result<Vec<usize>, SessionError> {
-        let aux_ids: Vec<usize> = self.buses.keys().copied().filter(|&id| id != MASTER_BUS).collect();
+        let aux_ids: Vec<usize> = self
+            .buses
+            .keys()
+            .copied()
+            .filter(|&id| id != MASTER_BUS)
+            .collect();
         // Depth from MASTER_BUS: deeper buses process before shallower buses
         let mut depth_list = Vec::with_capacity(aux_ids.len());
         for &id in &aux_ids {
@@ -365,7 +515,11 @@ impl DawSession {
                 if !seen.insert(cur) {
                     return Err(SessionError::RoutingCycle);
                 }
-                cur = self.buses.get(&cur).ok_or(SessionError::MissingBus(cur))?.output_bus;
+                cur = self
+                    .buses
+                    .get(&cur)
+                    .ok_or(SessionError::MissingBus(cur))?
+                    .output_bus;
                 d += 1;
             }
             depth_list.push((d, id));

@@ -29,10 +29,12 @@
 //! `T^{k-1}`. With `rho * cp > 0` the capacity term makes the tangent
 //! nonsingular, so no Dirichlet, Robin or radiative anchor is needed.
 
-use super::{Assembly, BoundaryFace, CoupledThermalProblem, ThermalSolution, invalid, map_solver};
+use super::{
+    Assembly, BoundaryFace, CoupledThermalProblem, SmallNodes, ThermalSolution, add_csr_scaled,
+    invalid, map_solver,
+};
 use crate::{MultiPhysicsConfig, MultiPhysicsError};
-use fem::CsrBuilder;
-use std::collections::BTreeMap;
+use fem::{CsrMatrix, SolverError};
 
 /// Stefan-Boltzmann constant, W/(m^2 K^4) (CODATA 2018, exact in SI).
 pub const STEFAN_BOLTZMANN_W_M2_K4: f64 = 5.670_374_419e-8;
@@ -154,7 +156,7 @@ pub struct NonlinearThermalSolution {
 }
 
 /// Nodes and area of each radiative face.
-type RadFaces = Vec<(Vec<usize>, f64)>;
+type RadFaces = Vec<(SmallNodes, f64)>;
 
 /// Residual `f + r(T) - K T` per node and the free-node flow scale.
 fn residual(
@@ -164,32 +166,7 @@ fn residual(
     temps: &[f64],
     free: &[bool],
 ) -> (Vec<f64>, f64) {
-    let mut r = asm.load.clone();
-    let mut scale = vec![0.0; temps.len()];
-    for (s, f) in scale.iter_mut().zip(&asm.load) {
-        *s += f.abs();
-    }
-    for (face, (nodes, area)) in p.radiation.iter().zip(rad) {
-        let w = area / nodes.len() as f64;
-        for &n in nodes {
-            let q = w * face.net_flux_in_w_m2(temps[n]);
-            r[n] += q;
-            scale[n] += q.abs();
-        }
-    }
-    for (i, row) in asm.stiffness.iter().enumerate() {
-        for (&j, &k) in row {
-            r[i] -= k * temps[j];
-            scale[i] += (k * temps[j]).abs();
-        }
-    }
-    let scale = scale
-        .iter()
-        .zip(free)
-        .filter(|&(_, &f)| f)
-        .map(|(s, _)| s)
-        .sum();
-    (r, scale)
+    residual_with(p, &asm.stiffness, &asm.load, rad, temps, free)
 }
 
 fn free_norm(r: &[f64], free: &[bool]) -> f64 {
@@ -240,13 +217,14 @@ impl CoupledThermalProblem {
         &self,
         limits: &MultiPhysicsConfig,
     ) -> Result<(Assembly, RadFaces, Vec<bool>), MultiPhysicsError> {
-        let asm = self.assemble(limits, false)?;
+        let (asm, owners) =
+            self.assemble_with_owners(limits, false, !self.radiation.is_empty())?;
         let rad = self
             .radiation
             .iter()
             .map(|f| {
                 f.validate()?;
-                self.face_geometry(f.face)
+                self.face_geometry_with_owners(f.face, owners.as_ref())
             })
             .collect::<Result<RadFaces, _>>()?;
         if self.fixed.iter().any(|&(_, t)| t <= 0.0) {
@@ -299,10 +277,7 @@ impl CoupledThermalProblem {
             return Err(invalid("direction must be finite, one value per node"));
         }
         let (asm, rad, _) = self.nonlinear_setup(limits)?;
-        let mut out = vec![0.0; v.len()];
-        for (i, row) in asm.stiffness.iter().enumerate() {
-            out[i] = row.iter().map(|(&j, &k)| k * v[j]).sum();
-        }
+        let mut out = asm.stiffness.mul_vec(v);
         for (d, n) in self.radiative_diagonal(&rad, temps_k) {
             out[n] += d * v[n];
         }
@@ -313,10 +288,10 @@ impl CoupledThermalProblem {
     fn radiative_diagonal(&self, rad: &RadFaces, temps: &[f64]) -> Vec<(f64, usize)> {
         let mut out = Vec::new();
         for (face, (nodes, area)) in self.radiation.iter().zip(rad) {
-            let w = area / nodes.len() as f64;
+            let ns = nodes.as_slice();
+            let w = area / ns.len() as f64;
             out.extend(
-                nodes
-                    .iter()
+                ns.iter()
                     .map(|&n| (w * face.tangent_w_m2_k(temps[n]), n)),
             );
         }
@@ -360,7 +335,7 @@ impl CoupledThermalProblem {
             ));
         }
         let (asm, rad, free) = self.nonlinear_setup(limits)?;
-        let anchors: Vec<usize> = rad.iter().map(|(nodes, _)| nodes[0]).collect();
+        let anchors: Vec<usize> = rad.iter().map(|(nodes, _)| nodes.as_slice()[0]).collect();
         self.check_anchored_with(&asm, &anchors)?;
 
         let n = asm.load.len();
@@ -387,164 +362,79 @@ impl CoupledThermalProblem {
         for &(node, t) in &self.fixed {
             temps[node] = t;
         }
-        let zero_bcs: Vec<(usize, f64)> = self.fixed.iter().map(|&(node, _)| (node, 0.0)).collect();
-
-        let (mut r, mut scale) = residual(self, &asm, &rad, &temps, &free);
-        let mut norm = free_norm(&r, &free);
-        let threshold = |scale: f64| opts.residual_abs_tol_w + opts.residual_rel_tol * scale;
-        let finite = |norm: f64, scale: f64| {
-            norm.is_finite() && scale.is_finite() && threshold(scale).is_finite()
-        };
-        // Residual, scale and norm at a candidate iterate, or `None` unless
-        // every temperature is finite positive kelvin and all three are finite.
-        let evaluate = |trial: &[f64]| {
-            if trial.iter().any(|t| !(t.is_finite() && *t > 0.0)) {
-                return None;
-            }
-            let (tr, ts) = residual(self, &asm, &rad, trial, &free);
-            let tn = free_norm(&tr, &free);
-            finite(tn, ts).then_some((tr, ts, tn))
-        };
-        let mut history = vec![norm];
-        let mut iterations = 0;
-        let mut halvings = 0;
-        let mut converged_on_step = false;
-        let mut last_step_k = 0.0;
-        loop {
-            // Checked first: an overflowing residual gives `inf <= inf`.
-            if !finite(norm, scale) {
-                return Err(invalid("nonlinear thermal residual is not finite"));
-            }
-            if norm <= threshold(scale) {
-                break;
-            }
-            if iterations == opts.max_iterations {
-                return Err(invalid(
-                    "nonlinear thermal solve did not converge within max_iterations",
-                ));
-            }
-            iterations += 1;
-            let mut builder = CsrBuilder::new(n, n).map_err(map_solver)?;
-            for (i, row) in asm.stiffness.iter().enumerate() {
-                for (&j, &k) in row {
-                    builder.add_entry(i, j, k);
-                }
-            }
-            for (d, node) in self.radiative_diagonal(&rad, &temps) {
-                builder.add_entry(node, node, d);
-            }
-            let mut rhs = r.clone();
-            for &(node, _) in &self.fixed {
-                rhs[node] = 0.0;
-            }
-            let (step, _) = builder
-                .solve_with_reactions(rhs, &zero_bcs)
-                .map_err(map_solver)?;
-            let step_max = step.iter().map(|d| d.abs()).fold(0.0, f64::max);
-            let t_max = temps.iter().copied().fold(0.0, f64::max);
-            if opts.step_rel_tol > 0.0 && step_max <= opts.step_rel_tol * t_max {
-                let trial: Vec<f64> = temps.iter().zip(&step).map(|(t, d)| t + d).collect();
-                // A full step to non-positive or non-finite kelvin, or to a
-                // non-finite residual, falls through to the line search.
-                if let Some((tr, ts, tn)) = evaluate(&trial) {
-                    temps = trial;
-                    (r, scale, norm) = (tr, ts, tn);
-                    history.push(norm);
-                    last_step_k = step_max;
-                    converged_on_step = true;
-                    break;
-                }
-            }
-            let mut alpha = 1.0;
-            let mut accepted = false;
-            for h in 0..=opts.max_step_halvings {
-                if h > 0 {
-                    alpha *= 0.5;
-                    halvings += 1;
-                }
-                let trial: Vec<f64> = temps
-                    .iter()
-                    .zip(&step)
-                    .map(|(t, s)| t + alpha * s)
-                    .collect();
-                let Some((tr, ts, tn)) = evaluate(&trial) else {
-                    continue;
-                };
-                if tn <= (1.0 - 1e-4 * alpha) * norm || tn <= threshold(ts) {
-                    temps = trial;
-                    last_step_k = alpha * step_max;
-                    (r, scale, norm) = (tr, ts, tn);
-                    accepted = true;
-                    break;
-                }
-            }
-            if !accepted {
-                return Err(invalid(
-                    "nonlinear thermal line search failed to reduce the residual",
-                ));
-            }
-            history.push(norm);
-        }
-
-        let reactions: Vec<f64> = self.fixed.iter().map(|&(node, _)| -r[node]).collect();
+        let nt = damped_newton(self, &asm.stiffness, &asm.load, &rad, &free, temps, opts)?;
+        let reactions: Vec<f64> = self
+            .fixed
+            .iter()
+            .map(|&(node, _)| -nt.residual[node])
+            .collect();
         let radiation_heat_in_w: Vec<f64> = self
             .radiation
             .iter()
             .zip(&rad)
             .map(|(face, (nodes, area))| {
-                let w = area / nodes.len() as f64;
-                nodes
-                    .iter()
-                    .map(|&node| w * face.net_flux_in_w_m2(temps[node]))
+                let ns = nodes.as_slice();
+                let w = area / ns.len() as f64;
+                ns.iter()
+                    .map(|&node| w * face.net_flux_in_w_m2(nt.temps[node]))
                     .sum()
             })
             .collect();
-        let tolerance_w = threshold(scale);
-        let thermal =
-            self.post_with_radiation(&asm, 0.0, temps, reactions, 0.0, &radiation_heat_in_w);
+        let thermal = self.post_with_radiation(
+            &asm,
+            0.0,
+            nt.temps,
+            reactions,
+            0.0,
+            &radiation_heat_in_w,
+        );
         Ok(NonlinearThermalSolution {
             thermal,
             radiation_heat_in_w,
-            iterations,
-            step_halvings: halvings,
-            residual_norm_w: norm,
-            tolerance_w,
-            residual_history_w: history,
-            converged_on_step,
-            last_step_k,
+            iterations: nt.iterations,
+            step_halvings: nt.halvings,
+            residual_norm_w: nt.norm,
+            tolerance_w: nt.tolerance_w,
+            residual_history_w: nt.history,
+            converged_on_step: nt.converged_on_step,
+            last_step_k: nt.last_step_k,
         })
     }
 }
-
-/// Sparse rows of an effective operator, such as `K + C / dt`.
-type Rows = [BTreeMap<usize, f64>];
 
 /// Residual `b + r(T) - A T` per node and the free-node flow scale for an
 /// effective operator `A` and load `b` (the transient counterpart of
 /// [`residual`], whose `A = K` and `b = f`).
 fn residual_with(
     p: &CoupledThermalProblem,
-    op: &Rows,
+    op: &CsrMatrix,
     load: &[f64],
     rad: &RadFaces,
     temps: &[f64],
     free: &[bool],
 ) -> (Vec<f64>, f64) {
+    let n = load.len();
     let mut r = load.to_vec();
     let mut scale: Vec<f64> = load.iter().map(|f| f.abs()).collect();
     for (face, (nodes, area)) in p.radiation.iter().zip(rad) {
-        let w = area / nodes.len() as f64;
-        for &n in nodes {
-            let q = w * face.net_flux_in_w_m2(temps[n]);
-            r[n] += q;
-            scale[n] += q.abs();
+        let ns = nodes.as_slice();
+        let w = area / ns.len() as f64;
+        for &node in ns {
+            let q = w * face.net_flux_in_w_m2(temps[node]);
+            r[node] += q;
+            scale[node] += q.abs();
         }
     }
-    for (i, row) in op.iter().enumerate() {
-        for (&j, &a) in row {
-            r[i] -= a * temps[j];
-            scale[i] += (a * temps[j]).abs();
+    for i in 0..n {
+        let mut ri = r[i];
+        let mut si = scale[i];
+        for idx in op.row_ptr[i]..op.row_ptr[i + 1] {
+            let prod = op.values[idx] * temps[op.col_idx[idx]];
+            ri -= prod;
+            si += prod.abs();
         }
+        r[i] = ri;
+        scale[i] = si;
     }
     let scale = scale
         .iter()
@@ -553,6 +443,105 @@ fn residual_with(
         .map(|(s, _)| s)
         .sum();
     (r, scale)
+}
+
+/// Pre-reduced tangent template with homogeneous Dirichlet BCs applied and
+/// diagonal positions indexed for O(1) radiative tangent updates per Newton step.
+struct TangentTemplate {
+    base: CsrMatrix,
+    diag_pos: Vec<usize>,
+    free: Vec<bool>,
+}
+
+impl TangentTemplate {
+    fn new(op: &CsrMatrix, fixed: &[(usize, f64)]) -> Result<Self, SolverError> {
+        let n = op.n;
+        let mut free = vec![true; n];
+        for &(dof, _) in fixed {
+            if dof >= n || !free[dof] {
+                return Err(SolverError::InvalidInput(
+                    "invalid or repeated constrained DOF",
+                ));
+            }
+            free[dof] = false;
+        }
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(op.col_idx.len());
+        let mut values = Vec::with_capacity(op.values.len());
+        let mut diag_pos = vec![usize::MAX; n];
+        row_ptr.push(0);
+        for r in 0..n {
+            if !free[r] {
+                diag_pos[r] = col_idx.len();
+                col_idx.push(r);
+                values.push(1.0);
+            } else {
+                let mut inserted_diag = false;
+                for idx in op.row_ptr[r]..op.row_ptr[r + 1] {
+                    let c = op.col_idx[idx];
+                    let v = op.values[idx];
+                    if !v.is_finite() {
+                        return Err(SolverError::InvalidInput("matrix contains non-finite entry"));
+                    }
+                    if !free[c] {
+                        continue;
+                    }
+                    if !inserted_diag && c > r {
+                        diag_pos[r] = col_idx.len();
+                        col_idx.push(r);
+                        values.push(0.0);
+                        inserted_diag = true;
+                    }
+                    if c == r {
+                        diag_pos[r] = col_idx.len();
+                        inserted_diag = true;
+                    }
+                    col_idx.push(c);
+                    values.push(v);
+                }
+                if !inserted_diag {
+                    diag_pos[r] = col_idx.len();
+                    col_idx.push(r);
+                    values.push(0.0);
+                }
+            }
+            row_ptr.push(col_idx.len());
+        }
+        Ok(Self {
+            base: CsrMatrix {
+                n,
+                row_ptr,
+                col_idx,
+                values,
+            },
+            diag_pos,
+            free,
+        })
+    }
+
+    fn solve_step(
+        &self,
+        rhs: &[f64],
+        p: &CoupledThermalProblem,
+        rad: &RadFaces,
+        temps: &[f64],
+    ) -> Result<Vec<f64>, SolverError> {
+        let mut mat = self.base.clone();
+        for (face, (nodes, area)) in p.radiation.iter().zip(rad) {
+            let ns = nodes.as_slice();
+            let w = area / ns.len() as f64;
+            for &node in ns {
+                let d = w * face.tangent_w_m2_k(temps[node]);
+                if !d.is_finite() {
+                    return Err(SolverError::InvalidInput("matrix contains non-finite entry"));
+                }
+                if self.free[node] {
+                    mat.values[self.diag_pos[node]] += d;
+                }
+            }
+        }
+        mat.solve_direct(rhs)
+    }
 }
 
 /// Converged damped Newton iterate and its diagnostics.
@@ -593,15 +582,13 @@ fn check_options(opts: &NonlinearThermalOptions) -> Result<(), MultiPhysicsError
 /// [`CoupledThermalProblem::solve_steady_nonlinear_with`] does for `A = K`.
 fn damped_newton(
     p: &CoupledThermalProblem,
-    op: &Rows,
+    op: &CsrMatrix,
     load: &[f64],
     rad: &RadFaces,
     free: &[bool],
     mut temps: Vec<f64>,
     opts: &NonlinearThermalOptions,
 ) -> Result<NewtonOutcome, MultiPhysicsError> {
-    let n = load.len();
-    let zero_bcs: Vec<(usize, f64)> = p.fixed.iter().map(|&(node, _)| (node, 0.0)).collect();
     let threshold = |scale: f64| opts.residual_abs_tol_w + opts.residual_rel_tol * scale;
     let finite = |norm: f64, scale: f64| {
         norm.is_finite() && scale.is_finite() && threshold(scale).is_finite()
@@ -623,6 +610,7 @@ fn damped_newton(
     let mut halvings = 0;
     let mut converged_on_step = false;
     let mut last_step_k = 0.0;
+    let mut template: Option<TangentTemplate> = None;
     loop {
         // Checked first: an overflowing residual gives `inf <= inf`.
         if !finite(norm, scale) {
@@ -637,21 +625,19 @@ fn damped_newton(
             ));
         }
         iterations += 1;
-        let mut builder = CsrBuilder::new(n, n).map_err(map_solver)?;
-        for (i, row) in op.iter().enumerate() {
-            for (&j, &a) in row {
-                builder.add_entry(i, j, a);
+        let tmpl = match &template {
+            Some(t) => t,
+            None => {
+                let t = TangentTemplate::new(op, &p.fixed).map_err(map_solver)?;
+                template.insert(t)
             }
-        }
-        for (d, node) in p.radiative_diagonal(rad, &temps) {
-            builder.add_entry(node, node, d);
-        }
+        };
         let mut rhs = r.clone();
         for &(node, _) in &p.fixed {
             rhs[node] = 0.0;
         }
-        let (step, _) = builder
-            .solve_with_reactions(rhs, &zero_bcs)
+        let step = tmpl
+            .solve_step(&rhs, p, rad, &temps)
             .map_err(map_solver)?;
         let step_max = step.iter().map(|d| d.abs()).fold(0.0, f64::max);
         let t_max = temps.iter().copied().fold(0.0, f64::max);
@@ -719,7 +705,8 @@ impl CoupledThermalProblem {
         limits: &MultiPhysicsConfig,
     ) -> Result<(Assembly, RadFaces, Vec<bool>), MultiPhysicsError> {
         // Assembly checks that rho and cp are finite and non-negative.
-        let asm = self.assemble(limits, true)?;
+        let (asm, owners) =
+            self.assemble_with_owners(limits, true, !self.radiation.is_empty())?;
         if self.materials.iter().any(|m| {
             let rho_cp = m.density_kg_m3 * m.specific_heat_j_kg_k;
             !(rho_cp.is_finite() && rho_cp > 0.0)
@@ -731,7 +718,7 @@ impl CoupledThermalProblem {
             .iter()
             .map(|f| {
                 f.validate()?;
-                self.face_geometry(f.face)
+                self.face_geometry_with_owners(f.face, owners.as_ref())
             })
             .collect::<Result<RadFaces, _>>()?;
         if self.fixed.iter().any(|&(_, t)| t <= 0.0) {
@@ -807,26 +794,26 @@ impl CoupledThermalProblem {
         if !inv_dt.is_finite() {
             return Err(invalid("transient time step is too small"));
         }
-        let mut op = asm.stiffness.clone();
-        for (row, cap) in op.iter_mut().zip(&asm.capacity) {
-            for (&j, &c) in cap {
-                *row.entry(j).or_insert(0.0) += c * inv_dt;
-            }
-        }
-        if op
-            .iter()
-            .flat_map(|row| row.values())
-            .any(|a| !a.is_finite())
-        {
+        let capacity = asm
+            .capacity
+            .as_ref()
+            .expect("capacity assembled for transient nonlinear solve");
+        let op = add_csr_scaled(&asm.stiffness, capacity, inv_dt);
+        if op.values.iter().any(|a| !a.is_finite()) {
             return Err(invalid("transient capacity operator C / dt is not finite"));
         }
 
+        let n = asm.load.len();
         let mut old = initial_k.to_vec();
+        let mut load = vec![0.0_f64; n];
         let mut out = Vec::with_capacity(steps);
         for step in 1..=steps {
-            let mut load = asm.load.clone();
-            for (b, row) in load.iter_mut().zip(&asm.capacity) {
-                *b += row.iter().map(|(&j, &c)| c * inv_dt * old[j]).sum::<f64>();
+            for r in 0..n {
+                let mut sum = asm.load[r];
+                for idx in capacity.row_ptr[r]..capacity.row_ptr[r + 1] {
+                    sum += capacity.values[idx] * inv_dt * old[capacity.col_idx[idx]];
+                }
+                load[r] = sum;
             }
             let mut start = old.clone();
             for &(node, t) in &self.fixed {
@@ -834,11 +821,13 @@ impl CoupledThermalProblem {
             }
             let nt = damped_newton(self, &op, &load, &rad, &free, start, opts)?;
             let temps = nt.temps;
-            let storage_rate_w: f64 = asm
-                .capacity
-                .iter()
-                .flat_map(|row| row.iter().map(|(&j, &c)| c * (temps[j] - old[j]) * inv_dt))
-                .sum();
+            let mut storage_rate_w = 0.0_f64;
+            for r in 0..n {
+                for idx in capacity.row_ptr[r]..capacity.row_ptr[r + 1] {
+                    let c = capacity.col_idx[idx];
+                    storage_rate_w += capacity.values[idx] * (temps[c] - old[c]) * inv_dt;
+                }
+            }
             let reactions: Vec<f64> = self
                 .fixed
                 .iter()
@@ -849,9 +838,9 @@ impl CoupledThermalProblem {
                 .iter()
                 .zip(&rad)
                 .map(|(face, (nodes, area))| {
-                    let w = area / nodes.len() as f64;
-                    nodes
-                        .iter()
+                    let ns = nodes.as_slice();
+                    let w = area / ns.len() as f64;
+                    ns.iter()
                         .map(|&node| w * face.net_flux_in_w_m2(temps[node]))
                         .sum()
                 })

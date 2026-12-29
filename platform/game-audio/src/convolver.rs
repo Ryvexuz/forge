@@ -57,9 +57,10 @@ const S2_MAX_PARTS: usize = 6; // covers [2048 .. 8192)
 const S3_PART: usize = 4_096;
 const S3_BLOCKS: usize = S3_PART / CONVOLVER_BLOCK_FRAMES; // 16
 const S3_FFT: usize = S3_PART * 2; // 8192
+const S3_HALF_FFT: usize = S3_FFT / 2; // 4096 (real-to-complex N/2 FFT)
 const S3_BINS: usize = S3_FFT / 2 + 1; // 4097
 const S3_OFFSET: usize = S2_OFFSET + S2_MAX_PARTS * S2_PART; // 8192
-const S3_MAC_SLICES: usize = 12; // sub-blocks 2..=13
+const S3_MAC_SLICES: usize = 10; // sub-blocks 3..=12 (staggered clear of Stage-2 FFT/IFFT)
 
 /// Static configuration for pre-allocating the mixer's dual-zone partitioned convolution reverb.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,10 +92,10 @@ pub struct PreparedIr {
     sample_rate: u32,
     length_frames: usize,
     true_stereo: bool,
-    head_l: [f32; HEAD_LEN],
-    head_r: [f32; HEAD_LEN],
-    head_lr: [f32; HEAD_LEN],
-    head_rl: [f32; HEAD_LEN],
+    head_l_rev: [f32; HEAD_LEN],
+    head_r_rev: [f32; HEAD_LEN],
+    head_lr_rev: [f32; HEAD_LEN],
+    head_rl_rev: [f32; HEAD_LEN],
     s1_parts: usize,
     s1_l: Box<[Complex32]>,  // s1_parts * S1_BINS (L -> L)
     s1_r: Box<[Complex32]>,  // s1_parts * S1_BINS (R -> R)
@@ -179,16 +180,22 @@ impl PreparedIr {
         }
 
         let len = left.len();
-        let mut head_l = [0.0_f32; HEAD_LEN];
-        let mut head_r = [0.0_f32; HEAD_LEN];
-        let mut head_lr = [0.0_f32; HEAD_LEN];
-        let mut head_rl = [0.0_f32; HEAD_LEN];
+        let mut head_l_rev = [0.0_f32; HEAD_LEN];
+        let mut head_r_rev = [0.0_f32; HEAD_LEN];
+        let mut head_lr_rev = [0.0_f32; HEAD_LEN];
+        let mut head_rl_rev = [0.0_f32; HEAD_LEN];
         let head_n = len.min(HEAD_LEN);
-        head_l[..head_n].copy_from_slice(&left[..head_n]);
-        head_r[..head_n].copy_from_slice(&right[..head_n]);
+        for k in 0..head_n {
+            let rev = HEAD_LEN - 1 - k;
+            head_l_rev[rev] = left[k];
+            head_r_rev[rev] = right[k];
+        }
         if let Some((lr, rl)) = cross {
-            head_lr[..head_n].copy_from_slice(&lr[..head_n]);
-            head_rl[..head_n].copy_from_slice(&rl[..head_n]);
+            for k in 0..head_n {
+                let rev = HEAD_LEN - 1 - k;
+                head_lr_rev[rev] = lr[k];
+                head_rl_rev[rev] = rl[k];
+            }
         }
 
         let mut planner = FftPlanner::<f32>::new();
@@ -270,10 +277,10 @@ impl PreparedIr {
             sample_rate,
             length_frames: len,
             true_stereo: cross.is_some(),
-            head_l,
-            head_r,
-            head_lr,
-            head_rl,
+            head_l_rev,
+            head_r_rev,
+            head_lr_rev,
+            head_rl_rev,
             s1_parts,
             s1_l,
             s1_r,
@@ -372,8 +379,11 @@ struct FftPlans {
     s1_inv: Arc<dyn Fft<f32>>,
     s2_fwd: Arc<dyn Fft<f32>>,
     s2_inv: Arc<dyn Fft<f32>>,
-    s3_fwd: Arc<dyn Fft<f32>>,
-    s3_inv: Arc<dyn Fft<f32>>,
+    /// Half-size (`4096`-point) complex FFT/IFFT used for real-to-complex Stage-3 transforms.
+    s3_fwd_half: Arc<dyn Fft<f32>>,
+    s3_inv_half: Arc<dyn Fft<f32>>,
+    /// Precomputed `W_8192^k = exp(-i * 2*pi*k / 8192)` for `k in 0..2048`.
+    s3_twiddles: Box<[Complex32]>,
     scratch_len: usize,
 }
 
@@ -384,22 +394,30 @@ impl FftPlans {
         let s1_inv = planner.plan_fft_inverse(S1_FFT);
         let s2_fwd = planner.plan_fft_forward(S2_FFT);
         let s2_inv = planner.plan_fft_inverse(S2_FFT);
-        let s3_fwd = planner.plan_fft_forward(S3_FFT);
-        let s3_inv = planner.plan_fft_inverse(S3_FFT);
+        let s3_fwd_half = planner.plan_fft_forward(S3_HALF_FFT);
+        let s3_inv_half = planner.plan_fft_inverse(S3_HALF_FFT);
         let scratch_len = s1_fwd
             .get_inplace_scratch_len()
             .max(s1_inv.get_inplace_scratch_len())
             .max(s2_fwd.get_inplace_scratch_len())
             .max(s2_inv.get_inplace_scratch_len())
-            .max(s3_fwd.get_inplace_scratch_len())
-            .max(s3_inv.get_inplace_scratch_len());
+            .max(s3_fwd_half.get_inplace_scratch_len())
+            .max(s3_inv_half.get_inplace_scratch_len());
+        let mut s3_twiddles = Vec::with_capacity(S3_HALF_FFT / 2);
+        let step = -std::f64::consts::TAU / (S3_FFT as f64);
+        for k in 0..(S3_HALF_FFT / 2) {
+            let ang = step * (k as f64);
+            let (s, c) = ang.sin_cos();
+            s3_twiddles.push(Complex32::new(c as f32, s as f32));
+        }
         Self {
             s1_fwd,
             s1_inv,
             s2_fwd,
             s2_inv,
-            s3_fwd,
-            s3_inv,
+            s3_fwd_half,
+            s3_inv_half,
+            s3_twiddles: s3_twiddles.into_boxed_slice(),
             scratch_len,
         }
     }
@@ -412,10 +430,9 @@ pub struct PartitionedConvolver {
     max_s3_parts: usize,
     ir: Option<Arc<PreparedIr>>,
 
-    // Direct time-domain head (`0..256`) doubled circular history rings (0-sample latency!).
-    head_hist_l: Box<[f32]>,
-    head_hist_r: Box<[f32]>,
-    head_pos: usize,
+    // Direct time-domain head (`0..256`) chronological history (`[x[-255], ..., x[-1]]`, 0-sample latency!).
+    head_prev_l: Box<[f32]>,
+    head_prev_r: Box<[f32]>,
 
     // Sample position inside the current 256-frame base block (`0..256`) and block counter.
     in_fill: usize,
@@ -494,9 +511,8 @@ impl PartitionedConvolver {
             use_avx2,
             max_s3_parts,
             ir: None,
-            head_hist_l: vec![0.0; HEAD_LEN * 2].into_boxed_slice(),
-            head_hist_r: vec![0.0; HEAD_LEN * 2].into_boxed_slice(),
-            head_pos: 0,
+            head_prev_l: vec![0.0; HEAD_LEN - 1].into_boxed_slice(),
+            head_prev_r: vec![0.0; HEAD_LEN - 1].into_boxed_slice(),
             in_fill: 0,
             block_index: 0,
             s1_in_l: vec![0.0; S1_PART].into_boxed_slice(),
@@ -540,7 +556,7 @@ impl PartitionedConvolver {
             s3_overlap_l: vec![0.0; S3_PART].into_boxed_slice(),
             s3_overlap_r: vec![0.0; S3_PART].into_boxed_slice(),
             s3_has_work: false,
-            fft_buf: vec![Complex32::new(0.0, 0.0); S3_FFT].into_boxed_slice(),
+            fft_buf: vec![Complex32::new(0.0, 0.0); S3_HALF_FFT].into_boxed_slice(),
             fft_scratch: vec![Complex32::new(0.0, 0.0); scratch_len].into_boxed_slice(),
         }
     }
@@ -559,9 +575,8 @@ impl PartitionedConvolver {
 
     /// Clears all delay lines and overlap buffers without heap allocation.
     pub fn reset_state(&mut self) {
-        self.head_hist_l.fill(0.0);
-        self.head_hist_r.fill(0.0);
-        self.head_pos = 0;
+        self.head_prev_l.fill(0.0);
+        self.head_prev_r.fill(0.0);
         self.in_fill = 0;
         self.block_index = 0;
 
@@ -627,62 +642,71 @@ impl PartitionedConvolver {
             // Direct time-domain head (`0..256`) + already-ready tail outputs -> 0-sample latency!
             {
                 let ir = self.ir.as_ref().unwrap();
-                let head_l = &ir.head_l;
-                let head_r = &ir.head_r;
-                let head_lr = &ir.head_lr;
-                let head_rl = &ir.head_rl;
-                let true_stereo = ir.true_stereo;
+                let pos1_start = self.in_fill;
+                let pos2_start = sub2_base + pos1_start;
+                let pos3_start = sub3_base + pos1_start;
 
+                let mut work_l = [0.0_f32; (HEAD_LEN - 1) + CONVOLVER_BLOCK_FRAMES];
+                let mut work_r = [0.0_f32; (HEAD_LEN - 1) + CONVOLVER_BLOCK_FRAMES];
+                work_l[..HEAD_LEN - 1].copy_from_slice(&self.head_prev_l);
+                work_r[..HEAD_LEN - 1].copy_from_slice(&self.head_prev_r);
+
+                let in_l_slice = &mut work_l[HEAD_LEN - 1..HEAD_LEN - 1 + chunk];
+                let in_r_slice = &mut work_r[HEAD_LEN - 1..HEAD_LEN - 1 + chunk];
+                let in_pairs = &input[done * 2..(done + chunk) * 2];
                 for i in 0..chunk {
-                    let f = done + i;
-                    let xl = input[f * 2];
-                    let xr = input[f * 2 + 1];
+                    in_l_slice[i] = in_pairs[i * 2];
+                    in_r_slice[i] = in_pairs[i * 2 + 1];
+                }
 
-                    self.head_pos = if self.head_pos == 0 {
-                        HEAD_LEN - 1
-                    } else {
-                        self.head_pos - 1
-                    };
-                    let hp = self.head_pos;
-                    self.head_hist_l[hp] = xl;
-                    self.head_hist_l[hp + HEAD_LEN] = xl;
-                    self.head_hist_r[hp] = xr;
-                    self.head_hist_r[hp + HEAD_LEN] = xr;
+                self.s1_in_l[pos1_start..pos1_start + chunk].copy_from_slice(in_l_slice);
+                self.s1_in_r[pos1_start..pos1_start + chunk].copy_from_slice(in_r_slice);
+                self.s2_accum_l[pos2_start..pos2_start + chunk].copy_from_slice(in_l_slice);
+                self.s2_accum_r[pos2_start..pos2_start + chunk].copy_from_slice(in_r_slice);
+                self.s3_accum_l[pos3_start..pos3_start + chunk].copy_from_slice(in_l_slice);
+                self.s3_accum_r[pos3_start..pos3_start + chunk].copy_from_slice(in_r_slice);
 
-                    let hl_win: &[f32; HEAD_LEN] =
-                        self.head_hist_l[hp..hp + HEAD_LEN].try_into().unwrap();
-                    let hr_win: &[f32; HEAD_LEN] =
-                        self.head_hist_r[hp..hp + HEAD_LEN].try_into().unwrap();
+                self.head_prev_l
+                    .copy_from_slice(&work_l[chunk..chunk + HEAD_LEN - 1]);
+                self.head_prev_r
+                    .copy_from_slice(&work_r[chunk..chunk + HEAD_LEN - 1]);
 
-                    let pos1 = self.in_fill + i;
-                    let pos2 = sub2_base + pos1;
-                    let pos3 = sub3_base + pos1;
+                let mut head_out_l = [0.0_f32; CONVOLVER_BLOCK_FRAMES];
+                let mut head_out_r = [0.0_f32; CONVOLVER_BLOCK_FRAMES];
+                let wl = &work_l[..chunk + HEAD_LEN - 1];
+                let wr = &work_r[..chunk + HEAD_LEN - 1];
+                if ir.true_stereo {
+                    convolve256_dual_block(
+                        wl,
+                        &ir.head_l_rev,
+                        &ir.head_lr_rev,
+                        &mut head_out_l[..chunk],
+                        &mut head_out_r[..chunk],
+                        self.use_avx2,
+                    );
+                    convolve256_dual_add_block(
+                        wr,
+                        &ir.head_rl_rev,
+                        &ir.head_r_rev,
+                        &mut head_out_l[..chunk],
+                        &mut head_out_r[..chunk],
+                        self.use_avx2,
+                    );
+                } else {
+                    convolve256_block(wl, &ir.head_l_rev, &mut head_out_l[..chunk], self.use_avx2);
+                    convolve256_block(wr, &ir.head_r_rev, &mut head_out_r[..chunk], self.use_avx2);
+                }
 
-                    let mut head_out_l = dot256(hl_win, head_l, self.use_avx2);
-                    let mut head_out_r = dot256(hr_win, head_r, self.use_avx2);
-                    if true_stereo {
-                        head_out_l += dot256(hr_win, head_rl, self.use_avx2);
-                        head_out_r += dot256(hl_win, head_lr, self.use_avx2);
-                    }
-
-                    let yl = head_out_l
-                        + self.s1_ready_l[pos1]
-                        + self.s2_ready_l[pos2]
-                        + self.s3_ready_l[pos3];
-                    let yr = head_out_r
-                        + self.s1_ready_r[pos1]
-                        + self.s2_ready_r[pos2]
-                        + self.s3_ready_r[pos3];
-
-                    output[f * 2] = yl;
-                    output[f * 2 + 1] = yr;
-
-                    self.s1_in_l[pos1] = xl;
-                    self.s1_in_r[pos1] = xr;
-                    self.s2_accum_l[pos2] = xl;
-                    self.s2_accum_r[pos2] = xr;
-                    self.s3_accum_l[pos3] = xl;
-                    self.s3_accum_r[pos3] = xr;
+                let s1_l = &self.s1_ready_l[pos1_start..pos1_start + chunk];
+                let s1_r = &self.s1_ready_r[pos1_start..pos1_start + chunk];
+                let s2_l = &self.s2_ready_l[pos2_start..pos2_start + chunk];
+                let s2_r = &self.s2_ready_r[pos2_start..pos2_start + chunk];
+                let s3_l = &self.s3_ready_l[pos3_start..pos3_start + chunk];
+                let s3_r = &self.s3_ready_r[pos3_start..pos3_start + chunk];
+                let out_pairs = &mut output[done * 2..(done + chunk) * 2];
+                for i in 0..chunk {
+                    out_pairs[i * 2] = head_out_l[i] + s1_l[i] + s2_l[i] + s3_l[i];
+                    out_pairs[i * 2 + 1] = head_out_r[i] + s1_r[i] + s2_r[i] + s3_r[i];
                 }
             }
 
@@ -742,80 +766,79 @@ impl PartitionedConvolver {
         let ir = self.ir.as_ref().unwrap();
         let head = self.s1_fdl_head;
 
-        // Forward FFT L & R into `s1_fdl[head]`.
-        fft_real_into_half_spectrum(
+        // Packed single 512-pt forward FFT for both L and R into `s1_fdl_{l,r}[head]`.
+        fft_dual_real_into_half_spectra(
             &self.plans.s1_fwd,
             &self.s1_in_l,
-            S1_FFT,
-            &mut self.fft_buf[..S1_FFT],
-            &mut self.fft_scratch,
-            &mut self.s1_fdl_l[head * S1_BINS..(head + 1) * S1_BINS],
-        );
-        fft_real_into_half_spectrum(
-            &self.plans.s1_fwd,
             &self.s1_in_r,
             S1_FFT,
             &mut self.fft_buf[..S1_FFT],
             &mut self.fft_scratch,
+            &mut self.s1_fdl_l[head * S1_BINS..(head + 1) * S1_BINS],
             &mut self.s1_fdl_r[head * S1_BINS..(head + 1) * S1_BINS],
         );
 
-        // Complex MAC + IFFT for L (L->L, plus R->L when true_stereo).
         let use_avx2 = self.use_avx2;
         let true_stereo = ir.true_stereo;
-        let mut acc = [Complex32::new(0.0, 0.0); S1_BINS];
-        for p in 0..parts {
-            let fdl_idx = (head + S1_MAX_PARTS - p) % S1_MAX_PARTS;
-            cmac_add(
-                &mut acc,
-                &self.s1_fdl_l[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
-                &ir.s1_l[p * S1_BINS..(p + 1) * S1_BINS],
+        let mut acc_l = [Complex32::new(0.0, 0.0); S1_BINS];
+        let mut acc_r = [Complex32::new(0.0, 0.0); S1_BINS];
+        cmac_partitions(
+            &mut acc_l,
+            &self.s1_fdl_l,
+            &ir.s1_l,
+            head,
+            S1_MAX_PARTS,
+            0,
+            parts,
+            S1_BINS,
+            use_avx2,
+        );
+        cmac_partitions(
+            &mut acc_r,
+            &self.s1_fdl_r,
+            &ir.s1_r,
+            head,
+            S1_MAX_PARTS,
+            0,
+            parts,
+            S1_BINS,
+            use_avx2,
+        );
+        if true_stereo {
+            cmac_partitions(
+                &mut acc_l,
+                &self.s1_fdl_r,
+                &ir.s1_rl,
+                head,
+                S1_MAX_PARTS,
+                0,
+                parts,
+                S1_BINS,
                 use_avx2,
             );
-            if true_stereo {
-                cmac_add(
-                    &mut acc,
-                    &self.s1_fdl_r[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
-                    &ir.s1_rl[p * S1_BINS..(p + 1) * S1_BINS],
-                    use_avx2,
-                );
-            }
+            cmac_partitions(
+                &mut acc_r,
+                &self.s1_fdl_l,
+                &ir.s1_lr,
+                head,
+                S1_MAX_PARTS,
+                0,
+                parts,
+                S1_BINS,
+                use_avx2,
+            );
         }
-        ifft_half_spectrum_overlap_add(
+
+        // Packed single 512-pt inverse FFT + overlap-add for both L and R.
+        ifft_dual_half_spectra_overlap_add(
             &self.plans.s1_inv,
-            &acc,
+            &acc_l,
+            &acc_r,
             S1_FFT,
             &mut self.fft_buf[..S1_FFT],
             &mut self.fft_scratch,
             &mut self.s1_ready_l,
             &mut self.s1_overlap_l,
-        );
-
-        // Complex MAC + IFFT for R (R->R, plus L->R when true_stereo).
-        acc.fill(Complex32::new(0.0, 0.0));
-        for p in 0..parts {
-            let fdl_idx = (head + S1_MAX_PARTS - p) % S1_MAX_PARTS;
-            cmac_add(
-                &mut acc,
-                &self.s1_fdl_r[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
-                &ir.s1_r[p * S1_BINS..(p + 1) * S1_BINS],
-                use_avx2,
-            );
-            if true_stereo {
-                cmac_add(
-                    &mut acc,
-                    &self.s1_fdl_l[fdl_idx * S1_BINS..(fdl_idx + 1) * S1_BINS],
-                    &ir.s1_lr[p * S1_BINS..(p + 1) * S1_BINS],
-                    use_avx2,
-                );
-            }
-        }
-        ifft_half_spectrum_overlap_add(
-            &self.plans.s1_inv,
-            &acc,
-            S1_FFT,
-            &mut self.fft_buf[..S1_FFT],
-            &mut self.fft_scratch,
             &mut self.s1_ready_r,
             &mut self.s1_overlap_r,
         );
@@ -827,23 +850,17 @@ impl PartitionedConvolver {
         let ir = self.ir.as_ref().unwrap();
         match sub2 {
             0 => {
-                // Advance FDL head and compute forward 2048-FFTs for L & R.
+                // Advance FDL head and compute single packed 2048-pt forward FFT for L & R.
                 self.s2_fdl_head = (self.s2_fdl_head + 1) % S2_MAX_PARTS;
                 let head = self.s2_fdl_head;
-                fft_real_into_half_spectrum(
+                fft_dual_real_into_half_spectra(
                     &self.plans.s2_fwd,
                     &self.s2_work_l,
-                    S2_FFT,
-                    &mut self.fft_buf[..S2_FFT],
-                    &mut self.fft_scratch,
-                    &mut self.s2_fdl_l[head * S2_BINS..(head + 1) * S2_BINS],
-                );
-                fft_real_into_half_spectrum(
-                    &self.plans.s2_fwd,
                     &self.s2_work_r,
                     S2_FFT,
                     &mut self.fft_buf[..S2_FFT],
                     &mut self.fft_scratch,
+                    &mut self.s2_fdl_l[head * S2_BINS..(head + 1) * S2_BINS],
                     &mut self.s2_fdl_r[head * S2_BINS..(head + 1) * S2_BINS],
                 );
                 self.s2_acc_spec_l.fill(Complex32::new(0.0, 0.0));
@@ -855,56 +872,65 @@ impl PartitionedConvolver {
                 let head = self.s2_fdl_head;
                 let half = parts.div_ceil(2);
                 let (p_start, p_end) = if sub2 == 1 { (0, half) } else { (half, parts) };
-                for p in p_start..p_end {
-                    let fdl_idx = (head + S2_MAX_PARTS - p) % S2_MAX_PARTS;
-                    let xl = &self.s2_fdl_l[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS];
-                    let xr = &self.s2_fdl_r[fdl_idx * S2_BINS..(fdl_idx + 1) * S2_BINS];
-                    cmac_add(
+                cmac_partitions(
+                    &mut self.s2_acc_spec_l,
+                    &self.s2_fdl_l,
+                    &ir.s2_l,
+                    head,
+                    S2_MAX_PARTS,
+                    p_start,
+                    p_end,
+                    S2_BINS,
+                    use_avx2,
+                );
+                cmac_partitions(
+                    &mut self.s2_acc_spec_r,
+                    &self.s2_fdl_r,
+                    &ir.s2_r,
+                    head,
+                    S2_MAX_PARTS,
+                    p_start,
+                    p_end,
+                    S2_BINS,
+                    use_avx2,
+                );
+                if true_stereo {
+                    cmac_partitions(
                         &mut self.s2_acc_spec_l,
-                        xl,
-                        &ir.s2_l[p * S2_BINS..(p + 1) * S2_BINS],
+                        &self.s2_fdl_r,
+                        &ir.s2_rl,
+                        head,
+                        S2_MAX_PARTS,
+                        p_start,
+                        p_end,
+                        S2_BINS,
                         use_avx2,
                     );
-                    cmac_add(
+                    cmac_partitions(
                         &mut self.s2_acc_spec_r,
-                        xr,
-                        &ir.s2_r[p * S2_BINS..(p + 1) * S2_BINS],
+                        &self.s2_fdl_l,
+                        &ir.s2_lr,
+                        head,
+                        S2_MAX_PARTS,
+                        p_start,
+                        p_end,
+                        S2_BINS,
                         use_avx2,
                     );
-                    if true_stereo {
-                        cmac_add(
-                            &mut self.s2_acc_spec_l,
-                            xr,
-                            &ir.s2_rl[p * S2_BINS..(p + 1) * S2_BINS],
-                            use_avx2,
-                        );
-                        cmac_add(
-                            &mut self.s2_acc_spec_r,
-                            xl,
-                            &ir.s2_lr[p * S2_BINS..(p + 1) * S2_BINS],
-                            use_avx2,
-                        );
-                    }
                 }
             }
             _ => {
-                // sub2 == 3: Inverse 2048-FFTs + overlap-add into `s2_next`, then swap into `s2_ready`
-                // (safe because block `sub2 == 3` already finished reading `s2_ready[768..1024)`!).
-                ifft_half_spectrum_overlap_add(
+                // sub2 == 3: Single packed inverse 2048-FFT + overlap-add into `s2_next`, then swap
+                // into `s2_ready` (block `sub2 == 3` already finished reading `s2_ready[768..1024)`).
+                ifft_dual_half_spectra_overlap_add(
                     &self.plans.s2_inv,
                     &self.s2_acc_spec_l,
+                    &self.s2_acc_spec_r,
                     S2_FFT,
                     &mut self.fft_buf[..S2_FFT],
                     &mut self.fft_scratch,
                     &mut self.s2_next_l,
                     &mut self.s2_overlap_l,
-                );
-                ifft_half_spectrum_overlap_add(
-                    &self.plans.s2_inv,
-                    &self.s2_acc_spec_r,
-                    S2_FFT,
-                    &mut self.fft_buf[..S2_FFT],
-                    &mut self.fft_scratch,
                     &mut self.s2_next_r,
                     &mut self.s2_overlap_r,
                 );
@@ -917,93 +943,116 @@ impl PartitionedConvolver {
     fn step_stage3_slice(&mut self, sub3: usize, parts: usize) {
         let ir = self.ir.as_ref().unwrap();
         let cap = self.max_s3_parts;
+        // Stagger Stage-3 4096-pt real FFT/IFFTs onto `sub2 == 1, 2` blocks (`sub3 = 1, 2, 13, 14`)
+        // so they NEVER collide with Stage-2's 2048-pt FFT/IFFT on `sub2 == 0, 3` (`sub3 = 0, 15`)!
         match sub3 {
             0 => {
                 self.s3_fdl_head = (self.s3_fdl_head + 1) % cap;
-                let head = self.s3_fdl_head;
-                fft_real_into_half_spectrum(
-                    &self.plans.s3_fwd,
-                    &self.s3_work_l,
-                    S3_FFT,
-                    &mut self.fft_buf[..S3_FFT],
-                    &mut self.fft_scratch,
-                    &mut self.s3_fdl_l[head * S3_BINS..(head + 1) * S3_BINS],
-                );
                 self.s3_acc_spec_l.fill(Complex32::new(0.0, 0.0));
+                self.s3_acc_spec_r.fill(Complex32::new(0.0, 0.0));
             }
             1 => {
                 let head = self.s3_fdl_head;
-                fft_real_into_half_spectrum(
-                    &self.plans.s3_fwd,
+                fft_real_half_s3(
+                    &self.plans.s3_fwd_half,
+                    &self.plans.s3_twiddles,
+                    &self.s3_work_l,
+                    &mut self.fft_buf[..S3_HALF_FFT],
+                    &mut self.fft_scratch,
+                    &mut self.s3_fdl_l[head * S3_BINS..(head + 1) * S3_BINS],
+                );
+            }
+            2 => {
+                let head = self.s3_fdl_head;
+                fft_real_half_s3(
+                    &self.plans.s3_fwd_half,
+                    &self.plans.s3_twiddles,
                     &self.s3_work_r,
-                    S3_FFT,
-                    &mut self.fft_buf[..S3_FFT],
+                    &mut self.fft_buf[..S3_HALF_FFT],
                     &mut self.fft_scratch,
                     &mut self.s3_fdl_r[head * S3_BINS..(head + 1) * S3_BINS],
                 );
-                self.s3_acc_spec_r.fill(Complex32::new(0.0, 0.0));
             }
-            2..=13 => {
+            3..=12 => {
                 let use_avx2 = self.use_avx2;
                 let true_stereo = ir.true_stereo;
                 let head = self.s3_fdl_head;
-                let slice = sub3 - 2;
+                let slice = sub3 - 3;
                 let p_start = (slice * parts) / S3_MAC_SLICES;
                 let p_end = ((slice + 1) * parts) / S3_MAC_SLICES;
-                for p in p_start..p_end {
-                    let fdl_idx = (head + cap - p) % cap;
-                    let xl = &self.s3_fdl_l[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS];
-                    let xr = &self.s3_fdl_r[fdl_idx * S3_BINS..(fdl_idx + 1) * S3_BINS];
-                    cmac_add(
+                if p_start < p_end {
+                    cmac_partitions(
                         &mut self.s3_acc_spec_l,
-                        xl,
-                        &ir.s3_l[p * S3_BINS..(p + 1) * S3_BINS],
+                        &self.s3_fdl_l,
+                        &ir.s3_l,
+                        head,
+                        cap,
+                        p_start,
+                        p_end,
+                        S3_BINS,
                         use_avx2,
                     );
-                    cmac_add(
+                    cmac_partitions(
                         &mut self.s3_acc_spec_r,
-                        xr,
-                        &ir.s3_r[p * S3_BINS..(p + 1) * S3_BINS],
+                        &self.s3_fdl_r,
+                        &ir.s3_r,
+                        head,
+                        cap,
+                        p_start,
+                        p_end,
+                        S3_BINS,
                         use_avx2,
                     );
                     if true_stereo {
-                        cmac_add(
+                        cmac_partitions(
                             &mut self.s3_acc_spec_l,
-                            xr,
-                            &ir.s3_rl[p * S3_BINS..(p + 1) * S3_BINS],
+                            &self.s3_fdl_r,
+                            &ir.s3_rl,
+                            head,
+                            cap,
+                            p_start,
+                            p_end,
+                            S3_BINS,
                             use_avx2,
                         );
-                        cmac_add(
+                        cmac_partitions(
                             &mut self.s3_acc_spec_r,
-                            xl,
-                            &ir.s3_lr[p * S3_BINS..(p + 1) * S3_BINS],
+                            &self.s3_fdl_l,
+                            &ir.s3_lr,
+                            head,
+                            cap,
+                            p_start,
+                            p_end,
+                            S3_BINS,
                             use_avx2,
                         );
                     }
                 }
             }
-            14 => {
-                ifft_half_spectrum_overlap_add(
-                    &self.plans.s3_inv,
+            13 => {
+                ifft_real_half_s3_overlap_add(
+                    &self.plans.s3_inv_half,
+                    &self.plans.s3_twiddles,
                     &self.s3_acc_spec_l,
-                    S3_FFT,
-                    &mut self.fft_buf[..S3_FFT],
+                    &mut self.fft_buf[..S3_HALF_FFT],
                     &mut self.fft_scratch,
                     &mut self.s3_next_l,
                     &mut self.s3_overlap_l,
                 );
             }
-            _ => {
-                // sub3 == 15: R inverse FFT + swap both L and R ready buffers for next 16 blocks!
-                ifft_half_spectrum_overlap_add(
-                    &self.plans.s3_inv,
+            14 => {
+                ifft_real_half_s3_overlap_add(
+                    &self.plans.s3_inv_half,
+                    &self.plans.s3_twiddles,
                     &self.s3_acc_spec_r,
-                    S3_FFT,
-                    &mut self.fft_buf[..S3_FFT],
+                    &mut self.fft_buf[..S3_HALF_FFT],
                     &mut self.fft_scratch,
                     &mut self.s3_next_r,
                     &mut self.s3_overlap_r,
                 );
+            }
+            _ => {
+                // sub3 == 15 (`sub2 == 3`): swap both L and R ready buffers for the next 16 blocks.
                 std::mem::swap(&mut self.s3_ready_l, &mut self.s3_next_l);
                 std::mem::swap(&mut self.s3_ready_r, &mut self.s3_next_r);
             }
@@ -1195,46 +1244,165 @@ impl DualZoneConvolver {
     }
 }
 
+/// Computes two half-spectra (`out_l`, `out_r`) from two zero-padded real inputs (`in_l`, `in_r`)
+/// using a single `fft_len`-point complex FFT (`z = in_l + i * in_r`).
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn fft_real_into_half_spectrum(
+fn fft_dual_real_into_half_spectra(
     fft: &Arc<dyn Fft<f32>>,
-    time_in: &[f32],
+    in_l: &[f32],
+    in_r: &[f32],
     fft_len: usize,
+    fft_buf: &mut [Complex32],
+    scratch: &mut [Complex32],
+    out_l: &mut [Complex32],
+    out_r: &mut [Complex32],
+) {
+    let half_t = in_l.len();
+    for i in 0..half_t {
+        fft_buf[i] = Complex32::new(in_l[i], in_r[i]);
+    }
+    fft_buf[half_t..fft_len].fill(Complex32::new(0.0, 0.0));
+    fft.process_with_scratch(fft_buf, scratch);
+
+    let half_n = fft_len / 2;
+    out_l[0] = Complex32::new(fft_buf[0].re, 0.0);
+    out_r[0] = Complex32::new(fft_buf[0].im, 0.0);
+    out_l[half_n] = Complex32::new(fft_buf[half_n].re, 0.0);
+    out_r[half_n] = Complex32::new(fft_buf[half_n].im, 0.0);
+    for k in 1..half_n {
+        let a = fft_buf[k];
+        let b = fft_buf[fft_len - k];
+        out_l[k] = Complex32::new(0.5 * (a.re + b.re), 0.5 * (a.im - b.im));
+        out_r[k] = Complex32::new(0.5 * (a.im + b.im), 0.5 * (b.re - a.re));
+    }
+}
+
+/// Computes two real overlap-add blocks (`ready_l/overlap_l`, `ready_r/overlap_r`) from two
+/// Hermitian half-spectra (`spec_l`, `spec_r`) using a single `fft_len`-point complex IFFT.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn ifft_dual_half_spectra_overlap_add(
+    ifft: &Arc<dyn Fft<f32>>,
+    spec_l: &[Complex32],
+    spec_r: &[Complex32],
+    fft_len: usize,
+    fft_buf: &mut [Complex32],
+    scratch: &mut [Complex32],
+    ready_l: &mut [f32],
+    overlap_l: &mut [f32],
+    ready_r: &mut [f32],
+    overlap_r: &mut [f32],
+) {
+    let half_n = fft_len / 2;
+    fft_buf[0] = Complex32::new(spec_l[0].re, spec_r[0].re);
+    fft_buf[half_n] = Complex32::new(spec_l[half_n].re, spec_r[half_n].re);
+    for k in 1..half_n {
+        let l = spec_l[k];
+        let r = spec_r[k];
+        // Z[k] = L[k] + i * R[k], Z[N - k] = conj(L[k]) + i * conj(R[k]).
+        fft_buf[k] = Complex32::new(l.re - r.im, l.im + r.re);
+        fft_buf[fft_len - k] = Complex32::new(l.re + r.im, r.re - l.im);
+    }
+    ifft.process_with_scratch(fft_buf, scratch);
+
+    for i in 0..half_n {
+        let z0 = fft_buf[i];
+        let z1 = fft_buf[half_n + i];
+        ready_l[i] = overlap_l[i] + z0.re;
+        overlap_l[i] = z1.re;
+        ready_r[i] = overlap_r[i] + z0.im;
+        overlap_r[i] = z1.im;
+    }
+}
+
+/// Real-to-complex Stage-3 forward FFT (`N = 8192`) using a single `4096`-point complex FFT over
+/// even/odd pairs + precomputed twiddle split.
+#[inline]
+fn fft_real_half_s3(
+    fft_half: &Arc<dyn Fft<f32>>,
+    twiddles: &[Complex32],
+    time_in: &[f32],
     fft_buf: &mut [Complex32],
     scratch: &mut [Complex32],
     out_half: &mut [Complex32],
 ) {
-    let half_t = time_in.len();
-    for i in 0..half_t {
-        fft_buf[i] = Complex32::new(time_in[i], 0.0);
+    const M: usize = S3_HALF_FFT; // 4096
+    const M_HALF: usize = M / 2; // 2048
+
+    for m in 0..M_HALF {
+        fft_buf[m] = Complex32::new(time_in[m * 2], time_in[m * 2 + 1]);
     }
-    fft_buf[half_t..fft_len].fill(Complex32::new(0.0, 0.0));
-    fft.process_with_scratch(fft_buf, scratch);
-    out_half.copy_from_slice(&fft_buf[..out_half.len()]);
+    fft_buf[M_HALF..M].fill(Complex32::new(0.0, 0.0));
+    fft_half.process_with_scratch(&mut fft_buf[..M], scratch);
+
+    let z0 = fft_buf[0];
+    out_half[0] = Complex32::new(z0.re + z0.im, 0.0);
+    out_half[M] = Complex32::new(z0.re - z0.im, 0.0);
+    let zm = fft_buf[M_HALF];
+    out_half[M_HALF] = Complex32::new(zm.re, -zm.im);
+
+    for k in 1..M_HALF {
+        let a = fft_buf[k];
+        let b = fft_buf[M - k];
+        let e_re = 0.5 * (a.re + b.re);
+        let e_im = 0.5 * (a.im - b.im);
+        let o_re = 0.5 * (a.im + b.im);
+        let o_im = 0.5 * (b.re - a.re);
+        let w = twiddles[k];
+        let wo_re = w.re * o_re - w.im * o_im;
+        let wo_im = w.re * o_im + w.im * o_re;
+        out_half[k] = Complex32::new(e_re + wo_re, e_im + wo_im);
+        out_half[M - k] = Complex32::new(e_re - wo_re, wo_im - e_im);
+    }
 }
 
+/// Complex-to-real Stage-3 inverse FFT + overlap-add (`N = 8192`) using a single `4096`-point
+/// complex IFFT. Keeps the factor of 2 in the pre-pass so output matches `1 / 8192` pre-scaling.
 #[inline]
-fn ifft_half_spectrum_overlap_add(
-    ifft: &Arc<dyn Fft<f32>>,
+fn ifft_real_half_s3_overlap_add(
+    ifft_half: &Arc<dyn Fft<f32>>,
+    twiddles: &[Complex32],
     half_spec: &[Complex32],
-    fft_len: usize,
     fft_buf: &mut [Complex32],
     scratch: &mut [Complex32],
     out_ready: &mut [f32],
     out_overlap: &mut [f32],
 ) {
-    let bins = half_spec.len();
-    fft_buf[..bins].copy_from_slice(half_spec);
-    // Reconstruct negative frequencies via Hermitian symmetry `X[N - k] = conj(X[k])`.
-    for k in 1..(fft_len / 2) {
-        fft_buf[fft_len - k] = half_spec[k].conj();
-    }
-    ifft.process_with_scratch(fft_buf, scratch);
+    const M: usize = S3_HALF_FFT; // 4096
+    const M_HALF: usize = M / 2; // 2048
 
-    let part_len = fft_len / 2;
-    for i in 0..part_len {
-        out_ready[i] = out_overlap[i] + fft_buf[i].re;
-        out_overlap[i] = fft_buf[part_len + i].re;
+    let x0 = half_spec[0].re;
+    let xn = half_spec[M].re;
+    fft_buf[0] = Complex32::new(x0 + xn, x0 - xn);
+    let xm = half_spec[M_HALF];
+    fft_buf[M_HALF] = Complex32::new(2.0 * xm.re, -2.0 * xm.im);
+
+    for k in 1..M_HALF {
+        let xk = half_spec[k];
+        let xmk = half_spec[M - k];
+        let e2_re = xk.re + xmk.re;
+        let e2_im = xk.im - xmk.im;
+        let d_re = xk.re - xmk.re;
+        let d_im = xk.im + xmk.im;
+        let w = twiddles[k];
+        // conj(w) * d = (w.re * d.re + w.im * d.im) + i * (w.re * d.im - w.im * d.re)
+        let o2_re = w.re * d_re + w.im * d_im;
+        let o2_im = w.re * d_im - w.im * d_re;
+        fft_buf[k] = Complex32::new(e2_re - o2_im, e2_im + o2_re);
+        fft_buf[M - k] = Complex32::new(e2_re + o2_im, o2_re - e2_im);
+    }
+
+    ifft_half.process_with_scratch(&mut fft_buf[..M], scratch);
+
+    for m in 0..M_HALF {
+        let z0 = fft_buf[m];
+        let z1 = fft_buf[M_HALF + m];
+        let i0 = m * 2;
+        out_ready[i0] = out_overlap[i0] + z0.re;
+        out_ready[i0 + 1] = out_overlap[i0 + 1] + z0.im;
+        out_overlap[i0] = z1.re;
+        out_overlap[i0 + 1] = z1.im;
     }
 }
 
@@ -1249,20 +1417,84 @@ fn detect_avx2_fma() -> bool {
     }
 }
 
+/// Accumulates `p in p_start..p_end` of `fdl[fdl_idx(p)] * ir[p]` into `acc`, fusing 2 or 4
+/// partitions per pass in AVX2 registers to minimize `acc` L1/L2 traffic.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn cmac_add(acc: &mut [Complex32], x: &[Complex32], h: &[Complex32], use_avx2: bool) {
+fn cmac_partitions(
+    acc: &mut [Complex32],
+    fdl: &[Complex32],
+    ir: &[Complex32],
+    head: usize,
+    cap: usize,
+    p_start: usize,
+    p_end: usize,
+    bins: usize,
+    use_avx2: bool,
+) {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if use_avx2 {
-        // SAFETY: `use_avx2` was verified via `is_x86_feature_detected!("avx2") && fma`.
-        unsafe {
-            cmac_add_avx2(acc, x, h);
+        let mut p = p_start;
+        while p + 4 <= p_end {
+            let f0 = (head + cap - p) % cap;
+            let f1 = (head + cap - (p + 1)) % cap;
+            let f2 = (head + cap - (p + 2)) % cap;
+            let f3 = (head + cap - (p + 3)) % cap;
+            // SAFETY: `use_avx2` verified AVX2+FMA support and every slice has length `bins`.
+            unsafe {
+                cmac_add4_avx2(
+                    acc,
+                    &fdl[f0 * bins..(f0 + 1) * bins],
+                    &ir[p * bins..(p + 1) * bins],
+                    &fdl[f1 * bins..(f1 + 1) * bins],
+                    &ir[(p + 1) * bins..(p + 2) * bins],
+                    &fdl[f2 * bins..(f2 + 1) * bins],
+                    &ir[(p + 2) * bins..(p + 3) * bins],
+                    &fdl[f3 * bins..(f3 + 1) * bins],
+                    &ir[(p + 3) * bins..(p + 4) * bins],
+                );
+            }
+            p += 4;
+        }
+        while p + 2 <= p_end {
+            let f0 = (head + cap - p) % cap;
+            let f1 = (head + cap - (p + 1)) % cap;
+            // SAFETY: `use_avx2` verified AVX2+FMA support and every slice has length `bins`.
+            unsafe {
+                cmac_add2_avx2(
+                    acc,
+                    &fdl[f0 * bins..(f0 + 1) * bins],
+                    &ir[p * bins..(p + 1) * bins],
+                    &fdl[f1 * bins..(f1 + 1) * bins],
+                    &ir[(p + 1) * bins..(p + 2) * bins],
+                );
+            }
+            p += 2;
+        }
+        while p < p_end {
+            let f0 = (head + cap - p) % cap;
+            // SAFETY: `use_avx2` verified AVX2+FMA support and every slice has length `bins`.
+            unsafe {
+                cmac_add_avx2(
+                    acc,
+                    &fdl[f0 * bins..(f0 + 1) * bins],
+                    &ir[p * bins..(p + 1) * bins],
+                );
+            }
+            p += 1;
         }
         return;
     }
+
     let _ = use_avx2;
-    for ((a, xv), hv) in acc.iter_mut().zip(x.iter()).zip(h.iter()) {
-        a.re = xv.re.mul_add(hv.re, a.re) - xv.im * hv.im;
-        a.im = xv.re.mul_add(hv.im, a.im) + xv.im * hv.re;
+    for p in p_start..p_end {
+        let fdl_idx = (head + cap - p) % cap;
+        let x = &fdl[fdl_idx * bins..(fdl_idx + 1) * bins];
+        let h = &ir[p * bins..(p + 1) * bins];
+        for ((a, xv), hv) in acc.iter_mut().zip(x.iter()).zip(h.iter()) {
+            a.re += xv.re * hv.re - xv.im * hv.im;
+            a.im += xv.re * hv.im + xv.im * hv.re;
+        }
     }
 }
 
@@ -1279,21 +1511,20 @@ unsafe fn cmac_add_avx2(acc: &mut [Complex32], x: &[Complex32], h: &[Complex32])
     let a_ptr = acc.as_mut_ptr().cast::<f32>();
     let x_ptr = x.as_ptr().cast::<f32>();
     let h_ptr = h.as_ptr().cast::<f32>();
+    let sign_even = _mm256_setr_ps(-0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0);
 
-    // Each Complex32 is `[re, im]` (2 f32s); 4 Complex32s = 8 f32s = 1 __m256 register.
     let mut i = 0usize;
     while i < vec_n {
         let off = i * 2;
-        // SAFETY: `off + 8 <= n * 2` because `i + 4 <= vec_n <= n`, and `Complex32` is `#[repr(C)] { re: f32, im: f32 }`.
+        // SAFETY: `off + 8 <= n * 2` and `Complex32` is `#[repr(C)] { re: f32, im: f32 }`.
         unsafe {
-            let va = _mm256_loadu_ps(a_ptr.add(off));
+            let mut va = _mm256_loadu_ps(a_ptr.add(off));
             let vx = _mm256_loadu_ps(x_ptr.add(off));
             let vh = _mm256_loadu_ps(h_ptr.add(off));
-            let vx_re = _mm256_moveldup_ps(vx);
-            let vx_im = _mm256_movehdup_ps(vx);
-            let vh_swap = _mm256_permute_ps(vh, 0xB1);
-            let prod = _mm256_fmaddsub_ps(vx_re, vh, _mm256_mul_ps(vx_im, vh_swap));
-            _mm256_storeu_ps(a_ptr.add(off), _mm256_add_ps(va, prod));
+            let vh_ns = _mm256_xor_ps(_mm256_permute_ps(vh, 0xB1), sign_even);
+            va = _mm256_fmadd_ps(_mm256_moveldup_ps(vx), vh, va);
+            va = _mm256_fmadd_ps(_mm256_movehdup_ps(vx), vh_ns, va);
+            _mm256_storeu_ps(a_ptr.add(off), va);
         }
         i += 4;
     }
@@ -1305,71 +1536,394 @@ unsafe fn cmac_add_avx2(acc: &mut [Complex32], x: &[Complex32], h: &[Complex32])
     }
 }
 
-/// 256-tap dot product with runtime-detected AVX2+FMA fast path and portable 8-lane fallback.
-#[inline]
-fn dot256(a: &[f32; HEAD_LEN], b: &[f32; HEAD_LEN], use_avx2: bool) -> f32 {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if use_avx2 {
-        // SAFETY: `use_avx2` was verified via `is_x86_feature_detected!("avx2") && fma`.
-        return unsafe { dot256_avx2(a, b) };
-    }
-    let _ = use_avx2;
-    let mut acc = [0.0_f32; 8];
-    let (a_chunks, _) = a.as_chunks::<8>();
-    let (b_chunks, _) = b.as_chunks::<8>();
-    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
-        for lane in 0..8 {
-            acc[lane] = ac[lane].mul_add(bc[lane], acc[lane]);
-        }
-    }
-    (acc[0] + acc[1]) + (acc[2] + acc[3]) + (acc[4] + acc[5]) + (acc[6] + acc[7])
-}
-
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn dot256_avx2(a: &[f32; HEAD_LEN], b: &[f32; HEAD_LEN]) -> f32 {
+unsafe fn cmac_add2_avx2(
+    acc: &mut [Complex32],
+    x0: &[Complex32],
+    h0: &[Complex32],
+    x1: &[Complex32],
+    h1: &[Complex32],
+) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
 
-    let mut acc0 = _mm256_setzero_ps();
-    let mut acc1 = _mm256_setzero_ps();
-    let mut acc2 = _mm256_setzero_ps();
-    let mut acc3 = _mm256_setzero_ps();
-    let ap = a.as_ptr();
-    let bp = b.as_ptr();
+    let n = acc
+        .len()
+        .min(x0.len())
+        .min(h0.len())
+        .min(x1.len())
+        .min(h1.len());
+    let vec_n = n & !3;
+    let a_ptr = acc.as_mut_ptr().cast::<f32>();
+    let x0_ptr = x0.as_ptr().cast::<f32>();
+    let h0_ptr = h0.as_ptr().cast::<f32>();
+    let x1_ptr = x1.as_ptr().cast::<f32>();
+    let h1_ptr = h1.as_ptr().cast::<f32>();
+    let sign_even = _mm256_setr_ps(-0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0);
 
     let mut i = 0usize;
-    while i < HEAD_LEN {
-        // SAFETY: `HEAD_LEN == 256` is a multiple of 32, so all 4 8-lane loads stay in bounds.
+    while i < vec_n {
+        let off = i * 2;
+        // SAFETY: `off + 8 <= n * 2` and `Complex32` is `#[repr(C)] { re: f32, im: f32 }`.
         unsafe {
-            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(ap.add(i)), _mm256_loadu_ps(bp.add(i)), acc0);
-            acc1 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(ap.add(i + 8)),
-                _mm256_loadu_ps(bp.add(i + 8)),
-                acc1,
-            );
-            acc2 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(ap.add(i + 16)),
-                _mm256_loadu_ps(bp.add(i + 16)),
-                acc2,
-            );
-            acc3 = _mm256_fmadd_ps(
-                _mm256_loadu_ps(ap.add(i + 24)),
-                _mm256_loadu_ps(bp.add(i + 24)),
-                acc3,
-            );
+            let mut va = _mm256_loadu_ps(a_ptr.add(off));
+            let vx0 = _mm256_loadu_ps(x0_ptr.add(off));
+            let vh0 = _mm256_loadu_ps(h0_ptr.add(off));
+            let vx1 = _mm256_loadu_ps(x1_ptr.add(off));
+            let vh1 = _mm256_loadu_ps(h1_ptr.add(off));
+            let vh0_ns = _mm256_xor_ps(_mm256_permute_ps(vh0, 0xB1), sign_even);
+            let vh1_ns = _mm256_xor_ps(_mm256_permute_ps(vh1, 0xB1), sign_even);
+            va = _mm256_fmadd_ps(_mm256_moveldup_ps(vx0), vh0, va);
+            va = _mm256_fmadd_ps(_mm256_movehdup_ps(vx0), vh0_ns, va);
+            va = _mm256_fmadd_ps(_mm256_moveldup_ps(vx1), vh1, va);
+            va = _mm256_fmadd_ps(_mm256_movehdup_ps(vx1), vh1_ns, va);
+            _mm256_storeu_ps(a_ptr.add(off), va);
         }
-        i += 32;
+        i += 4;
     }
+    for k in vec_n..n {
+        for (xv, hv) in [(x0[k], h0[k]), (x1[k], h1[k])] {
+            acc[k].re = xv.re.mul_add(hv.re, acc[k].re) - xv.im * hv.im;
+            acc[k].im = xv.re.mul_add(hv.im, acc[k].im) + xv.im * hv.re;
+        }
+    }
+}
 
-    let sum256 = _mm256_add_ps(_mm256_add_ps(acc0, acc1), _mm256_add_ps(acc2, acc3));
-    let lo = _mm256_castps256_ps128(sum256);
-    let hi = _mm256_extractf128_ps(sum256, 1);
-    let sum128 = _mm_add_ps(lo, hi);
-    let shuf = _mm_movehdup_ps(sum128);
-    let sums = _mm_add_ps(sum128, shuf);
-    let shuf2 = _mm_movehl_ps(shuf, sums);
-    _mm_cvtss_f32(_mm_add_ss(sums, shuf2))
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn cmac_add4_avx2(
+    acc: &mut [Complex32],
+    x0: &[Complex32],
+    h0: &[Complex32],
+    x1: &[Complex32],
+    h1: &[Complex32],
+    x2: &[Complex32],
+    h2: &[Complex32],
+    x3: &[Complex32],
+    h3: &[Complex32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = acc
+        .len()
+        .min(x0.len())
+        .min(h0.len())
+        .min(x1.len())
+        .min(h1.len())
+        .min(x2.len())
+        .min(h2.len())
+        .min(x3.len())
+        .min(h3.len());
+    let vec_n = n & !3;
+    let a_ptr = acc.as_mut_ptr().cast::<f32>();
+    let x0_ptr = x0.as_ptr().cast::<f32>();
+    let h0_ptr = h0.as_ptr().cast::<f32>();
+    let x1_ptr = x1.as_ptr().cast::<f32>();
+    let h1_ptr = h1.as_ptr().cast::<f32>();
+    let x2_ptr = x2.as_ptr().cast::<f32>();
+    let h2_ptr = h2.as_ptr().cast::<f32>();
+    let x3_ptr = x3.as_ptr().cast::<f32>();
+    let h3_ptr = h3.as_ptr().cast::<f32>();
+    let sign_even = _mm256_setr_ps(-0.0, 0.0, -0.0, 0.0, -0.0, 0.0, -0.0, 0.0);
+
+    let mut i = 0usize;
+    while i < vec_n {
+        let off = i * 2;
+        // SAFETY: `off + 8 <= n * 2` and `Complex32` is `#[repr(C)] { re: f32, im: f32 }`.
+        unsafe {
+            let mut va0 = _mm256_loadu_ps(a_ptr.add(off));
+            let mut va1 = _mm256_setzero_ps();
+
+            let vx0 = _mm256_loadu_ps(x0_ptr.add(off));
+            let vh0 = _mm256_loadu_ps(h0_ptr.add(off));
+            let vx1 = _mm256_loadu_ps(x1_ptr.add(off));
+            let vh1 = _mm256_loadu_ps(h1_ptr.add(off));
+            va0 = _mm256_fmadd_ps(_mm256_moveldup_ps(vx0), vh0, va0);
+            va0 = _mm256_fmadd_ps(
+                _mm256_movehdup_ps(vx0),
+                _mm256_xor_ps(_mm256_permute_ps(vh0, 0xB1), sign_even),
+                va0,
+            );
+            va1 = _mm256_fmadd_ps(_mm256_moveldup_ps(vx1), vh1, va1);
+            va1 = _mm256_fmadd_ps(
+                _mm256_movehdup_ps(vx1),
+                _mm256_xor_ps(_mm256_permute_ps(vh1, 0xB1), sign_even),
+                va1,
+            );
+
+            let vx2 = _mm256_loadu_ps(x2_ptr.add(off));
+            let vh2 = _mm256_loadu_ps(h2_ptr.add(off));
+            let vx3 = _mm256_loadu_ps(x3_ptr.add(off));
+            let vh3 = _mm256_loadu_ps(h3_ptr.add(off));
+            va0 = _mm256_fmadd_ps(_mm256_moveldup_ps(vx2), vh2, va0);
+            va0 = _mm256_fmadd_ps(
+                _mm256_movehdup_ps(vx2),
+                _mm256_xor_ps(_mm256_permute_ps(vh2, 0xB1), sign_even),
+                va0,
+            );
+            va1 = _mm256_fmadd_ps(_mm256_moveldup_ps(vx3), vh3, va1);
+            va1 = _mm256_fmadd_ps(
+                _mm256_movehdup_ps(vx3),
+                _mm256_xor_ps(_mm256_permute_ps(vh3, 0xB1), sign_even),
+                va1,
+            );
+
+            _mm256_storeu_ps(a_ptr.add(off), _mm256_add_ps(va0, va1));
+        }
+        i += 4;
+    }
+    for k in vec_n..n {
+        for (xv, hv) in [
+            (x0[k], h0[k]),
+            (x1[k], h1[k]),
+            (x2[k], h2[k]),
+            (x3[k], h3[k]),
+        ] {
+            acc[k].re = xv.re.mul_add(hv.re, acc[k].re) - xv.im * hv.im;
+            acc[k].im = xv.re.mul_add(hv.im, acc[k].im) + xv.im * hv.re;
+        }
+    }
+}
+
+/// 256-tap time-vectorized direct head FIR block (`work.len() >= out.len() + HEAD_LEN - 1`).
+#[inline]
+fn convolve256_block(work: &[f32], h_rev: &[f32; HEAD_LEN], out: &mut [f32], use_avx2: bool) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2+FMA support.
+        unsafe {
+            convolve256_block_avx2(work, h_rev, out);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    convolve256_block_scalar(work, h_rev, out);
+}
+
+#[inline]
+fn convolve256_dual_block(
+    work: &[f32],
+    h_a_rev: &[f32; HEAD_LEN],
+    h_b_rev: &[f32; HEAD_LEN],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+    use_avx2: bool,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2+FMA support.
+        unsafe {
+            convolve256_dual_avx2::<false>(work, h_a_rev, h_b_rev, out_a, out_b);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    convolve256_block_scalar(work, h_a_rev, out_a);
+    convolve256_block_scalar(work, h_b_rev, out_b);
+}
+
+#[inline]
+fn convolve256_dual_add_block(
+    work: &[f32],
+    h_a_rev: &[f32; HEAD_LEN],
+    h_b_rev: &[f32; HEAD_LEN],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+    use_avx2: bool,
+) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if use_avx2 {
+        // SAFETY: `use_avx2` verified AVX2+FMA support.
+        unsafe {
+            convolve256_dual_avx2::<true>(work, h_a_rev, h_b_rev, out_a, out_b);
+        }
+        return;
+    }
+    let _ = use_avx2;
+    let mut tmp_a = [0.0_f32; CONVOLVER_BLOCK_FRAMES];
+    let mut tmp_b = [0.0_f32; CONVOLVER_BLOCK_FRAMES];
+    let n = out_a.len();
+    convolve256_block_scalar(work, h_a_rev, &mut tmp_a[..n]);
+    convolve256_block_scalar(work, h_b_rev, &mut tmp_b[..n]);
+    for i in 0..n {
+        out_a[i] += tmp_a[i];
+        out_b[i] += tmp_b[i];
+    }
+}
+
+fn convolve256_block_scalar(work: &[f32], h_rev: &[f32; HEAD_LEN], out: &mut [f32]) {
+    let n = out.len();
+    let mut t = 0usize;
+    while t + 8 <= n {
+        let mut acc = [0.0_f32; 8];
+        for j in 0..HEAD_LEN {
+            let hj = h_rev[j];
+            let x = &work[t + j..t + j + 8];
+            for lane in 0..8 {
+                acc[lane] += x[lane] * hj;
+            }
+        }
+        out[t..t + 8].copy_from_slice(&acc);
+        t += 8;
+    }
+    while t < n {
+        let x = &work[t..t + HEAD_LEN];
+        let mut sum = 0.0_f32;
+        for j in 0..HEAD_LEN {
+            sum += x[j] * h_rev[j];
+        }
+        out[t] = sum;
+        t += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn convolve256_block_avx2(work: &[f32], h_rev: &[f32; HEAD_LEN], out: &mut [f32]) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = out.len();
+    debug_assert!(work.len() >= n + HEAD_LEN - 1);
+    let w_ptr = work.as_ptr();
+    let h_ptr = h_rev.as_ptr();
+    let out_ptr = out.as_mut_ptr();
+
+    let mut t = 0usize;
+    while t + 32 <= n {
+        let mut acc0 = _mm256_setzero_ps();
+        let mut acc1 = _mm256_setzero_ps();
+        let mut acc2 = _mm256_setzero_ps();
+        let mut acc3 = _mm256_setzero_ps();
+        for j in 0..HEAD_LEN {
+            // SAFETY: `t + 32 <= n` and `j < HEAD_LEN` imply `t + j + 32 <= n + HEAD_LEN - 1 <= work.len()`.
+            unsafe {
+                let h = _mm256_broadcast_ss(&*h_ptr.add(j));
+                acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + j)), h, acc0);
+                acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + j + 8)), h, acc1);
+                acc2 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + j + 16)), h, acc2);
+                acc3 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + j + 24)), h, acc3);
+            }
+        }
+        // SAFETY: `t + 32 <= n <= out.len()`.
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(t), acc0);
+            _mm256_storeu_ps(out_ptr.add(t + 8), acc1);
+            _mm256_storeu_ps(out_ptr.add(t + 16), acc2);
+            _mm256_storeu_ps(out_ptr.add(t + 24), acc3);
+        }
+        t += 32;
+    }
+    while t + 8 <= n {
+        let mut acc = _mm256_setzero_ps();
+        for j in 0..HEAD_LEN {
+            // SAFETY: `t + 8 <= n` and `j < HEAD_LEN` imply `t + j + 8 <= work.len()`.
+            unsafe {
+                let h = _mm256_broadcast_ss(&*h_ptr.add(j));
+                acc = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + j)), h, acc);
+            }
+        }
+        // SAFETY: `t + 8 <= n <= out.len()`.
+        unsafe {
+            _mm256_storeu_ps(out_ptr.add(t), acc);
+        }
+        t += 8;
+    }
+    while t < n {
+        let x = &work[t..t + HEAD_LEN];
+        let mut sum = 0.0_f32;
+        for j in 0..HEAD_LEN {
+            sum += x[j] * h_rev[j];
+        }
+        out[t] = sum;
+        t += 1;
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn convolve256_dual_avx2<const ADD: bool>(
+    work: &[f32],
+    h_a_rev: &[f32; HEAD_LEN],
+    h_b_rev: &[f32; HEAD_LEN],
+    out_a: &mut [f32],
+    out_b: &mut [f32],
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let n = out_a.len();
+    debug_assert!(work.len() >= n + HEAD_LEN - 1 && out_b.len() >= n);
+    let w_ptr = work.as_ptr();
+    let ha_ptr = h_a_rev.as_ptr();
+    let hb_ptr = h_b_rev.as_ptr();
+    let oa_ptr = out_a.as_mut_ptr();
+    let ob_ptr = out_b.as_mut_ptr();
+
+    let mut t = 0usize;
+    while t + 16 <= n {
+        let (mut a0, mut a1, mut b0, mut b1) = if ADD {
+            // SAFETY: `t + 16 <= n <= out_a.len(), out_b.len()`.
+            unsafe {
+                (
+                    _mm256_loadu_ps(oa_ptr.add(t)),
+                    _mm256_loadu_ps(oa_ptr.add(t + 8)),
+                    _mm256_loadu_ps(ob_ptr.add(t)),
+                    _mm256_loadu_ps(ob_ptr.add(t + 8)),
+                )
+            }
+        } else {
+            (
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+                _mm256_setzero_ps(),
+            )
+        };
+        for j in 0..HEAD_LEN {
+            // SAFETY: `t + 16 <= n` and `j < HEAD_LEN` imply `t + j + 16 <= work.len()`.
+            unsafe {
+                let x0 = _mm256_loadu_ps(w_ptr.add(t + j));
+                let x1 = _mm256_loadu_ps(w_ptr.add(t + j + 8));
+                let ha = _mm256_broadcast_ss(&*ha_ptr.add(j));
+                let hb = _mm256_broadcast_ss(&*hb_ptr.add(j));
+                a0 = _mm256_fmadd_ps(x0, ha, a0);
+                a1 = _mm256_fmadd_ps(x1, ha, a1);
+                b0 = _mm256_fmadd_ps(x0, hb, b0);
+                b1 = _mm256_fmadd_ps(x1, hb, b1);
+            }
+        }
+        // SAFETY: `t + 16 <= n <= out_a.len(), out_b.len()`.
+        unsafe {
+            _mm256_storeu_ps(oa_ptr.add(t), a0);
+            _mm256_storeu_ps(oa_ptr.add(t + 8), a1);
+            _mm256_storeu_ps(ob_ptr.add(t), b0);
+            _mm256_storeu_ps(ob_ptr.add(t + 8), b1);
+        }
+        t += 16;
+    }
+    while t < n {
+        let x = &work[t..t + HEAD_LEN];
+        let mut sa = if ADD { out_a[t] } else { 0.0 };
+        let mut sb = if ADD { out_b[t] } else { 0.0 };
+        for j in 0..HEAD_LEN {
+            let xv = x[j];
+            sa += xv * h_a_rev[j];
+            sb += xv * h_b_rev[j];
+        }
+        out_a[t] = sa;
+        out_b[t] = sb;
+        t += 1;
+    }
 }

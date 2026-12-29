@@ -64,6 +64,16 @@ pub fn step() {
     Client::start().secondary_frame_mark(tracy_client::frame_name!("step"));
 }
 
+/// Begins to add up from nothing.
+#[inline(always)]
+pub fn begin() {}
+
+/// What each zone took since [`begin`], divided by `parts`. Only with the feature `sums`.
+#[inline(always)]
+pub fn summed(_: usize) -> Option<String> {
+    None
+}
+
 /// Shows what a GPU does.
 #[derive(Default)]
 pub struct Gpu(Option<GpuContext>);

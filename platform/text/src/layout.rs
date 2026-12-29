@@ -127,12 +127,17 @@ pub fn layout_text(
     for (hl_start, hl_end) in hard_lines {
         let hl_slice = &text[hl_start..hl_end];
         // The whole paragraph has one direction, also in lines that begin with a foreign word.
-        let level = options.base_level;
-        let options = &LayoutOptions {
-            base_level: level.or_else(|| Some(paragraph_level(hl_slice))),
-            ..options.clone()
-        };
-        let wrapped_ranges = wrap_hard_line(hl_slice, hl_start, &normalized_spans, fonts, options)?;
+        let base_level = options
+            .base_level
+            .or_else(|| Some(paragraph_level(hl_slice)));
+        let wrapped_ranges = wrap_hard_line(
+            hl_slice,
+            hl_start,
+            &normalized_spans,
+            fonts,
+            options,
+            base_level,
+        )?;
 
         for (line_start, line_end) in wrapped_ranges {
             let line_str = &text[line_start..line_end];
@@ -144,6 +149,7 @@ pub fn layout_text(
                 &normalized_spans,
                 fonts,
                 options,
+                base_level,
             )?;
 
             let line_height = (asc - desc + gap).max(options.default_font_size_px * 1.2);
@@ -255,6 +261,7 @@ fn wrap_hard_line(
     spans: &[StyleSpan],
     fonts: &[FontFace],
     options: &LayoutOptions,
+    base_level: Option<u8>,
 ) -> Result<Vec<(usize, usize)>, TextError> {
     if line.is_empty() || !options.max_width.is_finite() {
         return Ok(vec![(base_offset, base_offset + line.len())]);
@@ -270,7 +277,15 @@ fn wrap_hard_line(
     for next in find_break_opportunities(line) {
         let word = &line[end..next];
         let measure = |part: &str, hyphen| {
-            measure_segment(part, base_offset + end, hyphen, spans, fonts, options)
+            measure_segment(
+                part,
+                base_offset + end,
+                hyphen,
+                spans,
+                fonts,
+                options,
+                base_level,
+            )
         };
         let full = measure(word, false)?.0;
         // A space at the end of a line needs no room, and a soft hyphen there does.
@@ -340,12 +355,13 @@ fn measure_segment(
     spans: &[StyleSpan],
     fonts: &[FontFace],
     options: &LayoutOptions,
+    base_level: Option<u8>,
 ) -> Result<(f32, Vec<GlyphRun>), TextError> {
     if seg.is_empty() {
         return Ok((0.0, Vec::new()));
     }
     let (runs, width, _, _, _) =
-        layout_single_line(seg, abs_offset, hyphen, spans, fonts, options)?;
+        layout_single_line(seg, abs_offset, hyphen, spans, fonts, options, base_level)?;
     Ok((width, runs))
 }
 
@@ -357,6 +373,7 @@ fn layout_single_line(
     spans: &[StyleSpan],
     fonts: &[FontFace],
     options: &LayoutOptions,
+    base_level: Option<u8>,
 ) -> Result<(Vec<GlyphRun>, f32, f32, f32, f32), TextError> {
     if line.is_empty() {
         let f = &fonts[0];
@@ -370,7 +387,7 @@ fn layout_single_line(
         ));
     }
 
-    let bidi_runs = itemize_runs(line, options.base_level, options.disable_bidi);
+    let bidi_runs = itemize_runs(line, base_level, options.disable_bidi);
     let mut glyph_runs = Vec::new();
     let mut pen_x = 0.0f32;
     let mut max_asc = 0.0f32;
@@ -479,6 +496,9 @@ fn split_range_by_spans(
     spans: &[StyleSpan],
     options: &LayoutOptions,
 ) -> Vec<(usize, usize, StyleSpan)> {
+    if spans.len() == 1 && spans[0].byte_start <= abs_start && spans[0].byte_end >= abs_end {
+        return vec![(abs_start, abs_end, spans[0].clone())];
+    }
     let mut points = vec![abs_start, abs_end];
     for sp in spans {
         if sp.byte_start > abs_start && sp.byte_start < abs_end {

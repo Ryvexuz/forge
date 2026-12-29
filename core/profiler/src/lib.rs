@@ -9,7 +9,8 @@
 //! # step(&[1.0]);
 //! ```
 //!
-//! Without the feature `tracy` the macros stand for nothing at all, and the functions are empty.
+//! With the feature `sums` the program adds the times up by itself. Without both features the macros
+//! stand for nothing at all, and the functions are empty.
 //! See `docs/PROFILING.md` for how to use it.
 
 #[cfg(feature = "tracy")]
@@ -17,9 +18,14 @@ mod on;
 #[cfg(feature = "tracy")]
 pub use on::*;
 
-#[cfg(not(feature = "tracy"))]
+#[cfg(all(feature = "sums", not(feature = "tracy")))]
+mod sums;
+#[cfg(all(feature = "sums", not(feature = "tracy")))]
+pub use sums::*;
+
+#[cfg(not(any(feature = "sums", feature = "tracy")))]
 mod off;
-#[cfg(not(feature = "tracy"))]
+#[cfg(not(any(feature = "sums", feature = "tracy")))]
 pub use off::*;
 
 /// What a pass of the GPU was for, and its beginning and end in ticks of the GPU.

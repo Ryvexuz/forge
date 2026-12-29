@@ -227,10 +227,13 @@ fn make(
     [first, rest]: &[wgpu::BindGroupLayout; 2],
 ) -> Works {
     let shader = |name| {
-        device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some(name),
-            source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
-        })
+        super::pipelines::trusted(
+            device,
+            wgpu::ShaderModuleDescriptor {
+                label: Some(name),
+                source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
+            },
+        )
     };
     let pipeline = |entry, module, groups: &[Option<&wgpu::BindGroupLayout>]| {
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

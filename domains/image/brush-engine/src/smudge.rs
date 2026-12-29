@@ -7,7 +7,7 @@
 //! what the pixels gave up, so canvas total plus load is conserved per dab.
 //! [`Stroke::finish`] deposits what the load still holds.
 
-use crate::dab::{DabError, RoundDab};
+use crate::dab::{DabError, RoundDab, axis_range};
 
 /// Fixed exchange amount per dab: a pixel moves this fraction (times the dab's
 /// coverage) of the way from its colour to the load's colour.
@@ -24,6 +24,21 @@ pub struct Stroke {
     last: [usize; 2],
 }
 
+fn validate_buffer_and_center(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    center: [usize; 2],
+) -> Result<(), DabError> {
+    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(pixels.len()) {
+        return Err(DabError::InvalidBuffer);
+    }
+    if center[0] >= width || center[1] >= height {
+        return Err(DabError::InvalidCenter);
+    }
+    Ok(())
+}
+
 fn footprint(
     dab: &RoundDab,
     pixels: &[u8],
@@ -31,28 +46,38 @@ fn footprint(
     height: usize,
     center: [usize; 2],
 ) -> Result<Vec<(usize, u8)>, DabError> {
-    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(pixels.len()) {
-        return Err(DabError::InvalidBuffer);
+    validate_buffer_and_center(pixels, width, height, center)?;
+    let radius = dab.radius();
+    if radius == 0.0 || dab.opacity() == 0.0 {
+        return Ok(Vec::new());
     }
-    if center[0] >= width || center[1] >= height {
-        return Err(DabError::InvalidCenter);
+    let cx = center[0] as f64;
+    let cy = center[1] as f64;
+    let (Some((x0, x1)), Some((y0, y1))) = (
+        axis_range(cx, radius, width),
+        axis_range(cy, radius, height),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let mut cells = Vec::with_capacity((x1 - x0) * (y1 - y0));
+    for py in y0..y1 {
+        let dy = py as f64 - cy;
+        if dy.abs() >= radius {
+            continue;
+        }
+        let row_off = py * width;
+        for px in x0..x1 {
+            let source_alpha = dab.alpha_at_with_radius(px as f64 - cx, dy, radius);
+            if source_alpha == 0.0 {
+                continue;
+            }
+            let coverage = (source_alpha * 255.0).round() as u8;
+            if coverage > 0 {
+                cells.push(((row_off + px) * 4, coverage));
+            }
+        }
     }
-    let mut mask = vec![0; pixels.len()];
-    dab.stamp(
-        &mut mask,
-        width,
-        height,
-        [center[0] as f64, center[1] as f64],
-        [0; 3],
-    )?;
-    Ok(mask
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| c[3] > 0)
-        .map(|(i, c)| (i * 4, c[3]))
-        .collect())
+    Ok(cells)
 }
 
 impl Stroke {
@@ -177,8 +202,13 @@ pub fn smudge_stroke(
 ) -> Result<[i64; 4], DabError> {
     let (first, rest) = centers.split_first().ok_or(DabError::InvalidCenter)?;
     // Validate every centre (and the buffer) before the first dab lifts any paint, so an Err leaves the canvas as it was.
+    if width.checked_mul(height).and_then(|n| n.checked_mul(4)) != Some(pixels.len()) {
+        return Err(DabError::InvalidBuffer);
+    }
     for &center in centers {
-        footprint(dab, pixels, width, height, center)?;
+        if center[0] >= width || center[1] >= height {
+            return Err(DabError::InvalidCenter);
+        }
     }
     let mut stroke = Stroke::begin(dab, pixels, width, height, *first)?;
     for &center in rest {

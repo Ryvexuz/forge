@@ -1,8 +1,10 @@
 //! Light from a picture of everything around the scene.
+use super::describe::{Moon, Sky};
 use super::loading::ModelLoader;
 use super::model::decode_picture;
 use super::pipelines::HDR;
 use super::renderer::{bind, extent, texture};
+use super::{Vec3, dot};
 use crate::GpuContext;
 use bytemuck::cast_slice;
 use foundation::file_bytes::FileBytes;
@@ -117,6 +119,77 @@ pub(super) struct Surroundings {
     pub parts: wgpu::TextureView,
 }
 
+/// One pass that fills a level of a cube.
+struct Run {
+    pipeline: wgpu::ComputePipeline,
+    group: wgpu::BindGroup,
+    /// Across and down each of the six faces.
+    groups: u32,
+}
+
+impl Run {
+    fn encode(&self, encoder: &mut wgpu::CommandEncoder) {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.dispatch_workgroups(self.groups, self.groups, 6);
+    }
+}
+
+/// What the painted light depends on: the sky, the direction of the sun, and the light of that and of
+/// the moon.
+pub(super) type SkyLight = (Sky, Vec3, [Vec3; 2]);
+
+/// Whether nobody would see one turn into the other: the sun and the moon have moved by a fifth of a
+/// degree at most, and their light has changed by a fiftieth.
+pub(super) fn is_much_like(a: &SkyLight, b: &SkyLight) -> bool {
+    let near = |a: Vec3, b: Vec3| {
+        let away = [0, 1, 2].map(|i| a[i] - b[i]);
+        dot(away, away) < 0.0035 * 0.0035
+    };
+    let alike = |a: Vec3, b: Vec3| {
+        let most = a
+            .iter()
+            .chain(&b)
+            .fold(0.0_f32, |most, v| most.max(v.abs()));
+        (0..3).all(|i| (a[i] - b[i]).abs() <= 0.02 * most)
+    };
+    let moons = match (a.0.moon, b.0.moon) {
+        (Some(a), Some(b)) => {
+            let direction = b.direction;
+            Moon { direction, ..a } == b && near(a.direction, direction)
+        }
+        (a, b) => a == b,
+    };
+    let without = |sky: Sky| Sky { moon: None, ..sky };
+    moons && without(a.0) == without(b.0) && near(a.1, b.1) && (0..2).all(|i| alike(a.2[i], b.2[i]))
+}
+
+/// How many pictures share the work when a sky is painted slowly.
+const STEPS: usize = 4;
+
+/// The light of the painted sky, and what it takes to renew it.
+pub(super) struct Painted {
+    pub around: Surroundings,
+    /// Made when they are first needed, and again when the clouds have other pictures.
+    runs: Vec<Run>,
+    /// The first run that is yet to come of a sky that is being painted over several pictures.
+    next: usize,
+}
+
+impl Painted {
+    /// For when the clouds have got other pictures.
+    pub(super) fn forget(&mut self) {
+        self.runs.clear();
+        self.next = 0;
+    }
+
+    /// Whether part of the light is still that of an earlier sky.
+    pub(super) fn is_partly_old(&self) -> bool {
+        self.next > 0
+    }
+}
+
 /// Turns panoramas and the painted sky into [`Surroundings`].
 pub(super) struct Blurrer {
     layout: wgpu::BindGroupLayout,
@@ -225,10 +298,13 @@ impl Blurrer {
         let layout =
             super::pipelines::layout(device, "surroundings", wgpu::ShaderStages::COMPUTE, &types);
         let made = |label, source: &str, layout: &wgpu::BindGroupLayout| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            });
+            let module = super::pipelines::trusted(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(label),
+                    source: wgpu::ShaderSource::Wgsl(source.into()),
+                },
+            );
             let pipelines = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
                 bind_group_layouts: &[Some(layout)],
@@ -292,8 +368,12 @@ impl Blurrer {
 
     /// Room for the light of the painted sky. [`Blurrer::paint`] fills it.
     /// `computed` is that of [`super::sky::Atmosphere`].
-    pub(super) fn blank(&self, ctx: &GpuContext, computed: &wgpu::TextureView) -> Surroundings {
-        Surroundings::new(&ctx.device, PAINTED_SIDE, computed.clone())
+    pub(super) fn blank(&self, ctx: &GpuContext, computed: &wgpu::TextureView) -> Painted {
+        Painted {
+            around: Surroundings::new(&ctx.device, PAINTED_SIDE, computed.clone()),
+            runs: Vec::new(),
+            next: 0,
+        }
     }
 
     pub(super) fn unroll(&self, loader: &ModelLoader, panorama: &Panorama) -> Surroundings {
@@ -301,7 +381,7 @@ impl Blurrer {
         let sum = Sum::of(width, height, Kind::Light, cast_slice(&panorama.pixels));
         let picture = picture_of(loader, sum, panorama);
         let out = Surroundings::new(&loader.context().device, side_for(width), picture);
-        self.fill(loader.context(), &self.unroll, 256, None, &out);
+        self.fill(loader.context(), &self.unroll, 256, &out);
         self.find_parts(loader.context(), &out);
         out
     }
@@ -343,7 +423,7 @@ impl Blurrer {
         match light.filter(|light| light.size == size) {
             Some(light) => light.put(ctx, &out),
             None => {
-                self.fill(ctx, &self.unroll, 256, None, &out);
+                self.fill(ctx, &self.unroll, 256, &out);
                 if let Some(store) = loader.kept_store() {
                     keep(ctx, &out, size, store.clone(), light_name);
                 }
@@ -394,14 +474,36 @@ impl Blurrer {
         crate::submit(&ctx.queue, Some(encoder.finish()));
     }
 
-    /// Takes the light of the sky that the globals describe. `clouds` are those of [`super::clouds::Clouds`].
+    /// Takes the light of the sky that the globals describe. `clouds` are those of
+    /// [`super::clouds::Clouds`]. With `slowly` it does a part of the work, and whoever calls it goes
+    /// on with that for as long as [`Painted::is_partly_old`]. All parts are of the sky that the
+    /// globals described at the first one.
     pub(super) fn paint(
         &self,
         ctx: &GpuContext,
         clouds: &[wgpu::TextureView; 2],
-        into: &Surroundings,
+        into: &mut Painted,
+        slowly: bool,
     ) {
-        self.fill(ctx, &self.paint, 64, Some(clouds), into);
+        if into.runs.is_empty() {
+            into.runs = self.runs(&ctx.device, &self.paint, 64, Some(clouds), &into.around);
+            into.next = 0;
+        }
+        let count = into.runs.len();
+        // The sky itself and its smaller levels take little and belong together. What follows are the
+        // blurred ones: a few for each picture.
+        let blurs = LEVELS as usize;
+        let (from, to) = match (slowly, into.next) {
+            (false, _) => (0, count),
+            (true, 0) => (0, count - blurs),
+            (true, next) => (next, (next + blurs.div_ceil(STEPS - 1)).min(count)),
+        };
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        for run in &into.runs[from..to] {
+            run.encode(&mut encoder);
+        }
+        crate::submit(&ctx.queue, Some(encoder.finish()));
+        into.next = if to == count { 0 } else { to };
     }
 
     /// Fills the first cube with `first` and blurs the others from it.
@@ -410,10 +512,26 @@ impl Blurrer {
         ctx: &GpuContext,
         first: &wgpu::ComputePipeline,
         samples: u32,
-        clouds: Option<&[wgpu::TextureView; 2]>,
         out: &Surroundings,
     ) {
-        let device = &ctx.device;
+        for run in self.runs(&ctx.device, first, samples, None, out) {
+            let mut encoder = ctx.device.create_command_encoder(&Default::default());
+            run.encode(&mut encoder);
+            // One at a time, so that no single submission holds up the desktop.
+            crate::submit(&ctx.queue, Some(encoder.finish()));
+        }
+    }
+
+    /// All that [`Blurrer::fill`] does, in order. The last [`LEVELS`] of them read what is before those
+    /// and not each other.
+    fn runs(
+        &self,
+        device: &wgpu::Device,
+        first: &wgpu::ComputePipeline,
+        samples: u32,
+        clouds: Option<&[wgpu::TextureView; 2]>,
+        out: &Surroundings,
+    ) -> Vec<Run> {
         let Surroundings {
             source,
             mirror,
@@ -434,7 +552,12 @@ impl Blurrer {
         });
         let spare = whole(&spare, None);
         let [maps, shade] = clouds.unwrap_or(&none);
-        let run = |pipeline, job: [f32; 4], from: &wgpu::TextureView, to: &wgpu::Texture, level| {
+        let mut runs = Vec::new();
+        let mut run = |pipeline: &wgpu::ComputePipeline,
+                       job: [f32; 4],
+                       from: &wgpu::TextureView,
+                       to: &wgpu::Texture,
+                       level| {
             use wgpu::BindingResource::{Sampler, TextureView};
             let job = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("surroundings"),
@@ -463,16 +586,11 @@ impl Blurrer {
                     TextureView(shade),
                 ],
             );
-            let mut encoder = device.create_command_encoder(&Default::default());
-            {
-                let mut pass = encoder.begin_compute_pass(&Default::default());
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, &group, &[]);
-                let groups = (to.width() >> level).max(1).div_ceil(8);
-                pass.dispatch_workgroups(groups, groups, 6);
-            }
-            // One at a time, so that no single submission holds up the desktop.
-            crate::submit(&ctx.queue, Some(encoder.finish()));
+            runs.push(Run {
+                pipeline: pipeline.clone(),
+                group,
+                groups: (to.width() >> level).max(1).div_ceil(8),
+            });
         };
         run(first, [0.0; 4], &spare, source, 0);
         for level in 1..source.mip_level_count() {
@@ -489,6 +607,7 @@ impl Blurrer {
         }
         let job = [0.0, 2.0 * samples as f32, side, 0.0];
         run(&self.soften, job, &from, matte, 0);
+        runs
     }
 }
 
@@ -638,6 +757,31 @@ fn keep(ctx: &GpuContext, out: &Surroundings, size: (u32, u32), store: Arc<Store
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scene::Environment;
+
+    #[test]
+    fn a_sun_that_creeps_along_is_painted_slowly() {
+        let of = |angle: f32, light: f32| {
+            let sun = [angle.cos(), angle.sin(), 0.0];
+            (
+                Environment::default().sky,
+                sun,
+                [[light, light * 0.5, 0.0], [0.0; 3]],
+            )
+        };
+        let first = of(0.1, 2.0);
+        assert!(is_much_like(&first, &first));
+        assert!(is_much_like(&first, &of(0.101, 2.02)));
+        assert!(!is_much_like(&first, &of(0.11, 2.0)));
+        assert!(!is_much_like(&first, &of(0.1, 2.2)));
+        // The moon comes out.
+        let mut other = first;
+        other.2[1] = [1e-3; 3];
+        assert!(!is_much_like(&first, &other));
+        let mut other = first;
+        other.0.ambient *= 1.01;
+        assert!(!is_much_like(&first, &other));
+    }
 
     #[test]
     fn shared_exponents_keep_light_to_one_part_in_five_hundred() {

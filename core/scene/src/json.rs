@@ -54,14 +54,19 @@ impl Reader<'_> {
         }
     }
 
+    #[inline]
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.pos).copied()
     }
 
+    #[inline]
     fn whitespace(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
-            self.pos += 1;
+        let bytes = self.text.as_bytes();
+        let mut p = self.pos;
+        while p < bytes.len() && matches!(bytes[p], b' ' | b'\t' | b'\n' | b'\r') {
+            p += 1;
         }
+        self.pos = p;
     }
 
     fn expect(&mut self, byte: u8) -> Result<(), Error> {
@@ -90,22 +95,44 @@ impl Reader<'_> {
 
     fn string(&mut self) -> Result<String, Error> {
         self.expect(b'"')?;
-        let mut result = String::new();
+        let bytes = self.text.as_bytes();
+        let mut chunk_start = self.pos;
+        let mut result: Option<String> = None;
         loop {
-            match self.peek() {
-                None => return Err(self.error(ErrorKind::UnexpectedEnd)),
-                Some(b'"') => {
-                    self.pos += 1;
-                    return Ok(result);
+            let mut p = self.pos;
+            while p < bytes.len() {
+                let b = bytes[p];
+                if b == b'"' || b == b'\\' || b < 32 {
+                    break;
                 }
-                Some(0..=31) => return Err(self.error(ErrorKind::ControlCharacter)),
-                Some(b'\\') => {
-                    self.pos += 1;
+                p += 1;
+            }
+            self.pos = p;
+            if p >= bytes.len() {
+                return Err(self.error(ErrorKind::UnexpectedEnd));
+            }
+            match bytes[p] {
+                b'"' => {
+                    let s = match result {
+                        None => self.text[chunk_start..p].to_owned(),
+                        Some(mut buf) => {
+                            buf.push_str(&self.text[chunk_start..p]);
+                            buf
+                        }
+                    };
+                    self.pos = p + 1;
+                    return Ok(s);
+                }
+                0..=31 => return Err(self.error(ErrorKind::ControlCharacter)),
+                b'\\' => {
+                    let buf = result.get_or_insert_with(String::new);
+                    buf.push_str(&self.text[chunk_start..p]);
+                    self.pos = p + 1;
                     let escape = self
                         .peek()
                         .ok_or_else(|| self.error(ErrorKind::UnexpectedEnd))?;
                     self.pos += 1;
-                    result.push(match escape {
+                    buf.push(match escape {
                         b'"' => '"',
                         b'\\' => '\\',
                         b'/' => '/',
@@ -135,25 +162,23 @@ impl Reader<'_> {
                             return Err(self.error(ErrorKind::InvalidEscape));
                         }
                     });
+                    chunk_start = self.pos;
                 }
-                Some(_) => {
-                    let ch = self.text[self.pos..]
-                        .chars()
-                        .next()
-                        .ok_or_else(|| self.error(ErrorKind::UnexpectedEnd))?;
-                    self.pos += ch.len_utf8();
-                    result.push(ch);
-                }
+                _ => unreachable!(),
             }
         }
     }
 
+    #[inline]
     fn digits(&mut self) -> Result<(), Error> {
+        let bytes = self.text.as_bytes();
         let start = self.pos;
-        while matches!(self.peek(), Some(b'0'..=b'9')) {
-            self.pos += 1;
+        let mut p = start;
+        while p < bytes.len() && bytes[p].is_ascii_digit() {
+            p += 1;
         }
-        if start == self.pos {
+        self.pos = p;
+        if start == p {
             return Err(self.error(ErrorKind::InvalidNumber));
         }
         Ok(())
@@ -161,9 +186,12 @@ impl Reader<'_> {
 
     fn number(&mut self) -> Result<Value, Error> {
         let start = self.pos;
-        if self.peek() == Some(b'-') {
+        let bytes = self.text.as_bytes();
+        let neg = self.peek() == Some(b'-');
+        if neg {
             self.pos += 1;
         }
+        let digit_start = self.pos;
         if self.peek() == Some(b'0') {
             self.pos += 1;
             if matches!(self.peek(), Some(b'0'..=b'9')) {
@@ -172,16 +200,28 @@ impl Reader<'_> {
         } else {
             self.digits()?;
         }
+        let int_end = self.pos;
+        let mut is_float = false;
         if self.peek() == Some(b'.') {
+            is_float = true;
             self.pos += 1;
             self.digits()?;
         }
         if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
             self.pos += 1;
             if matches!(self.peek(), Some(b'+' | b'-')) {
                 self.pos += 1;
             }
             self.digits()?;
+        }
+        if !is_float && int_end - digit_start <= 15 {
+            let mut acc = 0_u64;
+            for &b in &bytes[digit_start..int_end] {
+                acc = acc * 10 + u64::from(b - b'0');
+            }
+            let val = acc as f64;
+            return Ok(Value::Number(if neg { -val } else { val }));
         }
         let value: f64 = self.text[start..self.pos]
             .parse()
@@ -302,23 +342,37 @@ pub fn write(value: &Value) -> Result<String, Error> {
     fn string(text: &str, out: &mut String) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         out.push('"');
-        for ch in text.chars() {
-            match ch {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                '\u{8}' => out.push_str("\\b"),
-                '\u{c}' => out.push_str("\\f"),
-                '\n' => out.push_str("\\n"),
-                '\r' => out.push_str("\\r"),
-                '\t' => out.push_str("\\t"),
-                '\u{0}'..='\u{1f}' => {
-                    let byte = ch as u8;
-                    out.push_str("\\u00");
-                    out.push(char::from(HEX[usize::from(byte >> 4)]));
-                    out.push(char::from(HEX[usize::from(byte & 15)]));
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        let mut i = 0;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || b == b'\\' || b < 32 {
+                if start < i {
+                    out.push_str(&text[start..i]);
                 }
-                _ => out.push(ch),
+                match b {
+                    b'"' => out.push_str("\\\""),
+                    b'\\' => out.push_str("\\\\"),
+                    0x08 => out.push_str("\\b"),
+                    0x0c => out.push_str("\\f"),
+                    b'\n' => out.push_str("\\n"),
+                    b'\r' => out.push_str("\\r"),
+                    b'\t' => out.push_str("\\t"),
+                    _ => {
+                        out.push_str("\\u00");
+                        out.push(char::from(HEX[usize::from(b >> 4)]));
+                        out.push(char::from(HEX[usize::from(b & 15)]));
+                    }
+                }
+                i += 1;
+                start = i;
+            } else {
+                i += 1;
             }
+        }
+        if start < bytes.len() {
+            out.push_str(&text[start..]);
         }
         out.push('"');
     }

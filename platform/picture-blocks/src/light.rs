@@ -6,13 +6,54 @@
 //! are as good as bright ones.
 
 use crate::pack::{Kind, Packed, fits};
+use threads::Pool;
+use threads::prelude::*;
 
 /// How much of the second end each step means, in parts of 64.
 const SHARES: [i32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
+const SHARES_T: [f32; 16] = [
+    0.0,
+    4.0 / 64.0,
+    9.0 / 64.0,
+    13.0 / 64.0,
+    17.0 / 64.0,
+    21.0 / 64.0,
+    26.0 / 64.0,
+    30.0 / 64.0,
+    34.0 / 64.0,
+    38.0 / 64.0,
+    43.0 / 64.0,
+    47.0 / 64.0,
+    51.0 / 64.0,
+    55.0 / 64.0,
+    60.0 / 64.0,
+    1.0,
+];
+
+const SHARES_S: [f32; 16] = [
+    1.0,
+    60.0 / 64.0,
+    55.0 / 64.0,
+    51.0 / 64.0,
+    47.0 / 64.0,
+    43.0 / 64.0,
+    38.0 / 64.0,
+    34.0 / 64.0,
+    30.0 / 64.0,
+    26.0 / 64.0,
+    21.0 / 64.0,
+    17.0 / 64.0,
+    13.0 / 64.0,
+    9.0 / 64.0,
+    4.0 / 64.0,
+    0.0,
+];
+
 type Color = [f32; 3];
 
 /// The bits of the half float nearest to a value, as a number. What is below zero is zero.
+#[inline]
 fn half(value: f32) -> f32 {
     // Its largest number.
     let value = value.clamp(0.0, 65504.0);
@@ -26,15 +67,17 @@ fn half(value: f32) -> f32 {
         };
     }
     // Between two powers of two the bits count evenly, as those of any float do.
-    (value.to_bits() - ((127 - 15) << 23)) as f32 / 8192.0
+    (value.to_bits() - ((127 - 15) << 23)) as f32 * (1.0 / 8192.0)
 }
 
 /// An end as it is stored.
+#[inline]
 fn stored(end: f32) -> i32 {
-    ((end - 15.5) / 31.0).round().clamp(0.0, 1023.0) as i32
+    ((end - 15.5) * (1.0 / 31.0)).round().clamp(0.0, 1023.0) as i32
 }
 
 /// What a graphics card makes of a stored end, in parts of 65536.
+#[inline]
 fn whole(end: i32) -> i32 {
     match end {
         0 => 0,
@@ -49,96 +92,171 @@ struct Try {
     lost: f32,
 }
 
+#[inline]
+fn dist_sq(p: Color, q: Color) -> f32 {
+    let d0 = p[0] - q[0];
+    let d1 = p[1] - q[1];
+    let d2 = p[2] - q[2];
+    d0 * d0 + d1 * d1 + d2 * d2
+}
+
 /// Gives each pixel the best step between two ends.
 fn attempt(pixels: &[Color; 16], ends: [Color; 2]) -> Try {
     let ends = ends.map(|end| end.map(stored));
     let [a, b] = ends.map(|end| end.map(whole));
-    let palette: [Color; 16] = SHARES.map(|share| {
-        std::array::from_fn(|c| {
-            let mixed = (a[c] * (64 - share) + b[c] * share + 32) >> 6;
-            ((mixed * 31) >> 6) as f32
-        })
-    });
-    let way: Color = std::array::from_fn(|c| palette[15][c] - palette[0][c]);
-    let long = way.iter().map(|v| v * v).sum::<f32>();
+    let mut palette = [[0.0_f32; 3]; 16];
+    for (slot, &share) in palette.iter_mut().zip(&SHARES) {
+        let inv = 64 - share;
+        let m0 = (a[0] * inv + b[0] * share + 32) >> 6;
+        let m1 = (a[1] * inv + b[1] * share + 32) >> 6;
+        let m2 = (a[2] * inv + b[2] * share + 32) >> 6;
+        *slot = [
+            ((m0 * 31) >> 6) as f32,
+            ((m1 * 31) >> 6) as f32,
+            ((m2 * 31) >> 6) as f32,
+        ];
+    }
+    let p0 = palette[0];
+    let p15 = palette[15];
+    let way = [p15[0] - p0[0], p15[1] - p0[1], p15[2] - p0[2]];
+    let long = way[0] * way[0] + way[1] * way[1] + way[2] * way[2];
     let scale = if long > 0.0 { 15.0 / long } else { 0.0 };
-    let mut lost = 0.0;
-    let steps = std::array::from_fn(|at| {
-        let pixel = &pixels[at];
-        let along: f32 = (0..3).map(|c| (pixel[c] - palette[0][c]) * way[c]).sum();
+    let mut lost = 0.0_f32;
+    let mut steps = [0_usize; 16];
+    for (step_out, &pixel) in steps.iter_mut().zip(pixels) {
+        let along =
+            (pixel[0] - p0[0]) * way[0] + (pixel[1] - p0[1]) * way[1] + (pixel[2] - p0[2]) * way[2];
         let near = (along * scale + 0.5).clamp(0.0, 15.0) as usize;
-        let off = |step: usize| {
-            (0..3)
-                .map(|c| (pixel[c] - palette[step][c]).powi(2))
-                .sum::<f32>()
-        };
-        // The steps are not quite even.
-        let around = near.saturating_sub(1)..=(near + 1).min(15);
-        let best = around
-            .map(|step| (off(step), step))
-            .min_by(|a, b| a.0.total_cmp(&b.0));
-        let (off, step) = best.expect("there is at least one");
-        lost += off;
-        step
-    });
+        // The steps are not quite even; check near - 1, near, near + 1 in order.
+        let mut best_step = near;
+        let mut best_off = dist_sq(pixel, palette[near]);
+        if near > 0 {
+            let off = dist_sq(pixel, palette[near - 1]);
+            if off <= best_off {
+                best_off = off;
+                best_step = near - 1;
+            }
+        }
+        if near < 15 {
+            let off = dist_sq(pixel, palette[near + 1]);
+            if off < best_off {
+                best_off = off;
+                best_step = near + 1;
+            }
+        }
+        lost += best_off;
+        *step_out = best_step;
+    }
     Try { ends, steps, lost }
 }
 
 /// The ends that lose the least when the pixels keep these steps.
 fn better(pixels: &[Color; 16], steps: &[usize; 16]) -> Option<[Color; 2]> {
-    let (mut aa, mut ab, mut bb) = (0.0, 0.0, 0.0);
-    let (mut av, mut bv) = ([0.0; 3], [0.0; 3]);
-    for (pixel, step) in pixels.iter().zip(steps) {
-        let t = SHARES[*step] as f32 / 64.0;
-        let s = 1.0 - t;
+    let (mut aa, mut ab, mut bb) = (0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut av0, mut av1, mut av2) = (0.0_f32, 0.0_f32, 0.0_f32);
+    let (mut bv0, mut bv1, mut bv2) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for (pixel, &step) in pixels.iter().zip(steps) {
+        let t = SHARES_T[step];
+        let s = SHARES_S[step];
         aa += s * s;
         ab += s * t;
         bb += t * t;
-        for c in 0..3 {
-            av[c] += s * pixel[c];
-            bv[c] += t * pixel[c];
-        }
+        av0 += s * pixel[0];
+        av1 += s * pixel[1];
+        av2 += s * pixel[2];
+        bv0 += t * pixel[0];
+        bv1 += t * pixel[1];
+        bv2 += t * pixel[2];
     }
     let whole = aa * bb - ab * ab;
     (whole > 1e-4).then(|| {
+        let inv = 1.0 / whole;
         [
-            std::array::from_fn(|c| (av[c] * bb - bv[c] * ab) / whole),
-            std::array::from_fn(|c| (bv[c] * aa - av[c] * ab) / whole),
+            [
+                (av0 * bb - bv0 * ab) * inv,
+                (av1 * bb - bv1 * ab) * inv,
+                (av2 * bb - bv2 * ab) * inv,
+            ],
+            [
+                (bv0 * aa - av0 * ab) * inv,
+                (bv1 * aa - av1 * ab) * inv,
+                (bv2 * aa - av2 * ab) * inv,
+            ],
         ]
     })
 }
 
 /// The ends of the line that the pixels lie along.
 fn line(pixels: &[Color; 16]) -> [Color; 2] {
-    let middle: Color = std::array::from_fn(|c| pixels.iter().map(|p| p[c]).sum::<f32>() / 16.0);
-    let mut spread = [[0.0_f32; 3]; 3];
-    for pixel in pixels {
-        let off: Color = std::array::from_fn(|c| pixel[c] - middle[c]);
-        for (row, a) in spread.iter_mut().zip(off) {
-            for (sum, b) in row.iter_mut().zip(off) {
-                *sum += a * b;
-            }
-        }
+    let (mut m0, mut m1, mut m2) = (0.0_f32, 0.0_f32, 0.0_f32);
+    for p in pixels {
+        m0 += p[0];
+        m1 += p[1];
+        m2 += p[2];
     }
+    let middle = [m0 * (1.0 / 16.0), m1 * (1.0 / 16.0), m2 * (1.0 / 16.0)];
+    let (mut s00, mut s01, mut s02, mut s11, mut s12, mut s22) =
+        (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for pixel in pixels {
+        let o0 = pixel[0] - middle[0];
+        let o1 = pixel[1] - middle[1];
+        let o2 = pixel[2] - middle[2];
+        s00 += o0 * o0;
+        s01 += o0 * o1;
+        s02 += o0 * o2;
+        s11 += o1 * o1;
+        s12 += o1 * o2;
+        s22 += o2 * o2;
+    }
+    if s00 == 0.0 && s11 == 0.0 && s22 == 0.0 {
+        return [middle; 2];
+    }
+    let spread = [[s00, s01, s02], [s01, s11, s12], [s02, s12, s22]];
     // Turns toward the direction in which they differ most. The start is one that they do differ
     // in.
-    let most = (0..3).max_by(|&a, &b| spread[a][a].total_cmp(&spread[b][b]));
-    let mut way = spread[most.expect("three channels")];
+    let most = if s11 > s00 {
+        if s22 > s11 { 2 } else { 1 }
+    } else if s22 > s00 {
+        2
+    } else {
+        0
+    };
+    let mut way = spread[most];
     for _ in 0..4 {
-        let next = spread.map(|row| (0..3).map(|c| row[c] * way[c]).sum::<f32>());
-        let size = next.iter().fold(0.0_f32, |most, v| most.max(v.abs()));
+        let n0 = spread[0][0] * way[0] + spread[0][1] * way[1] + spread[0][2] * way[2];
+        let n1 = spread[1][0] * way[0] + spread[1][1] * way[1] + spread[1][2] * way[2];
+        let n2 = spread[2][0] * way[0] + spread[2][1] * way[1] + spread[2][2] * way[2];
+        let size = n0.abs().max(n1.abs()).max(n2.abs());
         if size == 0.0 {
             return [middle; 2];
         }
-        way = next.map(|v| v / size);
+        let inv = 1.0 / size;
+        way = [n0 * inv, n1 * inv, n2 * inv];
     }
-    let long = way.iter().map(|v| v * v).sum::<f32>();
-    let along = pixels.map(|p| (0..3).map(|c| (p[c] - middle[c]) * way[c]).sum::<f32>() / long);
-    let [least, most] = [
-        along.iter().copied().fold(f32::MAX, f32::min),
-        along.iter().copied().fold(f32::MIN, f32::max),
-    ];
-    [least, most].map(|at| std::array::from_fn(|c| middle[c] + way[c] * at))
+    let long = way[0] * way[0] + way[1] * way[1] + way[2] * way[2];
+    let mut least = f32::MAX;
+    let mut most = f32::MIN;
+    for p in pixels {
+        let dot =
+            (p[0] - middle[0]) * way[0] + (p[1] - middle[1]) * way[1] + (p[2] - middle[2]) * way[2];
+        least = least.min(dot);
+        most = most.max(dot);
+    }
+    let inv_long = 1.0 / long;
+    let lo = least * inv_long;
+    let hi = most * inv_long;
+    [
+        [
+            middle[0] + way[0] * lo,
+            middle[1] + way[1] * lo,
+            middle[2] + way[2] * lo,
+        ],
+        [
+            middle[0] + way[0] * hi,
+            middle[1] + way[1] * hi,
+            middle[2] + way[2] * hi,
+        ],
+    ]
 }
 
 fn compress(pixels: &[Color; 16]) -> [u8; 16] {
@@ -176,6 +294,35 @@ fn compress(pixels: &[Color; 16]) -> [u8; 16] {
     bits.to_le_bytes()
 }
 
+fn pack_light_row(wide: usize, src_rows: &[Color], out_row: &mut [u8]) {
+    let r0 = &src_rows[0..wide];
+    let r1 = &src_rows[wide..2 * wide];
+    let r2 = &src_rows[2 * wide..3 * wide];
+    let r3 = &src_rows[3 * wide..4 * wide];
+    for (x, block) in out_row.as_chunks_mut::<16>().0.iter_mut().enumerate() {
+        let s = x * 4;
+        let cell = [
+            r0[s].map(half),
+            r0[s + 1].map(half),
+            r0[s + 2].map(half),
+            r0[s + 3].map(half),
+            r1[s].map(half),
+            r1[s + 1].map(half),
+            r1[s + 2].map(half),
+            r1[s + 3].map(half),
+            r2[s].map(half),
+            r2[s + 1].map(half),
+            r2[s + 2].map(half),
+            r2[s + 3].map(half),
+            r3[s].map(half),
+            r3[s + 1].map(half),
+            r3[s + 2].map(half),
+            r3[s + 3].map(half),
+        ];
+        *block = compress(&cell);
+    }
+}
+
 /// Compresses a picture of light, top row first. It has no smaller sizes.
 ///
 /// # Panics
@@ -186,11 +333,29 @@ pub fn pack_light(width: u32, height: u32, pixels: &[Color]) -> Packed {
     let wide = width as usize;
     assert_eq!(pixels.len(), wide * height as usize);
     let mut out = vec![0; pixels.len()];
-    let rows = out.chunks_exact_mut(wide * 4);
-    for (out, pixels) in rows.zip(pixels.chunks_exact(wide * 4)) {
-        for (x, block) in out.as_chunks_mut::<16>().0.iter_mut().enumerate() {
-            let cell = std::array::from_fn(|at| pixels[at / 4 * wide + x * 4 + at % 4].map(half));
-            *block = compress(&cell);
+    let row_len = wide * 4;
+    if pixels.len() >= 16_384 {
+        let block_rows = height as usize / 4;
+        let band_rows = (block_rows / 16).clamp(2, 16);
+        let band_len = band_rows * row_len;
+        Pool::shared().run(|| {
+            out.par_chunks_mut(band_len)
+                .zip(pixels.par_chunks(band_len))
+                .for_each(|(out_band, src_band)| {
+                    for (out_row, src_rows) in out_band
+                        .chunks_exact_mut(row_len)
+                        .zip(src_band.chunks_exact(row_len))
+                    {
+                        pack_light_row(wide, src_rows, out_row);
+                    }
+                });
+        });
+    } else {
+        for (out_row, src_rows) in out
+            .chunks_exact_mut(row_len)
+            .zip(pixels.chunks_exact(row_len))
+        {
+            pack_light_row(wide, src_rows, out_row);
         }
     }
     Packed {
@@ -297,5 +462,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn parallel_pack_light_matches_sequential_rows() {
+        let (width, height) = (128, 128);
+        let pixels: Vec<Color> = (0..width * height)
+            .map(|at| {
+                let x = (at % width) as f32 / width as f32;
+                let y = (at / width) as f32 / height as f32;
+                [0.02 + x * 4.0, 0.1 + y * 12.0, 0.5 + (x * y) * 50.0]
+            })
+            .collect();
+        let packed = pack_light(width as u32, height as u32, &pixels);
+        let mut seq = vec![0_u8; pixels.len()];
+        for (out_row, src_rows) in seq
+            .chunks_exact_mut(width * 4)
+            .zip(pixels.chunks_exact(width * 4))
+        {
+            pack_light_row(width, src_rows, out_row);
+        }
+        assert_eq!(packed.levels[0], seq);
     }
 }

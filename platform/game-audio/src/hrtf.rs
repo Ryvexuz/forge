@@ -167,9 +167,15 @@ pub struct HrtfDataset {
     sample_rate: u32,
     elevations_deg: Box<[f32]>,
     azimuths_deg: Box<[f32]>,
+    /// Optional O(1) uniform-grid lookup `(min_deg, inv_step_deg)` when grid spacing is uniform.
+    el_uniform: Option<(f32, f32)>,
+    az_uniform: Option<(f32, f32)>,
     itd_samples: Box<[f32]>,
     hrir_ipsi: Box<[[f32; HRTF_TAPS]]>,
     hrir_contra: Box<[[f32; HRTF_TAPS]]>,
+    /// Pre-reversed HRIR kernels (`rev[j] = hrir[63 - j]`) for zero-copy real-time lookup.
+    hrir_ipsi_rev: Box<[[f32; HRTF_TAPS]]>,
+    hrir_contra_rev: Box<[[f32; HRTF_TAPS]]>,
 }
 
 impl HrtfDataset {
@@ -278,13 +284,22 @@ impl HrtfDataset {
             }
         }
 
+        let el_uniform = detect_uniform_grid(&elevations);
+        let az_uniform = detect_uniform_grid(&azimuths);
+        let hrir_ipsi_rev: Vec<[f32; HRTF_TAPS]> = ipsi.iter().map(reverse_hrir).collect();
+        let hrir_contra_rev: Vec<[f32; HRTF_TAPS]> = contra.iter().map(reverse_hrir).collect();
+
         Ok(Self {
             sample_rate: target_sr,
             elevations_deg: elevations.into_boxed_slice(),
             azimuths_deg: azimuths.into_boxed_slice(),
+            el_uniform,
+            az_uniform,
             itd_samples: itds.into_boxed_slice(),
             hrir_ipsi: ipsi.into_boxed_slice(),
             hrir_contra: contra.into_boxed_slice(),
+            hrir_ipsi_rev: hrir_ipsi_rev.into_boxed_slice(),
+            hrir_contra_rev: hrir_contra_rev.into_boxed_slice(),
         })
     }
 
@@ -303,10 +318,13 @@ impl HrtfDataset {
         self.azimuths_deg.len()
     }
 
-    /// Bilinearly interpolates the measured HRTF pair and separate per-ear ITD for a unit
-    /// direction expressed in listener-local coordinates (`+x_right`, `+y_up`, `+z_fwd`).
-    #[must_use]
-    pub fn lookup(&self, x_right: f32, y_up: f32, z_fwd: f32) -> HrtfEntry {
+    #[inline]
+    fn compute_grid_weights(
+        &self,
+        x_right: f32,
+        y_up: f32,
+        z_fwd: f32,
+    ) -> (bool, usize, usize, usize, usize, f32, f32, f32, f32, f32) {
         let len_sq = x_right * x_right + y_up * y_up + z_fwd * z_fwd;
         let (x, y, z) = if len_sq > 1e-10 && len_sq.is_finite() {
             let inv = 1.0 / len_sq.sqrt();
@@ -321,8 +339,8 @@ impl HrtfDataset {
         let is_right = az_left_deg < 0.0;
         let az_abs = az_left_deg.abs().clamp(0.0, 180.0);
 
-        let (e0, e1, t_el) = find_bracket(&self.elevations_deg, el_deg);
-        let (a0, a1, t_az) = find_bracket(&self.azimuths_deg, az_abs);
+        let (e0, e1, t_el) = find_bracket(&self.elevations_deg, self.el_uniform, el_deg);
+        let (a0, a1, t_az) = find_bracket(&self.azimuths_deg, self.az_uniform, az_abs);
         let n_az = self.azimuths_deg.len();
 
         let i00 = e0 * n_az + a0;
@@ -341,21 +359,40 @@ impl HrtfDataset {
             + self.itd_samples[i11] * w11)
             .clamp(0.0, MAX_DELAY_SAMPLES);
 
+        (is_right, i00, i01, i10, i11, w00, w01, w10, w11, itd)
+    }
+
+    /// Bilinearly interpolates the measured HRTF pair and separate per-ear ITD for a unit
+    /// direction expressed in listener-local coordinates (`+x_right`, `+y_up`, `+z_fwd`).
+    #[must_use]
+    pub fn lookup(&self, x_right: f32, y_up: f32, z_fwd: f32) -> HrtfEntry {
+        let (is_right, i00, i01, i10, i11, w00, w01, w10, w11, itd) =
+            self.compute_grid_weights(x_right, y_up, z_fwd);
+
         let mut h_ipsi = [0.0_f32; HRTF_TAPS];
         let mut h_contra = [0.0_f32; HRTF_TAPS];
-        let i_00 = &self.hrir_ipsi[i00];
-        let i_01 = &self.hrir_ipsi[i01];
-        let i_10 = &self.hrir_ipsi[i10];
-        let i_11 = &self.hrir_ipsi[i11];
-        let c_00 = &self.hrir_contra[i00];
-        let c_01 = &self.hrir_contra[i01];
-        let c_10 = &self.hrir_contra[i10];
-        let c_11 = &self.hrir_contra[i11];
-
-        for k in 0..HRTF_TAPS {
-            h_ipsi[k] = i_00[k] * w00 + i_01[k] * w01 + i_10[k] * w10 + i_11[k] * w11;
-            h_contra[k] = c_00[k] * w00 + c_01[k] * w01 + c_10[k] * w10 + c_11[k] * w11;
-        }
+        blend4_hrir(
+            &self.hrir_ipsi[i00],
+            &self.hrir_ipsi[i01],
+            &self.hrir_ipsi[i10],
+            &self.hrir_ipsi[i11],
+            w00,
+            w01,
+            w10,
+            w11,
+            &mut h_ipsi,
+        );
+        blend4_hrir(
+            &self.hrir_contra[i00],
+            &self.hrir_contra[i01],
+            &self.hrir_contra[i10],
+            &self.hrir_contra[i11],
+            w00,
+            w01,
+            w10,
+            w11,
+            &mut h_contra,
+        );
 
         if is_right {
             HrtfEntry {
@@ -373,15 +410,102 @@ impl HrtfDataset {
             }
         }
     }
+
+    /// Bilinearly interpolates time-reversed HRIR kernels directly into `out_l_rev`/`out_r_rev`,
+    /// returning `(delay_l_samples, delay_r_samples)` with zero intermediate copies or reversal.
+    #[inline]
+    pub(crate) fn lookup_reversed_into(
+        &self,
+        x_right: f32,
+        y_up: f32,
+        z_fwd: f32,
+        out_l_rev: &mut [f32; HRTF_TAPS],
+        out_r_rev: &mut [f32; HRTF_TAPS],
+    ) -> (f32, f32) {
+        let (is_right, i00, i01, i10, i11, w00, w01, w10, w11, itd) =
+            self.compute_grid_weights(x_right, y_up, z_fwd);
+
+        let (ipsi_dst, contra_dst, delays) = if is_right {
+            (out_r_rev, out_l_rev, (itd, 0.0))
+        } else {
+            (out_l_rev, out_r_rev, (0.0, itd))
+        };
+
+        blend4_hrir(
+            &self.hrir_ipsi_rev[i00],
+            &self.hrir_ipsi_rev[i01],
+            &self.hrir_ipsi_rev[i10],
+            &self.hrir_ipsi_rev[i11],
+            w00,
+            w01,
+            w10,
+            w11,
+            ipsi_dst,
+        );
+        blend4_hrir(
+            &self.hrir_contra_rev[i00],
+            &self.hrir_contra_rev[i01],
+            &self.hrir_contra_rev[i10],
+            &self.hrir_contra_rev[i11],
+            w00,
+            w01,
+            w10,
+            w11,
+            contra_dst,
+        );
+        delays
+    }
 }
 
-fn find_bracket(grid: &[f32], value: f32) -> (usize, usize, f32) {
+fn detect_uniform_grid(grid: &[f32]) -> Option<(f32, f32)> {
+    if grid.len() < 2 {
+        return None;
+    }
+    let step = grid[1] - grid[0];
+    if step <= 1e-6 {
+        return None;
+    }
+    for (i, &g) in grid.iter().enumerate() {
+        let expected = grid[0] + (i as f32) * step;
+        if (g - expected).abs() > 1e-4 {
+            return None;
+        }
+    }
+    Some((grid[0], 1.0 / step))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn blend4_hrir(
+    a: &[f32; HRTF_TAPS],
+    b: &[f32; HRTF_TAPS],
+    c: &[f32; HRTF_TAPS],
+    d: &[f32; HRTF_TAPS],
+    w00: f32,
+    w01: f32,
+    w10: f32,
+    w11: f32,
+    out: &mut [f32; HRTF_TAPS],
+) {
+    for k in 0..HRTF_TAPS {
+        out[k] = a[k] * w00 + b[k] * w01 + c[k] * w10 + d[k] * w11;
+    }
+}
+
+#[inline]
+fn find_bracket(grid: &[f32], uniform: Option<(f32, f32)>, value: f32) -> (usize, usize, f32) {
     let n = grid.len();
     if value <= grid[0] {
         return (0, 0, 0.0);
     }
     if value >= grid[n - 1] {
         return (n - 1, n - 1, 0.0);
+    }
+    if let Some((start, inv_step)) = uniform {
+        let pos = (value - start) * inv_step;
+        let i0 = (pos as usize).min(n - 2);
+        let t = (pos - (i0 as f32)).clamp(0.0, 1.0);
+        return (i0, i0 + 1, t);
     }
     let idx = grid.partition_point(|&g| g < value);
     let i1 = idx.min(n - 1);
@@ -497,6 +621,62 @@ impl HrtfVoiceState {
         self.binaural_mix.next_value()
     }
 
+    /// Updates binaural target HRIR directly from `dataset` and listener-local unit direction
+    /// `(x_right, y_up, z_fwd)`, avoiding intermediate `HrtfEntry` copies and reversal.
+    pub fn set_target_dir(
+        &mut self,
+        dataset: &HrtfDataset,
+        dir: [f32; 3],
+        target_mix: f32,
+        snap: bool,
+    ) {
+        let mix = target_mix.clamp(0.0, 1.0);
+        if snap {
+            self.binaural_mix.reset(mix);
+        } else {
+            self.binaural_mix.set_target(mix, self.xfade_len);
+        }
+
+        if snap || !self.initialized {
+            let (dl, dr) = dataset.lookup_reversed_into(
+                dir[0],
+                dir[1],
+                dir[2],
+                &mut self.h_curr_l_rev,
+                &mut self.h_curr_r_rev,
+            );
+            self.h_old_l_rev = self.h_curr_l_rev;
+            self.h_old_r_rev = self.h_curr_r_rev;
+            self.xfade_rem = 0;
+            self.delay_l.reset(dl);
+            self.delay_r.reset(dr);
+            self.initialized = true;
+            return;
+        }
+
+        if self.xfade_rem > 0 {
+            let alpha = 1.0 - (self.xfade_rem as f32 / self.xfade_len as f32);
+            for k in 0..HRTF_TAPS {
+                self.h_old_l_rev[k] += (self.h_curr_l_rev[k] - self.h_old_l_rev[k]) * alpha;
+                self.h_old_r_rev[k] += (self.h_curr_r_rev[k] - self.h_old_r_rev[k]) * alpha;
+            }
+        } else {
+            self.h_old_l_rev = self.h_curr_l_rev;
+            self.h_old_r_rev = self.h_curr_r_rev;
+        }
+
+        let (dl, dr) = dataset.lookup_reversed_into(
+            dir[0],
+            dir[1],
+            dir[2],
+            &mut self.h_curr_l_rev,
+            &mut self.h_curr_r_rev,
+        );
+        self.xfade_rem = self.xfade_len;
+        self.delay_l.set_target(dl, self.xfade_len);
+        self.delay_r.set_target(dr, self.xfade_len);
+    }
+
     /// Updates binaural target HRIR, separate ITD delays, and speakers/headphones crossfade mix.
     ///
     /// When updating mid-crossfade, collapses the exact instantaneous filter into `h_old` first so
@@ -572,17 +752,18 @@ impl HrtfVoiceState {
         self.prev_hist
             .copy_from_slice(&work[n..n + (HRTF_TAPS - 1)]);
 
-        // 2. 64-tap dual-ear minimum-phase HRIR convolution (steady or C⁰ crossfading).
-        let mut fir_l = [0.0_f32; HRTF_MAX_CHUNK];
-        let mut fir_r = [0.0_f32; HRTF_MAX_CHUNK];
+        // 2. 64-tap dual-ear minimum-phase HRIR convolution directly into the fractional-delay
+        //    staging buffers (zero intermediate `fir_l`/`fir_r` copies!).
+        let mut dwork_l = [0.0_f32; DELAY_HIST_LEN + HRTF_MAX_CHUNK];
+        let mut dwork_r = [0.0_f32; DELAY_HIST_LEN + HRTF_MAX_CHUNK];
 
         if self.xfade_rem == 0 {
             convolve_stereo_block(
                 &work[..n + HRTF_TAPS - 1],
                 &self.h_curr_l_rev,
                 &self.h_curr_r_rev,
-                &mut fir_l[..n],
-                &mut fir_r[..n],
+                &mut dwork_l[DELAY_HIST_LEN..DELAY_HIST_LEN + n],
+                &mut dwork_r[DELAY_HIST_LEN..DELAY_HIST_LEN + n],
                 use_avx2,
             );
         } else {
@@ -597,8 +778,8 @@ impl HrtfVoiceState {
                 &self.h_curr_r_rev,
                 alpha0,
                 inv_len,
-                &mut fir_l[..xfade_n],
-                &mut fir_r[..xfade_n],
+                &mut dwork_l[DELAY_HIST_LEN..DELAY_HIST_LEN + xfade_n],
+                &mut dwork_r[DELAY_HIST_LEN..DELAY_HIST_LEN + xfade_n],
                 use_avx2,
             );
             self.xfade_rem -= xfade_n as u32;
@@ -607,27 +788,29 @@ impl HrtfVoiceState {
                     &work[xfade_n..n + HRTF_TAPS - 1],
                     &self.h_curr_l_rev,
                     &self.h_curr_r_rev,
-                    &mut fir_l[xfade_n..n],
-                    &mut fir_r[xfade_n..n],
+                    &mut dwork_l[DELAY_HIST_LEN + xfade_n..DELAY_HIST_LEN + n],
+                    &mut dwork_r[DELAY_HIST_LEN + xfade_n..DELAY_HIST_LEN + n],
                     use_avx2,
                 );
             }
         }
 
-        // 3. Separate fractional ITD delay line per ear.
+        // 3. Separate fractional ITD delay line per ear (in-place over `dwork_{l,r}`).
         let table = FracDelayTable::get();
-        apply_frac_delay_block(
+        apply_frac_delay_in_dwork(
             &mut self.delay_hist_l,
             &mut self.delay_l,
-            &fir_l[..n],
+            &mut dwork_l,
+            n,
             &mut out_l[..n],
             table,
             use_avx2,
         );
-        apply_frac_delay_block(
+        apply_frac_delay_in_dwork(
             &mut self.delay_hist_r,
             &mut self.delay_r,
-            &fir_r[..n],
+            &mut dwork_r,
+            n,
             &mut out_r[..n],
             table,
             use_avx2,
@@ -745,12 +928,61 @@ unsafe fn convolve_stereo_xfade_avx2(
     let ol_ptr = out_l.as_mut_ptr();
     let or_ptr = out_r.as_mut_ptr();
 
-    let lane_offsets = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+    let lane_offsets_lo = _mm256_setr_ps(0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0);
+    let lane_offsets_hi = _mm256_setr_ps(8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0);
     let v_da = _mm256_set1_ps(d_alpha);
     let v_da8 = _mm256_set1_ps(d_alpha * 8.0);
-    let mut v_alpha = _mm256_fmadd_ps(lane_offsets, v_da, _mm256_set1_ps(alpha0));
+    let v_da16 = _mm256_set1_ps(d_alpha * 16.0);
+    let v_a0 = _mm256_set1_ps(alpha0);
+    let mut v_alpha0 = _mm256_fmadd_ps(lane_offsets_lo, v_da, v_a0);
+    let mut v_alpha1 = _mm256_fmadd_ps(lane_offsets_hi, v_da, v_a0);
 
     let mut t = 0usize;
+    while t + 16 <= n {
+        let mut acc_ol0 = _mm256_setzero_ps();
+        let mut acc_ol1 = _mm256_setzero_ps();
+        let mut acc_or0 = _mm256_setzero_ps();
+        let mut acc_or1 = _mm256_setzero_ps();
+        let mut acc_cl0 = _mm256_setzero_ps();
+        let mut acc_cl1 = _mm256_setzero_ps();
+        let mut acc_cr0 = _mm256_setzero_ps();
+        let mut acc_cr1 = _mm256_setzero_ps();
+
+        for j in 0..HRTF_TAPS {
+            // SAFETY: `t + 16 <= n` and `j < HRTF_TAPS`, so `t + j + 16 <= n + HRTF_TAPS - 1 <= work.len()`.
+            unsafe {
+                let x0 = _mm256_loadu_ps(w_ptr.add(t + j));
+                let x1 = _mm256_loadu_ps(w_ptr.add(t + j + 8));
+                let hol = _mm256_broadcast_ss(&*ol_h.add(j));
+                let hor = _mm256_broadcast_ss(&*or_h.add(j));
+                acc_ol0 = _mm256_fmadd_ps(x0, hol, acc_ol0);
+                acc_ol1 = _mm256_fmadd_ps(x1, hol, acc_ol1);
+                acc_or0 = _mm256_fmadd_ps(x0, hor, acc_or0);
+                acc_or1 = _mm256_fmadd_ps(x1, hor, acc_or1);
+                let hcl = _mm256_broadcast_ss(&*cl_h.add(j));
+                let hcr = _mm256_broadcast_ss(&*cr_h.add(j));
+                acc_cl0 = _mm256_fmadd_ps(x0, hcl, acc_cl0);
+                acc_cl1 = _mm256_fmadd_ps(x1, hcl, acc_cl1);
+                acc_cr0 = _mm256_fmadd_ps(x0, hcr, acc_cr0);
+                acc_cr1 = _mm256_fmadd_ps(x1, hcr, acc_cr1);
+            }
+        }
+        let yl0 = _mm256_fmadd_ps(_mm256_sub_ps(acc_cl0, acc_ol0), v_alpha0, acc_ol0);
+        let yl1 = _mm256_fmadd_ps(_mm256_sub_ps(acc_cl1, acc_ol1), v_alpha1, acc_ol1);
+        let yr0 = _mm256_fmadd_ps(_mm256_sub_ps(acc_cr0, acc_or0), v_alpha0, acc_or0);
+        let yr1 = _mm256_fmadd_ps(_mm256_sub_ps(acc_cr1, acc_or1), v_alpha1, acc_or1);
+        // SAFETY: `t + 16 <= n <= out_l.len()` and `out_r.len()`.
+        unsafe {
+            _mm256_storeu_ps(ol_ptr.add(t), yl0);
+            _mm256_storeu_ps(ol_ptr.add(t + 8), yl1);
+            _mm256_storeu_ps(or_ptr.add(t), yr0);
+            _mm256_storeu_ps(or_ptr.add(t + 8), yr1);
+        }
+        v_alpha0 = _mm256_add_ps(v_alpha0, v_da16);
+        v_alpha1 = _mm256_add_ps(v_alpha1, v_da16);
+        t += 16;
+    }
+
     while t + 8 <= n {
         let mut acc_ol = _mm256_setzero_ps();
         let mut acc_or = _mm256_setzero_ps();
@@ -771,14 +1003,14 @@ unsafe fn convolve_stereo_xfade_avx2(
                 acc_cr = _mm256_fmadd_ps(x, hcr, acc_cr);
             }
         }
-        let yl = _mm256_fmadd_ps(_mm256_sub_ps(acc_cl, acc_ol), v_alpha, acc_ol);
-        let yr = _mm256_fmadd_ps(_mm256_sub_ps(acc_cr, acc_or), v_alpha, acc_or);
+        let yl = _mm256_fmadd_ps(_mm256_sub_ps(acc_cl, acc_ol), v_alpha0, acc_ol);
+        let yr = _mm256_fmadd_ps(_mm256_sub_ps(acc_cr, acc_or), v_alpha0, acc_or);
         // SAFETY: `t + 8 <= n <= out_l.len()` and `out_r.len()`.
         unsafe {
             _mm256_storeu_ps(ol_ptr.add(t), yl);
             _mm256_storeu_ps(or_ptr.add(t), yr);
         }
-        v_alpha = _mm256_add_ps(v_alpha, v_da8);
+        v_alpha0 = _mm256_add_ps(v_alpha0, v_da8);
         t += 8;
     }
 
@@ -875,6 +1107,49 @@ unsafe fn convolve_stereo_block_avx2(
     let or_ptr = out_r.as_mut_ptr();
 
     let mut t = 0usize;
+    while t + 32 <= n {
+        let mut acc_l0 = _mm256_setzero_ps();
+        let mut acc_l1 = _mm256_setzero_ps();
+        let mut acc_l2 = _mm256_setzero_ps();
+        let mut acc_l3 = _mm256_setzero_ps();
+        let mut acc_r0 = _mm256_setzero_ps();
+        let mut acc_r1 = _mm256_setzero_ps();
+        let mut acc_r2 = _mm256_setzero_ps();
+        let mut acc_r3 = _mm256_setzero_ps();
+
+        for j in 0..HRTF_TAPS {
+            // SAFETY: `t + 32 <= n` and `j < HRTF_TAPS`, so `t + j + 32 <= n + HRTF_TAPS - 1 <= work.len()`.
+            unsafe {
+                let hl = _mm256_broadcast_ss(&*hl_ptr.add(j));
+                let hr = _mm256_broadcast_ss(&*hr_ptr.add(j));
+                let x0 = _mm256_loadu_ps(w_ptr.add(t + j));
+                let x1 = _mm256_loadu_ps(w_ptr.add(t + j + 8));
+                acc_l0 = _mm256_fmadd_ps(x0, hl, acc_l0);
+                acc_r0 = _mm256_fmadd_ps(x0, hr, acc_r0);
+                acc_l1 = _mm256_fmadd_ps(x1, hl, acc_l1);
+                acc_r1 = _mm256_fmadd_ps(x1, hr, acc_r1);
+                let x2 = _mm256_loadu_ps(w_ptr.add(t + j + 16));
+                let x3 = _mm256_loadu_ps(w_ptr.add(t + j + 24));
+                acc_l2 = _mm256_fmadd_ps(x2, hl, acc_l2);
+                acc_r2 = _mm256_fmadd_ps(x2, hr, acc_r2);
+                acc_l3 = _mm256_fmadd_ps(x3, hl, acc_l3);
+                acc_r3 = _mm256_fmadd_ps(x3, hr, acc_r3);
+            }
+        }
+        // SAFETY: `t + 32 <= n <= out_l.len()` and `out_r.len()`.
+        unsafe {
+            _mm256_storeu_ps(ol_ptr.add(t), acc_l0);
+            _mm256_storeu_ps(ol_ptr.add(t + 8), acc_l1);
+            _mm256_storeu_ps(ol_ptr.add(t + 16), acc_l2);
+            _mm256_storeu_ps(ol_ptr.add(t + 24), acc_l3);
+            _mm256_storeu_ps(or_ptr.add(t), acc_r0);
+            _mm256_storeu_ps(or_ptr.add(t + 8), acc_r1);
+            _mm256_storeu_ps(or_ptr.add(t + 16), acc_r2);
+            _mm256_storeu_ps(or_ptr.add(t + 24), acc_r3);
+        }
+        t += 32;
+    }
+
     while t + 16 <= n {
         let mut acc_l0 = _mm256_setzero_ps();
         let mut acc_l1 = _mm256_setzero_ps();
@@ -940,38 +1215,38 @@ unsafe fn convolve_stereo_block_avx2(
     }
 }
 
-/// Applies the per-ear fractional ITD delay across a block of `n <= HRTF_MAX_CHUNK` samples.
-///
-/// Exploits three exact cases:
-/// 1. Steady zero delay (`delay == 0.0`, always true for the ipsilateral ear on steady directions):
-///    direct linear slice copy (`memcpy`) with exact Kronecker-delta equivalence.
-/// 2. Steady non-zero delay: precomputes the 8 interpolated Kaiser-sinc tap weights once per block
-///    and applies an 8-tap time-vectorized FIR (AVX2+FMA or 8-wide scalar).
-/// 3. Ramping delay (moving source / rotating listener): linear contiguous 8-tap dot product per
-///    sample with precomputed `(coeffs_rev, deltas_rev)`.
-fn apply_frac_delay_block(
+/// Applies the per-ear fractional ITD delay directly over `dwork` whose `[DELAY_HIST_LEN..DELAY_HIST_LEN + n]`
+/// already holds the FIR output samples (avoiding intermediate `fir` buffer copies).
+fn apply_frac_delay_in_dwork(
     delay_hist: &mut [f32; DELAY_HIST_LEN],
     smoother: &mut Smoother,
-    input: &[f32],
+    dwork: &mut [f32; DELAY_HIST_LEN + HRTF_MAX_CHUNK],
+    n: usize,
     out: &mut [f32],
     table: &FracDelayTable,
     use_avx2: bool,
 ) {
-    let n = input.len();
     debug_assert!(n <= HRTF_MAX_CHUNK && out.len() >= n);
-
-    let mut dwork = [0.0_f32; DELAY_HIST_LEN + HRTF_MAX_CHUNK];
-    dwork[..DELAY_HIST_LEN].copy_from_slice(delay_hist);
-    dwork[DELAY_HIST_LEN..DELAY_HIST_LEN + n].copy_from_slice(input);
-    delay_hist.copy_from_slice(&dwork[n..n + DELAY_HIST_LEN]);
 
     if !smoother.is_ramping() {
         let delay = smoother.current().clamp(0.0, MAX_DELAY_SAMPLES);
         if delay <= 1e-6 {
+            // Steady zero delay (always true for the ipsilateral ear): only need the last
+            // `FRAC_BASE_DELAY` samples from `delay_hist` to produce `out`, then update `delay_hist`.
             let start = DELAY_HIST_LEN - FRAC_BASE_DELAY;
+            dwork[start..DELAY_HIST_LEN].copy_from_slice(&delay_hist[start..DELAY_HIST_LEN]);
             out[..n].copy_from_slice(&dwork[start..start + n]);
+            if n >= DELAY_HIST_LEN {
+                delay_hist.copy_from_slice(&dwork[n..n + DELAY_HIST_LEN]);
+            } else {
+                delay_hist.copy_within(n..DELAY_HIST_LEN, 0);
+                delay_hist[DELAY_HIST_LEN - n..]
+                    .copy_from_slice(&dwork[DELAY_HIST_LEN..DELAY_HIST_LEN + n]);
+            }
             return;
         }
+        dwork[..DELAY_HIST_LEN].copy_from_slice(delay_hist);
+        delay_hist.copy_from_slice(&dwork[n..n + DELAY_HIST_LEN]);
         let d_int = delay as usize;
         let frac = delay - (d_int as f32);
         let phase_pos = frac * (FRAC_PHASES as f32);
@@ -992,6 +1267,9 @@ fn apply_frac_delay_block(
         );
         return;
     }
+
+    dwork[..DELAY_HIST_LEN].copy_from_slice(delay_hist);
+    delay_hist.copy_from_slice(&dwork[n..n + DELAY_HIST_LEN]);
 
     // Ramping ITD path: linear slice reads with no ring-buffer bitmasking.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -1092,6 +1370,30 @@ unsafe fn convolve_8tap_block_avx2(work: &[f32], w: &[f32; FRAC_TAPS], out: &mut
     let w7 = _mm256_set1_ps(w[7]);
 
     let mut t = 0usize;
+    while t + 16 <= n {
+        // SAFETY: `t + 16 <= n` implies `t + 7 + 16 <= n + FRAC_TAPS - 1 <= work.len()`.
+        unsafe {
+            let mut acc0 = _mm256_mul_ps(_mm256_loadu_ps(w_ptr.add(t)), w0);
+            let mut acc1 = _mm256_mul_ps(_mm256_loadu_ps(w_ptr.add(t + 8)), w0);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 1)), w1, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 9)), w1, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 2)), w2, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 10)), w2, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 3)), w3, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 11)), w3, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 4)), w4, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 12)), w4, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 5)), w5, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 13)), w5, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 6)), w6, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 14)), w6, acc1);
+            acc0 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 7)), w7, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_loadu_ps(w_ptr.add(t + 15)), w7, acc1);
+            _mm256_storeu_ps(out_ptr.add(t), acc0);
+            _mm256_storeu_ps(out_ptr.add(t + 8), acc1);
+        }
+        t += 16;
+    }
     while t + 8 <= n {
         // SAFETY: `t + 8 <= n` implies `t + 7 + 8 = t + 15 <= n + 7 = n + FRAC_TAPS - 1 <= work.len()`.
         unsafe {
@@ -1132,7 +1434,43 @@ unsafe fn apply_frac_delay_ramping_avx2(
     use std::arch::x86_64::*;
 
     let d_ptr = dwork.as_ptr();
-    for (t, dst) in out.iter_mut().enumerate() {
+    let out_ptr = out.as_mut_ptr();
+    let n = out.len();
+    let mut t = 0usize;
+
+    while t + 4 <= n {
+        let mut prods = [_mm256_setzero_ps(); 4];
+        for (lane, prod) in prods.iter_mut().enumerate() {
+            let delay = smoother.next_value().clamp(0.0, MAX_DELAY_SAMPLES);
+            let d_int = delay as usize;
+            let frac = delay - (d_int as f32);
+            let phase_pos = frac * (FRAC_PHASES as f32);
+            let p0 = (phase_pos as usize).min(FRAC_PHASES - 1);
+            let alpha = phase_pos - (p0 as f32);
+            let start = DELAY_HIST_LEN + t + lane - d_int - FRAC_TAPS;
+            // SAFETY: `d_int <= MAX_DELAY_SAMPLES < DELAY_HIST_LEN - FRAC_TAPS`, so
+            // `start + 8 <= DELAY_HIST_LEN + t + lane <= dwork.len()`. `FracDelayTable` is 32-byte aligned.
+            unsafe {
+                let x = _mm256_loadu_ps(d_ptr.add(start));
+                let c0 = _mm256_load_ps(table.coeffs_rev[p0].as_ptr());
+                let d0 = _mm256_load_ps(table.deltas_rev[p0].as_ptr());
+                let w = _mm256_fmadd_ps(d0, _mm256_set1_ps(alpha), c0);
+                *prod = _mm256_mul_ps(x, w);
+            }
+        }
+        let s01 = _mm256_hadd_ps(prods[0], prods[1]);
+        let s23 = _mm256_hadd_ps(prods[2], prods[3]);
+        let s0123 = _mm256_hadd_ps(s01, s23);
+        let lo = _mm256_castps256_ps128(s0123);
+        let hi = _mm256_extractf128_ps::<1>(s0123);
+        // SAFETY: `t + 4 <= n == out.len()`.
+        unsafe {
+            _mm_storeu_ps(out_ptr.add(t), _mm_add_ps(lo, hi));
+        }
+        t += 4;
+    }
+
+    while t < n {
         let delay = smoother.next_value().clamp(0.0, MAX_DELAY_SAMPLES);
         let d_int = delay as usize;
         let frac = delay - (d_int as f32);
@@ -1141,11 +1479,11 @@ unsafe fn apply_frac_delay_ramping_avx2(
         let alpha = phase_pos - (p0 as f32);
         let start = DELAY_HIST_LEN + t - d_int - FRAC_TAPS;
         // SAFETY: `d_int <= MAX_DELAY_SAMPLES < DELAY_HIST_LEN - FRAC_TAPS`, so
-        // `start + 8 <= DELAY_HIST_LEN + t <= dwork.len()`. Table rows have length `FRAC_TAPS == 8`.
+        // `start + 8 <= DELAY_HIST_LEN + t <= dwork.len()`. `FracDelayTable` is 32-byte aligned.
         unsafe {
             let x = _mm256_loadu_ps(d_ptr.add(start));
-            let c0 = _mm256_loadu_ps(table.coeffs_rev[p0].as_ptr());
-            let d0 = _mm256_loadu_ps(table.deltas_rev[p0].as_ptr());
+            let c0 = _mm256_load_ps(table.coeffs_rev[p0].as_ptr());
+            let d0 = _mm256_load_ps(table.deltas_rev[p0].as_ptr());
             let w = _mm256_fmadd_ps(d0, _mm256_set1_ps(alpha), c0);
             let prod = _mm256_mul_ps(x, w);
             let hi = _mm256_extractf128_ps::<1>(prod);
@@ -1154,7 +1492,8 @@ unsafe fn apply_frac_delay_ramping_avx2(
             let shuf = _mm_movehdup_ps(s128);
             let sums = _mm_add_ps(s128, shuf);
             let shuf2 = _mm_movehl_ps(shuf, sums);
-            *dst = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
+            out[t] = _mm_cvtss_f32(_mm_add_ss(sums, shuf2));
         }
+        t += 1;
     }
 }

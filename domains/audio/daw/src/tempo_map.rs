@@ -605,29 +605,7 @@ pub fn render_midi_with_tempo_map(
         }
         let s0 = s0_f.min(usize::MAX as f64) as usize;
         let s1 = s1_f.min(usize::MAX as f64) as usize;
-        let freq = 440.0 * 2.0_f64.powf((f64::from(n.pitch) - 69.0) / 12.0);
-        let amp = (f64::from(n.velocity) / 127.0) * 0.25;
-        let len = s1.saturating_sub(s0).max(1);
-        let atk = (sr * 0.005) as usize;
-        let rel = (sr * 0.015) as usize;
-        for (idx, s) in (s0..s1.min(total_frames)).enumerate() {
-            let t = idx as f64 / sr;
-            let mut env = 1.0_f64;
-            if idx < atk.max(1) {
-                env *= idx as f64 / atk.max(1) as f64;
-            }
-            let tail = len.saturating_sub(idx);
-            if tail < rel.max(1) {
-                env *= tail as f64 / rel.max(1) as f64;
-            }
-            let sig = ((std::f64::consts::TAU * freq * t).sin()
-                + 0.3 * (std::f64::consts::TAU * 2.0 * freq * t).sin())
-                * 0.77
-                * amp
-                * env;
-            out[s][0] += sig;
-            out[s][1] += sig;
-        }
+        crate::midi::render_note_into(&mut out, s0, s1, n.pitch, n.velocity, sr);
     }
     Ok(out)
 }

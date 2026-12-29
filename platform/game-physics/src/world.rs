@@ -636,6 +636,43 @@ impl World {
     /// Removes a body, character or vehicle with its joints. Contacts it was in
     /// end at the next step.
     pub fn remove(&mut self, id: Id) -> Result<(), Error> {
+        self.remove_all(&[id])
+    }
+
+    /// The same for several at once, which looks through the pairs that touch
+    /// only once. At an id that is unknown it stops, with those before it
+    /// removed.
+    pub fn remove_all(&mut self, ids: &[Id]) -> Result<(), Error> {
+        let mut gone = BTreeSet::new();
+        let done = ids.iter().try_for_each(|&id| {
+            self.take(id)?;
+            gone.insert(id);
+            Ok(())
+        });
+        self.end_pairs(&gone);
+        done
+    }
+
+    /// Ends what those that are gone were touching.
+    fn end_pairs(&mut self, gone: &BTreeSet<Id>) {
+        // Breaking asks at every update, mostly for none.
+        if gone.is_empty() {
+            return;
+        }
+        let removed = &mut self.removed;
+        for pairs in [&mut self.recheck, &mut self.touching] {
+            pairs.retain(|&(a, b), &mut sensor| {
+                let involved = gone.contains(&a) || gone.contains(&b);
+                if involved {
+                    removed.push(ContactEvent::End { a, b, sensor });
+                }
+                !involved
+            });
+        }
+    }
+
+    /// Takes one out of everything but the pairs that touch.
+    fn take(&mut self, id: Id) -> Result<(), Error> {
         let entity = self.entities.remove(&id).ok_or(Error::Unknown(id))?;
         self.part(id);
         let tiles = self.grounds.remove(&id).unwrap_or_default();
@@ -663,21 +700,6 @@ impl World {
         }
         self.vehicles.remove(&id);
         self.volumes.remove(&id);
-        let removed = &mut self.removed;
-        self.recheck.retain(|&(a, b), &mut sensor| {
-            let involved = a == id || b == id;
-            if involved {
-                removed.push(ContactEvent::End { a, b, sensor });
-            }
-            !involved
-        });
-        self.touching.retain(|&(a, b), &mut sensor| {
-            let involved = a == id || b == id;
-            if involved {
-                removed.push(ContactEvent::End { a, b, sensor });
-            }
-            !involved
-        });
         Ok(())
     }
 

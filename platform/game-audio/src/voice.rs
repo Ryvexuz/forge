@@ -9,8 +9,9 @@ use crate::effects::{BusId, SmoothBiquad, Smoother, VoiceModConfig, VoiceModStat
 use crate::hrtf::{HrtfDataset, HrtfVoiceState};
 use crate::resampler::{LoopRegion, SincTable};
 use crate::spatial::{
-    DopplerConfig, Listener, ListenerOutputMode, MAX_OUTPUT_CHANNELS, OcclusionResult, Source3D,
-    SpeakerLayout, center_gains, compute_doppler_ratio, evaluate_spatial,
+    DistanceModel, DopplerConfig, Listener, ListenerOutputMode, MAX_OUTPUT_CHANNELS,
+    OcclusionResult, Source3D, SpeakerLayout, center_gains, compute_doppler_ratio,
+    evaluate_spatial, evaluate_spatial_with_basis,
 };
 use crate::stream::StreamVoiceSource;
 
@@ -389,7 +390,16 @@ impl VirtualVoiceSlot {
             let dx = src.position[0] - listener.position[0];
             let dy = src.position[1] - listener.position[1];
             let dz = src.position[2] - listener.position[2];
-            let dist = (dx * dx + dy * dy + dz * dz).sqrt();
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if let DistanceModel::Linear { max_distance, .. } = src.distance_model {
+                let max_d = max_distance.max(0.0);
+                if dist_sq >= max_d * max_d && blend >= 1.0 - 1e-6 {
+                    self.audibility = 0.0;
+                    self.doppler_ratio = 1.0;
+                    return;
+                }
+            }
+            let dist = dist_sq.sqrt();
             let dist_atten = src.distance_model.attenuation(dist);
             if dist_atten <= 1e-7 && blend >= 1.0 - 1e-6 {
                 self.audibility = 0.0;
@@ -816,13 +826,8 @@ impl VoiceSlot {
             init_pans = res.channel_gains;
             if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6
             {
-                let entry = hrtf_dataset.lookup(
-                    res.listener_dir[0],
-                    res.listener_dir[1],
-                    res.listener_dir[2],
-                );
                 self.hrtf
-                    .set_target(Some(&entry), src3d.spatial_blend, true);
+                    .set_target_dir(hrtf_dataset, res.listener_dir, src3d.spatial_blend, true);
             } else {
                 self.hrtf.set_target(None, 0.0, true);
             }
@@ -889,11 +894,22 @@ impl VoiceSlot {
         layout: SpeakerLayout,
         hrtf_dataset: &HrtfDataset,
     ) {
+        self.update_spatial_with_basis(listener, listener.basis(), doppler, layout, hrtf_dataset);
+    }
+
+    pub fn update_spatial_with_basis(
+        &mut self,
+        listener: &Listener,
+        basis: ([f32; 3], [f32; 3], [f32; 3]),
+        doppler: &DopplerConfig,
+        layout: SpeakerLayout,
+        hrtf_dataset: &HrtfDataset,
+    ) {
         let Some(src3d) = self.spatial else {
             self.hrtf.set_target(None, 0.0, false);
             return;
         };
-        let res = evaluate_spatial(listener, &src3d, doppler, layout);
+        let res = evaluate_spatial_with_basis(listener, basis, &src3d, doppler, layout);
         self.spatial_atten = res.attenuation;
         self.doppler_ratio = res.doppler_ratio;
         self.cone_lpf_hz = res.cone_lpf_hz;
@@ -903,13 +919,8 @@ impl VoiceSlot {
             self.pan_smoothers[c].set_target(res.channel_gains[c], self.smooth_frames);
         }
         if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6 {
-            let entry = hrtf_dataset.lookup(
-                res.listener_dir[0],
-                res.listener_dir[1],
-                res.listener_dir[2],
-            );
             self.hrtf
-                .set_target(Some(&entry), src3d.spatial_blend, false);
+                .set_target_dir(hrtf_dataset, res.listener_dir, src3d.spatial_blend, false);
         } else {
             self.hrtf.set_target(None, 0.0, false);
         }
@@ -1196,28 +1207,46 @@ impl VoiceSlot {
                             self.pan_smoothers[1].skip(produced as u32);
                             let dst_slice =
                                 &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
-                            for i in 0..produced {
-                                dst_slice[i * 2] += hrtf_l[i];
-                                dst_slice[i * 2 + 1] += hrtf_r[i];
+                            for ((dst, &hl), &hr) in dst_slice
+                                .as_chunks_mut::<2>()
+                                .0
+                                .iter_mut()
+                                .zip(&hrtf_l[..produced])
+                                .zip(&hrtf_r[..produced])
+                            {
+                                dst[0] += hl;
+                                dst[1] += hr;
                             }
                             if !rev_ramping {
                                 let rev_send = self.reverb_send.current();
                                 if rev_send > 1e-6 {
                                     let rev_slice = &mut reverb_buf
                                         [cursor_frame * 2..(cursor_frame + produced) * 2];
-                                    for i in 0..produced {
-                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
-                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                    for ((dst, &hl), &hr) in rev_slice
+                                        .as_chunks_mut::<2>()
+                                        .0
+                                        .iter_mut()
+                                        .zip(&hrtf_l[..produced])
+                                        .zip(&hrtf_r[..produced])
+                                    {
+                                        dst[0] += hl * rev_send;
+                                        dst[1] += hr * rev_send;
                                     }
                                 }
                             } else {
                                 let rev_slice = &mut reverb_buf
                                     [cursor_frame * 2..(cursor_frame + produced) * 2];
-                                for i in 0..produced {
+                                for ((dst, &hl), &hr) in rev_slice
+                                    .as_chunks_mut::<2>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(&hrtf_l[..produced])
+                                    .zip(&hrtf_r[..produced])
+                                {
                                     let rev_send = self.reverb_send.next_value();
                                     if rev_send > 1e-6 {
-                                        rev_slice[i * 2] += hrtf_l[i] * rev_send;
-                                        rev_slice[i * 2 + 1] += hrtf_r[i] * rev_send;
+                                        dst[0] += hl * rev_send;
+                                        dst[1] += hr * rev_send;
                                     }
                                 }
                             }
@@ -1303,18 +1332,28 @@ impl VoiceSlot {
                             let gr = ch_gains[1];
                             let dst_slice =
                                 &mut bus_buf[cursor_frame * 2..(cursor_frame + produced) * 2];
-                            for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                                dst_slice[i * 2] += s * gl;
-                                dst_slice[i * 2 + 1] += s * gr;
+                            for (dst, &s) in dst_slice
+                                .as_chunks_mut::<2>()
+                                .0
+                                .iter_mut()
+                                .zip(&mono_buf[..produced])
+                            {
+                                dst[0] += s * gl;
+                                dst[1] += s * gr;
                             }
                             if rev_send > 1e-6 {
                                 let rl = gl * rev_send;
                                 let rr = gr * rev_send;
                                 let rev_slice = &mut reverb_buf
                                     [cursor_frame * 2..(cursor_frame + produced) * 2];
-                                for (i, &s) in mono_buf[..produced].iter().enumerate() {
-                                    rev_slice[i * 2] += s * rl;
-                                    rev_slice[i * 2 + 1] += s * rr;
+                                for (dst, &s) in rev_slice
+                                    .as_chunks_mut::<2>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(&mono_buf[..produced])
+                                {
+                                    dst[0] += s * rl;
+                                    dst[1] += s * rr;
                                 }
                             }
                         } else {
@@ -1345,6 +1384,121 @@ impl VoiceSlot {
                 for c in 0..out_channels {
                     self.last_output[c] = last_sample * ch_gains[c];
                 }
+            } else if out_channels == 2
+                && !self.fade_smoother.is_ramping()
+                && !hdr_active
+                && !self.reverb_send.is_ramping()
+            {
+                // Fast segmented linear-ramp stereo path for moving 3D voices: bit-identical to
+                // per-sample `Smoother::next_value()` with zero branches in the inner loop.
+                let fixed_gain = self.fade_smoother.current() * self.hdr_smoother.current();
+                let rev_send = self.reverb_send.current();
+                let has_rev = rev_send > 1e-6;
+                let mut last_l = self.last_output[0];
+                let mut last_r = self.last_output[1];
+
+                while cursor_frame < frames {
+                    let chunk = (frames - cursor_frame).min(mono_buf.len());
+                    let produced = sinc.resample_mono_block(
+                        src_samples,
+                        total_src,
+                        &mut self.cursor,
+                        &mut self.has_looped,
+                        ratio,
+                        self.loop_region,
+                        &mut mono_buf[..chunk],
+                    );
+                    let mut i = 0usize;
+                    while i < produced {
+                        let left = produced - i;
+                        let rg = self.gain_smoother.remaining();
+                        let r0 = self.pan_smoothers[0].remaining();
+                        let r1 = self.pan_smoothers[1].remaining();
+                        let seg_before_snap = |rem: u32| -> usize {
+                            if rem == 0 { left } else { (rem - 1) as usize }
+                        };
+                        let seg = left
+                            .min(seg_before_snap(rg))
+                            .min(seg_before_snap(r0))
+                            .min(seg_before_snap(r1));
+                        if seg > 0 {
+                            let mut g = self.gain_smoother.current();
+                            let dg = self.gain_smoother.step();
+                            let mut pl = self.pan_smoothers[0].current();
+                            let dpl = self.pan_smoothers[0].step();
+                            let mut pr = self.pan_smoothers[1].current();
+                            let dpr = self.pan_smoothers[1].step();
+                            let f_start = cursor_frame + i;
+                            let dst_slice = &mut bus_buf[f_start * 2..(f_start + seg) * 2];
+                            let src_slice = &mono_buf[i..i + seg];
+                            if has_rev {
+                                let rev_slice = &mut reverb_buf[f_start * 2..(f_start + seg) * 2];
+                                for ((dst, rev), &s) in dst_slice
+                                    .as_chunks_mut::<2>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(rev_slice.as_chunks_mut::<2>().0.iter_mut())
+                                    .zip(src_slice)
+                                {
+                                    g += dg;
+                                    pl += dpl;
+                                    pr += dpr;
+                                    let scaled = s * (g * fixed_gain);
+                                    let l = scaled * pl;
+                                    let r = scaled * pr;
+                                    dst[0] += l;
+                                    dst[1] += r;
+                                    rev[0] += l * rev_send;
+                                    rev[1] += r * rev_send;
+                                    last_l = l;
+                                    last_r = r;
+                                }
+                            } else {
+                                for (dst, &s) in
+                                    dst_slice.as_chunks_mut::<2>().0.iter_mut().zip(src_slice)
+                                {
+                                    g += dg;
+                                    pl += dpl;
+                                    pr += dpr;
+                                    let scaled = s * (g * fixed_gain);
+                                    let l = scaled * pl;
+                                    let r = scaled * pr;
+                                    dst[0] += l;
+                                    dst[1] += r;
+                                    last_l = l;
+                                    last_r = r;
+                                }
+                            }
+                            let steps = seg as u32;
+                            self.gain_smoother.commit_linear(g, steps);
+                            self.pan_smoothers[0].commit_linear(pl, steps);
+                            self.pan_smoothers[1].commit_linear(pr, steps);
+                            i += seg;
+                        } else {
+                            let f_idx = cursor_frame + i;
+                            let g = self.gain_smoother.next_value() * fixed_gain;
+                            let scaled = mono_buf[i] * g;
+                            let l = scaled * self.pan_smoothers[0].next_value();
+                            let r = scaled * self.pan_smoothers[1].next_value();
+                            bus_buf[f_idx * 2] += l;
+                            bus_buf[f_idx * 2 + 1] += r;
+                            if has_rev {
+                                reverb_buf[f_idx * 2] += l * rev_send;
+                                reverb_buf[f_idx * 2 + 1] += r * rev_send;
+                            }
+                            last_l = l;
+                            last_r = r;
+                            i += 1;
+                        }
+                    }
+                    cursor_frame += produced;
+                    if produced < chunk {
+                        outcome = RenderOutcome::Finished;
+                        break;
+                    }
+                }
+                self.last_output[0] = last_l;
+                self.last_output[1] = last_r;
             } else {
                 // Ramping gain/fade/pan path still uses the SIMD polyphase block resampler!
                 while cursor_frame < frames {
