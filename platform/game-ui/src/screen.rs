@@ -1,5 +1,12 @@
 //! One screen as it is now: its nodes with what the player did to them and how far changes are.
 
+use std::cell::OnceCell;
+use std::rc::Rc;
+
+use taffy::NodeId;
+use words::Reader;
+
+use crate::layout::{Written, text_of};
 use crate::node::{Kind, Node, State, When};
 use crate::style::{Look, Style};
 use crate::value::Color;
@@ -43,6 +50,12 @@ pub(crate) struct Item {
     /// From `rect` to the screen, and back for the pointer.
     pub forth: Affine,
     pub back: Affine,
+    /// The place in the tree of its screen that finds room for it, and the number of that tree.
+    pub stands: Option<(u32, NodeId)>,
+    /// Whether it may need other room than at that time.
+    pub changed: bool,
+    /// The text it shows, once somebody has asked.
+    written: OnceCell<Option<Rc<Written>>>,
 }
 
 /// `x' = a x + c y + e`, `y' = b x + d y + f`.
@@ -137,6 +150,9 @@ impl Item {
             scroll_most: 0.0,
             forth: Affine::NONE,
             back: Affine::NONE,
+            stands: None,
+            changed: true,
+            written: OnceCell::new(),
         };
         item.describe(node, ids);
         item
@@ -146,9 +162,14 @@ impl Item {
         Self::new(node, ids)
     }
 
-    /// Takes a new description. Nodes that are still in it go on as they are.
-    pub fn describe(&mut self, mut node: Node, ids: &mut u64) {
+    /// Takes a new description. Nodes that are still in it go on as they are. Returns whether
+    /// anything about how they look or lie can be different now.
+    pub fn describe(&mut self, mut node: Node, ids: &mut u64) -> bool {
         let children = std::mem::take(&mut node.children);
+        let mut new = !self.node.looks_like(&node);
+        if new {
+            self.change();
+        }
         match (&node.kind, &self.node.kind) {
             (Kind::Toggle { on }, old) if node.kind != *old => self.held = Held::On(*on),
             (
@@ -173,39 +194,73 @@ impl Item {
         }
         self.node = node;
 
-        let mut old = std::mem::take(&mut self.children);
+        let same = |item: &Item, child: &Node| {
+            item.leaving.is_none()
+                && item.node.key == child.key
+                && std::mem::discriminant(&item.node.kind) == std::mem::discriminant(&child.kind)
+        };
+        // Most of the time nobody comes or goes.
+        let pairs = || self.children.iter().zip(&children);
+        if self.children.len() == children.len() && pairs().all(|(item, child)| same(item, child)) {
+            for (item, child) in self.children.iter_mut().zip(children) {
+                new |= item.describe(child, ids);
+            }
+            return new;
+        }
+
+        self.changed = true;
+        let old = std::mem::take(&mut self.children);
         let order: Vec<u64> = old.iter().map(|item| item.id).collect();
+        let mut old: Vec<Option<Item>> = old.into_iter().map(Some).collect();
+        // All without a key before this place are taken.
+        let mut next = 0;
         for child in children {
-            let same = |item: &Item| {
-                item.node.key == child.key
-                    && std::mem::discriminant(&item.node.kind)
-                        == std::mem::discriminant(&child.kind)
-            };
-            let stays = |item: &Item| item.leaving.is_none();
             let found = match child.key {
-                Some(_) => old.iter().position(|item| stays(item) && same(item)),
-                // Those before it are gone from `old` already.
+                Some(_) => (old.iter()).position(|i| i.as_ref().is_some_and(|i| same(i, &child))),
                 None => {
-                    let plain = |item: &Item| stays(item) && item.node.key.is_none();
-                    let next = old.iter().position(plain);
-                    next.filter(|&next| same(&old[next]))
+                    let plain = |item: &Option<Item>| {
+                        let item = item.as_ref();
+                        item.is_some_and(|i| i.leaving.is_none() && i.node.key.is_none())
+                    };
+                    while old.get(next).is_some_and(|item| !plain(item)) {
+                        next += 1;
+                    }
+                    let first = old.get(next).and_then(Option::as_ref);
+                    first.filter(|item| same(item, &child)).map(|_| next)
                 }
             };
-            let mut item = match found {
-                Some(found) => old.remove(found),
-                None => Self::new(Node::default(), ids),
-            };
+            let known = found.and_then(|found| old[found].take());
+            let mut item = known.unwrap_or_else(|| Self::new(Node::default(), ids));
             item.describe(child, ids);
             self.children.push(item);
         }
         // Those that take their time to leave stay behind the one they followed.
-        for mut item in old {
+        for mut item in old.into_iter().flatten() {
             if item.leave() {
                 let before = order.iter().take_while(|id| **id != item.id).last();
                 let place = before.and_then(|id| self.children.iter().position(|c| c.id == *id));
                 self.children.insert(place.map_or(0, |at| at + 1), item);
             }
         }
+        true
+    }
+
+    /// Works out again what it shows and how much room it needs.
+    pub fn change(&mut self) {
+        self.changed = true;
+        self.written.take();
+    }
+
+    /// The same for all that is in it.
+    pub fn change_all(&mut self) {
+        self.change();
+        self.children.iter_mut().for_each(Self::change_all);
+    }
+
+    /// The text it shows in the language of the player. `None` for nodes without text.
+    pub fn written(&self, words: &Reader) -> Option<&Rc<Written>> {
+        let text = || text_of(self, words).map(Rc::new);
+        self.written.get_or_init(text).as_ref()
     }
 
     /// Starts to go away. `false` if there is nothing to see of that.
@@ -220,8 +275,15 @@ impl Item {
         self.held == Held::On(true)
     }
 
-    /// Brings styles and looks up to date after `seconds`. Returns whether something is moving.
-    pub fn restyle(&mut self, outer: &Style, busy: &Busy, seconds: f32, off: bool) -> bool {
+    /// Brings styles and looks up to date after `seconds`, and after `rested` more before them in
+    /// which nothing happened. Returns whether something is moving.
+    pub fn restyle(
+        &mut self,
+        outer: &Style,
+        busy: &Busy,
+        [seconds, rested]: [f32; 2],
+        off: bool,
+    ) -> bool {
         let off = off || self.node.disabled;
         let mut style = Style::below(outer);
         style.apply(&self.node.props);
@@ -253,7 +315,7 @@ impl Item {
             self.from = self.shown;
             self.since = 0.0;
         } else {
-            self.since += seconds;
+            self.since += seconds + rested;
         }
         let part = match style.transition {
             time if time > 0.0 && self.since < time => style.ease.at(self.since / time),
@@ -275,11 +337,16 @@ impl Item {
         } else {
             self.scroll += way;
         }
-        self.style = style;
-        for child in &mut self.children {
-            moving |= child.restyle(&self.style, busy, seconds, off);
+        if self.style != style {
+            self.change();
+            self.style = style;
         }
+        for child in &mut self.children {
+            moving |= child.restyle(&self.style, busy, [seconds, rested], off);
+        }
+        let count = self.children.len();
         self.children.retain(|c| c.leaving.is_none_or(|t| t > 0.0));
+        self.changed |= self.children.len() != count;
         moving
     }
 

@@ -1,10 +1,11 @@
 //! Finds a place for every node, with the rules of CSS flex boxes and grids.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use taffy::prelude::*;
-use taffy::{Direction, Overflow, Point, compute_leaf_layout};
+use taffy::{Direction, Overflow, Point, TaffyError, compute_leaf_layout};
 use text::layout::TextLayout;
 use words::Reader;
 
@@ -76,8 +77,61 @@ impl Texts {
     }
 }
 
-/// The text a node shows in the language of the player, in pieces. `None` for nodes without text.
-pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<(String, Vec<(usize, TextStyle)>)> {
+/// The text of a node in pieces: their length and look.
+#[derive(Debug, Default)]
+pub(crate) struct Written {
+    pub text: String,
+    pub spans: Vec<(usize, TextStyle)>,
+    /// How it was laid out, by pixels per unit and width.
+    laid: RefCell<Vec<Laid>>,
+}
+
+type Laid = ([u32; 2], Rc<TextLayout>);
+
+/// More widths than anybody asks for while a screen finds room for everything.
+const WIDTHS: usize = 8;
+
+impl Written {
+    fn new(text: String, spans: Vec<(usize, TextStyle)>) -> Self {
+        Self {
+            text,
+            spans,
+            laid: RefCell::default(),
+        }
+    }
+
+    pub fn lay_out(
+        &self,
+        fonts: &Fonts,
+        texts: &mut Texts,
+        scale: f32,
+        width: f32,
+    ) -> Rc<TextLayout> {
+        let key = [scale, width].map(f32::to_bits);
+        let mut laid = self.laid.borrow_mut();
+        if let Some((_, layout)) = laid.iter().find(|(known, _)| *known == key) {
+            return layout.clone();
+        }
+        let layout = texts.lay_out(fonts, &self.text, &self.spans, scale, width);
+        if laid.len() == WIDTHS {
+            laid.remove(0);
+        }
+        laid.push((key, layout.clone()));
+        layout
+    }
+
+    /// Whether it takes the same room as another one.
+    fn is_as_wide_as(&self, other: &Self) -> bool {
+        let size = |(length, s): &(usize, TextStyle)| (*length, s.size, s.weight, s.italic);
+        let same = |a, b| size(a) == size(b) && a.1.font == b.1.font;
+        self.text == other.text
+            && self.spans.len() == other.spans.len()
+            && self.spans.iter().zip(&other.spans).all(|(a, b)| same(a, b))
+    }
+}
+
+/// The text a node shows in the language of the player. `None` for nodes without text.
+pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<Written> {
     let style = &item.style.text;
     match &item.node.kind {
         Kind::Text(spans) => {
@@ -90,7 +144,7 @@ pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<(String, Vec<(usize
                 text.push_str(&shown);
                 pieces.push((shown.len(), own.text));
             }
-            Some((text, pieces))
+            Some(Written::new(text, pieces))
         }
         Kind::Field { hint, secret, .. } => {
             let typed = match &item.held {
@@ -103,7 +157,7 @@ pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<(String, Vec<(usize
                 (false, false) => typed.to_owned(),
             };
             let pieces = vec![(text.len(), style.clone())];
-            Some((text, pieces))
+            Some(Written::new(text, pieces))
         }
         _ => None,
     }
@@ -112,13 +166,93 @@ pub(crate) fn text_of(item: &Item, words: &Reader) -> Option<(String, Vec<(usize
 /// What a leaf needs to say how large it wants to be.
 enum Leaf {
     Text {
-        text: String,
-        spans: Vec<(usize, TextStyle)>,
+        text: Rc<Written>,
         wrap: bool,
         /// A field keeps the height of a line and does not grow with its text.
         field: bool,
     },
     Image([f32; 2]),
+}
+
+impl Leaf {
+    fn is_as_large_as(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Image(a), Self::Image(b)) => a == b,
+            (
+                Self::Text { text, wrap, field },
+                Self::Text {
+                    text: other,
+                    wrap: other_wrap,
+                    field: other_field,
+                },
+            ) => (wrap, field) == (other_wrap, other_field) && text.is_as_wide_as(other),
+            _ => false,
+        }
+    }
+}
+
+/// What finds room for the nodes of a screen. It stays from one picture to the next, and works out
+/// again only what something in it changes.
+pub(crate) struct Tree {
+    nodes: TaffyTree<Leaf>,
+    /// Goes up when all nodes go.
+    number: u32,
+    /// The box as large as the screen that the root lies in.
+    outer: Option<NodeId>,
+    /// How many nodes had an item last time.
+    used: usize,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            nodes: TaffyTree::new(),
+            number: 0,
+            outer: None,
+            used: 0,
+        }
+    }
+}
+
+impl Tree {
+    /// Starts over.
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.number += 1;
+        self.outer = None;
+    }
+
+    /// Makes a node, or changes one where it is different.
+    fn put(
+        &mut self,
+        known: Option<NodeId>,
+        style: taffy::Style,
+        leaf: Option<Leaf>,
+        children: &[NodeId],
+    ) -> Result<NodeId, TaffyError> {
+        let nodes = &mut self.nodes;
+        let Some(id) = known else {
+            return match leaf {
+                Some(leaf) => nodes.new_leaf_with_context(style, leaf),
+                None => nodes.new_with_children(style, children),
+            };
+        };
+        if *nodes.style(id)? != style {
+            nodes.set_style(id, style)?;
+        }
+        let same = match (nodes.get_node_context(id), &leaf) {
+            (None, None) => true,
+            (Some(old), Some(new)) => old.is_as_large_as(new),
+            _ => false,
+        };
+        if !same {
+            nodes.set_node_context(id, leaf)?;
+        }
+        if nodes.children(id)? != children {
+            nodes.set_children(id, children)?;
+        }
+        Ok(id)
+    }
 }
 
 /// Pixels of each picture.
@@ -135,11 +269,25 @@ pub(crate) struct Room<'a> {
 
 impl Room<'_> {
     /// Lays out a screen in `size` pixels. A `loose` one takes only the room it needs.
-    pub fn arrange(&mut self, root: &mut Item, size: [f32; 2], loose: bool) {
-        let mut tree: TaffyTree<Leaf> = TaffyTree::new();
-        let Ok(top) = self.add(&mut tree, root, &Kind::Column) else {
-            return;
-        };
+    pub fn arrange(&mut self, tree: &mut Tree, root: &mut Item, size: [f32; 2], loose: bool) {
+        // Nodes of what is gone stay until there are many.
+        if tree.nodes.total_node_count() > 2 * tree.used + 16 {
+            tree.clear();
+        }
+        if self.try_arrange(tree, root, size, loose).is_err() {
+            tree.clear();
+        }
+    }
+
+    fn try_arrange(
+        &mut self,
+        tree: &mut Tree,
+        root: &mut Item,
+        size: [f32; 2],
+        loose: bool,
+    ) -> Result<(), TaffyError> {
+        tree.used = 1;
+        let top = self.add(tree, root, (&Kind::Column, false), !loose)?;
         // The root lies in a box as large as the screen, so that shares have something to be of.
         let fill = |side| {
             if loose {
@@ -160,48 +308,49 @@ impl Room<'_> {
             },
             ..Default::default()
         };
-        if !loose && let Ok(style) = tree.style(top) {
-            // Without a size of its own the root is the whole screen.
-            let mut style = style.clone();
-            for side in [&mut style.size.width, &mut style.size.height] {
-                if side.is_auto() {
-                    *side = percent(1.0);
-                }
-            }
-            let _ = tree.set_style(top, style);
-        }
-        let Ok(outer) = tree.new_with_children(around, &[top]) else {
-            return;
-        };
+        let outer = tree.put(tree.outer, around, None, &[top])?;
+        tree.outer = Some(outer);
         let space = Size {
             width: AvailableSpace::Definite(size[0]),
             height: AvailableSpace::Definite(size[1]),
         };
         let (fonts, scale) = (self.fonts, self.scale);
         let texts = &mut *self.texts;
-        let done = tree.compute_layout_with_measure(outer, space, |input, _, leaf, style| {
+        let nodes = &mut tree.nodes;
+        nodes.compute_layout_with_measure(outer, space, |input, _, leaf, style| {
             let size = |known, room| match &leaf {
                 Some(leaf) => measure(leaf, known, room, (fonts, &mut *texts, scale)),
                 None => Size::ZERO,
             };
             compute_leaf_layout(input, style, |_, _| 0.0, size)
-        });
-        if done.is_ok() {
-            place(&tree, top, root, [0.0; 2]);
-        }
+        })?;
+        place(nodes, root, [0.0; 2]);
+        Ok(())
     }
 
+    /// Brings the node of an item up to date, and those of all that is in it. `parent` says whether
+    /// the item it is in has changed. The `whole` screen is the root's if it has no size of its own.
     fn add(
         &self,
-        tree: &mut TaffyTree<Leaf>,
-        item: &Item,
-        parent: &Kind,
-    ) -> Result<NodeId, taffy::TaffyError> {
-        let children = item.children.iter();
-        let children: Result<Vec<_>, _> = children
-            .map(|c| self.add(tree, c, &item.node.kind))
-            .collect();
-        let children = children?;
+        tree: &mut Tree,
+        item: &mut Item,
+        (parent, other): (&Kind, bool),
+        whole: bool,
+    ) -> Result<NodeId, TaffyError> {
+        tree.used += 1;
+        let known = item.stands.filter(|(number, _)| *number == tree.number);
+        let known = known.map(|(_, id)| id);
+        let changed = item.changed || known.is_none();
+        // How something lies in its parent is a matter of both.
+        let leaf = is_leaf(&item.node.kind);
+        if !leaf {
+            for child in &mut item.children {
+                self.add(tree, child, (&item.node.kind, changed), false)?;
+            }
+        }
+        if let Some(id) = known.filter(|_| !(changed || other)) {
+            return Ok(id);
+        }
         let mut style = self.style(item);
         match parent {
             Kind::Stack if item.style.at.is_none() => {
@@ -212,26 +361,32 @@ impl Room<'_> {
             Kind::Scroll { .. } => style.flex_shrink = 0.0,
             _ => {}
         }
-        let leaf = match &item.node.kind {
+        if whole {
+            for side in [&mut style.size.width, &mut style.size.height] {
+                if side.is_auto() {
+                    *side = percent(1.0);
+                }
+            }
+        }
+        let children = item.children.iter().filter(|_| !leaf);
+        let children: Vec<NodeId> = children.filter_map(|c| Some(c.stands?.1)).collect();
+        let content = match &item.node.kind {
             Kind::Image { asset, part, .. } => {
                 let [width, height] = self.images.get(asset).copied().unwrap_or([0; 2]);
                 let share = [width as f32 * part[2], height as f32 * part[3]];
                 Some(Leaf::Image(share.map(|side| side * self.scale)))
             }
-            Kind::Field { .. } | Kind::Text(_) => {
-                text_of(item, self.words).map(|(text, spans)| Leaf::Text {
-                    text,
-                    spans,
-                    wrap: item.style.text_wrap,
-                    field: matches!(item.node.kind, Kind::Field { .. }),
-                })
-            }
+            Kind::Field { .. } | Kind::Text(_) => item.written(self.words).map(|text| Leaf::Text {
+                text: text.clone(),
+                wrap: item.style.text_wrap,
+                field: matches!(item.node.kind, Kind::Field { .. }),
+            }),
             _ => None,
         };
-        match leaf {
-            Some(leaf) => tree.new_leaf_with_context(style, leaf),
-            None => tree.new_with_children(style, &children),
-        }
+        let id = tree.put(known, style, content, &children)?;
+        item.stands = Some((tree.number, id));
+        item.changed = false;
+        Ok(id)
     }
 
     fn style(&self, item: &Item) -> taffy::Style {
@@ -385,6 +540,14 @@ impl Room<'_> {
     }
 }
 
+/// Nodes that nothing can be put in.
+fn is_leaf(kind: &Kind) -> bool {
+    matches!(
+        kind,
+        Kind::Image { .. } | Kind::Field { .. } | Kind::Text(_)
+    )
+}
+
 fn measure(
     leaf: &Leaf,
     known: Size<Option<f32>>,
@@ -396,12 +559,7 @@ fn measure(
             width: *width,
             height: *height,
         },
-        Leaf::Text {
-            text,
-            spans,
-            wrap,
-            field,
-        } => {
+        Leaf::Text { text, wrap, field } => {
             let most = match (known.width, room.width) {
                 _ if !wrap || *field => f32::INFINITY,
                 (Some(width), _) => width,
@@ -410,7 +568,7 @@ fn measure(
                 (None, AvailableSpace::MinContent) => 0.0,
             };
             // A little more room keeps rounding from pushing the last word down.
-            let layout = texts.lay_out(fonts, text, spans, scale, most + 0.5);
+            let layout = text.lay_out(fonts, texts, scale, most + 0.5);
             Size {
                 width: if *field { 0.0 } else { layout.width.ceil() },
                 height: layout.height.ceil(),
@@ -423,8 +581,9 @@ fn measure(
     }
 }
 
-fn place(tree: &TaffyTree<Leaf>, id: NodeId, item: &mut Item, at: [f32; 2]) {
-    let Ok(layout) = tree.layout(id) else {
+fn place(tree: &TaffyTree<Leaf>, item: &mut Item, at: [f32; 2]) {
+    let layout = item.stands.and_then(|(_, id)| tree.layout(id).ok());
+    let Some(layout) = layout else {
         return;
     };
     let left = at[0] + layout.location.x;
@@ -444,10 +603,9 @@ fn place(tree: &TaffyTree<Leaf>, id: NodeId, item: &mut Item, at: [f32; 2]) {
             false => inside[side] -= item.scroll.round(),
         }
     }
-    let Ok(children) = tree.children(id) else {
-        return;
-    };
-    for (child, id) in item.children.iter_mut().zip(children) {
-        place(tree, id, child, inside);
+    if !is_leaf(&item.node.kind) {
+        for child in &mut item.children {
+            place(tree, child, inside);
+        }
     }
 }

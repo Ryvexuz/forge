@@ -141,6 +141,29 @@ const PANEL: Color = [0.13, 0.15, 0.19, 0.95];
 const RAISED: Color = [0.2, 0.23, 0.29, 0.98];
 
 impl Node {
+    /// Whether both are the same but for who hears of them and what is in them.
+    pub(crate) fn looks_like(&self, other: &Self) -> bool {
+        let Self {
+            key,
+            kind,
+            props,
+            states,
+            enter,
+            leave,
+            disabled,
+            focus: _,
+            handlers: _,
+            children: _,
+        } = other;
+        self.key == *key
+            && self.kind == *kind
+            && self.props == *props
+            && self.states == *states
+            && self.enter == *enter
+            && self.leave == *leave
+            && self.disabled == *disabled
+    }
+
     pub fn new(kind: Kind) -> Self {
         let props = match kind {
             Kind::Toggle { .. } => vec![

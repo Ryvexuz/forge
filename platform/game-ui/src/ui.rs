@@ -3,9 +3,9 @@
 use words::Reader;
 
 use crate::fonts::{Atlas, Fonts};
-use crate::layout::{Images, Room, Texts};
+use crate::layout::{Images, Room, Texts, Tree};
 use crate::node::{Kind, Node, When};
-use crate::paint::{Paint, Source, caret_at, caret_places, caret_width, field_shift};
+use crate::paint::{Paint, caret_at, caret_places, caret_width, field_shift};
 use crate::screen::{Affine, Busy, Held, Item};
 use crate::style::Style;
 
@@ -140,6 +140,34 @@ struct Screen {
     place: Option<[f32; 2]>,
     /// Something needs a new place.
     stale: bool,
+    /// Something moves, or may look or lie differently since the last frame.
+    awake: bool,
+    /// Seconds since nothing has.
+    rested: f32,
+    /// What there is to draw as long as nothing changes. Letters are in pixels of the atlas.
+    painted: Option<Paint>,
+    /// Where all of it goes.
+    forth: Affine,
+    tree: Tree,
+}
+
+impl Screen {
+    /// Looks at everything again in the next frame.
+    fn stir(&mut self) {
+        self.awake = true;
+        self.painted = None;
+    }
+
+    /// Whether it is anywhere on the picture.
+    fn is_seen(&self) -> bool {
+        !self.options.placed || self.place.is_some()
+    }
+
+    /// Whether it has a field that is written in, with a mark that blinks.
+    fn blinks(&self) -> bool {
+        let focus = self.busy.focus.and_then(|id| self.root.find(id));
+        focus.is_some_and(|item| matches!(item.node.kind, Kind::Field { .. }))
+    }
 }
 
 /// The screens of a game. The last one in the list is in front.
@@ -161,6 +189,10 @@ pub struct Ui {
     zoom: f32,
     pub(crate) blink: f32,
     events: Vec<Event>,
+    /// All of it for one picture.
+    paint: Paint,
+    /// How wide the atlas was for it, and which screens are in it.
+    drawn: (u32, Vec<u64>),
 }
 
 impl Default for Ui {
@@ -180,6 +212,8 @@ impl Default for Ui {
             zoom: 1.0,
             blink: 0.0,
             events: Vec::new(),
+            paint: Paint::default(),
+            drawn: (0, Vec::new()),
         }
     }
 }
@@ -239,8 +273,16 @@ impl Ui {
 
     fn arrange_again(&mut self) {
         for screen in &mut self.screens {
+            screen.root.change_all();
+            // Texts and pictures may take another room now though they are the same.
+            screen.tree.clear();
             screen.stale = true;
+            screen.stir();
         }
+    }
+
+    fn stir(&mut self) {
+        self.screens.iter_mut().for_each(Screen::stir);
     }
 
     /// Pixels per unit.
@@ -260,8 +302,11 @@ impl Ui {
         match open {
             Some(place) => {
                 let screen = &mut self.screens[place];
-                screen.root.describe(node, &mut self.ids);
-                screen.stale = true;
+                let new = screen.root.describe(node, &mut self.ids) || screen.options != options;
+                if new {
+                    screen.stale = true;
+                    screen.stir();
+                }
                 if screen.options.layer != options.layer {
                     let screen = self.screens.remove(place);
                     self.insert(Screen { options, ..screen });
@@ -285,6 +330,11 @@ impl Ui {
                     closed: false,
                     place: None,
                     stale: true,
+                    awake: true,
+                    rested: 0.0,
+                    painted: None,
+                    forth: Affine::NONE,
+                    tree: Tree::default(),
                 });
                 if options.modal {
                     // What was held belongs to the screen before.
@@ -304,6 +354,7 @@ impl Ui {
         for screen in &mut self.screens {
             if screen.name == name && !screen.closed {
                 screen.closed = true;
+                screen.stir();
             }
         }
         // Without a way out it is gone at once.
@@ -315,6 +366,8 @@ impl Ui {
         self.events.clear();
         self.held = None;
         self.dragged = None;
+        self.drawn.1.clear();
+        self.paint = Paint::default();
     }
 
     pub fn is_open(&self, name: &str) -> bool {
@@ -459,7 +512,9 @@ impl Ui {
     /// Lets `seconds` pass on a screen of `size` pixels.
     pub fn frame(&mut self, seconds: f32, size: [f32; 2]) {
         let seconds = seconds.clamp(0.0, 0.25);
+        let blink = self.blink < 0.5;
         self.blink = (self.blink + seconds) % 1.0;
+        let blink = blink != (self.blink < 0.5);
         self.texts.next_picture();
         if self.size != size {
             self.size = size;
@@ -469,22 +524,32 @@ impl Ui {
         self.hover();
         let scale = self.scale();
         for screen in &mut self.screens {
-            let around = Style {
-                from_right: self.words.language().is_right_to_left(),
-                ..Style::default()
-            };
-            let moving = screen.root.restyle(&around, &screen.busy, seconds, false);
-            // While something moves, a style that takes room may change, too.
-            if moving || screen.stale {
-                let mut room = Room {
-                    fonts: &self.fonts,
-                    texts: &mut self.texts,
-                    images: &self.images,
-                    words: &self.words,
-                    scale,
+            if !screen.awake {
+                screen.rested += seconds;
+            } else {
+                let around = Style {
+                    from_right: self.words.language().is_right_to_left(),
+                    ..Style::default()
                 };
-                room.arrange(&mut screen.root, size, screen.options.placed);
-                screen.stale = moving;
+                let time = [seconds, std::mem::take(&mut screen.rested)];
+                let moving = screen.root.restyle(&around, &screen.busy, time, false);
+                // While something moves, a style that takes room may change, too.
+                let arrange = moving || screen.stale;
+                if arrange {
+                    let mut room = Room {
+                        fonts: &self.fonts,
+                        texts: &mut self.texts,
+                        images: &self.images,
+                        words: &self.words,
+                        scale,
+                    };
+                    let loose = screen.options.placed;
+                    room.arrange(&mut screen.tree, &mut screen.root, size, loose);
+                    screen.stale = moving;
+                }
+                // What scrolls may have to go elsewhere once everything has its place.
+                screen.awake = arrange;
+                screen.painted = None;
             }
             let forth = match (screen.options.placed, screen.place) {
                 (true, Some([x, y])) => {
@@ -494,37 +559,67 @@ impl Ui {
                 }
                 _ => Affine::NONE,
             };
-            turn(&mut screen.root, forth, scale);
+            if screen.painted.is_none() || screen.forth != forth {
+                turn(&mut screen.root, forth, scale);
+                screen.forth = forth;
+                screen.painted = None;
+            }
+            if blink && screen.blinks() {
+                screen.painted = None;
+            }
         }
         (self.screens).retain(|s| !s.closed || s.root.leaving.is_some_and(|t| t > 0.0));
     }
 
     /// What to draw, from back to front.
     pub fn paint(&mut self) -> Paint {
-        let mut paint = self.paint_once();
+        self.repaint();
+        self.paint.clone()
+    }
+
+    /// Brings [`Self::painted`] up to date, after [`Self::frame`].
+    pub fn repaint(&mut self) {
+        let mut new = self.paint_screens();
         if self.atlas.full() {
             // Old letters make room for those in use.
             self.atlas.clear();
-            paint = self.paint_once();
+            for screen in &mut self.screens {
+                screen.painted = None;
+            }
+            new = self.paint_screens();
         }
-        let side = self.atlas.side() as f32;
-        for quad in paint
-            .quads
-            .iter_mut()
-            .filter(|q| q.source == Source::Letters)
-        {
-            quad.part = quad.part.map(|pixels| pixels / side);
+        let side = self.atlas.side();
+        let seen = || self.screens.iter().filter(|screen| screen.is_seen());
+        let known =
+            self.drawn.0 == side && seen().map(|s| s.root.id).eq(self.drawn.1.iter().copied());
+        if known && !new {
+            return;
         }
-        paint
+        self.drawn = (side, seen().map(|screen| screen.root.id).collect());
+        self.paint.quads.clear();
+        self.paint.clips.clear();
+        self.paint.images.clear();
+        for part in self.screens.iter().filter(|s| s.is_seen()) {
+            if let Some(painted) = &part.painted {
+                self.paint.add(painted, side as f32);
+            }
+        }
     }
 
-    fn paint_once(&mut self) -> Paint {
+    /// What there was to draw at the last [`Self::repaint`], from back to front.
+    pub fn painted(&self) -> &Paint {
+        &self.paint
+    }
+
+    /// Returns whether anything was painted anew.
+    fn paint_screens(&mut self) -> bool {
         let scale = self.scale();
-        let mut paint = Paint::default();
-        for screen in &self.screens {
-            if screen.options.placed && screen.place.is_none() {
+        let mut new = false;
+        for screen in &mut self.screens {
+            if screen.painted.is_some() || !screen.is_seen() {
                 continue;
             }
+            let mut paint = Paint::default();
             let mut brush = crate::paint::Brush {
                 paint: &mut paint,
                 fonts: &self.fonts,
@@ -537,8 +632,10 @@ impl Ui {
                 blink: self.blink < 0.5,
             };
             brush.item(&screen.root, 1.0, None);
+            screen.painted = Some(paint);
+            new = true;
         }
-        paint
+        new
     }
 
     pub fn atlas(&self) -> &Atlas {
@@ -591,6 +688,7 @@ impl Ui {
             let screen = &mut self.screens[at];
             if screen.busy.hover != new {
                 screen.busy.hover = new;
+                screen.stir();
                 if let Some(id) = new {
                     self.tell(at, id, When::Enter, None);
                 }
@@ -629,6 +727,9 @@ impl Ui {
     /// not.
     pub fn input(&mut self, input: &Input) -> bool {
         let modal = self.is_modal();
+        if !matches!(input, Input::Pointer(_)) || self.dragged.is_some() {
+            self.stir();
+        }
         match input {
             Input::Pointer(at) => {
                 self.pointer = Some(*at);
@@ -674,6 +775,7 @@ impl Ui {
         if *left <= 0.0 {
             *left += REPEAT;
             let go = *go;
+            self.stir();
             self.go(go);
         }
     }
@@ -877,9 +979,10 @@ impl Ui {
         };
         let before = text.clone();
         change(text, &mut item.caret, limit);
+        let new = (*text != before).then(|| text.clone());
+        item.change();
         self.blink = 0.0;
-        if *text != before {
-            let text = text.clone();
+        if let Some(text) = new {
             self.tell(at, id, When::Change, Some(Change::Text(text)));
         }
         // The text may be longer or shorter now.
@@ -1064,4 +1167,157 @@ fn bring_into_view(item: &mut Item, id: u64) -> Option<[f32; 4]> {
             .clamp(0.0, item.scroll_most);
     }
     Some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use foundation::rng::Rng;
+
+    use super::*;
+    use crate::node::{Fit, State};
+    use crate::style::{Prop, Size};
+
+    fn thing(rng: &mut Rng, depth: usize) -> Node {
+        let mut pick = |n: u64| rng.next_u64() % n;
+        let kind = match pick(if depth == 0 { 6 } else { 11 }) {
+            0 => return Node::text(["Key", "Door", "A long way to go"][pick(3) as usize]),
+            1 => Kind::Toggle { on: pick(2) == 0 },
+            2 => Kind::Slider {
+                value: 0.5,
+                min: 0.0,
+                max: 1.0,
+                step: 0.0,
+            },
+            3 => Kind::Field {
+                text: ["", "typed"][pick(2) as usize].to_owned(),
+                hint: "Name".to_owned(),
+                limit: 9,
+                secret: false,
+            },
+            4 | 5 => Kind::Image {
+                asset: ["one", "two"][pick(2) as usize].to_owned(),
+                fit: Fit::Fill,
+                part: [0.0, 0.0, 1.0, 1.0],
+            },
+            6 | 7 => Kind::Row,
+            8 => Kind::Scroll { across: false },
+            9 => Kind::Stack,
+            _ => Kind::Column,
+        };
+        let mut node = Node::new(kind);
+        let height = Size::Units(20.0 + pick(200) as f32);
+        node.props.push(Prop::Transition(pick(3) as f32 * 0.05));
+        node.props.push(Prop::Height(height));
+        if pick(2) == 0 {
+            let hover = vec![Prop::Opacity(0.5), Prop::Padding([9.0; 4])];
+            node.states.push((State::Hover, hover));
+            node.states.push((State::Focused, vec![Prop::Scale(1.1)]));
+            node.enter.push(Prop::Opacity(0.0));
+            node.leave.push(Prop::Offset([40.0, 0.0]));
+        }
+        if pick(3) == 0 {
+            node.key = Some(["a", "b", "c"][pick(3) as usize].to_owned());
+        }
+        node.handlers.push((When::Press, pick(1000)));
+        let children = if depth == 0 { 0 } else { pick(5) };
+        node.children = (0..children).map(|_| thing(rng, depth - 1)).collect();
+        node
+    }
+
+    /// Screens that rest are neither styled nor painted again. Nobody may see that.
+    #[test]
+    fn what_rests_looks_as_if_everything_was_done_anew() {
+        let mut rng = Rng::from_seed(5);
+        let mut both = [Ui::default(), Ui::default()];
+        for ui in &mut both {
+            ui.add_image("one", [32, 32]);
+            ui.add_image("two", [64, 32]);
+        }
+        let names = ["low", "high", "there"];
+        let (mut rests, mut last) = (0, None);
+        let mut size = [1000.0; 2];
+        for step in 0..3000 {
+            let what = rng.next_u64() % 60;
+            let name = names[(rng.next_u64() % 3) as usize];
+            let at = [0; 2].map(|_| (rng.next_u64() % 1000) as f32);
+            let node = (what < 3).then(|| thing(&mut rng, 3));
+            for ui in &mut both {
+                let input = match what {
+                    0..3 => {
+                        let options = Options {
+                            layer: i32::from(name != "low"),
+                            modal: what == 0 && name == "high",
+                            placed: name == "there",
+                        };
+                        ui.show(name, node.clone().unwrap_or_default(), options);
+                        continue;
+                    }
+                    3 => {
+                        ui.close(name);
+                        continue;
+                    }
+                    4 => {
+                        ui.place("there", (step % 5 > 1).then_some(at));
+                        continue;
+                    }
+                    5 => {
+                        ui.set_zoom(0.5 + at[0] / 1000.0);
+                        continue;
+                    }
+                    6 => {
+                        // The same once more, with others who listen.
+                        if let Some(screen) = ui.screens.iter().find(|s| s.name == name) {
+                            let (node, options) = (again(&screen.root), screen.options);
+                            ui.show(name, node, options);
+                        }
+                        continue;
+                    }
+                    7..10 => Input::Pointer(at),
+                    10 | 11 => Input::Button(step % 2 == 0),
+                    12 => Input::Wheel(at[0] / 250.0 - 2.0),
+                    13 => Input::Go(Go::Next, true),
+                    14 => Input::Go(Go::Next, false),
+                    15 => Input::Text("x".to_owned()),
+                    16 => Input::Key(Key::Backspace),
+                    17 => Input::Accept(step % 2 == 0),
+                    18 => Input::Gone,
+                    _ => continue,
+                };
+                ui.input(&input);
+            }
+            if what == 19 {
+                size = at.map(|side| 500.0 + side);
+            }
+            both[1].stir();
+            if step % 2 == 0 {
+                // Whatever is arranged gets a new tree.
+                both[1].screens.iter_mut().for_each(|s| s.tree.clear());
+            }
+            let [quick, sure] = &mut both;
+            for ui in [&mut *quick, &mut *sure] {
+                ui.frame(1.0 / 60.0, size);
+                ui.repaint();
+            }
+            rests += usize::from(quick.screens.iter().any(|screen| !screen.awake));
+            assert!(
+                quick.painted() == sure.painted(),
+                "step {step} after {what}"
+            );
+            assert_eq!(quick.take_events(), sure.take_events(), "step {step}");
+            assert!(quick.paint() == *quick.painted());
+            last = Some(quick.painted().quads.len()).max(last);
+        }
+        assert!(rests > 500 && last > Some(20), "{rests} rests, {last:?}");
+    }
+
+    /// What somebody would have to say to get what is there.
+    fn again(item: &Item) -> Node {
+        let mut node = item.node.clone();
+        node.handlers
+            .iter_mut()
+            .for_each(|(_, number)| *number += 1);
+        let stays = item.children.iter().filter(|item| item.leaving.is_none());
+        node.children = stays.map(again).collect();
+        node
+    }
 }

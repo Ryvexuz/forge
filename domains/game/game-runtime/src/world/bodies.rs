@@ -337,6 +337,11 @@ impl Bodies {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
     }
 
+    /// Whether an entity or a part of it can be on its way anywhere.
+    pub fn may_move(&self, id: EntityId) -> bool {
+        self.movable.contains_key(&id) || !self.is_whole(id)
+    }
+
     /// Whether a joint holds an entity.
     pub fn is_held(&self, id: EntityId) -> bool {
         self.joints.hold(id)
