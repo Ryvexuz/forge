@@ -164,6 +164,10 @@ fn scatter(id: vec3<u32>, rests: bool) {
             let at = vec3<f32>(clip.xy / clip.w * vec2<f32>(0.5, -0.5) + 0.5, mist_part(clip.w));
             if (all(at >= vec3<f32>(0.0)) && all(at <= vec3<f32>(1.0))) {
                 known = textureSampleLevel(last, clamped, at, 0.0);
+                // One that nobody has looked into spoils all beside it.
+                if (known.a < 0.0) {
+                    known = textureLoad(last, vec3<u32>(min(at * size, size - 1.0)), 0);
+                }
             }
         }
     }
