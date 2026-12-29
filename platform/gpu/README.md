@@ -5,6 +5,35 @@ Node `1.2` GPU abstraction (`groups/shell/gpu`, `wgpu`):
 - Buffer upload/readback, compute shader dispatch (`prefix_sum.wgsl`, `matmul.wgsl`), and render pipeline (`triangles.wgsl`)
 - Pure std CPU references (`reference`) and dual-backend parity harness (`examples/parity.rs`)
 
+## Starting quickly
+
+Drivers compile the shaders of a scene when its pipelines are made: about 90 for the first picture of an example,
+up to two seconds each on an NVIDIA card. Three things keep that short:
+
+- What the driver compiled stays on the disk. Drivers keep it as well, but in one folder of limited size for all
+  programs, and once that is full every start compiles everything again. `keep_pipelines_in(folder)` gives a program a
+  file of its own for each card, 1 to 6 MB. It is named after the sum of all shaders, checked before use and
+  started over when damaged. Games and the Studio have theirs below the cache folder of the user, tests below the
+  folder that Cargo builds in.
+- `Pipelines` and the shaders of materials are compiled side by side on the threads of `core/threads`.
+- A pipeline for something that no picture has shown yet, such as glass or lines instead of surfaces, is made for the
+  first picture that needs it (`Later`).
+
+So pipelines are made with `gpu::render_pipeline` and `gpu::compute_pipeline`, which count them (`pipelines_made`),
+and not with the functions of the device.
+
+From the start of `broadsword-game` to its first finished picture, 1920 × 1080, `high`, with the driver's own cache
+off, by the clock while other programs were compiling:
+
+| | Before | First start | Later starts |
+|---|---|---|---|
+| Foundry, RTX 4050 | 36 to 50 s | 7.2 s | 1.5 s |
+| Night Watch, RTX 4050 | 84 s | 7.1 s | 1.5 s |
+| Wood, RTX 4050 | | 6.9 s | 1.8 s |
+| Foundry, Radeon 740M | | 4.3 s | 1.9 s |
+| Night Watch, Radeon 740M | | 4.0 s | 1.4 s |
+| Wood, Radeon 740M | | 3.6 s | 1.9 s |
+
 ## Simpler versions of models
 
 Every model gets up to nine simpler versions of itself while it loads, with

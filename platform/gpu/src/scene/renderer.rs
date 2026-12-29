@@ -37,8 +37,8 @@ use super::models::{Drawn, From, ModelBatch, ModelId, Models, Order, Placement, 
 use super::particles::{Cloud, Layer, Particles, PictureId, Scene};
 use super::pieces::Sought;
 use super::pipelines::{
-    COMPACT, DEPTH, DISTANCE, Each, HDR, Layouts, ModelPipelines, OCCLUSION, Pipelines, SHADOW,
-    Sampling, Stage, source, without,
+    COMPACT, DEPTH, DISTANCE, Each, HDR, Later, Layouts, ModelPipelines, OCCLUSION, Pipelines,
+    SHADOW, Sampling, Stage, source, without,
 };
 use super::plants;
 use super::shutter::{Moving, Shutter, smeared};
@@ -1080,9 +1080,7 @@ impl SceneRenderer {
 
     fn shelve(&mut self, model: &Model) -> Result<Shelved, GpuError> {
         self.check()?;
-        let mut loaded = self.models.loader().load(model)?;
-        let mut all = u64::MAX;
-        guarded(&self.ctx, || loaded.send(&mut all))?;
+        let mut loaded = self.models.loader().load_now(model)?;
         let missing = || GpuError::InvalidInput("a model without an end".into());
         loaded.finished().ok_or_else(missing)
     }
@@ -2034,9 +2032,12 @@ impl SceneRenderer {
         }
         let gpu = (&ctx.device, &self.layouts);
         let all = placed.iter().chain(&shapes.list);
-        let meshes = !(loaded.items.is_empty() && moving.is_empty());
-        let meshes = meshes.then(|| p.mesh.job(lacks)).flatten();
-        let others = self.grounds.jobs(lacks).chain(meshes).collect();
+        let mut meshes = loaded.items.iter().chain(&moving);
+        let glass = (p.glass.job()).filter(|_| !wire && meshes.clone().any(|item| item.glass));
+        let lines = p.wire.as_ref().filter(|_| wire).and_then(Later::job);
+        let meshes = (!wire && meshes.next().is_some()).then(|| p.mesh.jobs(lacks));
+        let meshes = meshes.into_iter().flatten().chain(glass).chain(lines);
+        let others = self.grounds.jobs(lacks, wire).chain(meshes);
         let compiling = self.models.fit(gpu, lacks, all, others, self.waits)
             | self
                 .waters
@@ -2268,11 +2269,14 @@ impl SceneRenderer {
         let near = Order::From(view.eye);
         let seen = |wanted: fn(&Drawn) -> bool| seen_by(&placed, &view, wanted);
         let upright = |d: &Drawn| !d.blended && !d.through;
-        let fitted = p.mesh.get(lacks);
-        let (scene_stage, mesh_pipeline) = match &p.wire {
-            Some(pipeline) if wire => (Stage::Wire, pipeline),
-            _ => (Stage::Scene, &fitted),
+        let lines = p.wire.as_ref().filter(|_| wire).and_then(Later::get);
+        // Without meshes there may be none.
+        let (scene_stage, mesh_pipeline) = if wire {
+            (Stage::Wire, lines.cloned())
+        } else {
+            (Stage::Scene, p.mesh.get(lacks))
         };
+        let mesh_pipeline = mesh_pipeline.as_ref();
         let mut solid_models = self.models.batch(
             gpu,
             (scene_stage, Some(0)),
@@ -3007,8 +3011,9 @@ impl SceneRenderer {
         let marked = marks || adds;
         let veils = |pass: &mut wgpu::RenderPass, runs: &[VeilBatch]| {
             for run in runs {
-                if !run.world.is_empty() {
-                    pass.set_pipeline(if wire { mesh_pipeline } else { &p.glass });
+                let glass = mesh_pipeline.filter(|_| wire).or_else(|| p.glass.get());
+                if let Some(glass) = glass.filter(|_| !run.world.is_empty()) {
+                    pass.set_pipeline(glass);
                     draw_all(pass, &run.world);
                 }
                 draw_models(pass, scene_stage, &run.models);
@@ -3055,8 +3060,10 @@ impl SceneRenderer {
             if !grass.is_empty() {
                 self.grass.draw(&mut pass, &p.blades);
             }
-            pass.set_pipeline(mesh_pipeline);
-            draw_all(&mut pass, &solid);
+            if let Some(pipeline) = mesh_pipeline {
+                pass.set_pipeline(pipeline);
+                draw_all(&mut pass, &solid);
+            }
             draw_models(&mut pass, scene_stage, &solid_models);
             draw_plants(&mut pass, scene_stage, &planted.lit);
             draw_ground(&mut pass, scene_stage, &ground);

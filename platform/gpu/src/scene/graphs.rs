@@ -295,9 +295,15 @@ const fn stages(key: &ModelKey) -> &'static [Stage] {
     }
 }
 
-fn is_made(loader: &ModelLoader, key: &ModelKey) -> bool {
+/// The same without those that a picture which waits makes itself, as it knows better ones.
+fn awaited(key: &ModelKey, waits: bool) -> impl Iterator<Item = Stage> {
+    let all = stages(key).iter().copied();
+    all.filter(move |stage| !waits || *stage != Stage::Scene)
+}
+
+fn is_made(loader: &ModelLoader, key: &ModelKey, waits: bool) -> bool {
     let pipelines = loader.pipelines();
-    (stages(key).iter()).all(|stage| pipelines.get(*stage, *key).is_some())
+    awaited(key, waits).all(|stage| pipelines.get(stage, *key).is_some())
 }
 
 /// The number of a module, and the shaders for colours and for depth.
@@ -691,7 +697,7 @@ impl Graphs {
         // Whatever wanted them may be gone by now.
         let ready = &mut self.ready;
         self.wanted.retain(|key| {
-            let there = is_made(loader, key);
+            let there = is_made(loader, key, waits);
             if there {
                 ready.insert(*key);
             }
@@ -736,6 +742,40 @@ impl Graphs {
         self.wanted.retain(|key| {
             let module = modules.get(&key.graph.module);
             module.is_some_and(|module| module.state == Checked::Good)
+        });
+    }
+
+    /// Makes the pipelines of all that these wear at the same time, for pictures that wait for them.
+    pub(super) fn make_all<'a>(
+        &self,
+        ctx: &GpuContext,
+        loader: &ModelLoader,
+        placed: impl Iterator<Item = (&'a Placed<'a>, &'a Shelved)>,
+    ) {
+        let mut keys = BTreeSet::new();
+        for (p, model) in placed {
+            for part in &model.parts {
+                let dress = dress_of(p.dresses, part.material as u32);
+                let graph = dress.and_then(|dress| self.get(dress.graph));
+                let version = graph.and_then(|graph| graph.next.as_ref().or(graph.now.as_ref()));
+                if let (Some(version), Some(look)) = (version, &model.materials[part.material]) {
+                    let mirrored = mirrors(&after(&p.transform, &part.transform));
+                    keys.insert(version.key(look, part, mirrored));
+                }
+            }
+        }
+        let good = |key: &ModelKey| {
+            let module = self.modules.get(&key.graph.module);
+            module.is_some_and(|module| module.state == Checked::Good)
+        };
+        let new = keys
+            .iter()
+            .filter(|key| !self.ready.contains(key) && good(key));
+        let new = new.flat_map(|key| awaited(key, true).map(move |stage| (stage, *key)));
+        let new: Vec<_> = new.collect();
+        threads::each(new.len(), |at| {
+            let (stage, key) = new[at];
+            (loader.pipelines()).need(&ctx.device, loader.layouts(), stage, key);
         });
     }
 
@@ -851,13 +891,13 @@ impl Graphs {
         if module.is_none_or(|module| module.state != Checked::Good) {
             return false;
         }
-        if !is_made(loader, &key) {
+        if !is_made(loader, &key, self.waits) {
             if !self.waits {
                 self.wanted.insert(key);
                 return false;
             }
-            for stage in stages(&key) {
-                (loader.pipelines()).need(&ctx.device, loader.layouts(), *stage, key);
+            for stage in awaited(&key, true) {
+                (loader.pipelines()).need(&ctx.device, loader.layouts(), stage, key);
             }
         }
         self.wanted.remove(&key);

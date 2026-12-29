@@ -357,7 +357,7 @@ impl RayQueryService {
                 bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
-            let closest = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let closest = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
                 label: Some("rq-hw-closest"),
                 layout: Some(&pl),
                 module: &shader,
@@ -365,7 +365,7 @@ impl RayQueryService {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
-            let any = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let any = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
                 label: Some("rq-hw-any"),
                 layout: Some(&pl),
                 module: &shader,
@@ -405,7 +405,7 @@ impl RayQueryService {
                 bind_group_layouts: &[Some(&bgl)],
                 immediate_size: 0,
             });
-            let closest = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let closest = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
                 label: Some("rq-bvh-closest"),
                 layout: Some(&pl),
                 module: &shader,
@@ -413,7 +413,7 @@ impl RayQueryService {
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 cache: None,
             });
-            let any = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            let any = crate::compute_pipeline(&device, &wgpu::ComputePipelineDescriptor {
                 label: Some("rq-bvh-any"),
                 layout: Some(&pl),
                 module: &shader,

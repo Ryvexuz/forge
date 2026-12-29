@@ -1424,15 +1424,16 @@ impl Works {
             let (trace_layout, keep_layout) = (trace_layout.clone(), keep_layout.clone());
             let work = move || {
                 let device = &ctx.device;
-                let pipeline = |name: &str, entry, groups: &[&wgpu::BindGroupLayout]| {
-                    let module = module(device, Sampling::Four, name);
-                    self::pipeline(device, &module, entry, groups)
+                let trace = || {
+                    let module = ray_module(device, hunter, "trace");
+                    pipeline(device, &module, "cs_trace", &[&frame, &trace_layout])
                 };
-                let trace = ray_module(device, hunter, "trace");
-                Pipelines {
-                    trace: self::pipeline(device, &trace, "cs_trace", &[&frame, &trace_layout]),
-                    keep: pipeline("keep", "cs_keep", &[&keep_layout]),
-                }
+                let keep = || {
+                    let module = module(device, Sampling::Four, "keep");
+                    pipeline(device, &module, "cs_keep", &[&keep_layout])
+                };
+                let (trace, keep) = threads::Pool::shared().join(trace, keep);
+                Pipelines { trace, keep }
             };
             threads::spawn_beside("bounced light", work).expect("a thread for shaders")
         };
@@ -1535,10 +1536,20 @@ impl Works {
                     let switches = [("adds_up", wanted as f64)];
                     pipeline_with(&ctx.device, &module, entry, groups, &switches)
                 };
+                let pool = threads::Pool::shared();
+                let (nearby, (again, late)) = pool.join(
+                    || pipeline("cs_nearby", &[&frame, &near]),
+                    || {
+                        pool.join(
+                            || pipeline("cs_again", &[&frame, &near, &late[0]]),
+                            || pipeline("cs_late", &[&frame, &near, &late[1]]),
+                        )
+                    },
+                );
                 Seen {
-                    nearby: pipeline("cs_nearby", &[&frame, &near]),
-                    again: pipeline("cs_again", &[&frame, &near, &late[0]]),
-                    late: pipeline("cs_late", &[&frame, &near, &late[1]]),
+                    nearby,
+                    again,
+                    late,
                 }
             };
             let making = threads::spawn_beside("light nearby", work).expect("a thread for shaders");
@@ -1924,19 +1935,21 @@ fn pipeline_with(
         bind_group_layouts: &groups,
         immediate_size: 0,
     });
-    device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-        label: Some(entry),
-        layout: Some(&layout),
-        module,
-        entry_point: Some(entry),
-        // They write what they read of it, and to clear it takes time.
-        compilation_options: wgpu::PipelineCompilationOptions {
-            zero_initialize_workgroup_memory: false,
-            constants: switches,
-            ..Default::default()
+    crate::compute_pipeline(
+        device,
+        &wgpu::ComputePipelineDescriptor {
+            label: Some(entry),
+            layout: Some(&layout),
+            module,
+            entry_point: Some(entry),
+            // They write what they read of it, and to clear it takes time.
+            compilation_options: wgpu::PipelineCompilationOptions {
+                zero_initialize_workgroup_memory: false,
+                constants: switches,
+            },
+            cache: None,
         },
-        cache: None,
-    })
+    )
 }
 
 fn uniform_of(ctx: &GpuContext, words: &[u32; 4]) -> wgpu::Buffer {

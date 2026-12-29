@@ -94,27 +94,30 @@ pub(super) fn upscaling(
         bind_group_layouts: &[Some(layout)],
         immediate_size: 0,
     });
-    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some("upscale"),
-        layout: Some(&layout),
-        vertex: wgpu::VertexState {
-            module,
-            entry_point: Some("vs_full"),
-            compilation_options: Default::default(),
-            buffers: &[],
+    crate::render_pipeline(
+        device,
+        &wgpu::RenderPipelineDescriptor {
+            label: Some("upscale"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module,
+                entry_point: Some("vs_full"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module,
+                entry_point: Some("fs_upscale"),
+                compilation_options: Default::default(),
+                targets: &[light, COUNT].map(|format| Some(format.into())),
+            }),
+            multiview_mask: None,
+            cache: None,
         },
-        primitive: Default::default(),
-        depth_stencil: None,
-        multisample: Default::default(),
-        fragment: Some(wgpu::FragmentState {
-            module,
-            entry_point: Some("fs_upscale"),
-            compilation_options: Default::default(),
-            targets: &[light, COUNT].map(|format| Some(format.into())),
-        }),
-        multiview_mask: None,
-        cache: None,
-    })
+    )
 }
 
 /// What pictures of one size take turns with.
