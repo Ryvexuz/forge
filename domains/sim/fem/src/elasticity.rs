@@ -2,7 +2,9 @@
 
 use crate::config::FemConfig;
 use crate::mesh::{TetMesh, Vec3, tet_det6};
-use crate::solver::{CsrBuilder, CsrMatrix, SolverError};
+use crate::solver::{
+    Block3CsrAssembler, CsrBuilder, CsrMatrix, DirichletFactor, SolverError, apply_dirichlet_csr,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Mutex, PoisonError};
@@ -133,13 +135,44 @@ pub fn solve_cantilever_beam(
     rhs[2 * n_elems] = tip_force_y;
     builder.apply_dirichlet(&mut rhs, &[(0, 0.0), (1, 0.0)])?;
     let mat = builder.finish();
-    mat.solve_direct(&rhs)
+    mat.into_factorize_direct()?.solve(&rhs)
+}
+
+#[inline]
+fn fill_isotropic_tet_stiffness(grads: &[Vec3; 4], vol: f64, lam: f64, mu: f64) -> [f64; 144] {
+    let v_lam = vol * lam;
+    let v_mu = vol * mu;
+    let mut ke = [0.0_f64; 144];
+    for (a, ga_vec) in grads.iter().enumerate() {
+        let ga = [ga_vec.x, ga_vec.y, ga_vec.z];
+        let ra = a * 3;
+        for (b, gb_vec) in grads.iter().enumerate().take(a + 1) {
+            let gb = [gb_vec.x, gb_vec.y, gb_vec.z];
+            let rb = b * 3;
+            let dot = v_mu * (ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2]);
+            for i in 0..3 {
+                let row = ra + i;
+                let j_end = if a == b { i + 1 } else { 3 };
+                for j in 0..j_end {
+                    let col = rb + j;
+                    let mut v = v_lam * ga[i] * gb[j] + v_mu * ga[j] * gb[i];
+                    if i == j {
+                        v += dot;
+                    }
+                    ke[row * 12 + col] = v;
+                    ke[col * 12 + row] = v;
+                }
+            }
+        }
+    }
+    ke
 }
 
 fn tet_element_stiffness(
     nodes: &[Vec3],
     tet: [usize; 4],
-    dmat: &[[f64; 6]; 6],
+    lam: f64,
+    mu: f64,
 ) -> Result<[f64; 144], SolverError> {
     let det6 = tet_det6(nodes, tet);
     if !det6.is_finite() || det6 <= 1e-18 {
@@ -173,56 +206,16 @@ fn tet_element_stiffness(
         -(g1.y + g2.y + g3.y),
         -(g1.z + g2.z + g3.z),
     );
-    let grads = [g0, g1, g2, g3];
-
-    // B matrix: 6 x 12
-    let mut b = [[0.0_f64; 12]; 6];
-    for (a, &g) in grads.iter().enumerate() {
-        let col = a * 3;
-        b[0][col] = g.x;
-        b[1][col + 1] = g.y;
-        b[2][col + 2] = g.z;
-        b[3][col] = g.y;
-        b[3][col + 1] = g.x;
-        b[4][col + 1] = g.z;
-        b[4][col + 2] = g.y;
-        b[5][col] = g.z;
-        b[5][col + 2] = g.x;
-    }
-    // Ke = V * B^T * D * B (12 x 12)
-    let mut db = [[0.0_f64; 12]; 6];
-    for r in 0..6 {
-        for c in 0..12 {
-            let mut sum = 0.0;
-            for m in 0..6 {
-                sum += dmat[r][m] * b[m][c];
-            }
-            db[r][c] = sum;
-        }
-    }
-    let mut ke = [0.0_f64; 144];
-    // D is symmetric. Compute each stiffness pair once so both global
-    // entries receive the same rounded contribution from this element.
-    for r in 0..12 {
-        for c in 0..=r {
-            let mut sum = 0.0;
-            for m in 0..6 {
-                sum += b[m][r] * db[m][c];
-            }
-            ke[r * 12 + c] = sum * vol;
-            ke[c * 12 + r] = ke[r * 12 + c];
-        }
-    }
-    Ok(ke)
+    Ok(fill_isotropic_tet_stiffness(&[g0, g1, g2, g3], vol, lam, mu))
 }
 
-fn assemble_tet3d_stiffness_builder(
+fn assemble_tet3d_stiffness_csr(
     mesh: &TetMesh,
     youngs: f64,
     poisson: f64,
     max_dofs: usize,
     workers: usize,
-) -> Result<CsrBuilder, SolverError> {
+) -> Result<CsrMatrix, SolverError> {
     if !youngs.is_finite()
         || youngs <= 0.0
         || !poisson.is_finite()
@@ -238,33 +231,23 @@ fn assemble_tet3d_stiffness_builder(
             "tet references out-of-range node",
         ));
     }
-    let n_dofs = mesh.nodes.len() * 3;
-    let mut builder = CsrBuilder::new(n_dofs, max_dofs)?;
+    let mut assembler =
+        Block3CsrAssembler::from_elements(mesh.nodes.len(), &mesh.tets, max_dofs)?;
 
     let lam = youngs * poisson / ((1.0 + poisson) * (1.0 - 2.0 * poisson));
     let mu = youngs / (2.0 * (1.0 + poisson));
-    let d11 = lam + 2.0 * mu;
-    let dmat = [
-        [d11, lam, lam, 0.0, 0.0, 0.0],
-        [lam, d11, lam, 0.0, 0.0, 0.0],
-        [lam, lam, d11, 0.0, 0.0, 0.0],
-        [0.0, 0.0, 0.0, mu, 0.0, 0.0],
-        [0.0, 0.0, 0.0, 0.0, mu, 0.0],
-        [0.0, 0.0, 0.0, 0.0, 0.0, mu],
-    ];
 
     let workers = workers.max(1);
     if workers <= 1 || mesh.tets.len() < PARALLEL_ELEMENT_THRESHOLD {
         for &tet in &mesh.tets {
-            let ke = tet_element_stiffness(&mesh.nodes, tet, &dmat)?;
-            let dofs = tet_dofs(tet);
-            builder.add_local_matrix(&dofs, &ke);
+            let ke = tet_element_stiffness(&mesh.nodes, tet, lam, mu)?;
+            assembler.add_element_block(&tet, &ke);
         }
     } else {
         let chunks = compute_element_chunks(mesh.tets.len(), workers, |range| {
             let mut out = Vec::with_capacity(range.len());
             for &tet in &mesh.tets[range] {
-                out.push(tet_element_stiffness(&mesh.nodes, tet, &dmat)?);
+                out.push(tet_element_stiffness(&mesh.nodes, tet, lam, mu)?);
             }
             Ok(out)
         })?;
@@ -273,14 +256,13 @@ fn assemble_tet3d_stiffness_builder(
         let mut elem_idx = 0;
         for chunk in chunks {
             for ke in chunk {
-                let dofs = tet_dofs(mesh.tets[elem_idx]);
-                builder.add_local_matrix(&dofs, &ke);
+                assembler.add_element_block(&mesh.tets[elem_idx], &ke);
                 elem_idx += 1;
             }
         }
     }
 
-    Ok(builder)
+    Ok(assembler.finish())
 }
 
 /// Assembles the unconstrained global 3D linear-elasticity stiffness matrix using `workers`
@@ -296,8 +278,7 @@ pub fn assemble_tet3d_stiffness_with_workers(
     max_dofs: usize,
     workers: usize,
 ) -> Result<CsrMatrix, SolverError> {
-    let builder = assemble_tet3d_stiffness_builder(mesh, youngs, poisson, max_dofs, workers)?;
-    Ok(builder.finish())
+    assemble_tet3d_stiffness_csr(mesh, youngs, poisson, max_dofs, workers)
 }
 
 /// Solves 3D linear elasticity on a tetrahedral mesh with Dirichlet displacement BCs and nodal
@@ -315,8 +296,8 @@ pub fn solve_tet3d_elasticity_with_workers(
     cfg: &FemConfig,
     workers: usize,
 ) -> Result<Vec<f64>, SolverError> {
-    let mut builder =
-        assemble_tet3d_stiffness_builder(mesh, youngs, poisson, cfg.max_dofs, workers)?;
+    let mut mat =
+        assemble_tet3d_stiffness_csr(mesh, youngs, poisson, cfg.max_dofs, workers)?;
     let n_dofs = mesh.nodes.len() * 3;
     let mut rhs = vec![0.0_f64; n_dofs];
     for &(nid, f) in nodal_forces {
@@ -330,9 +311,8 @@ pub fn solve_tet3d_elasticity_with_workers(
         rhs[nid * 3 + 2] += f.z;
     }
 
-    builder.apply_dirichlet(&mut rhs, dirichlet)?;
-    let mat = builder.finish();
-    mat.solve_direct(&rhs)
+    apply_dirichlet_csr(&mut mat, &mut rhs, dirichlet)?;
+    mat.into_factorize_direct()?.solve(&rhs)
 }
 
 /// Solves 3D linear elasticity on a tetrahedral mesh with Dirichlet displacement BCs and nodal loads.
@@ -383,21 +363,13 @@ impl ElasticMaterial {
         Ok(())
     }
 
-    /// Isotropic constitutive matrix in Voigt order `[xx, yy, zz, xy, yz, zx]`
-    /// (engineering shear strains).
-    fn dmat(&self) -> [[f64; 6]; 6] {
+    /// Lame constants `(lambda, mu)` for this isotropic material.
+    #[inline]
+    fn lame(&self) -> (f64, f64) {
         let (e, nu) = (self.youngs_pa, self.poisson);
         let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
         let mu = e / (2.0 * (1.0 + nu));
-        let d11 = lam + 2.0 * mu;
-        [
-            [d11, lam, lam, 0.0, 0.0, 0.0],
-            [lam, d11, lam, 0.0, 0.0, 0.0],
-            [lam, lam, d11, 0.0, 0.0, 0.0],
-            [0.0, 0.0, 0.0, mu, 0.0, 0.0],
-            [0.0, 0.0, 0.0, 0.0, mu, 0.0],
-            [0.0, 0.0, 0.0, 0.0, 0.0, mu],
-        ]
+        (lam, mu)
     }
 }
 
@@ -482,8 +454,8 @@ pub fn von_mises(s: &[f64; 6]) -> f64 {
         .sqrt()
 }
 
-/// Strain-displacement matrix (6 x 12) and volume of a positively oriented linear tet.
-fn tet_b_matrix(nodes: &[Vec3], tet: [usize; 4]) -> Result<([[f64; 12]; 6], f64), SolverError> {
+/// Shape-function gradients and volume of a positively oriented linear tet.
+fn tet_grads_and_vol(nodes: &[Vec3], tet: [usize; 4]) -> Result<([Vec3; 4], f64), SolverError> {
     let det6 = tet_det6(nodes, tet);
     let mut longest = 0.0_f64;
     for i in 0..4 {
@@ -510,30 +482,7 @@ fn tet_b_matrix(nodes: &[Vec3], tet: [usize; 4]) -> Result<([[f64; 12]; 6], f64)
     let g2 = e3.cross(e1) * inv6;
     let g3 = e1.cross(e2) * inv6;
     let g0 = -(g1 + g2 + g3);
-    let mut b = [[0.0_f64; 12]; 6];
-    for (a, g) in [g0, g1, g2, g3].into_iter().enumerate() {
-        let col = a * 3;
-        b[0][col] = g.x;
-        b[1][col + 1] = g.y;
-        b[2][col + 2] = g.z;
-        b[3][col] = g.y;
-        b[3][col + 1] = g.x;
-        b[4][col + 1] = g.z;
-        b[4][col + 2] = g.y;
-        b[5][col] = g.z;
-        b[5][col + 2] = g.x;
-    }
-    Ok((b, det6 / 6.0))
-}
-
-fn tet_dofs(tet: [usize; 4]) -> [usize; 12] {
-    let mut d = [0; 12];
-    for (a, &n) in tet.iter().enumerate() {
-        for k in 0..3 {
-            d[a * 3 + k] = n * 3 + k;
-        }
-    }
-    d
+    Ok(([g0, g1, g2, g3], det6 / 6.0))
 }
 
 /// Checks that the Dirichlet DOFs remove all six rigid-body modes of the mesh.
@@ -577,58 +526,376 @@ fn check_restraint(nodes: &[Vec3], dirichlet: &[(usize, f64)], scale: f64, cente
     true
 }
 
-struct GeneralElementAssembly {
-    ke: [f64; 144],
-    b: [[f64; 12]; 6],
-    eps_th: f64,
-    thermal_force: Option<[f64; 12]>,
+#[derive(Clone, Copy)]
+struct TetElemGeom {
+    grads: [Vec3; 4],
+    vol: f64,
 }
 
-fn compute_general_element(
+struct GeneralElementAssembly {
+    ke: [f64; 144],
+    geom: TetElemGeom,
+}
+
+fn compute_general_element_geom(
     nodes: &[Vec3],
     tet: [usize; 4],
-    mat: ElasticMaterial,
-    dmat: &[[f64; 6]; 6],
-    thermal: Option<&ThermalStrainLoad<'_>>,
+    lam: f64,
+    mu: f64,
 ) -> Result<GeneralElementAssembly, SolverError> {
-    let (b, vol) = tet_b_matrix(nodes, tet)?;
-    let mut db = [[0.0_f64; 12]; 6];
-    for r in 0..6 {
-        for c in 0..12 {
-            db[r][c] = (0..6).map(|m| dmat[r][m] * b[m][c]).sum();
-        }
-    }
-    let mut ke = [0.0_f64; 144];
-    for r in 0..12 {
-        for c in 0..=r {
-            let v = (0..6).map(|m| b[m][r] * db[m][c]).sum::<f64>() * vol;
-            ke[r * 12 + c] = v;
-            ke[c * 12 + r] = v;
-        }
-    }
-    let eps_th = match thermal {
-        Some(th) => {
-            let t_mean = tet.iter().map(|&n| th.temperatures_k[n]).sum::<f64>() / 4.0;
-            mat.alpha_per_k * (t_mean - th.reference_k)
-        }
-        None => 0.0,
-    };
-    let thermal_force = if eps_th != 0.0 {
-        // f = V B^T D eps_th, with D eps_th = eps_th * (row sums of the normal block).
-        let sig_th: [f64; 6] =
-            std::array::from_fn(|r| eps_th * (dmat[r][0] + dmat[r][1] + dmat[r][2]));
-        Some(std::array::from_fn(|c| {
-            vol * (0..6).map(|r| b[r][c] * sig_th[r]).sum::<f64>()
-        }))
-    } else {
-        None
-    };
+    let (grads, vol) = tet_grads_and_vol(nodes, tet)?;
+    let ke = fill_isotropic_tet_stiffness(&grads, vol, lam, mu);
     Ok(GeneralElementAssembly {
         ke,
-        b,
-        eps_th,
-        thermal_force,
+        geom: TetElemGeom { grads, vol },
     })
+}
+
+#[inline]
+fn recover_tet_stress(
+    tet: [usize; 4],
+    grads: &[Vec3; 4],
+    displacements: &[f64],
+    lam: f64,
+    mu: f64,
+    eps_th: f64,
+) -> [f64; 6] {
+    let mut exx = 0.0;
+    let mut eyy = 0.0;
+    let mut ezz = 0.0;
+    let mut exy = 0.0;
+    let mut eyz = 0.0;
+    let mut ezx = 0.0;
+    for a in 0..4 {
+        let d = tet[a] * 3;
+        let ux = displacements[d];
+        let uy = displacements[d + 1];
+        let uz = displacements[d + 2];
+        let g = grads[a];
+        exx += g.x * ux;
+        eyy += g.y * uy;
+        ezz += g.z * uz;
+        exy += g.y * ux + g.x * uy;
+        eyz += g.z * uy + g.y * uz;
+        ezx += g.z * ux + g.x * uz;
+    }
+    exx -= eps_th;
+    eyy -= eps_th;
+    ezz -= eps_th;
+    let tr = lam * (exx + eyy + ezz);
+    let two_mu = 2.0 * mu;
+    [
+        tr + two_mu * exx,
+        tr + two_mu * eyy,
+        tr + two_mu * ezz,
+        mu * exy,
+        mu * eyz,
+        mu * ezx,
+    ]
+}
+
+/// Prepared 3D linear-elasticity problem with stiffness matrix, boundary supports,
+/// mechanical loads, and sparse Cholesky factor precomputed once for reuse across
+/// multiple temperature fields (e.g. transient thermo-elasticity).
+pub struct PreparedTetElastic {
+    mesh: TetMesh,
+    materials: Vec<ElasticMaterial>,
+    lame: Vec<(f64, f64)>,
+    element_material: Vec<usize>,
+    dirichlet: Vec<(usize, f64)>,
+    elements: Vec<TetElemGeom>,
+    external: Vec<f64>,
+    applied_force: Vec3,
+    external_moment: Vec3,
+    external_scale: f64,
+    diag: f64,
+    factor: DirichletFactor,
+}
+
+impl PreparedTetElastic {
+    /// Validates geometry, materials, supports, and tractions, assembles the global
+    /// stiffness matrix, and computes the sparse Cholesky factor once.
+    pub fn prepare(
+        problem: &TetElasticProblem<'_>,
+        cfg: &FemConfig,
+    ) -> Result<Self, SolverError> {
+        Self::prepare_with_workers(problem, cfg, default_worker_count())
+    }
+
+    /// Like [`Self::prepare`], with an explicit worker count for parallel element
+    /// stiffness computation (`workers` is clamped to at least 1).
+    pub fn prepare_with_workers(
+        problem: &TetElasticProblem<'_>,
+        cfg: &FemConfig,
+        workers: usize,
+    ) -> Result<Self, SolverError> {
+        let mesh = problem.mesh;
+        if mesh.nodes.is_empty() || mesh.tets.is_empty() {
+            return Err(SolverError::InvalidInput("empty tet mesh"));
+        }
+        if mesh.nodes.iter().any(|p| !p.is_finite()) {
+            return Err(SolverError::InvalidInput("non-finite node coordinate"));
+        }
+        let n_nodes = mesh.nodes.len();
+        if mesh.tets.iter().flatten().any(|&n| n >= n_nodes) {
+            return Err(SolverError::InvalidInput(
+                "tet references out-of-range node",
+            ));
+        }
+        if problem.materials.is_empty() {
+            return Err(SolverError::InvalidInput("no elastic materials"));
+        }
+        for m in problem.materials {
+            m.validate()?;
+        }
+        if problem.element_material.len() != mesh.tets.len()
+            || problem
+                .element_material
+                .iter()
+                .any(|&m| m >= problem.materials.len())
+        {
+            return Err(SolverError::InvalidInput(
+                "element material map must index materials, one per tet",
+            ));
+        }
+        if problem.dirichlet.is_empty() {
+            return Err(SolverError::SingularSystem);
+        }
+        let n_dofs = n_nodes * 3;
+        for &(dof, val) in problem.dirichlet {
+            if dof >= n_dofs || !val.is_finite() {
+                return Err(SolverError::InvalidInput("invalid Dirichlet BC"));
+            }
+        }
+
+        let (mut lo, mut hi) = (mesh.nodes[0], mesh.nodes[0]);
+        for &p in &mesh.nodes {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let diag = (hi - lo).length();
+        if !check_restraint(&mesh.nodes, problem.dirichlet, diag, (lo + hi) * 0.5) {
+            return Err(SolverError::SingularSystem);
+        }
+
+        let lame: Vec<(f64, f64)> = problem
+            .materials
+            .iter()
+            .map(ElasticMaterial::lame)
+            .collect();
+        let mut assembler = Block3CsrAssembler::from_elements(n_nodes, &mesh.tets, cfg.max_dofs)?;
+        let mut elements = Vec::with_capacity(mesh.tets.len());
+        let workers = workers.max(1);
+        if workers <= 1 || mesh.tets.len() < PARALLEL_ELEMENT_THRESHOLD {
+            for (e, &tet) in mesh.tets.iter().enumerate() {
+                let (lam, mu) = lame[problem.element_material[e]];
+                let elem = compute_general_element_geom(&mesh.nodes, tet, lam, mu)?;
+                assembler.add_element_block(&tet, &elem.ke);
+                elements.push(elem.geom);
+            }
+        } else {
+            let chunks = compute_element_chunks(mesh.tets.len(), workers, |range| {
+                let mut out = Vec::with_capacity(range.len());
+                for e in range {
+                    let tet = mesh.tets[e];
+                    let (lam, mu) = lame[problem.element_material[e]];
+                    out.push(compute_general_element_geom(&mesh.nodes, tet, lam, mu)?);
+                }
+                Ok(out)
+            })?;
+            // Assemble in strict 0..mesh.tets.len() order so global matrix summation
+            // is bit-identical regardless of worker count.
+            let mut elem_idx = 0;
+            for chunk in chunks {
+                for elem in chunk {
+                    assembler.add_element_block(&mesh.tets[elem_idx], &elem.ke);
+                    elements.push(elem.geom);
+                    elem_idx += 1;
+                }
+            }
+        }
+
+        // External loads, tracked per node for the equilibrium readout.
+        let mut external = vec![0.0_f64; n_dofs];
+        for &(nid, f) in problem.nodal_forces {
+            if nid >= n_nodes || !f.is_finite() {
+                return Err(SolverError::InvalidInput(
+                    "invalid or non-finite nodal force",
+                ));
+            }
+            external[nid * 3] += f.x;
+            external[nid * 3 + 1] += f.y;
+            external[nid * 3 + 2] += f.z;
+        }
+        if !problem.tractions.is_empty() {
+            let mut face_count: HashMap<[usize; 3], u32> =
+                HashMap::with_capacity(2 * mesh.tets.len());
+            for &[a, b, c, d] in &mesh.tets {
+                for mut f in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+                    f.sort_unstable();
+                    *face_count.entry(f).or_insert(0) += 1;
+                }
+            }
+            for tf in problem.tractions {
+                let mut key = tf.nodes;
+                key.sort_unstable();
+                if !tf.traction_pa.is_finite() {
+                    return Err(SolverError::InvalidInput("non-finite traction"));
+                }
+                if face_count.get(&key) != Some(&1) {
+                    return Err(SolverError::InvalidInput(
+                        "traction face is not a mesh boundary triangle",
+                    ));
+                }
+                let [p0, p1, p2] = tf.nodes.map(|n| mesh.nodes[n]);
+                let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
+                let f = tf.traction_pa * (area / 3.0);
+                for &n in &tf.nodes {
+                    external[n * 3] += f.x;
+                    external[n * 3 + 1] += f.y;
+                    external[n * 3 + 2] += f.z;
+                }
+            }
+        }
+
+        let mat = assembler.finish();
+        let factor = DirichletFactor::from_csr(&mat, problem.dirichlet)?;
+
+        let mut applied_force = Vec3::ZERO;
+        let mut external_moment = Vec3::ZERO;
+        let mut external_scale = 0.0_f64;
+        for (n, p) in mesh.nodes.iter().enumerate() {
+            let f = Vec3::new(external[3 * n], external[3 * n + 1], external[3 * n + 2]);
+            applied_force += f;
+            external_moment += p.cross(f);
+            external_scale += f.length();
+        }
+
+        Ok(Self {
+            mesh: mesh.clone(),
+            materials: problem.materials.to_vec(),
+            lame,
+            element_material: problem.element_material.to_vec(),
+            dirichlet: problem.dirichlet.to_vec(),
+            elements,
+            external,
+            applied_force,
+            external_moment,
+            external_scale,
+            diag,
+            factor,
+        })
+    }
+
+    /// Solves for displacements, reactions, equilibrium residuals, and element stresses
+    /// under the optional thermal-strain load using the precomputed Cholesky factor.
+    pub fn solve_with_thermal(
+        &self,
+        thermal: Option<ThermalStrainLoad<'_>>,
+    ) -> Result<TetElasticSolution, SolverError> {
+        let n_nodes = self.mesh.nodes.len();
+        if let Some(th) = &thermal {
+            if th.temperatures_k.len() != n_nodes {
+                return Err(SolverError::InvalidInput(
+                    "thermal load needs one temperature per node",
+                ));
+            }
+            if th
+                .temperatures_k
+                .iter()
+                .chain([&th.reference_k])
+                .any(|t| !t.is_finite() || *t <= 0.0)
+            {
+                return Err(SolverError::InvalidInput(
+                    "temperatures must be finite and positive kelvin",
+                ));
+            }
+        }
+
+        let mut rhs = self.external.clone();
+        let mut elem_eps_th = if thermal.is_some() {
+            Vec::with_capacity(self.mesh.tets.len())
+        } else {
+            Vec::new()
+        };
+        if let Some(th) = &thermal {
+            for (e, (&tet, geom)) in self.mesh.tets.iter().zip(&self.elements).enumerate() {
+                let mat_idx = self.element_material[e];
+                let alpha = self.materials[mat_idx].alpha_per_k;
+                let t_mean = (th.temperatures_k[tet[0]]
+                    + th.temperatures_k[tet[1]]
+                    + th.temperatures_k[tet[2]]
+                    + th.temperatures_k[tet[3]])
+                    * 0.25;
+                let eps_th = alpha * (t_mean - th.reference_k);
+                elem_eps_th.push(eps_th);
+                if eps_th != 0.0 {
+                    let (lam, mu) = self.lame[mat_idx];
+                    // f_th = V B^T D eps_th = V (3 lam + 2 mu) eps_th * grad_a
+                    let coeff = geom.vol * (3.0 * lam + 2.0 * mu) * eps_th;
+                    for a in 0..4 {
+                        let d = tet[a] * 3;
+                        let g = geom.grads[a];
+                        rhs[d] += coeff * g.x;
+                        rhs[d + 1] += coeff * g.y;
+                        rhs[d + 2] += coeff * g.z;
+                    }
+                }
+            }
+        }
+
+        let (displacements, reactions) = self.factor.solve_with_reactions(&rhs)?;
+        if displacements.iter().any(|u| !u.is_finite()) {
+            return Err(SolverError::SingularSystem);
+        }
+
+        let mut reaction_force = Vec3::ZERO;
+        let mut moment = self.external_moment;
+        let mut scale = self.external_scale;
+        for (&(dof, _), &r) in self.dirichlet.iter().zip(&reactions) {
+            let mut f = Vec3::ZERO;
+            match dof % 3 {
+                0 => f.x = r,
+                1 => f.y = r,
+                _ => f.z = r,
+            }
+            reaction_force += f;
+            moment += self.mesh.nodes[dof / 3].cross(f);
+            scale += r.abs();
+        }
+        let force_residual = self.applied_force + reaction_force;
+        let (relative_force_residual, relative_moment_residual) = if scale > 0.0 {
+            (
+                force_residual.length() / scale,
+                moment.length() / (scale * self.diag),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let mut element_stress_pa = Vec::with_capacity(self.mesh.tets.len());
+        let mut element_von_mises_pa = Vec::with_capacity(self.mesh.tets.len());
+        for (e, (&tet, geom)) in self.mesh.tets.iter().zip(&self.elements).enumerate() {
+            let (lam, mu) = self.lame[self.element_material[e]];
+            let eps_th = elem_eps_th.get(e).copied().unwrap_or(0.0);
+            let sigma = recover_tet_stress(tet, &geom.grads, &displacements, lam, mu, eps_th);
+            element_von_mises_pa.push(von_mises(&sigma));
+            element_stress_pa.push(sigma);
+        }
+
+        Ok(TetElasticSolution {
+            displacements,
+            reactions,
+            applied_force: self.applied_force,
+            reaction_force,
+            force_residual,
+            moment_residual: moment,
+            relative_force_residual,
+            relative_moment_residual,
+            element_stress_pa,
+            element_von_mises_pa,
+        })
+    }
 }
 
 /// Solves 3D linear elasticity on a linear tet mesh with per-element isotropic materials,
@@ -659,37 +926,8 @@ pub fn solve_tet3d_elasticity_general_with_workers(
     cfg: &FemConfig,
     workers: usize,
 ) -> Result<TetElasticSolution, SolverError> {
-    let mesh = problem.mesh;
-    if mesh.nodes.is_empty() || mesh.tets.is_empty() {
-        return Err(SolverError::InvalidInput("empty tet mesh"));
-    }
-    if mesh.nodes.iter().any(|p| !p.is_finite()) {
-        return Err(SolverError::InvalidInput("non-finite node coordinate"));
-    }
-    let n_nodes = mesh.nodes.len();
-    if mesh.tets.iter().flatten().any(|&n| n >= n_nodes) {
-        return Err(SolverError::InvalidInput(
-            "tet references out-of-range node",
-        ));
-    }
-    if problem.materials.is_empty() {
-        return Err(SolverError::InvalidInput("no elastic materials"));
-    }
-    for m in problem.materials {
-        m.validate()?;
-    }
-    if problem.element_material.len() != mesh.tets.len()
-        || problem
-            .element_material
-            .iter()
-            .any(|&m| m >= problem.materials.len())
-    {
-        return Err(SolverError::InvalidInput(
-            "element material map must index materials, one per tet",
-        ));
-    }
     if let Some(th) = &problem.thermal {
-        if th.temperatures_k.len() != n_nodes {
+        if th.temperatures_k.len() != problem.mesh.nodes.len() {
             return Err(SolverError::InvalidInput(
                 "thermal load needs one temperature per node",
             ));
@@ -705,195 +943,8 @@ pub fn solve_tet3d_elasticity_general_with_workers(
             ));
         }
     }
-    if problem.dirichlet.is_empty() {
-        return Err(SolverError::SingularSystem);
-    }
-    let n_dofs = n_nodes * 3;
-    for &(dof, val) in problem.dirichlet {
-        if dof >= n_dofs || !val.is_finite() {
-            return Err(SolverError::InvalidInput("invalid Dirichlet BC"));
-        }
-    }
-
-    let (mut lo, mut hi) = (mesh.nodes[0], mesh.nodes[0]);
-    for &p in &mesh.nodes {
-        lo = lo.min(p);
-        hi = hi.max(p);
-    }
-    let diag = (hi - lo).length();
-    if !check_restraint(&mesh.nodes, problem.dirichlet, diag, (lo + hi) * 0.5) {
-        return Err(SolverError::SingularSystem);
-    }
-
-    let dmats: Vec<[[f64; 6]; 6]> = problem
-        .materials
-        .iter()
-        .map(ElasticMaterial::dmat)
-        .collect();
-    let mut builder = CsrBuilder::new(n_dofs, cfg.max_dofs)?;
-    let mut rhs = vec![0.0_f64; n_dofs];
-    let mut elements = Vec::with_capacity(mesh.tets.len());
-    let workers = workers.max(1);
-    if workers <= 1 || mesh.tets.len() < PARALLEL_ELEMENT_THRESHOLD {
-        for (e, &tet) in mesh.tets.iter().enumerate() {
-            let mat_idx = problem.element_material[e];
-            let elem = compute_general_element(
-                &mesh.nodes,
-                tet,
-                problem.materials[mat_idx],
-                &dmats[mat_idx],
-                problem.thermal.as_ref(),
-            )?;
-            let dofs = tet_dofs(tet);
-            builder.add_local_matrix(&dofs, &elem.ke);
-            if let Some(f_th) = elem.thermal_force {
-                for (c, &dof) in dofs.iter().enumerate() {
-                    rhs[dof] += f_th[c];
-                }
-            }
-            elements.push((elem.b, elem.eps_th));
-        }
-    } else {
-        let chunks = compute_element_chunks(mesh.tets.len(), workers, |range| {
-            let mut out = Vec::with_capacity(range.len());
-            for e in range {
-                let tet = mesh.tets[e];
-                let mat_idx = problem.element_material[e];
-                out.push(compute_general_element(
-                    &mesh.nodes,
-                    tet,
-                    problem.materials[mat_idx],
-                    &dmats[mat_idx],
-                    problem.thermal.as_ref(),
-                )?);
-            }
-            Ok(out)
-        })?;
-        // Assemble in strict 0..mesh.tets.len() order so global matrix and thermal
-        // RHS summation are bit-identical regardless of worker count.
-        let mut elem_idx = 0;
-        for chunk in chunks {
-            for elem in chunk {
-                let dofs = tet_dofs(mesh.tets[elem_idx]);
-                builder.add_local_matrix(&dofs, &elem.ke);
-                if let Some(f_th) = elem.thermal_force {
-                    for (c, &dof) in dofs.iter().enumerate() {
-                        rhs[dof] += f_th[c];
-                    }
-                }
-                elements.push((elem.b, elem.eps_th));
-                elem_idx += 1;
-            }
-        }
-    }
-
-    // External loads, tracked per node for the equilibrium readout.
-    let mut external = vec![0.0_f64; n_dofs];
-    for &(nid, f) in problem.nodal_forces {
-        if nid >= n_nodes || !f.is_finite() {
-            return Err(SolverError::InvalidInput(
-                "invalid or non-finite nodal force",
-            ));
-        }
-        external[nid * 3] += f.x;
-        external[nid * 3 + 1] += f.y;
-        external[nid * 3 + 2] += f.z;
-    }
-    if !problem.tractions.is_empty() {
-        let mut face_count: HashMap<[usize; 3], u32> = HashMap::with_capacity(2 * mesh.tets.len());
-        for &[a, b, c, d] in &mesh.tets {
-            for mut f in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
-                f.sort_unstable();
-                *face_count.entry(f).or_insert(0) += 1;
-            }
-        }
-        for tf in problem.tractions {
-            let mut key = tf.nodes;
-            key.sort_unstable();
-            if !tf.traction_pa.is_finite() {
-                return Err(SolverError::InvalidInput("non-finite traction"));
-            }
-            if face_count.get(&key) != Some(&1) {
-                return Err(SolverError::InvalidInput(
-                    "traction face is not a mesh boundary triangle",
-                ));
-            }
-            let [p0, p1, p2] = tf.nodes.map(|n| mesh.nodes[n]);
-            let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-            let f = tf.traction_pa * (area / 3.0);
-            for &n in &tf.nodes {
-                external[n * 3] += f.x;
-                external[n * 3 + 1] += f.y;
-                external[n * 3 + 2] += f.z;
-            }
-        }
-    }
-    for (r, f) in rhs.iter_mut().zip(&external) {
-        *r += f;
-    }
-
-    let (displacements, reactions) = builder.solve_with_reactions(rhs, problem.dirichlet)?;
-    if displacements.iter().any(|u| !u.is_finite()) {
-        return Err(SolverError::SingularSystem);
-    }
-
-    let mut applied_force = Vec3::ZERO;
-    let mut moment = Vec3::ZERO;
-    let mut scale = 0.0_f64;
-    for (n, p) in mesh.nodes.iter().enumerate() {
-        let f = Vec3::new(external[3 * n], external[3 * n + 1], external[3 * n + 2]);
-        applied_force += f;
-        moment += p.cross(f);
-        scale += f.length();
-    }
-    let mut reaction_force = Vec3::ZERO;
-    for (&(dof, _), &r) in problem.dirichlet.iter().zip(&reactions) {
-        let mut f = Vec3::ZERO;
-        match dof % 3 {
-            0 => f.x = r,
-            1 => f.y = r,
-            _ => f.z = r,
-        }
-        reaction_force += f;
-        moment += mesh.nodes[dof / 3].cross(f);
-        scale += r.abs();
-    }
-    let force_residual = applied_force + reaction_force;
-    let (relative_force_residual, relative_moment_residual) = if scale > 0.0 {
-        (
-            force_residual.length() / scale,
-            moment.length() / (scale * diag),
-        )
-    } else {
-        (0.0, 0.0)
-    };
-
-    let mut element_stress_pa = Vec::with_capacity(mesh.tets.len());
-    let mut element_von_mises_pa = Vec::with_capacity(mesh.tets.len());
-    for (e, (&tet, (b, eps_th))) in mesh.tets.iter().zip(&elements).enumerate() {
-        let dmat = &dmats[problem.element_material[e]];
-        let ue = tet_dofs(tet).map(|d| displacements[d]);
-        let mut eps: [f64; 6] = std::array::from_fn(|r| (0..12).map(|c| b[r][c] * ue[c]).sum());
-        for comp in &mut eps[..3] {
-            *comp -= eps_th;
-        }
-        let sigma: [f64; 6] = std::array::from_fn(|r| (0..6).map(|m| dmat[r][m] * eps[m]).sum());
-        element_von_mises_pa.push(von_mises(&sigma));
-        element_stress_pa.push(sigma);
-    }
-
-    Ok(TetElasticSolution {
-        displacements,
-        reactions,
-        applied_force,
-        reaction_force,
-        force_residual,
-        moment_residual: moment,
-        relative_force_residual,
-        relative_moment_residual,
-        element_stress_pa,
-        element_von_mises_pa,
-    })
+    let prepared = PreparedTetElastic::prepare_with_workers(problem, cfg, workers)?;
+    prepared.solve_with_thermal(problem.thermal)
 }
 
 #[cfg(test)]

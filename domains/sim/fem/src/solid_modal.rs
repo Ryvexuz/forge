@@ -10,9 +10,11 @@
 
 use crate::FemConfig;
 use crate::mesh::{TetMesh, Vec3};
-use crate::solver::{CsrBuilder, CsrMatrix, SolverError};
+use crate::solver::{CsrMatrix, SolverError};
 use numerics::dense::DMatrix;
 use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use threads::Pool;
 
 pub mod sparse;
 
@@ -80,15 +82,18 @@ pub fn modal_3d_lowest_modes(
     let (nodes, elements) = enrich_tet10(mesh, cfg.max_dofs / 3)?;
 
     let mut free_index = vec![usize::MAX; 3 * nodes.len()];
-    let mut n_free = 0;
+    let mut free_node = vec![usize::MAX; nodes.len()];
+    let mut n_free_nodes = 0;
     for (i, &p) in nodes.iter().enumerate() {
         if !fixed(p) {
+            free_node[i] = n_free_nodes;
             for d in 0..3 {
-                free_index[3 * i + d] = n_free;
-                n_free += 1;
+                free_index[3 * i + d] = 3 * n_free_nodes + d;
             }
+            n_free_nodes += 1;
         }
     }
+    let n_free = 3 * n_free_nodes;
     if n_free == 0 {
         return Err(SolverError::InvalidInput("every DOF is clamped"));
     }
@@ -100,32 +105,16 @@ pub fn modal_3d_lowest_modes(
 
     let mu = youngs / (2.0 * (1.0 + nu));
     let lambda = 2.0 * mu * nu / (1.0 - 2.0 * nu);
-    let unit_mass = tet10_unit_mass();
-    let mut k_builder = CsrBuilder::new(n_free, cfg.max_dofs)?;
-    let mut m_builder = CsrBuilder::new(n_free, cfg.max_dofs)?;
-    for ids in &elements {
-        let (volume, stiffness) = tet10_stiffness(&nodes, ids, lambda, mu);
-        let dofs: [usize; 30] = std::array::from_fn(|i| free_index[3 * ids[i / 3] + i % 3]);
-        for (r, &dr) in dofs.iter().enumerate() {
-            if dr == usize::MAX {
-                continue;
-            }
-            for (c, &dc) in dofs.iter().enumerate() {
-                if dc == usize::MAX {
-                    continue;
-                }
-                k_builder.add_entry(dr, dc, stiffness[30 * r + c]);
-                if r % 3 == c % 3 {
-                    m_builder.add_entry(dr, dc, density * volume * unit_mass[r / 3][c / 3]);
-                }
-            }
-        }
-    }
-    let k = k_builder.finish();
-    let m = m_builder.finish();
-    if k.values.iter().chain(&m.values).any(|v| !v.is_finite()) {
-        return Err(SolverError::InvalidInput("non-finite stiffness or mass"));
-    }
+    let (k, m) = assemble_tet10_km_free(
+        &nodes,
+        &elements,
+        &free_node,
+        n_free_nodes,
+        lambda,
+        mu,
+        density,
+        cfg.max_dofs,
+    )?;
 
     let (eigenvalues, vectors) = subspace_iteration(&k, &m, n_modes)?;
     let mut modes = Vec::with_capacity(n_modes);
@@ -238,54 +227,314 @@ fn tet10_unit_mass() -> [[f64; 10]; 10] {
     mass
 }
 
-/// Exact Tet10 stiffness (30 x 30, row-major, interleaved xyz) and element volume.
-fn tet10_stiffness(nodes: &[Vec3], ids: &[usize; 10], lambda: f64, mu: f64) -> (f64, Vec<f64>) {
+/// Exact Tet10 stiffness (30 x 30, row-major, interleaved xyz) and element volume,
+/// computed without heap allocation via the symmetric 10x10 integrated gradient outer-product tensor.
+pub(crate) fn tet10_stiffness(
+    nodes: &[Vec3],
+    ids: &[usize; 10],
+    lambda: f64,
+    mu: f64,
+) -> (f64, [f64; 900]) {
     let [a, b, c, d] = [ids[0], ids[1], ids[2], ids[3]].map(|i| nodes[i]);
     let (e, f, g) = (b - a, c - a, d - a);
     let det = e.dot(f.cross(g));
-    let (p, q, r) = (f.cross(g) / det, g.cross(e) / det, e.cross(f) / det);
+    let inv_det = 1.0 / det;
+    let (p, q, r) = (f.cross(g) * inv_det, g.cross(e) * inv_det, e.cross(f) * inv_det);
     let dl = [-(p + q + r), p, q, r];
     // Shape gradients are affine; tabulate them at the four vertices.
-    let mut grad = [[Vec3::ZERO; 10]; 4];
-    for (v, row) in grad.iter_mut().enumerate() {
+    let mut grad = [[[0.0_f64; 3]; 10]; 5];
+    for (v, row) in grad.iter_mut().enumerate().take(4) {
         for i in 0..4 {
-            row[i] = dl[i] * if i == v { 3.0 } else { -1.0 };
+            let s = if i == v { 3.0 } else { -1.0 };
+            row[i] = (dl[i] * s).to_array();
         }
         for (k, &(i, j)) in EDGES.iter().enumerate() {
             if i == v {
-                row[k + 4] = dl[j] * 4.0;
+                row[k + 4] = (dl[j] * 4.0).to_array();
             }
             if j == v {
-                row[k + 4] = dl[i] * 4.0;
+                row[k + 4] = (dl[i] * 4.0).to_array();
             }
+        }
+    }
+    // For affine f, g: int f g dV = V/20 * (sum_v f_v g_v + (sum_v f_v)(sum_v g_v)).
+    for i in 0..10 {
+        for d_ax in 0..3 {
+            grad[4][i][d_ax] =
+                grad[0][i][d_ax] + grad[1][i][d_ax] + grad[2][i][d_ax] + grad[3][i][d_ax];
         }
     }
     let volume = det / 6.0;
-    // For affine f, g: int f g dV = V/20 * (sum_v f_v g_v + (sum_v f_v)(sum_v g_v)).
-    let sum: [Vec3; 10] =
-        std::array::from_fn(|i| grad[0][i] + grad[1][i] + grad[2][i] + grad[3][i]);
-    let mut k = vec![0.0; 900];
-    for gv in grad.iter().chain([&sum]) {
-        let gv = gv.map(Vec3::to_array);
-        for row in 0..30 {
-            let (ga, i) = (gv[row / 3], row % 3);
-            for col in 0..=row {
-                let (gb, j) = (gv[col / 3], col % 3);
-                let mut v = lambda * ga[i] * gb[j] + mu * ga[j] * gb[i];
-                if i == j {
-                    v += mu * (ga[0] * gb[0] + ga[1] * gb[1] + ga[2] * gb[2]);
+    let scale = volume / 20.0;
+    let s_lam = scale * lambda;
+    let s_mu = scale * mu;
+
+    let mut k = [0.0_f64; 900];
+    for na in 0..10 {
+        let ra = na * 3;
+        for nb in 0..=na {
+            let rb = nb * 3;
+            let mut h = [[0.0_f64; 3]; 3];
+            for gv in &grad {
+                let ga = gv[na];
+                let gb = gv[nb];
+                h[0][0] += ga[0] * gb[0];
+                h[0][1] += ga[0] * gb[1];
+                h[0][2] += ga[0] * gb[2];
+                h[1][0] += ga[1] * gb[0];
+                h[1][1] += ga[1] * gb[1];
+                h[1][2] += ga[1] * gb[2];
+                h[2][0] += ga[2] * gb[0];
+                h[2][1] += ga[2] * gb[1];
+                h[2][2] += ga[2] * gb[2];
+            }
+            let tr = s_mu * (h[0][0] + h[1][1] + h[2][2]);
+            for i in 0..3 {
+                let row = ra + i;
+                let j_end = if na == nb { i + 1 } else { 3 };
+                for j in 0..j_end {
+                    let col = rb + j;
+                    let mut v = s_lam * h[i][j] + s_mu * h[j][i];
+                    if i == j {
+                        v += tr;
+                    }
+                    k[30 * row + col] = v;
+                    k[30 * col + row] = v;
                 }
-                k[30 * row + col] += v;
             }
         }
     }
-    for row in 0..30 {
-        for col in 0..=row {
-            k[30 * row + col] *= volume / 20.0;
-            k[30 * col + row] = k[30 * row + col];
+    (volume, k)
+}
+
+type Tet10StiffnessChunk = Mutex<Vec<(f64, [f64; 900])>>;
+
+/// Computes Tet10 element stiffness matrices in parallel chunks while preserving strict
+/// element order for deterministic global assembly.
+pub(crate) fn compute_tet10_stiffnesses_parallel(
+    nodes: &[Vec3],
+    elements: &[[usize; 10]],
+    lambda: f64,
+    mu: f64,
+) -> Result<Vec<(f64, [f64; 900])>, SolverError> {
+    let n_elems = elements.len();
+    let workers = Pool::shared().size().max(1);
+    if workers <= 1 || n_elems < 64 {
+        return Ok(elements
+            .iter()
+            .map(|ids| tet10_stiffness(nodes, ids, lambda, mu))
+            .collect());
+    }
+    let chunk_size = n_elems.div_ceil(workers * 2).max(16);
+    let num_chunks = n_elems.div_ceil(chunk_size);
+    let slots: Vec<Tet10StiffnessChunk> =
+        (0..num_chunks).map(|_| Mutex::new(Vec::new())).collect();
+    let run_res = Pool::shared().parallel_for(num_chunks, |ci| {
+        let start = ci * chunk_size;
+        let end = (start + chunk_size).min(n_elems);
+        let mut local = Vec::with_capacity(end - start);
+        for ids in &elements[start..end] {
+            local.push(tet10_stiffness(nodes, ids, lambda, mu));
+        }
+        *slots[ci].lock().unwrap_or_else(PoisonError::into_inner) = local;
+    });
+    if run_res.is_err() {
+        return Err(SolverError::InvalidInput("tet10 stiffness worker panicked"));
+    }
+    let mut out = Vec::with_capacity(n_elems);
+    for slot in slots {
+        out.extend(slot.into_inner().unwrap_or_else(PoisonError::into_inner));
+    }
+    Ok(out)
+}
+
+/// Symbolic node-graph assembly of Tet10 stiffness `K` (3x3 DOF blocks) and consistent
+/// mass `M` (same-axis 1x1 blocks) on the free nodes, in strict element index order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn assemble_tet10_km_free(
+    nodes: &[Vec3],
+    elements: &[[usize; 10]],
+    free_node: &[usize],
+    n_free_nodes: usize,
+    lambda: f64,
+    mu: f64,
+    density: f64,
+    max_dofs: usize,
+) -> Result<(CsrMatrix, CsrMatrix), SolverError> {
+    let n_free = n_free_nodes * 3;
+    if n_free > max_dofs {
+        return Err(SolverError::DofLimitExceeded);
+    }
+
+    // 1. Build sorted unique free-node adjacency CSR.
+    let mut counts = vec![0usize; n_free_nodes];
+    for ids in elements {
+        let mut nf = 0usize;
+        for &id in ids {
+            if free_node[id] != usize::MAX {
+                nf += 1;
+            }
+        }
+        if nf == 0 {
+            continue;
+        }
+        for &id in ids {
+            let fa = free_node[id];
+            if fa != usize::MAX {
+                counts[fa] += nf;
+            }
         }
     }
-    (volume, k)
+    let mut raw_ptr = vec![0usize; n_free_nodes + 1];
+    for r in 0..n_free_nodes {
+        raw_ptr[r + 1] = raw_ptr[r] + counts[r];
+    }
+    let mut raw_cols = vec![0usize; raw_ptr[n_free_nodes]];
+    let mut offsets = raw_ptr[..n_free_nodes].to_vec();
+    for ids in elements {
+        let mut fbuf = [0usize; 10];
+        let mut nf = 0usize;
+        for &id in ids {
+            let f = free_node[id];
+            if f != usize::MAX {
+                fbuf[nf] = f;
+                nf += 1;
+            }
+        }
+        let fslice = &fbuf[..nf];
+        for &fa in fslice {
+            let pos = offsets[fa];
+            raw_cols[pos..pos + nf].copy_from_slice(fslice);
+            offsets[fa] = pos + nf;
+        }
+    }
+
+    let mut node_row_ptr = Vec::with_capacity(n_free_nodes + 1);
+    let mut node_col_idx = Vec::with_capacity(raw_cols.len() / 2);
+    node_row_ptr.push(0);
+    for r in 0..n_free_nodes {
+        let slice = &mut raw_cols[raw_ptr[r]..raw_ptr[r + 1]];
+        slice.sort_unstable();
+        let mut prev = usize::MAX;
+        for &c in slice.iter() {
+            if c != prev {
+                node_col_idx.push(c);
+                prev = c;
+            }
+        }
+        node_row_ptr.push(node_col_idx.len());
+    }
+
+    // 2. Expand free-node graph to K (3x3 blocks) and M (same-axis blocks).
+    let k_nnz = node_col_idx.len() * 9;
+    let m_nnz = node_col_idx.len() * 3;
+    let mut k_row_ptr = Vec::with_capacity(n_free + 1);
+    let mut k_col_idx = Vec::with_capacity(k_nnz);
+    let mut m_row_ptr = Vec::with_capacity(n_free + 1);
+    let mut m_col_idx = Vec::with_capacity(m_nnz);
+    k_row_ptr.push(0);
+    m_row_ptr.push(0);
+    for na in 0..n_free_nodes {
+        let nbs = &node_col_idx[node_row_ptr[na]..node_row_ptr[na + 1]];
+        for axis in 0..3 {
+            for &nb in nbs {
+                let b3 = nb * 3;
+                k_col_idx.push(b3);
+                k_col_idx.push(b3 + 1);
+                k_col_idx.push(b3 + 2);
+                m_col_idx.push(b3 + axis);
+            }
+            k_row_ptr.push(k_col_idx.len());
+            m_row_ptr.push(m_col_idx.len());
+        }
+    }
+    let mut k_vals = vec![0.0_f64; k_nnz];
+    let mut m_vals = vec![0.0_f64; m_nnz];
+
+    // 3. Parallel element stiffness + deterministic sequential scatter.
+    let unit_mass = tet10_unit_mass();
+    let elem_stiffnesses = compute_tet10_stiffnesses_parallel(nodes, elements, lambda, mu)?;
+    for (ids, (volume, stiffness)) in elements.iter().zip(elem_stiffnesses) {
+        let mut active = [(0usize, 0usize); 10]; // (local_node, free_node)
+        let mut na_cnt = 0usize;
+        for (loc, &id) in ids.iter().enumerate() {
+            let f = free_node[id];
+            if f != usize::MAX {
+                active[na_cnt] = (loc, f);
+                na_cnt += 1;
+            }
+        }
+        let act = &active[..na_cnt];
+        let mass_scale = density * volume;
+        let mut nb_pos = [0usize; 10];
+        for &(loc_a, fa) in act {
+            let adj = &node_col_idx[node_row_ptr[fa]..node_row_ptr[fa + 1]];
+            for (idx_b, &(_, fb)) in act.iter().enumerate() {
+                nb_pos[idx_b] = adj
+                    .binary_search(&fb)
+                    .expect("free node pair must exist in symbolic graph");
+            }
+            let ra = loc_a * 3;
+            for axis in 0..3 {
+                let k_dst_row = k_row_ptr[fa * 3 + axis];
+                let m_dst_row = m_row_ptr[fa * 3 + axis];
+                let src_row = (ra + axis) * 30;
+                for (idx_b, &(loc_b, _)) in act.iter().enumerate() {
+                    let pos = nb_pos[idx_b];
+                    let k_dst = k_dst_row + pos * 3;
+                    let src = src_row + loc_b * 3;
+                    k_vals[k_dst] += stiffness[src];
+                    k_vals[k_dst + 1] += stiffness[src + 1];
+                    k_vals[k_dst + 2] += stiffness[src + 2];
+                    m_vals[m_dst_row + pos] += mass_scale * unit_mass[loc_a][loc_b];
+                }
+            }
+        }
+    }
+
+    if k_vals.iter().chain(&m_vals).any(|v| !v.is_finite()) {
+        return Err(SolverError::InvalidInput("non-finite stiffness or mass"));
+    }
+
+    Ok((
+        prune_zeros_csr(CsrMatrix {
+            n: n_free,
+            row_ptr: k_row_ptr,
+            col_idx: k_col_idx,
+            values: k_vals,
+        }),
+        prune_zeros_csr(CsrMatrix {
+            n: n_free,
+            row_ptr: m_row_ptr,
+            col_idx: m_col_idx,
+            values: m_vals,
+        }),
+    ))
+}
+
+fn prune_zeros_csr(mut csr: CsrMatrix) -> CsrMatrix {
+    if !csr.values.contains(&0.0) {
+        return csr;
+    }
+    let n = csr.n;
+    let mut new_row_ptr = Vec::with_capacity(n + 1);
+    let mut write = 0usize;
+    new_row_ptr.push(0);
+    for r in 0..n {
+        for idx in csr.row_ptr[r]..csr.row_ptr[r + 1] {
+            let v = csr.values[idx];
+            if v != 0.0 {
+                csr.col_idx[write] = csr.col_idx[idx];
+                csr.values[write] = v;
+                write += 1;
+            }
+        }
+        new_row_ptr.push(write);
+    }
+    csr.col_idx.truncate(write);
+    csr.values.truncate(write);
+    csr.row_ptr = new_row_ptr;
+    csr
 }
 
 /// Lowest `n_modes` eigenpairs of `K x = lambda M x` (K, M symmetric positive definite).
