@@ -1763,7 +1763,8 @@ fn yard() -> LevelDocument {
     let Content::Own(parts) = &mut wall.content else {
         unreachable!()
     };
-    parts.collider = Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
+    std::sync::Arc::make_mut(parts).collider =
+        Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
     level.entities.insert(2, wall);
     level
 }
@@ -1918,7 +1919,7 @@ fn a_model_is_made_to_break() {
         h.state.screen.session().loading() == 0
     });
     let parts = |h: &Screen| match &level(h).entities[&id].content {
-        Content::Own(parts) => (*parts).clone(),
+        Content::Own(parts) => (**parts).clone(),
         Content::Instance(_) => unreachable!(),
     };
     let breaks = |h: &Screen| parts(h).breakable.unwrap();

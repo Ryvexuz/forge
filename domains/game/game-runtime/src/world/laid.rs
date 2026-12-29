@@ -453,7 +453,7 @@ impl Lane {
         };
         let worn = material.map(|material| (String::new(), material.clone()));
         model.materials.extend(worn);
-        Content::Own(Box::new(Components {
+        Content::Own(Arc::new(Components {
             model: Some(model),
             collider,
             properties: self.properties(),

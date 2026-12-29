@@ -62,7 +62,8 @@ fn a_walker_is_made_of_a_plain_object_in_one_step() {
     let Content::Own(parts) = &mut level.entities.get_mut(&1).unwrap().content else {
         unreachable!()
     };
-    parts.collider = Some(Collider::new(Shape::Box([1.0; 3]), Body::Static));
+    std::sync::Arc::make_mut(parts).collider =
+        Some(Collider::new(Shape::Box([1.0; 3]), Body::Static));
     let mut editor = LevelEditor::new(level.clone()).unwrap();
     editor.select([1]);
     let refused = editor.add_navigation_part(NavKind::Walker);
@@ -184,7 +185,8 @@ fn the_surfaces_follow_a_wall_that_is_moved_and_undone() {
     let Content::Own(parts) = &mut wall.content else {
         unreachable!()
     };
-    parts.collider = Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
+    std::sync::Arc::make_mut(parts).collider =
+        Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
     let mut session = Session::create(&folder.join("walls.bslevel"), level).unwrap();
     let mut view = SurfaceView::default();
 

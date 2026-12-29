@@ -615,7 +615,7 @@ fn a_door_shows_how_far_it_opens_and_a_car_its_wheels() {
     let Content::Own(parts) = &mut body.content else {
         unreachable!()
     };
-    parts.model = Some(Model::new("door_model"));
+    std::sync::Arc::make_mut(parts).model = Some(Model::new("door_model"));
     let car = editor.add(body).unwrap();
     editor.select([car]);
     let plain = window.settled();

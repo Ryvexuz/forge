@@ -1,6 +1,7 @@
 //! Turning objects into prefabs and back.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use foundation::transform::Transform;
 use live_link::level_document::{
@@ -62,12 +63,13 @@ impl LevelEditor {
             };
             for (&at, &node) in &nodes {
                 let entity = tx.entity(at)?.clone();
-                let Content::Own(mut components) = entity.content else {
+                let Content::Own(components) = entity.content else {
                     return refused(format!(
                         "{} is a prefab copy, and prefabs cannot hold other prefabs yet",
                         entity.name
                     ));
                 };
+                let mut components = Arc::unwrap_or_clone(components);
                 let mut change = Override::default();
                 change.set.properties = detach(&mut components.properties, &nodes);
                 if let Some(script) = &mut components.script {
@@ -98,7 +100,7 @@ impl LevelEditor {
                         } else {
                             entity.transform
                         },
-                        components: *components,
+                        components: Arc::new(components),
                     },
                 );
                 if !root {
@@ -164,7 +166,7 @@ impl LevelEditor {
                     transform: part.transform,
                     always: root && entity.always,
                     layer: entity.layer.clone().filter(|_| root),
-                    content: Content::Own(Box::new(part.components)),
+                    content: Content::Own(part.components),
                 };
                 tx.put_entity(new_ids[&part.id], Some(new));
             }

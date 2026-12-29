@@ -383,7 +383,8 @@ mod tests {
         let live_link::level_document::Content::Own(parts) = &mut wall.content else {
             unreachable!()
         };
-        parts.collider = Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
+        std::sync::Arc::make_mut(parts).collider =
+            Some(Collider::new(Shape::Box([2.0, 3.0, 2.0]), Body::Static));
         level.entities.insert(1, wall);
         update(&mut preview, &level);
         assert!(under(&preview, 0.0, 0.0).is_none_or(|(height, _)| height > 2.0));

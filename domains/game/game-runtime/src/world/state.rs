@@ -393,7 +393,7 @@ impl World {
                 name: "Terrain".to_owned(),
                 parent: None,
                 transform: Transform::IDENTITY,
-                components: Components::default(),
+                components: Arc::default(),
                 prefab: None,
             };
             self.entities.add(vec![entity]);

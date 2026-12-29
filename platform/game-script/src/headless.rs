@@ -59,7 +59,7 @@ struct Thing {
     parent: Option<EntityId>,
     /// Relative to the parent.
     local: Transform,
-    components: Components,
+    components: Arc<Components>,
     properties: BTreeMap<String, ScriptValue>,
     velocity: Vec3,
 }
@@ -1068,7 +1068,7 @@ impl GameHost for World {
     }
 
     fn set_tag(&mut self, entity: EntityId, tag: &str, on: bool) -> Result<(), String> {
-        let tags = &mut self.thing(entity)?.components.tags;
+        let tags = &mut Arc::make_mut(&mut self.thing(entity)?.components).tags;
         match on {
             true => tags.insert(tag.to_owned()),
             false => tags.remove(tag),

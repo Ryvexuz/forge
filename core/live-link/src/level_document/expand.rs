@@ -1,5 +1,7 @@
 //! Unfolds prefab instances into plain entities.
 
+use std::sync::Arc;
+
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 
@@ -39,7 +41,8 @@ pub struct ResolvedEntity {
     pub parent: Option<u64>,
     /// Relative to the parent.
     pub transform: Transform,
-    pub components: Components,
+    /// The same as in the level where it stands by itself.
+    pub components: Arc<Components>,
     /// The prefab it came from.
     pub prefab: Option<String>,
 }
@@ -74,7 +77,7 @@ impl LevelDocument {
                     name: entity.name.clone(),
                     parent: entity.parent,
                     transform: entity.transform,
-                    components: (**components).clone(),
+                    components: components.clone(),
                     prefab: None,
                 }]);
             }
@@ -130,23 +133,30 @@ impl LevelDocument {
         let mut out = Vec::with_capacity(prefab.nodes.len());
         for (&node_id, node) in &prefab.nodes {
             let mut components = node.components.clone();
-            let own = components.properties.values_mut();
-            let params = components
-                .script
-                .iter_mut()
-                .flat_map(|s| s.params.values_mut());
-            for value in own.chain(params) {
-                if let Value::Entity(target) = value {
-                    // Validation keeps node references within u32.
+            let params = components.script.iter().flat_map(|s| s.params.values());
+            let mut values = components.properties.values().chain(params);
+            let names_others = values.any(|value| matches!(value, Value::Entity(_)))
+                || components.links().next().is_some();
+            if names_others {
+                let components = Arc::make_mut(&mut components);
+                let own = components.properties.values_mut();
+                let params = components
+                    .script
+                    .iter_mut()
+                    .flat_map(|s| s.params.values_mut());
+                for value in own.chain(params) {
+                    if let Value::Entity(target) = value {
+                        // Validation keeps node references within u32.
+                        *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
+                    }
+                }
+                for target in components.links_mut() {
                     *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
                 }
             }
-            for target in components.links_mut() {
-                *target = real_id(u32::try_from(*target).unwrap_or(u32::MAX))?;
-            }
             let mut placed = node.transform;
             if let Some(change) = instance.overrides.get(&node_id) {
-                change.apply(&mut placed, &mut components);
+                change.apply(&mut placed, Arc::make_mut(&mut components));
             }
             let is_root = node_id == root_node;
             let part = ResolvedEntity {

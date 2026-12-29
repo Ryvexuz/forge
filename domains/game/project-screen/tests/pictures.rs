@@ -343,7 +343,7 @@ fn a_material_shows_on_a_ball_and_in_the_level_that_wears_it() {
     level.assets.insert("green".to_owned(), asset);
     for entity in level.entities.values_mut() {
         if let Content::Own(parts) = &mut entity.content
-            && let Some(model) = &mut parts.model
+            && let Some(model) = &mut std::sync::Arc::make_mut(parts).model
         {
             // It is for all parts that have none of their own.
             model.materials.clear();

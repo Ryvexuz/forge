@@ -36,7 +36,7 @@ fn wall(lines: &str) -> String {
 fn breaking(level: &LevelDocument, id: u64) -> Option<Breakable> {
     let all = level.resolve().unwrap();
     let entity = all.into_iter().find(|entity| entity.id == id).unwrap();
-    entity.components.breakable
+    entity.components.breakable.clone()
 }
 
 #[test]
