@@ -172,7 +172,7 @@ impl Destruction {
             let guided = told.guided.contains(&first);
             let loose = !cluster.anchored && !guided;
             if told.old && loose && body >= first_new {
-                self.drop_bodies(world, &[body])?;
+                self.drop_body(world, body)?;
             } else if told.gone.get(first) {
                 cluster.fading.get_or_insert(1.0);
             } else if !cluster.anchored && guided != cluster.guided {
