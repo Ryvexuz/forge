@@ -108,8 +108,8 @@ fn kaiser_sinc_f64(x: f64, h: f64, fc: f64, inv_i0: f64) -> f64 {
     sinc * bessel_i0(KAISER_BETA * win_arg) * inv_i0
 }
 
-/// Contiguous, 32-byte-aligned coefficient and delta vectors for one polyphase phase.
-#[repr(C, align(32))]
+/// Contiguous, 64-byte-aligned coefficient and delta vectors for one polyphase phase.
+#[repr(C, align(64))]
 #[derive(Debug, Clone, Copy)]
 struct PhaseEntry<const TAPS: usize> {
     coeffs: [f32; TAPS],
@@ -863,8 +863,13 @@ fn dot_polyphase_scalar<const TAPS: usize>(
     let s = &src[..TAPS];
     let mut acc_c = [0.0_f32; 8];
     let mut acc_d = [0.0_f32; 8];
+    for l in 0..8 {
+        let x = s[l];
+        acc_c[l] = x * coeffs[l];
+        acc_d[l] = x * deltas[l];
+    }
     let chunks = TAPS / 8;
-    for ch in 0..chunks {
+    for ch in 1..chunks {
         let base = ch * 8;
         for l in 0..8 {
             let x = s[base + l];
@@ -872,11 +877,62 @@ fn dot_polyphase_scalar<const TAPS: usize>(
             acc_d[l] += x * deltas[base + l];
         }
     }
-    let mut sum = 0.0_f32;
+    let mut sum = [0.0_f32; 8];
     for l in 0..8 {
-        sum += acc_c[l] + sub * acc_d[l];
+        sum[l] = acc_c[l] + sub * acc_d[l];
     }
-    sum
+    (sum[0] + sum[1]) + (sum[2] + sum[3]) + (sum[4] + sum[5]) + (sum[6] + sum[7])
+}
+
+/// Converts a non-negative `f64` frame cursor to 32.32 unsigned fixed-point, preserving all 32
+/// fractional bits even for large frame offsets.
+#[inline]
+fn cursor_to_fp32(pos: f64) -> u64 {
+    let base = pos.floor() as u64;
+    let frac = pos - (base as f64);
+    let frac_u32 = (frac * 4_294_967_296.0) as u64;
+    (base << 32) | (frac_u32 & 0xFFFF_FFFF)
+}
+
+/// Extracts sub-phase interpolation fraction `[0.0, 1.0)` from the low 25 bits of a 32.32
+/// fixed-point cursor (after the top 7 fractional bits selected the 128-entry phase index).
+#[inline(always)]
+fn fp32_sub_f32(fp: u64) -> f32 {
+    f32::from_bits(0x3F80_0000_u32 | (((fp >> 2) as u32) & 0x007F_FFFF_u32)) - 1.0
+}
+
+/// Computes `(run_len, pos_fp, step_fp)` for a contiguous interior run whose 32.32 fixed-point
+/// base indices are guaranteed to remain strictly inside `[safe_lo, safe_hi)`.
+#[inline]
+fn interior_run_fp32(
+    pos: f64,
+    ratio: f64,
+    safe_lo: isize,
+    safe_hi: isize,
+    rem: usize,
+) -> (usize, u64, u64) {
+    if rem == 0 || ratio <= 0.0 || safe_lo < 0 || safe_hi <= safe_lo || safe_hi > (1_isize << 30) {
+        return (0, 0, 0);
+    }
+    let lo_f = safe_lo as f64;
+    let hi_f = safe_hi as f64;
+    if pos < lo_f || pos >= hi_f {
+        return (0, 0, 0);
+    }
+    let pos_fp = cursor_to_fp32(pos);
+    let step_fp = (ratio * 4_294_967_296.0).round() as u64;
+    let mut run = (((hi_f - pos) / ratio).floor() as usize)
+        .saturating_add(1)
+        .min(rem);
+    while run > 0 {
+        let last_fp = pos_fp.wrapping_add(((run - 1) as u64).wrapping_mul(step_fp));
+        let last_base = (last_fp >> 32) as isize;
+        if last_base >= safe_lo && last_base < safe_hi {
+            break;
+        }
+        run -= 1;
+    }
+    (run, pos_fp, step_fp)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -891,18 +947,45 @@ fn resample_mono_bank_scalar<const TAPS: usize>(
     dst: &mut [f32],
 ) -> usize {
     let half_w = (TAPS / 2) as isize;
-    let left_w = half_w - 1;
+    let left_w = (half_w - 1) as usize;
     let loop_bounds = effective_loop(loop_region, total_frames);
     let mut pos = *cursor;
     let mut looped = *has_looped;
     let (mut safe_lo, safe_hi) = safe_interior_bounds(total_frames, loop_region, looped, half_w);
     let phases_f64 = POLYPHASE_PHASES as f64;
     let mut produced = 0usize;
+    let total_out = dst.len();
 
-    for slot in dst.iter_mut() {
+    while produced < total_out {
         if loop_bounds.is_none() && pos >= total_frames as f64 {
             break;
         }
+        let (run, mut fp, step_fp) =
+            interior_run_fp32(pos, ratio, safe_lo, safe_hi, total_out - produced);
+        if run > 0 {
+            let out_slice = &mut dst[produced..produced + run];
+            for slot in out_slice.iter_mut() {
+                let start = ((fp >> 32) as usize) - left_w;
+                let phase = ((fp >> 25) & (POLYPHASE_PHASES as u64 - 1)) as usize;
+                let sub = fp32_sub_f32(fp);
+                let entry = &bank.phases[phase];
+                *slot = dot_polyphase_scalar(
+                    &samples[start..start + TAPS],
+                    &entry.coeffs,
+                    &entry.deltas,
+                    sub,
+                );
+                fp = fp.wrapping_add(step_fp);
+            }
+            let was_looped = looped;
+            advance_cursor(&mut pos, &mut looped, ratio * (run as f64), loop_bounds);
+            if looped && !was_looped {
+                safe_lo = safe_interior_bounds(total_frames, loop_region, looped, half_w).0;
+            }
+            produced += run;
+            continue;
+        }
+
         let base_idx = pos.floor() as isize;
         let frac = pos - (base_idx as f64);
         let scaled = frac * phases_f64;
@@ -910,8 +993,8 @@ fn resample_mono_bank_scalar<const TAPS: usize>(
         let sub = (scaled - (phase as f64)) as f32;
         let entry = &bank.phases[phase];
 
-        *slot = if base_idx >= safe_lo && base_idx < safe_hi {
-            let start = (base_idx - left_w) as usize;
+        dst[produced] = if base_idx >= safe_lo && base_idx < safe_hi {
+            let start = (base_idx - (half_w - 1)) as usize;
             dot_polyphase_scalar(
                 &samples[start..start + TAPS],
                 &entry.coeffs,
@@ -961,23 +1044,27 @@ unsafe fn dot_polyphase_avx2<const TAPS: usize>(
     debug_assert!(src.len() >= TAPS);
     debug_assert!(TAPS.is_multiple_of(8));
 
-    let mut acc_c = _mm256_setzero_ps();
-    let mut acc_d = _mm256_setzero_ps();
     let chunks = TAPS / 8;
     let s_ptr = src.as_ptr();
     let c_ptr = coeffs.as_ptr();
     let d_ptr = deltas.as_ptr();
 
-    for ch in 0..chunks {
+    // SAFETY: `src.len() >= TAPS`, `coeffs` and `deltas` have length `TAPS` and 64-byte
+    // alignment via `PhaseEntry`, and `off + 8 <= TAPS`.
+    let (mut acc_c, mut acc_d) = unsafe {
+        let x0 = _mm256_loadu_ps(s_ptr);
+        (
+            _mm256_mul_ps(x0, _mm256_load_ps(c_ptr)),
+            _mm256_mul_ps(x0, _mm256_load_ps(d_ptr)),
+        )
+    };
+    for ch in 1..chunks {
         let off = ch * 8;
-        // SAFETY: `src.len() >= TAPS`, `coeffs` and `deltas` have length `TAPS` and 32-byte
-        // alignment via `PhaseEntry`, and `off + 8 <= TAPS`.
+        // SAFETY: `off + 8 <= TAPS <= src.len()`, and `coeffs`/`deltas` are 64-byte aligned.
         unsafe {
             let x = _mm256_loadu_ps(s_ptr.add(off));
-            let c = _mm256_load_ps(c_ptr.add(off));
-            let d = _mm256_load_ps(d_ptr.add(off));
-            acc_c = _mm256_fmadd_ps(x, c, acc_c);
-            acc_d = _mm256_fmadd_ps(x, d, acc_d);
+            acc_c = _mm256_fmadd_ps(x, _mm256_load_ps(c_ptr.add(off)), acc_c);
+            acc_d = _mm256_fmadd_ps(x, _mm256_load_ps(d_ptr.add(off)), acc_d);
         }
     }
 
@@ -1006,19 +1093,140 @@ unsafe fn resample_mono_bank_avx2<const TAPS: usize>(
     loop_region: Option<LoopRegion>,
     dst: &mut [f32],
 ) -> usize {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
     let half_w = (TAPS / 2) as isize;
-    let left_w = half_w - 1;
+    let left_w = (half_w - 1) as usize;
+    let chunks = TAPS / 8;
     let loop_bounds = effective_loop(loop_region, total_frames);
     let mut pos = *cursor;
     let mut looped = *has_looped;
     let (mut safe_lo, safe_hi) = safe_interior_bounds(total_frames, loop_region, looped, half_w);
     let phases_f64 = POLYPHASE_PHASES as f64;
+    let phase_mask = (POLYPHASE_PHASES as u64) - 1;
     let mut produced = 0usize;
+    let total_out = dst.len();
+    let samples_ptr = samples.as_ptr();
+    let phases_ptr = bank.phases.as_ptr();
 
-    for slot in dst.iter_mut() {
+    while produced < total_out {
         if loop_bounds.is_none() && pos >= total_frames as f64 {
             break;
         }
+        let (run, mut fp, step_fp) =
+            interior_run_fp32(pos, ratio, safe_lo, safe_hi, total_out - produced);
+        if run > 0 {
+            let dst_ptr = dst.as_mut_ptr();
+            let mut k = 0usize;
+            while k + 4 <= run {
+                let fp0 = fp;
+                let fp1 = fp0.wrapping_add(step_fp);
+                let fp2 = fp1.wrapping_add(step_fp);
+                let fp3 = fp2.wrapping_add(step_fp);
+                fp = fp3.wrapping_add(step_fp);
+
+                let start0 = ((fp0 >> 32) as usize) - left_w;
+                let start1 = ((fp1 >> 32) as usize) - left_w;
+                let start2 = ((fp2 >> 32) as usize) - left_w;
+                let start3 = ((fp3 >> 32) as usize) - left_w;
+                let ph0 = ((fp0 >> 25) & phase_mask) as usize;
+                let ph1 = ((fp1 >> 25) & phase_mask) as usize;
+                let ph2 = ((fp2 >> 25) & phase_mask) as usize;
+                let ph3 = ((fp3 >> 25) & phase_mask) as usize;
+                let sub0 = fp32_sub_f32(fp0);
+                let sub1 = fp32_sub_f32(fp1);
+                let sub2 = fp32_sub_f32(fp2);
+                let sub3 = fp32_sub_f32(fp3);
+
+                // SAFETY: `interior_run_fp32` verified every `base_idx` in this run satisfies
+                // `safe_lo <= base_idx < safe_hi`, guaranteeing `start + TAPS <= total_frames <= samples.len()`.
+                // `ph0..ph3 < POLYPHASE_PHASES` via `phase_mask`, `PhaseEntry` is 64-byte aligned,
+                // and `produced + k + 4 <= produced + run <= dst.len()`.
+                unsafe {
+                    let e0 = &*phases_ptr.add(ph0);
+                    let e1 = &*phases_ptr.add(ph1);
+                    let s0 = samples_ptr.add(start0);
+                    let s1 = samples_ptr.add(start1);
+
+                    let x0 = _mm256_loadu_ps(s0);
+                    let x1 = _mm256_loadu_ps(s1);
+                    let mut c0 = _mm256_mul_ps(x0, _mm256_load_ps(e0.coeffs.as_ptr()));
+                    let mut d0 = _mm256_mul_ps(x0, _mm256_load_ps(e0.deltas.as_ptr()));
+                    let mut c1 = _mm256_mul_ps(x1, _mm256_load_ps(e1.coeffs.as_ptr()));
+                    let mut d1 = _mm256_mul_ps(x1, _mm256_load_ps(e1.deltas.as_ptr()));
+                    for ch in 1..chunks {
+                        let off = ch * 8;
+                        let x0 = _mm256_loadu_ps(s0.add(off));
+                        let x1 = _mm256_loadu_ps(s1.add(off));
+                        c0 = _mm256_fmadd_ps(x0, _mm256_load_ps(e0.coeffs.as_ptr().add(off)), c0);
+                        d0 = _mm256_fmadd_ps(x0, _mm256_load_ps(e0.deltas.as_ptr().add(off)), d0);
+                        c1 = _mm256_fmadd_ps(x1, _mm256_load_ps(e1.coeffs.as_ptr().add(off)), c1);
+                        d1 = _mm256_fmadd_ps(x1, _mm256_load_ps(e1.deltas.as_ptr().add(off)), d1);
+                    }
+                    let v0 = _mm256_fmadd_ps(d0, _mm256_set1_ps(sub0), c0);
+                    let v1 = _mm256_fmadd_ps(d1, _mm256_set1_ps(sub1), c1);
+
+                    let e2 = &*phases_ptr.add(ph2);
+                    let e3 = &*phases_ptr.add(ph3);
+                    let s2 = samples_ptr.add(start2);
+                    let s3 = samples_ptr.add(start3);
+
+                    let x2 = _mm256_loadu_ps(s2);
+                    let x3 = _mm256_loadu_ps(s3);
+                    let mut c2 = _mm256_mul_ps(x2, _mm256_load_ps(e2.coeffs.as_ptr()));
+                    let mut d2 = _mm256_mul_ps(x2, _mm256_load_ps(e2.deltas.as_ptr()));
+                    let mut c3 = _mm256_mul_ps(x3, _mm256_load_ps(e3.coeffs.as_ptr()));
+                    let mut d3 = _mm256_mul_ps(x3, _mm256_load_ps(e3.deltas.as_ptr()));
+                    for ch in 1..chunks {
+                        let off = ch * 8;
+                        let x2 = _mm256_loadu_ps(s2.add(off));
+                        let x3 = _mm256_loadu_ps(s3.add(off));
+                        c2 = _mm256_fmadd_ps(x2, _mm256_load_ps(e2.coeffs.as_ptr().add(off)), c2);
+                        d2 = _mm256_fmadd_ps(x2, _mm256_load_ps(e2.deltas.as_ptr().add(off)), d2);
+                        c3 = _mm256_fmadd_ps(x3, _mm256_load_ps(e3.coeffs.as_ptr().add(off)), c3);
+                        d3 = _mm256_fmadd_ps(x3, _mm256_load_ps(e3.deltas.as_ptr().add(off)), d3);
+                    }
+                    let v2 = _mm256_fmadd_ps(d2, _mm256_set1_ps(sub2), c2);
+                    let v3 = _mm256_fmadd_ps(d3, _mm256_set1_ps(sub3), c3);
+
+                    let s01 = _mm256_hadd_ps(v0, v1);
+                    let s23 = _mm256_hadd_ps(v2, v3);
+                    let s0123 = _mm256_hadd_ps(s01, s23);
+                    let lo = _mm256_castps256_ps128(s0123);
+                    let hi = _mm256_extractf128_ps::<1>(s0123);
+                    _mm_storeu_ps(dst_ptr.add(produced + k), _mm_add_ps(lo, hi));
+                }
+                k += 4;
+            }
+            while k < run {
+                let start = ((fp >> 32) as usize) - left_w;
+                let ph = ((fp >> 25) & phase_mask) as usize;
+                let sub = fp32_sub_f32(fp);
+                let entry = &bank.phases[ph];
+                // SAFETY: `start + TAPS <= total_frames <= samples.len()` and AVX2+FMA is active.
+                dst[produced + k] = unsafe {
+                    dot_polyphase_avx2(
+                        &samples[start..start + TAPS],
+                        &entry.coeffs,
+                        &entry.deltas,
+                        sub,
+                    )
+                };
+                fp = fp.wrapping_add(step_fp);
+                k += 1;
+            }
+            let was_looped = looped;
+            advance_cursor(&mut pos, &mut looped, ratio * (run as f64), loop_bounds);
+            if looped && !was_looped {
+                safe_lo = safe_interior_bounds(total_frames, loop_region, looped, half_w).0;
+            }
+            produced += run;
+            continue;
+        }
+
         let base_idx = pos.floor() as isize;
         let frac = pos - (base_idx as f64);
         let scaled = frac * phases_f64;
@@ -1026,8 +1234,8 @@ unsafe fn resample_mono_bank_avx2<const TAPS: usize>(
         let sub = (scaled - (phase as f64)) as f32;
         let entry = &bank.phases[phase];
 
-        *slot = if base_idx >= safe_lo && base_idx < safe_hi {
-            let start = (base_idx - left_w) as usize;
+        dst[produced] = if base_idx >= safe_lo && base_idx < safe_hi {
+            let start = (base_idx - (half_w - 1)) as usize;
             // SAFETY: `base_idx >= safe_lo` and `base_idx < safe_hi` guarantee
             // `start + TAPS <= total_frames <= samples.len()`, and AVX2+FMA is active.
             unsafe {
