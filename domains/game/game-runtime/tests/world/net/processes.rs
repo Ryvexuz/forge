@@ -18,6 +18,9 @@ use crate::support::{key_and_door, position, stick, tap};
 const INVITATION: &str = "FORGE_TEST_INVITATION";
 /// Both levels take less than half of this.
 const PATIENCE: Duration = Duration::from_secs(120);
+/// A frame that took longer than this did so because the computer halted, not the game. Nobody
+/// answers within a halt either, so more of it does not count.
+const HALT: Duration = Duration::from_secs(1);
 
 /// Ends the process if the test fails.
 struct Running(Child);
@@ -43,23 +46,26 @@ fn join(invitation: &str, who: u8) -> Game {
     Game::new(Project::open(&level).unwrap(), options(role)).unwrap()
 }
 
-/// Lets real time pass for a game until something is true.
-fn until(game: &mut Game, what: &str, mut done: impl FnMut(&mut Game) -> bool) {
-    let start = Instant::now();
-    let mut last = start;
+/// Lets real time pass for a game until something is true. Returns how much passed for the game.
+fn until(game: &mut Game, what: &str, mut done: impl FnMut(&mut Game) -> bool) -> Duration {
+    let mut last = Instant::now();
+    let mut passed = Duration::ZERO;
     while !done(game) {
         assert!(
-            start.elapsed() < PATIENCE,
+            passed < PATIENCE,
             "still not: {what}. {:?}",
             game.connection()
         );
         std::thread::sleep(Duration::from_millis(10));
         let now = Instant::now();
-        game.frame((now - last).as_secs_f64()).unwrap();
+        let frame = (now - last).min(HALT);
+        game.frame(frame.as_secs_f64()).unwrap();
+        passed += frame;
         last = now;
         let faults = game.take_faults();
         assert!(faults.is_empty(), "{}", faults[0]);
     }
+    passed
 }
 
 /// Walks the own figure towards a place. Returns whether it is there.
@@ -168,15 +174,14 @@ fn a_server_that_breaks_down_is_missed_soon() {
     });
     server.0.kill().unwrap();
     server.0.wait().unwrap();
-    let start = Instant::now();
-    until(&mut game, "the end", |game| {
+    let passed = until(&mut game, "the end", |game| {
         matches!(game.connection(), Connection::Ended(_))
     });
     let end = Connection::Ended("the server is not running any more".to_owned());
     // Not every system says that nobody listens. This one does.
     if cfg!(target_os = "linux") {
         assert_eq!(game.connection(), end);
-        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(passed < Duration::from_secs(5), "{passed:?}");
     }
 }
 
