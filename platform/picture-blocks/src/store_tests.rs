@@ -362,3 +362,24 @@ fn other_things_are_kept_with_the_pictures() {
     fs::remove_dir_all(&given.0).unwrap();
     assert_eq!(fresh().find(sum), None);
 }
+
+#[test]
+fn work_that_is_held_begins_once_it_is_let_go() {
+    let folder = Folder::new("held");
+    let store = store(&folder);
+    let sums = [1, 2].map(|seed| Sum::of(64, 64, Kind::Color, &picture(seed)));
+    let (tell, told) = std::sync::mpsc::channel();
+    for (sum, ends) in sums.into_iter().zip([false, true]) {
+        store.hold(true);
+        let tell = tell.clone();
+        store.later(sum, 1, move || (tell.send(()), None).1, drop);
+        assert!(told.recv_timeout(CALM + CALM / 4).is_err(), "it waits");
+        if ends {
+            store.finish();
+            assert_eq!(told.try_recv(), Ok(()));
+        } else {
+            store.hold(false);
+            assert_eq!(told.recv(), Ok(()));
+        }
+    }
+}
