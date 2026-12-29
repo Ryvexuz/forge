@@ -126,11 +126,18 @@ impl fmt::Display for Weno5Error {
 impl std::error::Error for Weno5Error {}
 
 /// Jiang-Shu smoothness indicators `beta_0..beta_2` of the three substencils.
+#[inline]
 fn smoothness(v: &[f64; 5]) -> [f64; 3] {
     let [a, b, c, d, e] = *v;
-    let b0 = 13.0 / 12.0 * (a - 2.0 * b + c).powi(2) + 0.25 * (a - 4.0 * b + 3.0 * c).powi(2);
-    let b1 = 13.0 / 12.0 * (b - 2.0 * c + d).powi(2) + 0.25 * (b - d).powi(2);
-    let b2 = 13.0 / 12.0 * (c - 2.0 * d + e).powi(2) + 0.25 * (3.0 * c - 4.0 * d + e).powi(2);
+    let s0a = a - 2.0 * b + c;
+    let s0b = a - 4.0 * b + 3.0 * c;
+    let s1a = b - 2.0 * c + d;
+    let s1b = b - d;
+    let s2a = c - 2.0 * d + e;
+    let s2b = 3.0 * c - 4.0 * d + e;
+    let b0 = (13.0 / 12.0) * (s0a * s0a) + 0.25 * (s0b * s0b);
+    let b1 = (13.0 / 12.0) * (s1a * s1a) + 0.25 * (s1b * s1b);
+    let b2 = (13.0 / 12.0) * (s2a * s2a) + 0.25 * (s2b * s2b);
     [b0, b1, b2]
 }
 
@@ -139,19 +146,23 @@ fn smoothness(v: &[f64; 5]) -> [f64; 3] {
 ///
 /// On smooth data they approach the linear weights `[0.1, 0.6, 0.3]`; a
 /// substencil crossing a discontinuity receives a weight near zero.
+#[inline]
 pub fn weno5_weights(v: [f64; 5], eps: f64) -> [f64; 3] {
     let beta = smoothness(&v);
-    let denom = [eps + beta[0], eps + beta[1], eps + beta[2]];
+    let d0 = eps + beta[0];
+    let d1 = eps + beta[1];
+    let d2 = eps + beta[2];
     // alpha_k = d_k / denom_k^2, scaled by min(denom)^2 so that a tiny `eps`
     // cannot underflow denom_k^2 to zero (each ratio lies in (0, 1]).
-    let m = denom[0].min(denom[1]).min(denom[2]);
-    let mut alpha = [0.0; 3];
-    for k in 0..3 {
-        let r = m / denom[k];
-        alpha[k] = LINEAR_WEIGHTS[k] * r * r;
-    }
-    let sum = alpha[0] + alpha[1] + alpha[2];
-    [alpha[0] / sum, alpha[1] / sum, alpha[2] / sum]
+    let m = d0.min(d1).min(d2);
+    let r0 = m / d0;
+    let r1 = m / d1;
+    let r2 = m / d2;
+    let a0 = LINEAR_WEIGHTS[0] * (r0 * r0);
+    let a1 = LINEAR_WEIGHTS[1] * (r1 * r1);
+    let a2 = LINEAR_WEIGHTS[2] * (r2 * r2);
+    let inv_sum = 1.0 / (a0 + a1 + a2);
+    [a0 * inv_sum, a1 * inv_sum, a2 * inv_sum]
 }
 
 /// WENO5-JS reconstruction of `v_{i+1/2}^-` from the cell averages
@@ -159,13 +170,14 @@ pub fn weno5_weights(v: [f64; 5], eps: f64) -> [f64; 3] {
 ///
 /// Exact for cell averages of quadratic polynomials. `eps` must be `> 0`; the
 /// validated entry points ([`rhs`], [`advance`]) guarantee this.
+#[inline]
 pub fn weno5_left(v: [f64; 5], eps: f64) -> f64 {
     let [a, b, c, d, e] = v;
-    let q0 = (2.0 * a - 7.0 * b + 11.0 * c) / 6.0;
-    let q1 = (-b + 5.0 * c + 2.0 * d) / 6.0;
-    let q2 = (2.0 * c + 5.0 * d - e) / 6.0;
+    let q0 = 2.0 * a - 7.0 * b + 11.0 * c;
+    let q1 = -b + 5.0 * c + 2.0 * d;
+    let q2 = 2.0 * c + 5.0 * d - e;
     let w = weno5_weights(v, eps);
-    w[0] * q0 + w[1] * q1 + w[2] * q2
+    (w[0] * q0 + w[1] * q1 + w[2] * q2) * (1.0 / 6.0)
 }
 
 /// Global Lax-Friedrichs splitting speed `max |f'(u)|`.
@@ -185,9 +197,39 @@ fn validate_inputs(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<(), Weno5
     Ok(())
 }
 
-/// Semi-discrete operator on an already validated state. Returns
-/// `NonFiniteState` if any intermediate overflowed.
-fn rhs_validated(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<Vec<f64>, Weno5Error> {
+/// Reusable scratch storage for periodic WENO5-JS + SSP-RK3 stepping.
+/// `fp` and `fm` carry 2 left ghost cells and 3 right ghost cells (length `n + 5`)
+/// so the reconstruction loop needs no modulo or `rem_euclid`.
+struct Weno5Workspace {
+    fp: Vec<f64>,
+    fm: Vec<f64>,
+    face: Vec<f64>,
+    l: Vec<f64>,
+    u1: Vec<f64>,
+    u2: Vec<f64>,
+}
+
+impl Weno5Workspace {
+    fn new(n: usize) -> Self {
+        Self {
+            fp: vec![0.0; n + 5],
+            fm: vec![0.0; n + 5],
+            face: vec![0.0; n],
+            l: vec![0.0; n],
+            u1: vec![0.0; n],
+            u2: vec![0.0; n],
+        }
+    }
+}
+
+/// Semi-discrete operator on an already validated state, writing into `ws.l`.
+/// Returns `NonFiniteState` if any intermediate overflowed.
+fn rhs_into(
+    u: &[f64],
+    flux: Flux,
+    cfg: &Weno5Config,
+    ws: &mut Weno5Workspace,
+) -> Result<(), Weno5Error> {
     let n = u.len();
     let alpha = max_speed(u, flux);
     if !alpha.is_finite() {
@@ -196,47 +238,64 @@ fn rhs_validated(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<Vec<f64>, W
     if alpha == 0.0 {
         // f'(u) = 0 everywhere means f(u) = 0 for both supported fluxes
         // (a = 0, or Burgers with u = 0): the state is stationary.
-        return Ok(vec![0.0; n]);
+        ws.l.fill(0.0);
+        return Ok(());
     }
-    let mut fp = Vec::with_capacity(n);
-    let mut fm = Vec::with_capacity(n);
-    for &x in u {
-        let f = flux.eval(x);
-        fp.push(0.5 * (f + alpha * x));
-        fm.push(0.5 * (f - alpha * x));
+    let fp = &mut ws.fp;
+    let fm = &mut ws.fm;
+    match flux {
+        Flux::LinearAdvection { a } => {
+            let cp = 0.5 * (a + alpha);
+            let cm = 0.5 * (a - alpha);
+            for (i, &x) in u.iter().enumerate() {
+                fp[i + 2] = cp * x;
+                fm[i + 2] = cm * x;
+            }
+        }
+        Flux::Burgers => {
+            for (i, &x) in u.iter().enumerate() {
+                let f = 0.5 * x * x;
+                fp[i + 2] = 0.5 * (f + alpha * x);
+                fm[i + 2] = 0.5 * (f - alpha * x);
+            }
+        }
     }
-    let at = |i: usize, k: isize| -> usize { (i as isize + k).rem_euclid(n as isize) as usize };
-    // face[i] is the numerical flux at x_{i+1/2}.
-    let mut face = Vec::with_capacity(n);
-    for i in 0..n {
-        let plus = weno5_left(
-            [
-                fp[at(i, -2)],
-                fp[at(i, -1)],
-                fp[i],
-                fp[at(i, 1)],
-                fp[at(i, 2)],
-            ],
-            cfg.eps,
-        );
-        let minus = weno5_left(
-            [
-                fm[at(i, 3)],
-                fm[at(i, 2)],
-                fm[at(i, 1)],
-                fm[i],
-                fm[at(i, -1)],
-            ],
-            cfg.eps,
-        );
-        face.push(plus + minus);
+    // Periodic ghost padding: 2 cells on the left (`i - 2`, `i - 1`) and 3 on the right (`i + 1..=i + 3`).
+    fp[0] = fp[n];
+    fp[1] = fp[n + 1];
+    fp[n + 2] = fp[2];
+    fp[n + 3] = fp[3];
+    fp[n + 4] = fp[4];
+
+    fm[0] = fm[n];
+    fm[1] = fm[n + 1];
+    fm[n + 2] = fm[2];
+    fm[n + 3] = fm[3];
+    fm[n + 4] = fm[4];
+
+    let eps = cfg.eps;
+    let face = &mut ws.face;
+    for (i, face_slot) in face.iter_mut().enumerate() {
+        let p = i + 2;
+        let plus = weno5_left([fp[p - 2], fp[p - 1], fp[p], fp[p + 1], fp[p + 2]], eps);
+        let minus = weno5_left([fm[p + 3], fm[p + 2], fm[p + 1], fm[p], fm[p - 1]], eps);
+        *face_slot = plus + minus;
     }
+
     let inv_dx = 1.0 / cfg.dx;
-    let out: Vec<f64> = (0..n)
-        .map(|i| -(face[i] - face[at(i, -1)]) * inv_dx)
-        .collect();
-    if out.iter().all(|x| x.is_finite()) {
-        Ok(out)
+    let out = &mut ws.l;
+    out[0] = -(face[0] - face[n - 1]) * inv_dx;
+    let mut prev = face[0];
+    let mut ok = out[0].is_finite();
+    for i in 1..n {
+        let cur = face[i];
+        let v = -(cur - prev) * inv_dx;
+        out[i] = v;
+        ok &= v.is_finite();
+        prev = cur;
+    }
+    if ok {
+        Ok(())
     } else {
         Err(Weno5Error::NonFiniteState)
     }
@@ -246,7 +305,9 @@ fn rhs_validated(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<Vec<f64>, W
 /// periodic grid.
 pub fn rhs(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<Vec<f64>, Weno5Error> {
     validate_inputs(u, flux, cfg)?;
-    rhs_validated(u, flux, cfg)
+    let mut ws = Weno5Workspace::new(u.len());
+    rhs_into(u, flux, cfg, &mut ws)?;
+    Ok(ws.l)
 }
 
 /// Largest stable time step `cfl * dx / max |f'(u)|`; `f64::INFINITY` when the
@@ -261,30 +322,37 @@ pub fn stable_dt(u: &[f64], flux: Flux, cfg: &Weno5Config) -> Result<f64, Weno5E
     }
 }
 
-fn step_validated(
-    u: &[f64],
+fn step_into(
+    u: &mut [f64],
     flux: Flux,
     cfg: &Weno5Config,
     dt: f64,
-) -> Result<Vec<f64>, Weno5Error> {
-    let l0 = rhs_validated(u, flux, cfg)?;
-    let u1: Vec<f64> = u.iter().zip(&l0).map(|(&x, &l)| x + dt * l).collect();
-    let l1 = rhs_validated(&u1, flux, cfg)?;
-    let u2: Vec<f64> = u
-        .iter()
-        .zip(&u1)
-        .zip(&l1)
-        .map(|((&x, &y), &l)| 0.75 * x + 0.25 * (y + dt * l))
-        .collect();
-    let l2 = rhs_validated(&u2, flux, cfg)?;
-    let out: Vec<f64> = u
-        .iter()
-        .zip(&u2)
-        .zip(&l2)
-        .map(|((&x, &y), &l)| x / 3.0 + 2.0 / 3.0 * (y + dt * l))
-        .collect();
-    if out.iter().all(|x| x.is_finite()) {
-        Ok(out)
+    ws: &mut Weno5Workspace,
+) -> Result<(), Weno5Error> {
+    rhs_into(u, flux, cfg, ws)?;
+    for i in 0..u.len() {
+        ws.u1[i] = u[i] + dt * ws.l[i];
+    }
+    let u1_ptr = std::mem::take(&mut ws.u1);
+    let r1 = rhs_into(&u1_ptr, flux, cfg, ws);
+    ws.u1 = u1_ptr;
+    r1?;
+    for i in 0..u.len() {
+        ws.u2[i] = 0.75 * u[i] + 0.25 * (ws.u1[i] + dt * ws.l[i]);
+    }
+    let u2_ptr = std::mem::take(&mut ws.u2);
+    let r2 = rhs_into(&u2_ptr, flux, cfg, ws);
+    ws.u2 = u2_ptr;
+    r2?;
+    let mut ok = true;
+    for i in 0..u.len() {
+        let v = u[i] * (1.0 / 3.0) + (2.0 / 3.0) * (ws.u2[i] + dt * ws.l[i]);
+        ws.u1[i] = v;
+        ok &= v.is_finite();
+    }
+    if ok {
+        u.copy_from_slice(&ws.u1);
+        Ok(())
     } else {
         Err(Weno5Error::NonFiniteState)
     }
@@ -302,7 +370,10 @@ pub fn step_ssp_rk3(
     if !(dt.is_finite() && dt >= 0.0) {
         return Err(Weno5Error::InvalidConfig);
     }
-    step_validated(u, flux, cfg, dt)
+    let mut state = u.to_vec();
+    let mut ws = Weno5Workspace::new(u.len());
+    step_into(&mut state, flux, cfg, dt, &mut ws)?;
+    Ok(state)
 }
 
 /// Integrates from `t = 0` to `t_end` (finite, `>= 0`) with
@@ -320,6 +391,7 @@ pub fn advance(
         return Err(Weno5Error::InvalidConfig);
     }
     let mut state = u.to_vec();
+    let mut ws = Weno5Workspace::new(u.len());
     let mut t = 0.0_f64;
     while t < t_end {
         let alpha = max_speed(&state, flux);
@@ -332,7 +404,7 @@ pub fn advance(
         let remaining = t_end - t;
         let dt = cfg.cfl * cfg.dx / alpha;
         if dt >= remaining {
-            state = step_validated(&state, flux, cfg, remaining)?;
+            step_into(&mut state, flux, cfg, remaining, &mut ws)?;
             break;
         }
         let next = t + dt;
@@ -340,7 +412,7 @@ pub fn advance(
             // dt is below the resolution of t: t_end needs more than ~2^53 steps.
             return Err(Weno5Error::InvalidConfig);
         }
-        state = step_validated(&state, flux, cfg, dt)?;
+        step_into(&mut state, flux, cfg, dt, &mut ws)?;
         t = next;
     }
     Ok(state)

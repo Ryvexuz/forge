@@ -155,7 +155,8 @@ pub struct PressureWorkspace {
     rhs: Vec<f64>,
     visited: Vec<bool>,
     pinned: Vec<bool>,
-    active_id: Vec<i32>,
+    /// 1-based active DOF index (`0` = inactive/boundary/pinned sentinel).
+    active_id: Vec<u32>,
     phi: Vec<f64>,
     fluid_list: Vec<usize>,
     prev_fluid_list: Vec<usize>,
@@ -164,11 +165,17 @@ pub struct PressureWorkspace {
     comp: Vec<usize>,
     a_diag: Vec<f64>,
     a_inv_diag: Vec<f64>,
-    a_nbs: Vec<[i32; 6]>,
+    /// Lower neighbors `[-x, -y, -z]` (1-based indices into sentinel-padded vectors; `0` = absent).
+    a_nbs_lo: Vec<[u32; 3]>,
+    /// Upper neighbors `[+x, +y, +z]` (1-based indices into sentinel-padded vectors; `0` = absent).
+    a_nbs_hi: Vec<[u32; 3]>,
     r: Vec<f64>,
+    /// Sentinel-padded (`len = m + 1`, index `0` always `0.0`).
     z: Vec<f64>,
+    /// Sentinel-padded (`len = m + 1`, index `0` always `0.0`).
     d: Vec<f64>,
     q: Vec<f64>,
+    /// Sentinel-padded (`len = m + 1`, index `0` always `0.0`).
     phi_act: Vec<f64>,
 }
 
@@ -220,17 +227,17 @@ impl PressureSolver {
             ws.rhs.resize(n_cells, 0.0);
             ws.visited.resize(n_cells, false);
             ws.pinned.resize(n_cells, false);
-            ws.active_id.resize(n_cells, -1);
+            ws.active_id.resize(n_cells, 0);
             ws.phi.resize(n_cells, 0.0);
             ws.visited.fill(false);
             ws.pinned.fill(false);
-            ws.active_id.fill(-1);
+            ws.active_id.fill(0);
             ws.phi.fill(0.0);
         } else {
             for &c in &ws.prev_fluid_list {
                 ws.visited[c] = false;
                 ws.pinned[c] = false;
-                ws.active_id[c] = -1;
+                ws.active_id[c] = 0;
                 ws.phi[c] = 0.0;
             }
         }
@@ -277,7 +284,7 @@ impl PressureSolver {
             let k = c / stride_k;
             ws.visited[c] = false;
             ws.pinned[c] = false;
-            ws.active_id[c] = -1;
+            ws.active_id[c] = 0;
             ws.phi[c] = 0.0;
 
             let mut d = 0.0;
@@ -423,8 +430,8 @@ impl PressureSolver {
         ws.active_cells.clear();
         for &c in &ws.fluid_list {
             if !ws.pinned[c] && ws.diag[c] > 0.0 {
-                let idx = ws.active_cells.len() as i32;
-                ws.active_id[c] = idx;
+                let idx1 = (ws.active_cells.len() + 1) as u32;
+                ws.active_id[c] = idx1;
                 ws.active_cells.push(c);
                 let rc = ws.rhs[c];
                 rhs_sq += rc * rc;
@@ -447,49 +454,60 @@ impl PressureSolver {
             let m = ws.active_cells.len();
             ws.a_diag.clear();
             ws.a_inv_diag.clear();
-            ws.a_nbs.clear();
+            ws.a_nbs_lo.clear();
+            ws.a_nbs_hi.clear();
             ws.r.clear();
-            ws.z.resize(m, 0.0);
-            ws.d.resize(m, 0.0);
+            ws.z.resize(m + 1, 0.0);
+            ws.d.resize(m + 1, 0.0);
             ws.q.resize(m, 0.0);
+            ws.phi_act.resize(m + 1, 0.0);
+            ws.z[0] = 0.0;
+            ws.d[0] = 0.0;
+            ws.phi_act[0] = 0.0;
             let inv_scale = dt / rho;
             let mut has_warm = false;
-            ws.phi_act.resize(m, 0.0);
             for (idx, &c) in ws.active_cells.iter().enumerate() {
                 let i = c % nx;
                 let j = (c / nx) % ny;
                 let k = c / stride_k;
-                let nbs = [
-                    if i > 0 { ws.active_id[c - 1] } else { -1 },
-                    if i + 1 < nx { ws.active_id[c + 1] } else { -1 },
-                    if j > 0 { ws.active_id[c - nx] } else { -1 },
-                    if j + 1 < ny { ws.active_id[c + nx] } else { -1 },
-                    if k > 0 { ws.active_id[c - stride_k] } else { -1 },
-                    if k + 1 < nz { ws.active_id[c + stride_k] } else { -1 },
+                let lo = [
+                    if i > 0 { ws.active_id[c - 1] } else { 0 },
+                    if j > 0 { ws.active_id[c - nx] } else { 0 },
+                    if k > 0 { ws.active_id[c - stride_k] } else { 0 },
+                ];
+                let hi = [
+                    if i + 1 < nx { ws.active_id[c + 1] } else { 0 },
+                    if j + 1 < ny { ws.active_id[c + nx] } else { 0 },
+                    if k + 1 < nz { ws.active_id[c + stride_k] } else { 0 },
                 ];
                 let dc = ws.diag[c];
                 ws.a_diag.push(dc);
                 ws.a_inv_diag.push(1.0 / dc);
-                ws.a_nbs.push(nbs);
+                ws.a_nbs_lo.push(lo);
+                ws.a_nbs_hi.push(hi);
                 ws.r.push(ws.rhs[c]);
                 let p_warm = grid.p[c] * inv_scale;
                 if p_warm != 0.0 {
                     has_warm = true;
                 }
-                ws.phi_act[idx] = p_warm;
+                ws.phi_act[idx + 1] = p_warm;
             }
             let mut pre_solved = false;
             let mut init_abs = rhs_norm;
             let mut init_rel = 1.0;
             if has_warm {
                 let mut r0_sq = 0.0;
+                let phi_s = &ws.phi_act;
                 for idx in 0..m {
-                    let mut ax = ws.a_diag[idx] * ws.phi_act[idx];
-                    for &nb in &ws.a_nbs[idx] {
-                        if nb >= 0 {
-                            ax -= ws.phi_act[nb as usize];
-                        }
-                    }
+                    let lo = ws.a_nbs_lo[idx];
+                    let hi = ws.a_nbs_hi[idx];
+                    let ax = ws.a_diag[idx] * phi_s[idx + 1]
+                        - phi_s[lo[0] as usize]
+                        - phi_s[hi[0] as usize]
+                        - phi_s[lo[1] as usize]
+                        - phi_s[hi[1] as usize]
+                        - phi_s[lo[2] as usize]
+                        - phi_s[hi[2] as usize];
                     let ri = ws.rhs[ws.active_cells[idx]] - ax;
                     ws.r[idx] = ri;
                     r0_sq += ri * ri;
@@ -511,127 +529,128 @@ impl PressureSolver {
 
             if pre_solved {
                 for (idx, &c) in ws.active_cells.iter().enumerate() {
-                    ws.phi[c] = ws.phi_act[idx];
+                    ws.phi[c] = ws.phi_act[idx + 1];
                 }
                 iterations = 0;
                 abs_residual = init_abs;
                 rel_residual = init_rel;
             } else {
-            let mut rz = apply_ssor_precond(
-                nz == 1,
-                m,
-                &ws.a_inv_diag,
-                &ws.a_nbs,
-                &ws.r,
-                &mut ws.z,
-            );
-            ws.d.copy_from_slice(&ws.z);
-
-            let mut solved = false;
-            let mut iters_done = 0usize;
-            let mut final_abs = init_abs;
-            let mut final_rel = init_rel;
-
-            for iter in 1..=config.max_iterations {
-                iters_done = iter;
-                let mut dq = 0.0;
-                let d_slice = &ws.d;
-                if nz == 1 {
-                    for idx in 0..m {
-                        let di = d_slice[idx];
-                        let nbs = ws.a_nbs[idx];
-                        let mut sum = ws.a_diag[idx] * di;
-                        if nbs[0] >= 0 {
-                            sum -= d_slice[nbs[0] as usize];
-                        }
-                        if nbs[1] >= 0 {
-                            sum -= d_slice[nbs[1] as usize];
-                        }
-                        if nbs[2] >= 0 {
-                            sum -= d_slice[nbs[2] as usize];
-                        }
-                        if nbs[3] >= 0 {
-                            sum -= d_slice[nbs[3] as usize];
-                        }
-                        ws.q[idx] = sum;
-                        dq += di * sum;
-                    }
-                } else {
-                    for idx in 0..m {
-                        let di = d_slice[idx];
-                        let nbs = ws.a_nbs[idx];
-                        let mut sum = ws.a_diag[idx] * di;
-                        for nb in nbs {
-                            if nb >= 0 {
-                                sum -= d_slice[nb as usize];
-                            }
-                        }
-                        ws.q[idx] = sum;
-                        dq += di * sum;
-                    }
-                }
-                if !dq.is_finite() {
-                    return Err(FluidsError::non_finite("PCG d^T A d became non-finite"));
-                }
-                if dq <= 0.0 {
-                    break;
-                }
-                let alpha = rz / dq;
-                if !alpha.is_finite() {
-                    return Err(FluidsError::non_finite("PCG alpha became non-finite"));
-                }
-
-                let mut r_sq = 0.0;
-                for idx in 0..m {
-                    ws.phi_act[idx] += alpha * ws.d[idx];
-                    let ri = ws.r[idx] - alpha * ws.q[idx];
-                    ws.r[idx] = ri;
-                    r_sq += ri * ri;
-                }
-                let r_norm = r_sq.sqrt();
-                if !r_norm.is_finite() {
-                    return Err(FluidsError::non_finite("PCG residual norm became non-finite"));
-                }
-                final_abs = r_norm;
-                final_rel = r_norm / rhs_norm;
-                if final_rel <= config.residual_tol {
-                    solved = true;
-                    break;
-                }
-
-                let rz_new = apply_ssor_precond(
+                let mut rz = apply_ssor_precond(
                     nz == 1,
                     m,
                     &ws.a_inv_diag,
-                    &ws.a_nbs,
+                    &ws.a_nbs_lo,
+                    &ws.a_nbs_hi,
                     &ws.r,
                     &mut ws.z,
                 );
-                if !rz_new.is_finite() || rz == 0.0 {
-                    break;
-                }
-                let beta = rz_new / rz;
-                if !beta.is_finite() {
-                    return Err(FluidsError::non_finite("PCG beta became non-finite"));
-                }
-                for idx in 0..m {
-                    ws.d[idx] = ws.z[idx] + beta * ws.d[idx];
-                }
-                rz = rz_new;
-            }
+                ws.d[..=m].copy_from_slice(&ws.z[..=m]);
 
-            if !solved {
-                return Err(FluidsError::non_convergence(format!(
-                    "PCG failed to reach residual_tol={:.2e} within {} iterations (rel_residual={:.6e})",
-                    config.residual_tol, iters_done, final_rel
-                )));
-            }
-            for (idx, &c) in ws.active_cells.iter().enumerate() {
-                ws.phi[c] = ws.phi_act[idx];
-            }
-            iterations = iters_done;
-            abs_residual = final_abs;
-            rel_residual = final_rel;
+                let mut solved = false;
+                let mut iters_done = 0usize;
+                let mut final_abs = init_abs;
+                let mut final_rel = init_rel;
+
+                for iter in 1..=config.max_iterations {
+                    iters_done = iter;
+                    let mut dq = 0.0;
+                    let d_slice = &ws.d[..=m];
+                    let a_diag = &ws.a_diag[..m];
+                    let nbs_lo = &ws.a_nbs_lo[..m];
+                    let nbs_hi = &ws.a_nbs_hi[..m];
+                    let q_slice = &mut ws.q[..m];
+                    if nz == 1 {
+                        for idx in 0..m {
+                            let di = d_slice[idx + 1];
+                            let lo = nbs_lo[idx];
+                            let hi = nbs_hi[idx];
+                            let sum = a_diag[idx] * di
+                                - d_slice[lo[0] as usize]
+                                - d_slice[hi[0] as usize]
+                                - d_slice[lo[1] as usize]
+                                - d_slice[hi[1] as usize];
+                            q_slice[idx] = sum;
+                            dq += di * sum;
+                        }
+                    } else {
+                        for idx in 0..m {
+                            let di = d_slice[idx + 1];
+                            let lo = nbs_lo[idx];
+                            let hi = nbs_hi[idx];
+                            let sum = a_diag[idx] * di
+                                - d_slice[lo[0] as usize]
+                                - d_slice[hi[0] as usize]
+                                - d_slice[lo[1] as usize]
+                                - d_slice[hi[1] as usize]
+                                - d_slice[lo[2] as usize]
+                                - d_slice[hi[2] as usize];
+                            q_slice[idx] = sum;
+                            dq += di * sum;
+                        }
+                    }
+                    if !dq.is_finite() {
+                        return Err(FluidsError::non_finite("PCG d^T A d became non-finite"));
+                    }
+                    if dq <= 0.0 {
+                        break;
+                    }
+                    let alpha = rz / dq;
+                    if !alpha.is_finite() {
+                        return Err(FluidsError::non_finite("PCG alpha became non-finite"));
+                    }
+
+                    let mut r_sq = 0.0;
+                    for idx in 0..m {
+                        ws.phi_act[idx + 1] += alpha * ws.d[idx + 1];
+                        let ri = ws.r[idx] - alpha * ws.q[idx];
+                        ws.r[idx] = ri;
+                        r_sq += ri * ri;
+                    }
+                    let r_norm = r_sq.sqrt();
+                    if !r_norm.is_finite() {
+                        return Err(FluidsError::non_finite("PCG residual norm became non-finite"));
+                    }
+                    final_abs = r_norm;
+                    final_rel = r_norm / rhs_norm;
+                    if final_rel <= config.residual_tol {
+                        solved = true;
+                        break;
+                    }
+
+                    let rz_new = apply_ssor_precond(
+                        nz == 1,
+                        m,
+                        &ws.a_inv_diag,
+                        &ws.a_nbs_lo,
+                        &ws.a_nbs_hi,
+                        &ws.r,
+                        &mut ws.z,
+                    );
+                    if !rz_new.is_finite() || rz == 0.0 {
+                        break;
+                    }
+                    let beta = rz_new / rz;
+                    if !beta.is_finite() {
+                        return Err(FluidsError::non_finite("PCG beta became non-finite"));
+                    }
+                    for idx in 1..=m {
+                        ws.d[idx] = ws.z[idx] + beta * ws.d[idx];
+                    }
+                    rz = rz_new;
+                }
+
+                if !solved {
+                    return Err(FluidsError::non_convergence(format!(
+                        "PCG failed to reach residual_tol={:.2e} within {} iterations (rel_residual={:.6e})",
+                        config.residual_tol, iters_done, final_rel
+                    )));
+                }
+                for (idx, &c) in ws.active_cells.iter().enumerate() {
+                    ws.phi[c] = ws.phi_act[idx + 1];
+                }
+                iterations = iters_done;
+                abs_residual = final_abs;
+                rel_residual = final_rel;
             }
         }
 
@@ -801,65 +820,38 @@ fn apply_ssor_precond(
     is_2d: bool,
     m: usize,
     inv_diag: &[f64],
-    nbs: &[[i32; 6]],
+    nbs_lo: &[[u32; 3]],
+    nbs_hi: &[[u32; 3]],
     r: &[f64],
     z: &mut [f64],
 ) -> f64 {
+    debug_assert_eq!(z[0], 0.0);
     let mut rz = 0.0;
     if is_2d {
         for idx in 0..m {
-            let nb = nbs[idx];
-            let mut sum = r[idx];
-            if nb[0] >= 0 {
-                sum += z[nb[0] as usize];
-            }
-            if nb[2] >= 0 {
-                sum += z[nb[2] as usize];
-            }
-            z[idx] = sum * inv_diag[idx];
+            let lo = nbs_lo[idx];
+            z[idx + 1] = (r[idx] + z[lo[0] as usize] + z[lo[1] as usize]) * inv_diag[idx];
         }
         for idx in (0..m).rev() {
-            let nb = nbs[idx];
-            let mut sum = 0.0;
-            if nb[1] >= 0 {
-                sum += z[nb[1] as usize];
-            }
-            if nb[3] >= 0 {
-                sum += z[nb[3] as usize];
-            }
-            let zi = z[idx] + sum * inv_diag[idx];
-            z[idx] = zi;
+            let hi = nbs_hi[idx];
+            let zi = z[idx + 1] + (z[hi[0] as usize] + z[hi[1] as usize]) * inv_diag[idx];
+            z[idx + 1] = zi;
             rz += r[idx] * zi;
         }
     } else {
         for idx in 0..m {
-            let nb = nbs[idx];
-            let mut sum = r[idx];
-            if nb[0] >= 0 {
-                sum += z[nb[0] as usize];
-            }
-            if nb[2] >= 0 {
-                sum += z[nb[2] as usize];
-            }
-            if nb[4] >= 0 {
-                sum += z[nb[4] as usize];
-            }
-            z[idx] = sum * inv_diag[idx];
+            let lo = nbs_lo[idx];
+            z[idx + 1] = (r[idx]
+                + z[lo[0] as usize]
+                + z[lo[1] as usize]
+                + z[lo[2] as usize])
+                * inv_diag[idx];
         }
         for idx in (0..m).rev() {
-            let nb = nbs[idx];
-            let mut sum = 0.0;
-            if nb[1] >= 0 {
-                sum += z[nb[1] as usize];
-            }
-            if nb[3] >= 0 {
-                sum += z[nb[3] as usize];
-            }
-            if nb[5] >= 0 {
-                sum += z[nb[5] as usize];
-            }
-            let zi = z[idx] + sum * inv_diag[idx];
-            z[idx] = zi;
+            let hi = nbs_hi[idx];
+            let zi = z[idx + 1]
+                + (z[hi[0] as usize] + z[hi[1] as usize] + z[hi[2] as usize]) * inv_diag[idx];
+            z[idx + 1] = zi;
             rz += r[idx] * zi;
         }
     }
