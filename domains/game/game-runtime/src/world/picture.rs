@@ -16,7 +16,7 @@ use vfx::Running;
 
 use super::decals::{ShownDecal, ShownTrack, hung};
 use super::effects::LoadedEffect;
-use super::entities::Entity;
+use super::entities::{Entity, Kind};
 use super::game::Game;
 use super::look::lit;
 use super::materials::ShownDress;
@@ -239,11 +239,8 @@ impl World {
     /// Vehicles with all that hangs on them, such as doors and wheels, but not who sits in them.
     fn of_vehicles(&self) -> BTreeSet<EntityId> {
         // Nothing asks where there are no decals.
-        let all = self
-            .entities
-            .iter()
-            .filter(|_| !self.level.decals.is_empty());
-        let vehicles = all.filter(|(_, thing)| thing.components.vehicle.is_some());
+        let all = self.entities.of_kind(Kind::Vehicle);
+        let vehicles = all.filter(|_| !self.level.decals.is_empty());
         let parts = vehicles.flat_map(|(id, _)| self.entities.subtree(id));
         parts.filter(|&id| self.animation(id).is_none()).collect()
     }
@@ -255,7 +252,7 @@ impl World {
         if terrain.is_none_or(|terrain| terrain.plants.is_empty()) {
             return Vec::new();
         }
-        let all = self.entities.iter().flat_map(|(id, thing)| {
+        let all = self.entities.of_kind(Kind::Heavy).flat_map(|(id, thing)| {
             let at = thing.drawn(part);
             let away = at.translation - eye;
             if away.x.hypot(away.z) > REACH_M || self.is_hidden(id) {
@@ -337,17 +334,11 @@ impl World {
 
     /// The camera that is marked active, else the first one, and which that is.
     fn own_view(&self, part: f32) -> (View, Option<EntityId>) {
-        let mut view: Option<(bool, (View, Option<EntityId>))> = None;
-        for (id, thing) in self.entities.iter() {
-            if let Some(camera) = &thing.components.camera
-                && view.is_none_or(|(active, _)| camera.active && !active)
-            {
-                let seen = seen_by(&self.camera_now(id, camera), thing.drawn(part));
-                view = Some((camera.active, (seen, Some(id))));
-            }
-        }
-        let size = self.level.document.world.size;
-        view.map_or_else(|| (overview(size), None), |(_, view)| view)
+        let own = self.entities.camera().and_then(|(id, thing)| {
+            let camera = self.camera_now(id, thing.components.camera.as_ref()?);
+            Some((seen_by(&camera, thing.drawn(part)), Some(id)))
+        });
+        own.unwrap_or_else(|| (overview(self.level.document.world.size), None))
     }
 }
 
@@ -368,14 +359,44 @@ impl Game {
         let mut broken = world.bodies.pieces(part);
         let vehicles = world.of_vehicles();
         let mut zones = Vec::new();
-        for (entity, thing) in world.entities().iter() {
-            let parts = &thing.components;
-            if let Some(zone) = &parts.finish {
+        // Most of the work is in the poses of figures, and each is for itself.
+        let moving: Vec<_> = (world.animations.iter())
+            .filter(|(id, _)| !world.is_hidden(**id))
+            .collect();
+        let poses = world.pool.each(moving.len(), |at| moving[at].1.shown(part));
+        let mut poses = moving.iter().map(|(id, _)| **id).zip(poses).peekable();
+        for (entity, thing) in world.entities().of_kind(Kind::Finish) {
+            if let Some(zone) = &thing.components.finish {
                 zones.push((entity, zone, thing.drawn(part)));
             }
-            if parts.model.is_none() && parts.light.is_none() && parts.decal.is_none() {
+        }
+        models.reserve(world.entities().len());
+        for (entity, seen) in world.entities().seen() {
+            // Both are in ascending order.
+            let mut pose = None;
+            while let Some((id, shown)) = poses.next_if(|(id, _)| *id <= entity) {
+                pose = (id == entity).then_some(shown);
+            }
+            if let Some(model) = seen.plain()
+                && pose.is_none()
+                && world.is_as_it_was(entity)
+                && !broken.contains_key(&entity)
+                && !vehicles.contains(&entity)
+            {
+                if !world.is_left_out(entity, seen) {
+                    let still = seen.still().copied();
+                    let place = still.or_else(|| {
+                        let thing = world.entities().get(entity)?;
+                        Some(rows(thing.drawn_model(part)))
+                    });
+                    models.extend(place.map(|place| ShownModel::new(entity, model, place)));
+                }
                 continue;
             }
+            let Some(thing) = world.entities().get(entity) else {
+                continue;
+            };
+            let parts = &thing.components;
             let pieces = broken.remove(&entity);
             if world.is_hidden(entity) {
                 continue;
@@ -414,7 +435,7 @@ impl Game {
                     entity,
                     model: &model.asset,
                     place: rows(thing.drawn_model(part)),
-                    pose: world.animation(entity).map(|moves| moves.shown(part)),
+                    pose,
                     tint,
                     glow,
                     takes,

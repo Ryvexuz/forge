@@ -1,12 +1,14 @@
 //! The 3D view: the picture of the level, handles and markers over it, and the
 //! mouse and keyboard in it.
 
+use std::collections::BTreeSet;
+
 use foundation::aabb::DAabb3;
 use foundation::mat::DMat4;
 use foundation::vec::DVec3;
 use game_editor::commands::{Step, changes};
 use game_editor::level_edit::{
-    Button, EditError, Keys, MarkOptions, Marks, PathMarkKind, Role, Shapes, Viewport,
+    Button, EditError, Keys, MarkOptions, Marks, PathMarkKind, Role, Shapes, State, Viewport,
 };
 use game_editor::session::{Session, kind_of};
 use reflect::command::Loose;
@@ -44,6 +46,8 @@ pub struct ViewPanel {
     pub handles: bool,
     pub navigation: Overlay,
     pub cuts: breaking::Overlay,
+    /// The icons and lines of the level, and what they are of.
+    marked: Option<(Marked, Marks)>,
     /// Flying, in metres a second.
     speed: f64,
     /// When the wheel last changed the speed, to show it for a moment.
@@ -66,6 +70,7 @@ impl Default for ViewPanel {
             handles: true,
             navigation: Overlay::default(),
             cuts: breaking::Overlay::default(),
+            marked: None,
             speed: SPEED,
             speed_changed: f64::NEG_INFINITY,
             held: None,
@@ -74,6 +79,14 @@ impl Default for ViewPanel {
             pixels: [1, 1],
         }
     }
+}
+
+/// Everything that icons and lines depend on.
+#[derive(PartialEq)]
+struct Marked {
+    state: State,
+    chosen: BTreeSet<u64>,
+    options: MarkOptions,
 }
 
 /// What the view shows.
@@ -335,7 +348,7 @@ impl ViewPanel {
     }
 
     fn paint(
-        &self,
+        &mut self,
         painter: &Painter,
         ui: &Ui,
         rect: Rect,
@@ -366,10 +379,22 @@ impl ViewPanel {
             all_colliders: self.all_colliders,
             ..MarkOptions::default()
         };
-        let marks = match self.marks {
-            true => session.editor.marks(session.shapes(), options),
-            false => Marks::default(),
-        };
+        let editor = &session.editor;
+        let same = self.marked.as_ref().is_some_and(|(of, _)| {
+            of.state == editor.state() && of.options == options && of.chosen == *editor.selection()
+        });
+        if !self.marks {
+            self.marked = None;
+        } else if !same {
+            let of = Marked {
+                state: editor.state(),
+                chosen: editor.selection().clone(),
+                options,
+            };
+            self.marked = Some((of, editor.marks(session.shapes(), options)));
+        }
+        let none = Marks::default();
+        let marks = self.marked.as_ref().map_or(&none, |(_, marks)| marks);
         for mark in &marks.lines {
             let color = match mark.role {
                 Role::Selection => p.warning,
@@ -388,6 +413,9 @@ impl ViewPanel {
                 continue;
             };
             let place = Rect::from_center_size(outside(rect, at), vec2(24.0, 24.0));
+            if !rect.intersects(place) {
+                continue;
+            }
             let (back, ink) = if mark.selected {
                 (p.selection, p.on_selection)
             } else {

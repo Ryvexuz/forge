@@ -20,6 +20,7 @@ use live_link::level_document::ZoneShape;
 
 use super::bank::{LevelSoundBanks, MusicSegmentDef, MusicStart};
 use super::crew::Task;
+use super::entities::Kind;
 use super::game::Game;
 use super::picture::View;
 use super::project::LoadedLevel;
@@ -335,9 +336,8 @@ impl Player {
         let level = &game.world().level;
         self.banks = level.banks.clone();
         let mut problems = Vec::new();
-        for name in level.sounds.keys() {
-            problems.extend(self.decode(game, name));
-        }
+        let names: Vec<&String> = level.sounds.keys().collect();
+        problems.extend(self.decode(game, &names));
 
         let seed = game.seed();
         if let Some(ref merged) = self.banks.merged_events {
@@ -363,17 +363,32 @@ impl Player {
         problems
     }
 
-    /// Gets a sound ready that the level brings along. Returns what is wrong with it.
-    fn decode(&mut self, game: &Game, name: &str) -> Option<String> {
+    /// Gets sounds ready that the level brings along, several at once. Returns what is wrong with them.
+    fn decode(&mut self, game: &Game, names: &[&String]) -> Vec<String> {
         let world = game.world();
-        let bytes = world.level.sounds.get(name)?;
-        let path = world.files.path(&world.level.document.assets[name]);
-        let (clip, problem) = match decode(bytes, &path, self.rate_of(name)) {
-            Ok(clip) => (Clip::Ready(clip, Instant::now()), None),
-            Err(error) => (Clip::Failed, Some(unplayable(name, &error))),
-        };
-        self.clips.insert(name.to_owned(), clip);
-        problem
+        let level = &world.level;
+        let brought = names.iter().filter_map(|name| {
+            let bytes = level.sounds.get(*name)?;
+            let path = world.files.path(&level.document.assets[*name]);
+            Some((*name, bytes, path, self.rate_of(name)))
+        });
+        let brought: Vec<_> = brought.collect();
+        let decoded = threads::each(brought.len(), |at| {
+            let (_, bytes, path, rate) = &brought[at];
+            decode(bytes, path, *rate)
+        });
+        let mut problems = Vec::new();
+        for ((name, ..), decoded) in brought.into_iter().zip(decoded) {
+            let clip = match decoded {
+                Ok(clip) => Clip::Ready(clip, Instant::now()),
+                Err(error) => {
+                    problems.push(unplayable(name, &error));
+                    Clip::Failed
+                }
+            };
+            self.clips.insert(name.clone(), clip);
+        }
+        problems
     }
 
     /// Takes the sounds that the language of the player has of its own. What plays goes on, and
@@ -383,13 +398,12 @@ impl Player {
         let (old, new) = (before.instead(), level.instead());
         let assets = level.document.assets.iter();
         let other = assets.filter(|(_, asset)| old.get(&asset.path) != new.get(&asset.path));
-        let mut problems = Vec::new();
-        for (name, _) in other {
+        let names: Vec<&String> = other.map(|(name, _)| name).collect();
+        for name in &names {
             // Those that are not there are read when somebody wants to hear them.
-            self.clips.remove(name);
-            problems.extend(self.decode(game, name));
+            self.clips.remove(*name);
         }
-        problems
+        self.decode(game, &names)
     }
 
     /// Reads those of the sounds that are not here, beside the game. Tells whether nothing has to
@@ -873,7 +887,7 @@ impl Player {
             ..ReverbParams::default()
         });
         let mut has_zones = false;
-        for (id, entity) in world.entities().iter() {
+        for (id, entity) in world.entities().of_kind(Kind::Reverb) {
             let Some(ref rev) = entity.components.reverb else {
                 continue;
             };

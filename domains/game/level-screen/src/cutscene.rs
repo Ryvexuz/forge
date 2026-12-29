@@ -263,7 +263,7 @@ impl LevelStage<'_> {
         let mut camera = self.viewport.camera;
         camera.orthographic = false;
         let view = camera.view(self.viewport.size())?;
-        Some(self.session.editor.picture(&view)?.view)
+        Some(self.session.editor.picture_without_models(&view)?.view)
     }
 
     fn look_through(&mut self, sequence: &Sequence, time: f64) {

@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use effect_screen::{Pictures, read_picture};
+use game_editor::level_edit::{Has, LevelEditor, State};
 use game_editor::session::Session;
 use game_runtime::world::{
-    GroundPicture, LaidMaterial, LoadedMaterial, Picture, ShownDress, materials_named,
+    GroundPicture, LaidMaterial, LoadedMaterial, ShownDress, ShownModel, materials_named,
 };
 use live_link::level_document::AssetKind;
 use material_screen::{MaterialScreen, Materials, placed, read_material};
@@ -49,6 +50,9 @@ pub struct Wearing {
     pictures: Pictures,
     /// By the path of the material, those that something in the level wears or may wear.
     known: BTreeMap<String, Known>,
+    /// The paths of those, and the level that they are of and whether a game ran.
+    paths: BTreeSet<String>,
+    of: Option<(State, bool)>,
     /// The pictures of all of them, by path.
     shown: Shown,
     /// Grows with each change of `shown` or `known`.
@@ -72,6 +76,8 @@ impl Wearing {
             files: Materials::new(root, read_material),
             pictures: Pictures::new(root, read_picture),
             known: BTreeMap::new(),
+            paths: BTreeSet::new(),
+            of: None,
             shown: BTreeMap::new(),
             changes: 0,
             problems: Vec::new(),
@@ -134,10 +140,10 @@ impl Wearing {
     }
 
     /// Puts the materials of the level onto the models of a picture of it.
-    pub fn dress<'a>(&'a self, session: &Session, picture: &mut Picture<'a>) {
+    pub fn dress<'a>(&'a self, session: &Session, models: &mut [ShownModel<'a>]) {
         let editor = &session.editor;
         let things = &editor.laid().things;
-        for shown in &mut picture.models {
+        for shown in models {
             // Roads and what stands along paths are no objects.
             let (file, materials) = match editor.model(shown.entity) {
                 Some(model) => (&model.asset, &model.materials),
@@ -175,22 +181,13 @@ impl Wearing {
     pub fn update(&mut self, ctx: &Context, session: &Session, beside: &Beside, plays: bool) {
         self.files.update();
         self.pictures.update();
-        let editor = &session.editor;
-        let level = editor.level();
-        let paths: BTreeSet<String> = if plays {
-            let assets = level.assets.values();
-            let all = assets.filter(|asset| asset.kind == AssetKind::Material);
-            all.map(|asset| asset.path.clone()).collect()
-        } else {
-            let models = editor.objects().filter_map(|id| editor.model(id));
-            let worn = models.flat_map(|model| model.materials.values());
-            let ground = level.terrain.iter().flat_map(|terrain| &terrain.layers);
-            let worn = worn.chain(ground.filter_map(|layer| layer.material.as_ref()));
-            let things = editor.laid().things.iter();
-            let worn = worn.chain(things.flat_map(|thing| thing.materials.values()));
-            worn.map(|asset| asset_path(level, asset)).collect()
-        };
+        let of = (session.editor.state(), plays);
+        if self.of.replace(of) != Some(of) {
+            self.paths = worn(&session.editor, plays);
+        }
+        let paths = std::mem::take(&mut self.paths);
         self.learn(ctx, beside, &paths);
+        self.paths = paths;
         if !plays {
             self.played = None;
         } else if self.played.is_none() {
@@ -236,6 +233,25 @@ impl Wearing {
         changed.collect()
     }
 
+    /// Whether a known material still comes from the same files and panels. Then so does all that it
+    /// is an instance of.
+    fn is_current(&mut self, ctx: &Context, beside: &Beside, path: &str) -> bool {
+        let Some(known) = self.known.get(path) else {
+            return false;
+        };
+        let files = &mut self.files;
+        known.sources.iter().all(|(path, source)| {
+            let now = match panel(beside, path) {
+                Some(panel) => Source::Panel(panel.revision()),
+                None => match files.get(ctx, path) {
+                    Some(Ok(file)) => Source::File(file),
+                    _ => return false,
+                },
+            };
+            now.same(source)
+        })
+    }
+
     /// The nodes of a material with the values of all its instances.
     fn chain(&mut self, ctx: &Context, beside: &Beside, path: &str) -> Chain {
         let mut sources = Vec::new();
@@ -272,6 +288,9 @@ impl Wearing {
         self.known.retain(|path, _| paths.contains(path));
         let mut changed = self.known.len() != before;
         for path in paths {
+            if self.is_current(ctx, beside, path) {
+                continue;
+            }
             let (whole, sources) = match self.chain(ctx, beside, path) {
                 Chain::Whole(whole, sources) => (*whole, sources),
                 Chain::Waits => continue,
@@ -320,6 +339,30 @@ impl Wearing {
             self.changes += 1;
         }
     }
+}
+
+/// The files of all materials that something in the level wears, or in a game may wear.
+fn worn(editor: &LevelEditor, plays: bool) -> BTreeSet<String> {
+    let level = editor.level();
+    if plays {
+        let assets = level.assets.values();
+        let all = assets.filter(|asset| asset.kind == AssetKind::Material);
+        return all.map(|asset| asset.path.clone()).collect();
+    }
+    let roll = editor.roll();
+    let models = roll.with(Has::MODEL);
+    let models = models.filter_map(|one| editor.model(one.id));
+    let worn = models.flat_map(|model| model.materials.values());
+    let ground = level.terrain.iter().flat_map(|terrain| &terrain.layers);
+    let worn = worn.chain(ground.filter_map(|layer| layer.material.as_ref()));
+    let things = editor.laid().things.iter();
+    let worn = worn.chain(things.flat_map(|thing| thing.materials.values()));
+    // Thousands of things wear the same few.
+    let names: BTreeSet<&String> = worn.collect();
+    names
+        .into_iter()
+        .map(|asset| asset_path(level, asset))
+        .collect()
 }
 
 /// The panel of a material, if it is open.

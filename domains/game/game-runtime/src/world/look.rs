@@ -19,7 +19,7 @@ use live_link::level_document::{self as level, Camera, Effect, GroundLayer, Ligh
 use vfx::Tuning;
 
 use super::effects::tuning_of;
-use super::entities::Entity;
+use super::entities::{Entity, Seen};
 use super::materials::{LoadedMaterial, ShownDress};
 use super::models::Model;
 use super::state::{STEP, World};
@@ -544,6 +544,24 @@ impl World {
             }
         }
         out
+    }
+
+    /// The same as [`Self::is_hidden`], sooner for what hangs on nothing.
+    pub(super) fn is_left_out(&self, entity: EntityId, seen: &Seen) -> bool {
+        match seen.alone() {
+            true => !self.looks.is_visible(entity).unwrap_or(true),
+            false => self.is_hidden(entity),
+        }
+    }
+
+    /// Whether neither scripts nor cutscenes have changed how its model looks, and it plays no
+    /// clip. They may have hidden it.
+    pub(super) fn is_as_it_was(&self, entity: EntityId) -> bool {
+        let looks = &self.looks;
+        !(looks.scenes.contains_key(&entity)
+            || looks.coats.contains_key(&entity)
+            || looks.outfits.contains_key(&entity)
+            || self.animations.contains_key(&entity))
     }
 
     /// Whether the entity or something that it hangs on is not to be seen.

@@ -39,6 +39,7 @@ impl LevelEditor {
     /// The joints of the level's models by asset name, as far as these have been read.
     pub fn set_figures(&mut self, figures: BTreeMap<String, Arc<Joints>>) {
         self.figures = figures;
+        self.around += 1;
     }
 
     /// The joint of the parent's figure that an object hangs on.

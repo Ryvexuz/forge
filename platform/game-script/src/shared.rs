@@ -3,12 +3,14 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::c_int;
 use std::ptr::NonNull;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use foundation::rng::Rng;
-use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState};
+use mlua::state::{GcIncParams, GcMode};
+use mlua::{Error, Function, Lua, MultiValue, Table, Thread, Value, VmState, ffi};
 
 use crate::fault::FaultKind;
 use crate::host::{EntityId, GameHost, ScriptBinding};
@@ -210,6 +212,10 @@ pub(crate) struct Shared {
     pub tick: Cell<u64>,
     /// Work the running entity has done in this step.
     pub work: Cell<u32>,
+    /// The most room that any interpreter had between its blocks when somebody looked.
+    gaps: Cell<usize>,
+    /// Bytes in use from which every unit of work looks for the exact use of memory.
+    near: Cell<usize>,
     call_started: Cell<Instant>,
     /// For how long the thread had run at some time before the call.
     ran_before: Cell<Duration>,
@@ -264,6 +270,8 @@ impl Shared {
             time: Cell::new(0.0),
             tick: Cell::new(0),
             work: Cell::new(0),
+            gaps: Cell::new(0),
+            near: Cell::new(limits.memory_per_script / 2),
             call_started: Cell::new(Instant::now()),
             ran_before: Cell::new(Duration::ZERO),
             stop: RefCell::new(None),
@@ -441,11 +449,26 @@ impl Shared {
         // leave a tenth free, so that full collections stay rare.
         let limit = self.limits.memory_per_script;
         let soft = limit - limit / 4;
-        if lua.used_memory() > soft {
+        let used = lua.used_memory();
+        // SAFETY: The count of bytes can be read at any time.
+        let bytes = lua.exec_raw_lua(|raw| unsafe { ffi::lua_totalbytes(raw.state(), -1) });
+        let gaps = self.gaps.get().max(used.saturating_sub(bytes));
+        self.gaps.set(gaps);
+        // With some room for gaps that grow until somebody looks again.
+        let near = soft.saturating_sub(gaps + limit / 16);
+        self.near.set(near.max(limit / 2));
+        if used > soft {
             lua.gc_collect()?;
-            if lua.used_memory() > soft - soft / 10 {
+            let kept = lua.used_memory();
+            if kept > soft - soft / 10 {
                 return Err(self.stop(lua, FaultKind::Memory));
             }
+            // By itself the interpreter lets garbage grow until twice as much is in use as it needs.
+            // If that is more than there may be, everything would be collected here at once again
+            // and again. With this it is done in small parts before.
+            let goal = (soft - soft / 8) * 100 / kept.max(1);
+            let goal = goal.clamp(110, 200) as c_int;
+            lua.gc_set_mode(GcMode::Incremental(GcIncParams::default().goal(goal)));
         }
         if self.work.get().is_multiple_of(CLOCK_INTERVAL) && self.is_stalled() {
             return Err(self.stop(lua, FaultKind::Stalled));
@@ -464,7 +487,7 @@ impl Shared {
         // numbers. Memory also has it at once when the use is anywhere near the limit.
         after <= self.limits.work_per_step
             && after / CLOCK_INTERVAL == work / CLOCK_INTERVAL
-            && bytes < self.limits.memory_per_script / 2
+            && bytes < self.near.get()
     }
 
     /// Counts work and stops the script once it has done too much.

@@ -35,6 +35,12 @@ pub trait Shapes {
         dray_aabb(ray, self.bounds(editor, id)?, f64::INFINITY)
     }
 
+    /// The objects that a ray through the level could hit. Whoever knows where they are can leave
+    /// out those that it goes past.
+    fn along(&self, editor: &LevelEditor, _ray: DRay) -> Vec<u64> {
+        editor.objects().collect()
+    }
+
     /// The box around a model of the asset table in its own space, for
     /// objects that collide like a model without showing it.
     fn model_bounds(&self, _asset: &str) -> Option<DAabb3> {
@@ -800,7 +806,7 @@ impl Viewport {
 /// The models that `ray` meets, and how far away.
 /// What a path put into the level counts as the object with the path.
 fn hits(editor: &LevelEditor, shapes: &impl Shapes, ray: DRay) -> impl Iterator<Item = (f64, u64)> {
-    let own = editor.objects().filter_map(move |id| {
+    let own = shapes.along(editor, ray).into_iter().filter_map(move |id| {
         shapes.bounds(editor, id)?;
         let ray = into_object(ray, &editor.world_matrix(id))?;
         Some((shapes.hit(editor, id, ray)?, id))

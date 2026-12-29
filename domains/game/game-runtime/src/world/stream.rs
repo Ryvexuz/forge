@@ -858,15 +858,27 @@ impl World {
     ) -> Kept {
         let level = &self.level;
         let prefab = self.stream.spawned.get(&root).cloned();
-        let ids = match &prefab {
-            Some(prefab) => spawned_ids(&level.document, root, prefab).collect(),
-            None => level.map.members(&level.document, root),
+        // Most of a level are things that nothing hangs on.
+        let (alone, several);
+        let ids: &[EntityId] = match &prefab {
+            None if level.map.is_alone(root) => {
+                alone = [root];
+                &alone
+            }
+            None => {
+                several = level.map.members(&level.document, root);
+                &several
+            }
+            Some(prefab) => {
+                several = spawned_ids(&level.document, root, prefab).collect();
+                &several
+            }
         };
         let mut kept = Kept {
             prefab,
             ..Kept::default()
         };
-        for id in ids {
+        for &id in ids {
             let Some(entity) = self.entities.get(id) else {
                 kept.missing.insert(id);
                 continue;
@@ -878,14 +890,16 @@ impl World {
             let local = self.place_at_last(id).unwrap_or_default();
             let tie = entity.tie().cloned();
             let moved = tie.is_some() || local != entity.start();
-            let velocity = match self.bodies.kind(id) {
+            let kind = self.bodies.kind(id);
+            let velocity = match kind {
+                _ if !self.bodies.may_move(id) => None,
                 Some(Body::Kinematic) => Some(self.bodies.drive(id)),
                 // Who keeps their balance has that in it.
                 _ if self.bodies.is_lifted(id) || self.bodies.is_unsteady(id) => None,
                 _ => self.bodies.velocity(id),
             };
-            let falls = matches!(self.bodies.kind(id), Some(Body::Dynamic { .. }));
-            let spin = self.bodies.fall(id).filter(|_| falls && velocity.is_some());
+            let falls = matches!(kind, Some(Body::Dynamic { .. })) && velocity.is_some();
+            let spin = falls.then(|| self.bodies.fall(id)).flatten();
             let given = entity.components.properties.iter();
             let same = given.len() == entity.properties.len()
                 && given

@@ -79,6 +79,8 @@ pub(super) struct Hands {
 
 /// Apart from the tokens of the screens, which count up from 0.
 const DRAGS: u64 = 1 << 63;
+/// Apart from the changes that are counted one by one.
+const ASIDE: u64 = 1 << 63;
 
 impl Hands {
     pub(super) fn gesture(&mut self) -> u64 {
@@ -256,7 +258,9 @@ impl LevelEditor {
         let act = std::mem::take(&mut self.act);
         let places = std::mem::take(&mut self.hands.places);
         let chosen = self.selection.clone();
+        let (before, aside) = self.step_aside();
         let done = work(self);
+        self.act_changes = before + (self.act_changes - aside);
         self.act = act;
         self.hands.places = places;
         if self.selection.is_empty() && chosen.iter().all(|id| self.act.guests.contains_key(id)) {
@@ -265,12 +269,23 @@ impl LevelEditor {
         done
     }
 
+    /// For the time that things are another way: a number of changes that [`Self::state`] had never
+    /// before. Gives the one until now, which has to come back, and that number.
+    fn step_aside(&mut self) -> (u64, u64) {
+        self.asides += 1;
+        // Nothing in there makes this many changes, and nobody counts this far.
+        let aside = ASIDE | self.asides << 24;
+        (std::mem::replace(&mut self.act_changes, aside), aside)
+    }
+
     /// Asks something while things are like this, without what somebody moved.
     pub(crate) fn while_acted<R>(&mut self, act: &mut Act, ask: impl FnOnce(&Self) -> R) -> R {
         // Swapped and not copied: there can be hundreds of roles.
         std::mem::swap(&mut self.act, act);
         let places = std::mem::take(&mut self.hands.places);
+        let (before, _) = self.step_aside();
         let answer = ask(self);
+        self.act_changes = before;
         std::mem::swap(&mut self.act, act);
         self.hands.places = places;
         answer

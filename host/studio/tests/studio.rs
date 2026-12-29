@@ -287,6 +287,7 @@ fn another_level_opens_after_the_first_is_saved_or_given_up() {
     );
 
     // And in the next run.
+    drop(h);
     let mut h = window(folder.settings(), &dialogs);
     h.settle();
     h.click(Role::Button, "b – gate");
@@ -531,4 +532,36 @@ fn heights_of_the_ground_come_and_go_through_dialogs() {
     assert_eq!(dialogs.answer(Some(&to)), Question::HeightsTo);
     wait(&mut h, &|_| to.exists());
     assert_eq!(std::fs::read(&to).unwrap(), numbers);
+}
+
+#[test]
+fn the_newest_settings_are_in_the_file_and_a_problem_is_told() {
+    let folder = Folder::new("kept");
+    let mut store = folder.settings();
+    assert_eq!(store.load().unwrap(), Settings::default());
+    let with = |width| Settings {
+        window: Some([width, 700]),
+        ..Settings::default()
+    };
+    for width in 1..=50 {
+        store.keep(&with(width), || {});
+    }
+    // It waits for the thread.
+    drop(store);
+    assert_eq!(folder.settings().load().unwrap(), with(50));
+    // What is kept first does not come after what is saved.
+    let mut store = folder.settings();
+    store.keep(&with(51), || {});
+    store.save(&with(52)).unwrap();
+    assert_eq!(folder.settings().load().unwrap(), with(52));
+    assert_eq!(store.problem(), None);
+
+    // A file where the folder should be.
+    std::fs::write(folder.0.join("none"), "").unwrap();
+    let mut store = Store::at(folder.0.join("none/studio.json"));
+    let (woken, wakes) = std::sync::mpsc::channel();
+    store.keep(&with(1), move || woken.send(()).unwrap());
+    wakes.recv().unwrap();
+    assert!(store.problem().unwrap().contains("were not saved"));
+    assert_eq!(store.problem(), None, "once");
 }

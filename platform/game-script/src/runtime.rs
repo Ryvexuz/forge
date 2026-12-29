@@ -10,7 +10,7 @@ use foundation::rng::{Rng, SplitMix64};
 use foundation::vec::Vec3;
 use mlua::{Function, IntoLuaMulti, Lua, MultiValue, Table, Value};
 
-use crate::api::{entity, entity_or_nil, from_lua, kind, set_material, to_lua, vector};
+use crate::api::{entity, entity_or_nil, from_lua, kind, set_material, to_lua, touch, vector};
 use crate::fault::{Fault, FaultKind};
 use crate::host::{EntityId, GameHost, LogLevel, ScriptBinding};
 use crate::interface::Handler;
@@ -1152,10 +1152,7 @@ impl ScriptRuntime {
                     } => {
                         let shared = self.shared.clone();
                         self.call_hook(me, Phase::Step, "on_collision", |lua| {
-                            let hit = lua.create_table_with_capacity(0, 4)?;
-                            hit.raw_set("point", vector(point))?;
-                            hit.raw_set("normal", vector(normal * side))?;
-                            hit.raw_set("impulse", impulse)?;
+                            let hit = touch(lua, point, normal * side, impulse)?;
                             set_material(lua, &shared, &hit, point, other)?;
                             Ok((entity(lua, other)?, hit))
                         });

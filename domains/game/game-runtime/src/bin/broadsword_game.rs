@@ -18,6 +18,7 @@ profiler::follow_memory!();
 
 fn main() -> ExitCode {
     threads::for_frames();
+    world::keep_pipelines("game");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut smoke_frames: Option<usize> = None;
     let mut level_path: Option<PathBuf> = None;

@@ -781,9 +781,30 @@ impl ModelLoader {
         known.values().filter(|p| p.strong_count() > 0).count()
     }
 
-    /// Prepares a model. This takes as long as copying all of it and, for the first model with
-    /// some kind of material, as compiling its shaders. Meant for a thread of its own.
+    /// Prepares a model that comes into a picture while others go on. This takes as long as copying all
+    /// of it and, for the first model with some kind of material, as compiling its shaders. Meant for a
+    /// thread of its own.
     pub fn load(&self, model: &Model) -> Result<LoadedModel, GpuError> {
+        let loaded = self.shelve_all(model)?;
+        guarded(&self.ctx, || self.prepare(&loaded))?;
+        Ok(loaded)
+    }
+
+    /// Has the pipelines made that such a model needs.
+    fn prepare(&self, loaded: &LoadedModel) {
+        let Some(model) = &loaded.shelved else { return };
+        for part in &model.parts {
+            if let Some(look) = &model.materials[part.material] {
+                // Where it will stand may turn it inside out.
+                for mirrored in [false, true] {
+                    let key = key_of(look, part, mirrored);
+                    self.pipelines.prepare(&self.ctx.device, &self.layouts, key);
+                }
+            }
+        }
+    }
+
+    fn shelve_all(&self, model: &Model) -> Result<LoadedModel, GpuError> {
         if let Some(reason) = self.ctx.lost() {
             return Err(GpuError::DeviceLost(reason));
         }
@@ -791,6 +812,16 @@ impl ModelLoader {
         let used = model.parts.iter().map(|part| part.material).collect();
         let pictures = self.pictures_of(model, &uses(model, &used))?;
         guarded(&self.ctx, || self.shelve(model, &used, pictures))
+    }
+
+    /// The same for a model that somebody waits for: all of its bytes are sent, so that
+    /// [`super::SceneRenderer::take_model`] returns its id at once, and the first picture with it makes the
+    /// pipelines that it needs, at the same time as those of all others.
+    pub fn load_now(&self, model: &Model) -> Result<LoadedModel, GpuError> {
+        let mut loaded = self.shelve_all(model)?;
+        let mut all = u64::MAX;
+        guarded(&self.ctx, || loaded.send(&mut all))?;
+        Ok(loaded)
     }
 
     fn check(&self, model: &Model) -> Result<(), GpuError> {
@@ -837,15 +868,6 @@ impl ModelLoader {
         let materials: Vec<_> = (0..model.materials.len())
             .map(|i| used.contains(&i).then(|| self.look(model, i, &pictures)))
             .collect();
-        for part in &model.parts {
-            if let Some(look) = &materials[part.material] {
-                // Where it will stand may turn it inside out.
-                for mirrored in [false, true] {
-                    let key = key_of(look, part, mirrored);
-                    self.pipelines.prepare(&self.ctx.device, &self.layouts, key);
-                }
-            }
-        }
 
         let (mut skin, mut jobs) = (Vec::new(), Vec::new());
         if bending {

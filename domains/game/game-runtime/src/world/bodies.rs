@@ -28,6 +28,8 @@ use super::vehicles::Vehicles;
 pub struct Bodies {
     pub(super) physics: Physics,
     kinds: BTreeMap<EntityId, Body>,
+    /// Those of `kinds` that are neither static nor a sensor. In most levels they are few.
+    movable: BTreeMap<EntityId, Body>,
     /// What falls in its own way.
     pub(super) falls: BTreeMap<EntityId, Falling>,
     /// Velocities that kinematic bodies were given. Physics reports how they really move.
@@ -79,6 +81,7 @@ impl Bodies {
         Ok(Self {
             physics: Physics::new(config).map_err(|e| e.to_string())?,
             kinds: BTreeMap::new(),
+            movable: BTreeMap::new(),
             falls: BTreeMap::new(),
             drives: BTreeMap::new(),
             puts: BTreeMap::new(),
@@ -113,10 +116,18 @@ impl Bodies {
         put.map_err(shown)
     }
 
+    fn set_kind(&mut self, id: EntityId, kind: Body) {
+        self.kinds.insert(id, kind);
+        match kind {
+            Body::Static | Body::Sensor => self.movable.remove(&id),
+            _ => self.movable.insert(id, kind),
+        };
+    }
+
     /// The same for ground that comes in tiles.
     pub fn add_wide_ground(&mut self, id: EntityId) -> Result<(), String> {
         self.physics.add_ground(id).map_err(|e| e.to_string())?;
-        self.kinds.insert(id, Body::Static);
+        self.set_kind(id, Body::Static);
         Ok(())
     }
 
@@ -153,7 +164,7 @@ impl Bodies {
     /// Place and velocity of everything that would fall without ground, also pieces of broken things
     /// and limp figures.
     pub fn standers(&self) -> impl Iterator<Item = (Vec3, Vec3)> {
-        let kinds = self.kinds.iter().filter(|(_, kind)| could_fall(**kind));
+        let kinds = self.movable.iter().filter(|(_, kind)| could_fall(**kind));
         let whole = kinds.filter_map(|(id, _)| self.physics.body(*id));
         whole
             .chain(self.breaking.falling(&self.physics))
@@ -228,7 +239,7 @@ impl Bodies {
             };
             self.physics.add(id, &spec).map_err(|e| e.to_string())?;
         }
-        self.kinds.insert(id, collider.body);
+        self.set_kind(id, collider.body);
         self.touched(id);
         Ok(())
     }
@@ -299,6 +310,7 @@ impl Bodies {
             // A figure without a body of its own may lie about, too.
             self.limps.remove(id, &mut self.physics);
         }
+        self.movable.remove(&id);
         if self.kinds.remove(&id).is_some() {
             let gone = self.breaking.remove(id, &mut self.physics);
             if self.limps.remove(id, &mut self.physics).is_none() && !gone {
@@ -323,6 +335,11 @@ impl Bodies {
     /// Whether there is a body that is the entity as a whole.
     pub fn is_whole(&self, id: EntityId) -> bool {
         !self.breaking.is_broken(id) && !self.limps.is_limp(id)
+    }
+
+    /// Whether an entity or a part of it can be on its way anywhere.
+    pub fn may_move(&self, id: EntityId) -> bool {
+        self.movable.contains_key(&id) || !self.is_whole(id)
     }
 
     /// Whether a joint holds an entity.
@@ -386,7 +403,7 @@ impl Bodies {
         }
         if self.limps.is_limp(id) {
             // It gets the other body when it stands up.
-            self.kinds.insert(id, collider.body);
+            self.set_kind(id, collider.body);
             return Ok(());
         }
         let pieces = self.breaking.take(id);
@@ -520,7 +537,7 @@ impl Bodies {
 
     /// Everybody who walks here, in ascending order.
     pub(super) fn characters(&self) -> impl Iterator<Item = EntityId> {
-        let all = self.kinds.iter();
+        let all = self.movable.iter();
         all.filter(|(id, kind)| matches!(kind, Body::Character { .. }) && !self.limps.is_limp(**id))
             .map(|(id, _)| *id)
     }
@@ -575,7 +592,7 @@ impl Bodies {
 
     /// How everything that falls by itself moves, to put it back later.
     pub fn loose(&self) -> Vec<(EntityId, BodyState)> {
-        let kinds = self.kinds.iter();
+        let kinds = self.movable.iter();
         kinds
             .filter(|(id, kind)| matches!(kind, Body::Dynamic { .. }) && self.is_whole(**id))
             .filter_map(|(id, _)| Some((*id, self.physics.body(*id)?)))
@@ -835,8 +852,8 @@ impl Bodies {
     /// Where physics took the things it moves, in ascending id order. [`Limps`] knows about limp
     /// ones.
     pub fn moved(&self) -> impl Iterator<Item = (EntityId, Transform)> {
-        self.kinds.iter().filter_map(|(id, kind)| {
-            if matches!(kind, Body::Static | Body::Sensor) || self.limps.is_limp(*id) {
+        self.movable.keys().filter_map(|id| {
+            if self.limps.is_limp(*id) {
                 return None;
             }
             let state = self.physics.body(self.breaking.body(*id)?)?;

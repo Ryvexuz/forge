@@ -17,8 +17,8 @@ use mlua::{
     Table, Value, Variadic,
 };
 
-use crate::api::{fail, set_field, set_property, show, to_degrees};
-use crate::host::EntityId;
+use crate::api::{animate, fail, set_field, set_property, show, to_degrees};
+use crate::host::{EntityId, GraphValue};
 use crate::shared::Shared;
 use crate::value::ScriptValue;
 
@@ -65,7 +65,7 @@ impl Often {
 
 /// Methods that scripts call all the time. The interpreter keeps the place of a name in
 /// [`Often::ALL`] and after that in here with each text.
-const METHODS: [&str; 3] = ["get", "set", "has_tag"];
+const METHODS: [&str; 4] = ["get", "set", "has_tag", "animate"];
 
 unsafe extern "C-unwind" fn number_of(
     _: *mut lua_State,
@@ -501,7 +501,7 @@ unsafe fn plain(state: *mut lua_State, index: c_int) -> Option<ScriptValue> {
     }
 }
 
-/// Does what [`METHODS`] has at `method` if it can go wrong in no way. Returns how much it gives
+/// Does what [`METHODS`] has at `method` if nothing is wrong with it. Otherwise it changes nothing. Returns how much it gives
 /// back.
 unsafe fn call_often(
     state: *mut lua_State,
@@ -537,6 +537,15 @@ unsafe fn call_often(
                 shared.need_control("entity:set", id).ok()?;
                 set_property(shared, id, name, Some(value)).ok()?;
                 shared.work.update(|work| work + 1);
+                Some(0)
+            }
+            ("animate", 3) => {
+                let value = match ffi::lua_type(state, 3) {
+                    ffi::LUA_TNUMBER => GraphValue::Number(ffi::lua_tonumber(state, 3)),
+                    ffi::LUA_TBOOLEAN => GraphValue::Switch(ffi::lua_toboolean(state, 3) != 0),
+                    _ => return None,
+                };
+                animate(shared, id, name, value).ok()?;
                 Some(0)
             }
             _ => None,

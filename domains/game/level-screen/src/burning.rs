@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use effect_screen::{Pictures, picture_paths, read_picture};
 use foundation::vec::Vec3;
+use game_editor::level_edit::{Has, LevelEditor, State};
 use game_editor::session::Session;
 use game_runtime::world::{
     Ground, GroundAround, LoadedEffect, STEP, ShownEffect, Surroundings, air, place_of, tuning_of,
@@ -34,6 +35,8 @@ const PAUSE: f64 = 1.0;
 /// Seconds that what particles hit may be behind the level. Building it for
 /// each step of a drag would be slow in a large level.
 const BEHIND: f64 = 0.25;
+/// Seconds that new effects go on even if nobody works in Studio, so that the picture shows them.
+const START: f64 = 2.0;
 
 /// What an effect was made from.
 #[derive(Clone)]
@@ -89,12 +92,19 @@ struct Things {
 pub struct Burning {
     /// Whether time goes on. If not, the particles stay where they are.
     pub moves: bool,
+    /// Whether it does now.
+    goes: bool,
+    /// Seconds until effects may stand still because nobody works in Studio.
+    starts: f64,
     files: Library<EffectDef>,
     pictures: Pictures,
     /// By the path of the effect.
     known: BTreeMap<String, Known>,
     /// By the object they hang on.
     going: BTreeMap<u64, Going>,
+    /// The objects with effects in ascending order, and the level that they are of.
+    wanted: Vec<Wanted>,
+    of: Option<State>,
     things: Option<Things>,
     ground: Option<(Arc<Terrain>, Ground)>,
     /// Large ground where particles can hit it.
@@ -120,10 +130,14 @@ impl Burning {
     pub fn new(root: &Path) -> Self {
         Self {
             moves: true,
+            goes: true,
+            starts: 0.0,
             files: Library::new(root, read),
             pictures: Pictures::new(root, read_picture),
             known: BTreeMap::new(),
             going: BTreeMap::new(),
+            wanted: Vec::new(),
+            of: None,
             things: None,
             ground: None,
             around: GroundAround::default(),
@@ -194,32 +208,43 @@ impl Burning {
         going.map(|going| going.running.count()).sum()
     }
 
-    /// Follow the level and let time go on. `changes` are those of the level
-    /// that are not steps of its editor.
+    /// Follow the level and let time go on, unless the person works in another window: then what
+    /// burns stands still. `changes` are those of the level that are not steps of its editor.
     pub fn update(&mut self, ctx: &Context, session: &Session, beside: &Beside, changes: u64) {
-        let now = ctx.input(|input| input.time);
+        let (now, focused) = ctx.input(|input| {
+            let mut windows = input.raw.viewports.values();
+            let any = windows.any(|window| window.focused == Some(true));
+            (input.time, input.focused || any)
+        });
         let passed = (now - std::mem::replace(&mut self.time, now)).clamp(0.0, LONGEST);
+        self.starts -= passed;
+        self.goes = self.moves && (focused || self.starts > 0.0);
         self.files.update();
         self.pictures.update();
         let editor = &session.editor;
-        let mut wanted: Vec<Wanted> = (editor.objects())
-            .filter_map(|id| {
-                let effect = editor.effect(id)?;
-                let acted = editor.look(id).and_then(|look| look.effect);
-                Some(Wanted {
-                    id,
-                    path: asset_path(editor.level(), &effect.asset),
-                    tuning: acted.unwrap_or_else(|| tuning_of(effect)),
-                    unseen: editor.is_unseen(id),
-                    place: place_of(editor.stands(id)),
-                })
-            })
-            .collect();
-        wanted.sort_unstable_by_key(|wanted| wanted.id);
-        self.learn(ctx, beside, &wanted);
+        if self.of.replace(editor.state()) != Some(editor.state()) {
+            self.wanted = burning(editor);
+        }
+        let wanted = std::mem::take(&mut self.wanted);
+        self.go_on(ctx, session, beside, changes, passed, &wanted);
+        self.wanted = wanted;
+    }
+
+    fn go_on(
+        &mut self,
+        ctx: &Context,
+        session: &Session,
+        beside: &Beside,
+        changes: u64,
+        passed: f64,
+        wanted: &[Wanted],
+    ) {
+        let editor = &session.editor;
+        self.learn(ctx, beside, wanted);
         let air = air(&editor.level().world);
-        self.follow(&wanted, &air);
-        if !self.moves || self.going.is_empty() {
+        self.follow(wanted, &air);
+        self.goes |= self.moves && self.starts > 0.0;
+        if !self.goes || self.going.is_empty() {
             return;
         }
         ctx.request_repaint_after(PICTURE);
@@ -242,7 +267,7 @@ impl Burning {
         let begin = Instant::now();
         while self.left >= STEP {
             self.left -= STEP;
-            self.step(&wanted, &air);
+            self.step(wanted, &air);
             if begin.elapsed() > PATIENCE {
                 self.left = 0.0;
             }
@@ -258,12 +283,14 @@ impl Burning {
         let paths: BTreeSet<&str> = wanted.iter().map(|wanted| wanted.path.as_str()).collect();
         self.known.retain(|path, _| paths.contains(path.as_str()));
         for path in paths {
-            let (source, def) = match beside.get(path) {
-                Some(Editor::Effect(panel)) => {
-                    (Source::Panel(panel.revision()), Ok(panel.effect().clone()))
-                }
-                _ => match self.files.get(ctx, path) {
-                    Some(Ok(def)) => (Source::File(def.clone()), Ok((*def).clone())),
+            let panel = match beside.get(path) {
+                Some(Editor::Effect(panel)) => Some(panel),
+                _ => None,
+            };
+            let source = match panel {
+                Some(panel) => Source::Panel(panel.revision()),
+                None => match self.files.get(ctx, path) {
+                    Some(Ok(def)) => Source::File(def),
                     // The level lists what is wrong with its files.
                     Some(Err(_)) => {
                         self.known.remove(path);
@@ -276,13 +303,20 @@ impl Burning {
             if known.is_some_and(|known| known.source.same(&source)) {
                 continue;
             }
-            let loaded = def.and_then(|def| {
+            let def = match (panel, &source) {
+                (Some(panel), _) => panel.effect().clone(),
+                (None, Source::File(def)) => (**def).clone(),
+                (None, Source::Panel(_)) => continue,
+            };
+            let loaded = {
                 let (pictures, problem) = picture_paths(path, &def);
                 self.problems
                     .extend(problem.map(|p| format!("{path}: {p}")));
-                let effect = Arc::new(Effect::new(def)?);
-                Ok(Arc::new(LoadedEffect { effect, pictures }))
-            });
+                Effect::new(def).map(|effect| {
+                    let effect = Arc::new(effect);
+                    Arc::new(LoadedEffect { effect, pictures })
+                })
+            };
             let loaded = loaded.map_err(|e: String| self.problems.push(format!("{path}: {e}")));
             let loaded = loaded.ok();
             self.known.insert(path.to_owned(), Known { source, loaded });
@@ -344,6 +378,7 @@ impl Burning {
                         over: 0.0,
                     };
                     self.going.insert(*id, going);
+                    self.starts = START;
                     changed = true;
                 }
                 Some(going) => {
@@ -360,7 +395,7 @@ impl Burning {
                         going.running.tuning = *tuning;
                         changed = true;
                     }
-                    if !self.moves && going.running.place() != *place {
+                    if !self.goes && going.running.place() != *place {
                         going.running.jump(*place);
                         changed = true;
                     }
@@ -390,9 +425,10 @@ impl Burning {
                 (terrain, ground)
             });
         }
-        let things = editor.objects().filter_map(|id| {
-            let collider = editor.collider(id)?;
-            Some((id, collider, editor.stands(id)))
+        let roll = editor.roll();
+        let things = roll.with(Has::COLLIDER).filter_map(|one| {
+            let collider = editor.collider(one.id)?;
+            Some((one.id, collider, one.stands()))
         });
         let ground = self.ground.as_ref().map(|(_, ground)| ground);
         let mesh = |asset: &str| session.model(asset).map(|model| &model.solid);
@@ -432,6 +468,26 @@ impl Burning {
             }
         }
     }
+}
+
+/// The objects with effects.
+fn burning(editor: &LevelEditor) -> Vec<Wanted> {
+    let mut wanted: Vec<Wanted> = (editor.roll().with(Has::EFFECT))
+        .filter_map(|one| {
+            let id = one.id;
+            let effect = editor.effect(id)?;
+            let acted = editor.look(id).and_then(|look| look.effect);
+            Some(Wanted {
+                id,
+                path: asset_path(editor.level(), &effect.asset),
+                tuning: acted.unwrap_or_else(|| tuning_of(effect)),
+                unseen: editor.is_unseen(id),
+                place: place_of(one.stands()),
+            })
+        })
+        .collect();
+    wanted.sort_unstable_by_key(|wanted| wanted.id);
+    wanted
 }
 
 fn hits(effect: &LoadedEffect) -> bool {

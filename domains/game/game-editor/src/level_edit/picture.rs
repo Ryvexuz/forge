@@ -2,13 +2,13 @@
 //! gives the renderer, too.
 
 use foundation::mat::DMat4;
-use foundation::transform::{DTransform, Transform};
+use foundation::transform::DTransform;
 use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Picture, Rows, ShownLight, ShownModel, View as GameView, finish_at};
 use live_link::level_document::{Finish, Light, WorldSettings};
 use viewport_tools::{Lens, View};
 
-use super::{LevelEditor, narrow, wide};
+use super::{Has, LevelEditor, wide};
 
 /// Metres. Nearer than a player's camera, because editors look at small things
 /// from close up.
@@ -19,6 +19,48 @@ impl LevelEditor {
     /// The level as it is now, dragged objects and what a cutscene does included. `None` for a view
     /// without perspective, which pictures cannot have.
     pub fn picture(&self, view: &View) -> Option<Picture<'_>> {
+        let mut picture = self.picture_without_models(view)?;
+        picture.models = self.shown_models();
+        Some(picture)
+    }
+
+    /// What of [`Self::picture`] has an entity of its own to show, in ascending order. It is the
+    /// same for every view, for as long as [`Self::state`] is.
+    pub fn shown_models(&self) -> Vec<ShownModel<'_>> {
+        let mut models = Vec::new();
+        for one in self.roll().with(Has::MODEL) {
+            let entity = one.id;
+            if self.is_unseen(entity) {
+                continue;
+            }
+            let Some(model) = self.model(entity) else {
+                continue;
+            };
+            let posed = self.acted(entity).and_then(|acted| acted.pose.as_ref());
+            let place = rows(one.world.to_mat4());
+            let mut shown = ShownModel::new(entity, &model.asset, place);
+            shown.pose = posed.map(|posed| posed.shown.clone());
+            if let Some(look) = self.look(entity) {
+                (shown.tint, shown.glow) = (look.tint, look.glow);
+            }
+            models.push(shown);
+        }
+        // Roads, and what stands along paths.
+        for thing in &self.laid().things {
+            if let Some(model) = &thing.model
+                && !self.level().entities.contains_key(&thing.id)
+            {
+                let place = rows(wide(thing.at).to_mat4());
+                models.push(ShownModel::new(thing.id, model, place));
+            }
+        }
+        // The renderer wants them in ascending order.
+        models.sort_by_key(|model| model.entity);
+        models
+    }
+
+    /// [`Self::picture`] with everything but the models.
+    pub fn picture_without_models(&self, view: &View) -> Option<Picture<'_>> {
         let Lens::Perspective { fov_y } = view.lens() else {
             return None;
         };
@@ -32,50 +74,30 @@ impl LevelEditor {
             wind,
             ..
         } = &self.level.world;
-        let mut models = Vec::new();
         let mut lights = Vec::new();
         let mut zones = Vec::new();
-        for entity in self.objects() {
-            if let Some(zone) = self.finish_zone(entity).filter(|_| !self.is_unseen(entity)) {
-                let at = self.world(entity);
-                let at =
-                    Transform::new(at.translation.into(), narrow(at.rotation), at.scale.into());
-                zones.push((entity, zone, at));
-            }
-            let (model, light) = (self.model(entity), self.light(entity));
-            if (model.is_none() && light.is_none()) || self.is_unseen(entity) {
+        for one in self.roll().with(Has::LIGHT | Has::FINISH) {
+            let entity = one.id;
+            let has = |kind| one.has.any(kind);
+            if self.is_unseen(entity) {
                 continue;
             }
-            let at = self.world(entity);
+            if let Some(zone) = has(Has::FINISH).then(|| self.finish_zone(entity)).flatten() {
+                zones.push((entity, zone, one.stands()));
+            }
+            let light = has(Has::LIGHT).then(|| self.light(entity)).flatten();
             let look = self.look(entity);
-            if let Some(model) = model {
-                let posed = self.acted(entity).and_then(|acted| acted.pose.as_ref());
-                let mut shown = ShownModel::new(entity, &model.asset, rows(at.to_mat4()));
-                shown.pose = posed.map(|posed| posed.shown.clone());
-                if let Some(look) = look {
-                    (shown.tint, shown.glow) = (look.tint, look.glow);
-                }
-                models.push(shown);
-            }
             if let Some(light) = light.filter(|_| look.is_none_or(|look| look.lit)) {
-                lights.push(shown_light(entity, light, at));
+                lights.push(shown_light(entity, light, one.world));
             }
         }
-        // Roads, and what stands along paths.
         for thing in &self.laid().things {
-            if self.level().entities.contains_key(&thing.id) {
-                continue;
-            }
-            let at = wide(thing.at);
-            if let Some(model) = &thing.model {
-                models.push(ShownModel::new(thing.id, model, rows(at.to_mat4())));
-            }
-            if let Some(light) = &thing.light {
-                lights.push(shown_light(thing.id, light, at));
+            if let Some(light) = &thing.light
+                && !self.level().entities.contains_key(&thing.id)
+            {
+                lights.push(shown_light(thing.id, light, wide(thing.at)));
             }
         }
-        // The renderer wants them in ascending order.
-        models.sort_by_key(|model| model.entity);
         Some(Picture {
             view: GameView {
                 eye: view.eye().into(),
@@ -93,7 +115,7 @@ impl LevelEditor {
             mist: mist.clone(),
             look: *look,
             wind: *wind,
-            models,
+            models: Vec::new(),
             far: Vec::new(),
             lights,
             effects: Vec::new(),

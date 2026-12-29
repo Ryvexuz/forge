@@ -118,6 +118,7 @@ pub use loading::{LoadedModel, ModelLoader};
 pub use model::{Model, Picture};
 pub use models::ModelId;
 pub use particles::PictureId;
+pub(crate) use pipelines::sum_of_shaders;
 pub use plants::{Stand, StandCopy, StandLevel, StandPatch};
 pub use renderer::{Detail, SceneRenderer, SceneStats};
 pub use surroundings::Panorama;

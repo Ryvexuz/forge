@@ -8,6 +8,7 @@ use asset_db::catalog::resolve_uri;
 use decals::DecalDef;
 use effect_screen::{Pictures, read_picture};
 use foundation::transform::Transform;
+use game_editor::level_edit::{Has, LevelEditor, State};
 use game_editor::session::Session;
 use game_runtime::world::{LoadedDecal, ShownDecal, hung};
 use live_link::level_document::Decal;
@@ -46,6 +47,8 @@ pub struct Hanging {
     pictures: Pictures,
     /// By the path of the decal.
     known: BTreeMap<String, Known>,
+    /// The level that `all` is of.
+    of: Option<State>,
     /// Path, how it hangs and where.
     all: Vec<(String, Decal, Transform)>,
     /// The pictures of all decals, by path.
@@ -68,6 +71,7 @@ impl Hanging {
             files: Library::new(root, read),
             pictures: Pictures::new(root, read_picture),
             known: BTreeMap::new(),
+            of: None,
             all: Vec::new(),
             shown: BTreeMap::new(),
             pictured: 0,
@@ -126,11 +130,19 @@ impl Hanging {
         self.files.update();
         self.pictures.update();
         let editor = &session.editor;
-        let mut all: Vec<_> = (editor.objects())
-            .filter_map(|id| {
-                let decal = editor.decal(id)?;
+        if self.of.replace(editor.state()) != Some(editor.state()) {
+            self.look_through(editor);
+        }
+        self.learn(ctx, beside);
+    }
+
+    /// Finds the decals of the level.
+    fn look_through(&mut self, editor: &LevelEditor) {
+        let mut all: Vec<_> = (editor.roll().with(Has::DECAL))
+            .filter_map(|one| {
+                let decal = editor.decal(one.id)?;
                 let path = asset_path(editor.level(), &decal.asset);
-                Some((id, (path, decal.clone(), editor.stands(id))))
+                Some((one.id, (path, decal.clone(), one.stands())))
             })
             .collect();
         all.sort_unstable_by_key(|(id, _)| *id);
@@ -139,7 +151,6 @@ impl Hanging {
             self.all = all;
             self.changes += 1;
         }
-        self.learn(ctx, beside);
     }
 
     fn learn(&mut self, ctx: &Context, beside: &Beside) {
@@ -153,8 +164,8 @@ impl Hanging {
                 _ => None,
             };
             let (source, def) = match (panel, self.files.get(ctx, path)) {
-                (Some(panel), _) => (Source::Panel(panel.revision()), panel.decal().clone()),
-                (None, Some(Ok(def))) => (Source::File(def.clone()), (*def).clone()),
+                (Some(panel), _) => (Source::Panel(panel.revision()), None),
+                (None, Some(Ok(def))) => (Source::File(def.clone()), Some(def)),
                 // The level lists what is wrong with its files.
                 (None, Some(Err(_))) => {
                     changed |= self.known.remove(path).is_some();
@@ -166,6 +177,11 @@ impl Hanging {
             if known.is_some_and(|known| known.source.same(&source)) {
                 continue;
             }
+            let def = match (panel, &def) {
+                (Some(panel), _) => panel.decal().clone(),
+                (None, Some(def)) => (**def).clone(),
+                (None, None) => continue,
+            };
             let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
             let loaded = LoadedDecal::of(def, |file| {
                 resolve_uri(folder, file)

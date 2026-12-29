@@ -2,7 +2,6 @@
 use super::model::{Geometry, Model, Part, half_box, sphere};
 use super::{Vec3, cross, dot, sub};
 use scene::gltf::GlbAlphaMode;
-use std::collections::BTreeMap;
 
 /// One of so many pieces that are cut out stays, and is this much larger.
 const KEEPS: usize = 3;
@@ -19,32 +18,46 @@ type Piece = Vec<[u32; 3]>;
 
 /// Triangles that hang together, by the least of their corners.
 fn pieces(indices: &[u32]) -> Vec<Piece> {
-    fn root(over: &mut BTreeMap<u32, u32>, mut at: u32) -> u32 {
+    fn root(over: &mut [u32], mut at: u32) -> u32 {
         loop {
-            let up = *over.entry(at).or_insert(at);
+            let up = over[at as usize];
             if up == at {
                 return at;
             }
-            let next = over[&up];
-            over.insert(at, next);
+            let next = over[up as usize];
+            over[at as usize] = next;
             at = next;
         }
     }
     let triangles = indices.as_chunks::<3>().0;
-    let mut over = BTreeMap::new();
+    let (Some(first), Some(last)) = (indices.iter().min(), indices.iter().max()) else {
+        return Vec::new();
+    };
+    let mut over: Vec<u32> = (0..=last - first).collect();
     for triangle in triangles {
-        let roots = triangle.map(|corner| root(&mut over, corner));
-        let least = roots.into_iter().min().unwrap_or(0);
+        let roots = triangle.map(|corner| root(&mut over, corner - first));
+        let least = roots[0].min(roots[1]).min(roots[2]);
         for corner in roots {
-            over.insert(corner, least);
+            over[corner as usize] = least;
         }
     }
-    let mut out: BTreeMap<u32, Piece> = BTreeMap::new();
-    for triangle in triangles {
-        let own = root(&mut over, triangle[0]);
-        out.entry(own).or_default().push(*triangle);
+    // How many each has, and then where it is in the list.
+    let mut place = vec![0; over.len()];
+    let own: Vec<u32> = (triangles.iter())
+        .map(|triangle| root(&mut over, triangle[0] - first))
+        .collect();
+    for root in &own {
+        place[*root as usize] += 1;
     }
-    out.into_values().collect()
+    let mut out = Vec::new();
+    for place in place.iter_mut().filter(|count| **count > 0) {
+        out.push(Piece::with_capacity(*place));
+        *place = out.len() - 1;
+    }
+    for (triangle, root) in triangles.iter().zip(own) {
+        out[place[root as usize]].push(*triangle);
+    }
+    out
 }
 
 impl Model {
@@ -114,22 +127,22 @@ impl Model {
 
     fn take_pieces(&mut self, from: &Self, pieces: &[(Piece, f32)], shape: &Geometry) -> Geometry {
         let (first_index, first_vertex) = (self.indices.len(), self.positions.len());
-        for (piece, larger) in pieces {
+        // Where each corner went, with the piece that it was for.
+        let mut known = vec![(0, 0); from.positions.len()];
+        for (at, (piece, larger)) in (1_u32..).zip(pieces) {
             let corners = piece.iter().flatten().map(|i| from.positions[*i as usize]);
             let (middle, _) = sphere(corners);
-            let mut known: BTreeMap<u32, u32> = BTreeMap::new();
             for index in piece.iter().flatten() {
-                let next = self.positions.len() as u32;
-                let own = *known.entry(*index).or_insert_with(|| {
-                    let i = *index as usize;
+                let i = *index as usize;
+                if known[i].0 != at {
+                    known[i] = (at, self.positions.len() as u32);
                     let away = sub(from.positions[i], middle);
                     let at: Vec3 = std::array::from_fn(|k| middle[k] + away[k] * larger);
                     self.positions.push(at);
                     self.frames.push(from.frames[i]);
                     self.looks.push(from.looks[i]);
-                    next
-                });
-                self.indices.push(own);
+                }
+                self.indices.push(known[i].1);
             }
         }
         let points = || self.positions[first_vertex..].iter().copied();

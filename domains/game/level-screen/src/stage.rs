@@ -5,6 +5,8 @@ use foundation::file_bytes::FileBytes;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use game_editor::level_edit::State;
+use game_editor::session::Session;
 use game_runtime::world::{Cover, CoverScreen, Overlay, Show, View as GameView, lamps_of};
 use gpu::scene::{Detail, SceneRenderer};
 use live_link::level_document::Terrain;
@@ -12,7 +14,7 @@ use preview_stage::{PreviewStage, SheetStage};
 use studio_ui::TextureId;
 use studio_ui::gpu_output::GpuOutput;
 use studio_ui::picture::Picture;
-use viewport_tools::View;
+use viewport_tools::{Lens, View};
 
 use crate::LevelScreen;
 use crate::inspector::asset_path;
@@ -57,6 +59,8 @@ pub struct Stage {
     drawn: Option<Drawn>,
     /// What the renderer has of the level, outside of a game.
     level: Option<Level>,
+    /// What the models that the renderer has are of. They stay for as long as only the view changes.
+    kept: Option<Kept>,
     /// The state of the materials that the running game was given, and the names of those that are
     /// not as it read them.
     tried: Option<(u64, BTreeSet<String>)>,
@@ -70,6 +74,9 @@ pub struct Stage {
     /// [`GpuOutput::generation`] of the device that all of this is on.
     generation: u64,
 }
+
+/// The state of the level, of its files and of its materials.
+type Kept = (State, u64, u64);
 
 struct Level {
     /// The ground with the roads in it.
@@ -112,6 +119,7 @@ impl Stage {
             current: false,
             drawn: None,
             level: None,
+            kept: None,
             tried: None,
             coming: false,
             problems: Vec::new(),
@@ -236,7 +244,7 @@ impl Stage {
         }
         let before = self.picture();
         self.current = false;
-        self.coming = false;
+        let came = std::mem::take(&mut self.coming);
         let lost = output.context().lost().is_some();
         if !lost && self.generation != output.generation() {
             self.renew(output)?;
@@ -246,6 +254,7 @@ impl Stage {
         }
         let drew = if let Some((game, seconds)) = screen.game() {
             self.level = None;
+            self.kept = None;
             self.drawn = None;
             self.coming = false;
             self.try_on(screen);
@@ -266,20 +275,18 @@ impl Stage {
                 self.drawn = None;
             }
             let editor = &screen.session().editor;
-            let Some(mut picture) = editor.picture(&view) else {
+            if !matches!(view.lens(), Lens::Perspective { .. }) {
+                // The renderer has no such pictures.
                 return Ok(before.is_some());
-            };
+            }
             let seen = screen.staging().seen();
-            picture.view = seen.unwrap_or(picture.view);
-            self.coming = (self.show).follow_ground(picture.view.eye, &mut self.renderer)
-                | self.show.wardrobe().waits(&self.renderer);
+            let eye = seen.map_or_else(|| view.eye().into(), |seen| seen.eye);
+            self.coming = (self.show).follow_ground(eye, &mut self.renderer)
+                | self.show.wardrobe().waits(&self.renderer)
+                | self.show.waits_for_models();
             if self.coming || self.renderer.has_better_pictures() {
                 self.drawn = None;
             }
-            picture.effects = screen.burning().shown();
-            picture.decals = screen.hanging().shown();
-            screen.wearing().dress(screen.session(), &mut picture);
-            picture.lights.extend(lamps_of(&picture.effects));
             let now = Drawn {
                 view,
                 seen,
@@ -295,9 +302,25 @@ impl Stage {
             if self.drawn.as_ref() == Some(&now) && !self.renderer.stays() {
                 Ok(true)
             } else {
+                let Some(mut picture) = editor.picture_without_models(&view) else {
+                    return Ok(before.is_some());
+                };
+                // Everything in the level is gone through for this, so only when it changed. What
+                // is still coming can be there now.
+                let of = (editor.state(), now.changes, now.wearing);
+                if came || self.coming || self.kept != Some(of) {
+                    let mut models = editor.shown_models();
+                    screen.wearing().dress(screen.session(), &mut models);
+                    self.show.keep_models(&models);
+                    self.kept = Some(of);
+                }
+                picture.view = seen.unwrap_or(picture.view);
+                picture.effects = screen.burning().shown();
+                picture.decals = screen.hanging().shown();
+                picture.lights.extend(lamps_of(&picture.effects));
                 let view = self.target.view(output, size, "3D view");
                 let renderer = &mut self.renderer;
-                let done = self.show.frame(&picture, 0.0, |frame| {
+                let done = self.show.frame_kept(&picture, 0.0, |frame| {
                     renderer.render(frame, view, size.into())
                 });
                 let (ctx, format) = (renderer.context(), output.format());
@@ -355,6 +378,18 @@ impl Stage {
         self.tried = Some((changes, names));
     }
 
+    /// Give the renderer the models. A window goes on without those that are not ready yet, and
+    /// whoever has the patience gets them all at once.
+    fn models(&mut self, session: &Session) {
+        if self.limit.is_some() {
+            return self.show.bring_models(session.models(), &mut self.renderer);
+        }
+        let failed = self.show.set_models(session.models(), &mut self.renderer);
+        let failed = failed.into_iter();
+        self.problems
+            .extend(failed.map(|(name, error)| format!("Model “{name}”: {error}")));
+    }
+
     /// Give the renderer what changed in the level since the last picture.
     fn update(&mut self, screen: &LevelScreen) {
         let session = screen.session();
@@ -367,6 +402,9 @@ impl Stage {
             && (level.changes, level.revision) == (changes, revision)
             && (level.pictured, level.hanging, level.wearing) == (pictured, hanging, wearing)
         {
+            if self.show.waits_for_models() {
+                self.models(session);
+            }
             return;
         }
         let (_, pictures) = screen.burning().pictures();
@@ -380,11 +418,7 @@ impl Stage {
         let failed = failed.into_iter();
         self.problems
             .extend(failed.map(|(name, error)| format!("Picture “{name}”: {error}")));
-        let failed = self.show.set_models(session.models(), &mut self.renderer);
-        let failed = failed
-            .into_iter()
-            .map(|(name, error)| format!("Model “{name}”: {error}"));
-        self.problems.extend(failed);
+        self.models(session);
         let old = self.level.take();
 
         let terrain = session.editor.shown_ground();
@@ -453,6 +487,7 @@ impl Stage {
         self.current = false;
         self.drawn = None;
         self.level = None;
+        self.kept = None;
     }
 
     /// Let go of the picture. Call this before the stage is dropped, unless

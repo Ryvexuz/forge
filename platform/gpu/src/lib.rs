@@ -5,6 +5,7 @@ pub mod compute_rt;
 pub mod flat;
 pub mod nedo_compute;
 mod offscreen;
+mod pipelines;
 pub mod presenter;
 pub mod ray_query;
 pub mod reference;
@@ -20,6 +21,7 @@ pub use nedo_compute::{
     NedoGpuStepOutput, dispatch_2d,
 };
 pub use offscreen::OffscreenPresenter;
+pub use pipelines::{compute_pipeline, keep_pipelines_in, pipelines_made, render_pipeline};
 pub use pollster;
 pub use presenter::{NativeSurfaceTarget, SurfacePresenter};
 pub use ray_query::{RAY_QUERY_BVH_WGSL, RAY_QUERY_HW_WGSL, RayQueryService};
@@ -657,6 +659,7 @@ impl Drop for GpuContext {
     fn drop(&mut self) {
         let _guard = WGPU_INIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::wait_idle(&self.device);
+        pipelines::end(&self.device);
     }
 }
 
@@ -953,6 +956,9 @@ impl GpuContext {
             if avail.contains(wgpu::Features::TEXTURE_COMPRESSION_BC) {
                 features |= wgpu::Features::TEXTURE_COMPRESSION_BC;
             }
+            if avail.contains(wgpu::Features::PIPELINE_CACHE) {
+                features |= wgpu::Features::PIPELINE_CACHE;
+            }
             let hw_rt = ray_query::HW_RT_FEATURES;
             if avail.contains(hw_rt) {
                 features |= hw_rt;
@@ -1000,6 +1006,7 @@ impl GpuContext {
             limits,
             lost,
         };
+        pipelines::begin(&ctx);
         // Report the device actually opened, which can differ from the request.
         if std::env::var_os("FORGE_REPORT_ADAPTER").is_some() {
             eprintln!(
@@ -1319,10 +1326,7 @@ impl GpuDevice {
                 label: Some("prefix_sum.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(PREFIX_SUM_WGSL.into()),
             });
-        let pipeline = self
-            .ctx
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = crate::compute_pipeline(&self.ctx.device, &wgpu::ComputePipelineDescriptor {
                 label: Some("prefix-sum-pipeline"),
                 layout: None,
                 module: &module,
@@ -1437,10 +1441,7 @@ impl GpuDevice {
                 label: Some("matmul.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(MATMUL_WGSL.into()),
             });
-        let pipeline = self
-            .ctx
-            .device
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        let pipeline = crate::compute_pipeline(&self.ctx.device, &wgpu::ComputePipelineDescriptor {
                 label: Some("matmul-pipeline"),
                 layout: None,
                 module: &module,
@@ -1555,10 +1556,7 @@ impl GpuDevice {
                 label: Some("triangles.wgsl"),
                 source: wgpu::ShaderSource::Wgsl(TRIANGLES_WGSL.into()),
             });
-        let pipeline = self
-            .ctx
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let pipeline = crate::render_pipeline(&self.ctx.device, &wgpu::RenderPipelineDescriptor {
                 label: Some("triangles-pipeline"),
                 layout: None,
                 vertex: wgpu::VertexState {
