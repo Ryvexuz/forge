@@ -130,6 +130,9 @@ pub struct Mixer {
     hrtf_dataset: HrtfDataset,
     voices: Box<[VoiceSlot]>,
     virtual_voices: Box<[VirtualVoiceSlot]>,
+    virtual_active_count: usize,
+    has_pending_retire: bool,
+    hdr_was_enabled: bool,
     concurrency: ConcurrencyTable,
     declick_tails: [DeclickTail; MAX_DECLICK_TAILS],
     declick_next: usize,
@@ -212,6 +215,9 @@ impl Mixer {
             hrtf_dataset,
             voices: voices.into_boxed_slice(),
             virtual_voices: virtual_voices.into_boxed_slice(),
+            virtual_active_count: 0,
+            has_pending_retire: false,
+            hdr_was_enabled: config.hdr.enabled,
             concurrency: ConcurrencyTable::default(),
             declick_tails: [DeclickTail::empty(); MAX_DECLICK_TAILS],
             declick_next: 0,
@@ -359,7 +365,7 @@ impl Mixer {
 
         // 4. Advance virtual voices in O(1) per voice without running DSP.
         let block_start = self.mixer_frame;
-        {
+        if self.virtual_active_count > 0 {
             let event_tx = &mut self.event_tx;
             for virt in self.virtual_voices.iter_mut() {
                 if virt.active {
@@ -377,6 +383,7 @@ impl Mixer {
         // 4b. Evaluate HDR loudness window across active real voices and update per-voice
         //     smoothed HDR gain (no allocation, O(voices)).
         if self.hdr.is_enabled() {
+            self.hdr_was_enabled = true;
             let mut max_db = f32::NEG_INFINITY;
             for voice in self.voices.iter() {
                 if voice.lifecycle == VoiceLifecycle::Active {
@@ -399,7 +406,8 @@ impl Mixer {
                     voice.set_hdr_gain(g, ramp);
                 }
             }
-        } else {
+        } else if self.hdr_was_enabled {
+            self.hdr_was_enabled = false;
             let ramp = self.smooth_frames.min(frames.max(64) as u32);
             for voice in self.voices.iter_mut() {
                 if voice.lifecycle != VoiceLifecycle::Free {
@@ -446,6 +454,7 @@ impl Mixer {
                 match outcome {
                     RenderOutcome::Running => {}
                     RenderOutcome::Finished => {
+                        self.has_pending_retire = true;
                         let _ = event_tx.try_push(AudioEvent::VoiceFinished {
                             voice_id: voice.id,
                             mixer_frame: block_start + frames as u64,
@@ -546,8 +555,11 @@ impl Mixer {
             // Route processed submix into its primary parent bus.
             if let Some(parent_idx) = nodes[idx].parent {
                 let (src_node, dst_node) = borrow_two_nodes(nodes, idx, parent_idx);
-                for i in 0..sample_count {
-                    dst_node.buffer[i] += src_node.buffer[i];
+                for (d, &s) in dst_node.buffer[..sample_count]
+                    .iter_mut()
+                    .zip(&src_node.buffer[..sample_count])
+                {
+                    *d += s;
                 }
             }
 
@@ -593,6 +605,9 @@ impl Mixer {
     }
 
     fn flush_pending_retirements(&mut self) {
+        if !self.has_pending_retire && self.retire_hold_count == 0 {
+            return;
+        }
         if self.retire_hold_count > 0 {
             for slot in self.retire_hold.iter_mut() {
                 let Some(item) = slot.take() else {
@@ -612,12 +627,18 @@ impl Mixer {
                 }
             }
         }
+        if !self.has_pending_retire {
+            return;
+        }
+        let mut still_pending = false;
         for voice in self.voices.iter_mut() {
             if voice.lifecycle != VoiceLifecycle::PendingRetire {
                 continue;
             }
             if Self::try_retire_source(&mut self.retire_tx, &mut voice.source) {
                 voice.lifecycle = VoiceLifecycle::Free;
+            } else {
+                still_pending = true;
             }
         }
         for virt in self.virtual_voices.iter_mut() {
@@ -627,8 +648,11 @@ impl Mixer {
             if Self::try_retire_source(&mut self.retire_tx, &mut virt.source) {
                 virt.pending_retire = false;
                 virt.active = false;
+            } else {
+                still_pending = true;
             }
         }
+        self.has_pending_retire = still_pending;
     }
 
     /// Moves `item` into `retire_tx`, falling back to `retire_hold` if `retire_tx` is full.
@@ -727,6 +751,9 @@ impl Mixer {
             } => {
                 if let Some(voice) = self.find_voice_mut(voice_id) {
                     voice.begin_stop(fade_frames);
+                    if voice.lifecycle == VoiceLifecycle::PendingRetire {
+                        self.has_pending_retire = true;
+                    }
                 } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
                     self.retire_virtual_slot(v_idx);
                     let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
@@ -743,6 +770,9 @@ impl Mixer {
                 let now = self.mixer_frame;
                 if let Some(voice) = self.find_voice_mut(voice_id) {
                     voice.schedule_stop(stop_frame, fade_frames, now);
+                    if voice.lifecycle == VoiceLifecycle::PendingRetire {
+                        self.has_pending_retire = true;
+                    }
                 } else if let Some(v_idx) = self.find_virtual_index(voice_id) {
                     self.retire_virtual_slot(v_idx);
                     let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
@@ -752,6 +782,7 @@ impl Mixer {
                 }
             }
             Command::StopAll { fade_frames } => {
+                let mut any_pending = false;
                 for voice in self.voices.iter_mut() {
                     if matches!(
                         voice.lifecycle,
@@ -760,16 +791,24 @@ impl Mixer {
                             | VoiceLifecycle::Virtualizing
                     ) {
                         voice.begin_stop(fade_frames);
+                        if voice.lifecycle == VoiceLifecycle::PendingRetire {
+                            any_pending = true;
+                        }
                     }
                 }
-                for v_idx in 0..self.virtual_voices.len() {
-                    if self.virtual_voices[v_idx].active {
-                        let vid = self.virtual_voices[v_idx].id;
-                        self.retire_virtual_slot(v_idx);
-                        let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
-                            voice_id: vid,
-                            mixer_frame: self.mixer_frame,
-                        });
+                if any_pending {
+                    self.has_pending_retire = true;
+                }
+                if self.virtual_active_count > 0 {
+                    for v_idx in 0..self.virtual_voices.len() {
+                        if self.virtual_voices[v_idx].active {
+                            let vid = self.virtual_voices[v_idx].id;
+                            self.retire_virtual_slot(v_idx);
+                            let _ = self.event_tx.try_push(AudioEvent::VoiceFinished {
+                                voice_id: vid,
+                                mixer_frame: self.mixer_frame,
+                            });
+                        }
                     }
                 }
             }
@@ -971,6 +1010,7 @@ impl Mixer {
 
     fn refresh_all_spatial(&mut self) {
         let listener = self.listener;
+        let basis = listener.basis();
         let doppler = self.doppler;
         let layout = self.config.layout;
         for idx in 0..self.voices.len() {
@@ -978,13 +1018,21 @@ impl Mixer {
                 self.voices[idx].lifecycle,
                 VoiceLifecycle::Active | VoiceLifecycle::Stopping | VoiceLifecycle::Virtualizing
             ) {
-                self.voices[idx].update_spatial(&listener, &doppler, layout, &self.hrtf_dataset);
+                self.voices[idx].update_spatial_with_basis(
+                    &listener,
+                    basis,
+                    &doppler,
+                    layout,
+                    &self.hrtf_dataset,
+                );
                 self.check_real_voice_virtualize(idx);
             }
         }
-        for virt in self.virtual_voices.iter_mut() {
-            if virt.active {
-                virt.refresh_audibility(&listener, &doppler);
+        if self.virtual_active_count > 0 {
+            for virt in self.virtual_voices.iter_mut() {
+                if virt.active {
+                    virt.refresh_audibility(&listener, &doppler);
+                }
             }
         }
     }
@@ -1021,6 +1069,7 @@ impl Mixer {
                 &listener,
                 &doppler,
             );
+            self.virtual_active_count += 1;
             let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
                 voice_id: vid,
                 mixer_frame: self.mixer_frame,
@@ -1037,7 +1086,7 @@ impl Mixer {
     /// Gives free real voice slots to the most deserving waiting virtual voices (highest priority,
     /// then loudest), bounded per block and completely allocation-free.
     fn promote_waiting_into_free_slots(&mut self) {
-        if self.virtual_voices.is_empty() {
+        if self.virtual_active_count == 0 {
             return;
         }
         let mut free_slots = [0usize; MAX_FREE_PROMOTES_PER_BLOCK];
@@ -1104,6 +1153,7 @@ impl Mixer {
                 layout,
                 &self.hrtf_dataset,
             );
+            self.virtual_active_count -= 1;
             let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
                 voice_id: vid,
                 mixer_frame: now,
@@ -1115,7 +1165,7 @@ impl Mixer {
     /// slots, then executes at most `MAX_PROMOTE_SWAPS_PER_BLOCK` priority/audibility swaps using
     /// target audibility and a clear hysteresis margin (`PROMOTE_SWAP_MARGIN`).
     fn reconcile_virtual_voices(&mut self) {
-        if self.virtual_voices.is_empty() {
+        if self.virtual_active_count == 0 {
             return;
         }
         self.promote_waiting_into_free_slots();
@@ -1309,6 +1359,7 @@ impl Mixer {
                 layout,
                 &self.hrtf_dataset,
             );
+            self.virtual_active_count -= 1;
             let _ = self.event_tx.try_push(AudioEvent::VoiceRealized {
                 voice_id: incoming_id,
                 mixer_frame: now,
@@ -1319,10 +1370,14 @@ impl Mixer {
     fn retire_virtual_slot(&mut self, v_idx: usize) {
         let mut source =
             std::mem::replace(&mut self.virtual_voices[v_idx].source, VoiceSource::Empty);
-        self.virtual_voices[v_idx].active = false;
+        if self.virtual_voices[v_idx].active {
+            self.virtual_voices[v_idx].active = false;
+            self.virtual_active_count -= 1;
+        }
         if !self.retire_source_or_hold(&mut source) {
             self.virtual_voices[v_idx].source = source;
             self.virtual_voices[v_idx].pending_retire = true;
+            self.has_pending_retire = true;
         }
     }
 
@@ -1344,6 +1399,9 @@ impl Mixer {
     }
 
     fn find_virtual_index(&self, id: VoiceId) -> Option<usize> {
+        if self.virtual_active_count == 0 {
+            return None;
+        }
         self.virtual_voices
             .iter()
             .position(|v| v.active && v.id == id)
@@ -1399,9 +1457,11 @@ impl Mixer {
                 count += 1;
             }
         }
-        for virt in self.virtual_voices.iter() {
-            if virt.active && virt.concurrency_group == Some(group_id) {
-                count += 1;
+        if self.virtual_active_count > 0 {
+            for virt in self.virtual_voices.iter() {
+                if virt.active && virt.concurrency_group == Some(group_id) {
+                    count += 1;
+                }
             }
         }
         if count < usize::from(cfg.max_instances) {
@@ -1459,16 +1519,18 @@ impl Mixer {
                 );
             }
         }
-        for (i, virt) in self.virtual_voices.iter().enumerate() {
-            if virt.active && virt.concurrency_group == Some(group_id) {
-                consider(
-                    &mut best,
-                    Candidate::Virtual(i),
-                    virt.birth_frame,
-                    virt.audibility,
-                    virt.dist_sq_to(listener_pos),
-                    virt.priority,
-                );
+        if self.virtual_active_count > 0 {
+            for (i, virt) in self.virtual_voices.iter().enumerate() {
+                if virt.active && virt.concurrency_group == Some(group_id) {
+                    consider(
+                        &mut best,
+                        Candidate::Virtual(i),
+                        virt.birth_frame,
+                        virt.audibility,
+                        virt.dist_sq_to(listener_pos),
+                        virt.priority,
+                    );
+                }
             }
         }
 
@@ -1522,6 +1584,7 @@ impl Mixer {
                 &listener,
                 &doppler,
             );
+            self.virtual_active_count += 1;
             self.trigger_declick(stolen_bus, stolen_last);
             let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
                 voice_id: stolen_id,
@@ -1626,6 +1689,7 @@ impl Mixer {
                 &self.listener,
                 &self.doppler,
             );
+            self.virtual_active_count += 1;
             let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
                 voice_id: vid,
                 mixer_frame: self.mixer_frame,
@@ -1677,6 +1741,7 @@ impl Mixer {
                     &self.listener,
                     &self.doppler,
                 );
+                self.virtual_active_count += 1;
                 let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
                     voice_id: vid,
                     mixer_frame: self.mixer_frame,
@@ -1715,6 +1780,7 @@ impl Mixer {
                 &self.listener,
                 &self.doppler,
             );
+            self.virtual_active_count += 1;
             let _ = self.event_tx.try_push(AudioEvent::VoiceVirtualized {
                 voice_id: vid,
                 mixer_frame: self.mixer_frame,
