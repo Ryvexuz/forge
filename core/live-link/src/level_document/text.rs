@@ -17,9 +17,9 @@ use super::{
     ComponentKind, Components, Content, Curve, Decal, Effect, Entity, Falling, Finish, FinishZone,
     Fog, GroundLayer, Held, Joint, LEVEL_DOCUMENT_HEADER, LayerMix, LevelDocument, Light,
     LightKind, Look, MAX_CLEARINGS, MAX_DOCUMENT_BYTES, MAX_GROUND_LAYERS, MAX_HEIGHTFIELD_SIDE,
-    MAX_PLANTS, Mist, Model, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant, Prefab,
-    PrefabInstance, PrefabNode, Ragdoll, ReverbZone, Rides, Script, Senses, Sequence, Shape, Sound,
-    Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings, ZoneShape,
+    MAX_PLANTS, Mist, Model, Moon, NavLink, NavSize, NavVolume, Override, Parts, Path, Plant,
+    Prefab, PrefabInstance, PrefabNode, Ragdoll, ReverbZone, Rides, Script, Senses, Sequence,
+    Shape, Sound, Sun, Terrain, Value, Vehicle, Walker, Water, Wheel, WorldSettings, ZoneShape,
 };
 use crate::level::{LEVEL_HEADER, LevelError, PlayableLevel, SculptStamp, TerrainHeightfield};
 
@@ -316,6 +316,9 @@ impl Writer {
             self.line(&format!("script {}", script.asset));
             self.values("param", &script.params);
         }
+        if c.hidden {
+            self.line("hidden");
+        }
         if !c.tags.is_empty() {
             let tags: Vec<_> = c.tags.iter().map(String::as_str).collect();
             self.line(&format!("tags {}", tags.join(" ")));
@@ -388,6 +391,7 @@ impl Writer {
             ("clouds", air.clouds, usual.clouds),
             ("clouds-from", air.clouds_from, usual.clouds_from),
             ("clouds-high", air.clouds_high, usual.clouds_high),
+            ("ice", air.ice, usual.ice),
             ("above", air.above, usual.above),
             ("stars", air.stars, usual.stars),
         ] {
@@ -398,6 +402,7 @@ impl Writer {
         if air.land != usual.land {
             line += &format!(" land {}", numbers(&air.land));
         }
+        line += &air.moon.words();
         self.line(&line);
     }
 
@@ -1217,6 +1222,7 @@ fn component(key: &str, line: &mut Line<'_>, c: &mut Components) -> Read<bool> {
                 params: BTreeMap::new(),
             });
         }
+        "hidden" => c.hidden = true,
         "tags" => {
             while line.has_more() {
                 let tag = line.name("a tag")?;
@@ -1596,6 +1602,9 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             if line.take("clouds-high") {
                 air.clouds_high = line.parse("a number of metres")?;
             }
+            if line.take("ice") {
+                air.ice = line.parse("a share")?;
+            }
             if line.take("above") {
                 air.above = line.parse("a number of metres")?;
             }
@@ -1605,6 +1614,7 @@ fn world_line(key: &str, line: &mut Line<'_>, world: &mut WorldSettings) -> Read
             if line.take("land") {
                 air.land = line.floats("a colour")?;
             }
+            air.moon = Moon::read(line)?;
             world.sky.air = Some(air);
         }
         "sky-texture" => world.sky.texture = Some(line.name("a texture asset")?),

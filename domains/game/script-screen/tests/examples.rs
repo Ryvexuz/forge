@@ -79,7 +79,7 @@ fn every_other_example() {
             }
         }
     }
-    for name in ["first_level", "night_watch", "skid_yard", "wood"] {
+    for name in ["ferry", "first_level", "night_watch", "skid_yard", "wood"] {
         assert!(found.iter().any(|found| found == name), "{found:?}");
     }
 }

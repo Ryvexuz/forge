@@ -10,7 +10,7 @@ use std::sync::{Arc, OnceLock};
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use game_script::EntityId;
-use live_link::level_document::Parts;
+use live_link::level_document::{Parts, ResolvedEntity};
 use mediaio::image::SampleFormat;
 use mediaio::limits::DecodeLimits;
 use mediaio::{jpeg::decode_jpeg, png::decode_png};
@@ -273,7 +273,21 @@ impl World {
             return Vec::new();
         };
         let places = places(&group.iter().collect::<Vec<_>>());
-        let seen = group.iter().filter_map(|entity| {
+        let mut hidden: BTreeSet<EntityId> = BTreeSet::new();
+        loop {
+            // What hangs on something hidden is so too.
+            let below = |entity: &&ResolvedEntity| {
+                let base = entity.parent.is_some_and(|parent| hidden.contains(&parent));
+                (entity.components.hidden || base) && !hidden.contains(&entity.id)
+            };
+            let more: Vec<EntityId> = group.iter().filter(below).map(|entity| entity.id).collect();
+            if more.is_empty() {
+                break;
+            }
+            hidden.extend(more);
+        }
+        let shown = group.iter().filter(|entity| !hidden.contains(&entity.id));
+        let seen = shown.filter_map(|entity| {
             let model = entity.components.model.as_ref()?;
             Some((model.asset.clone(), *places.get(&entity.id)?))
         });

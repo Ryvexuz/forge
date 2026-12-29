@@ -22,7 +22,7 @@ use crate::interface;
 use crate::net;
 use crate::runtime::Event;
 use crate::shared::{Action, Phase, Shared, Timer};
-use crate::value::{MAX_DEPTH, MAX_ITEMS, ScriptValue};
+use crate::value::{MAX_DEPTH, ScriptValue};
 
 type Result<T> = mlua::Result<T>;
 
@@ -122,9 +122,10 @@ fn copy(
     items: &mut usize,
 ) -> Result<ScriptValue> {
     *items += 1;
-    if depth > MAX_DEPTH || *items > MAX_ITEMS {
+    let most = shared.limits.values_at_once;
+    if depth > MAX_DEPTH || *items > most {
         return fail(format_args!(
-            "the table is too large to copy: at most {MAX_ITEMS} values and {MAX_DEPTH} levels, and it must not contain itself"
+            "the table is too large to copy: at most {most} values and {MAX_DEPTH} levels, and it must not contain itself"
         ));
     }
     shared.charge(lua, 1)?;

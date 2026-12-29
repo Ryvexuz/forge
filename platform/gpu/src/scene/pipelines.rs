@@ -262,6 +262,7 @@ impl Layouts {
                     image(D2),
                     texture(wgpu::TextureSampleType::Uint, D2, false),
                     image(D2),
+                    image(D2),
                 ],
             ),
             globals: layout("globals", &[uniform]),

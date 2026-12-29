@@ -95,10 +95,11 @@ fn lines(text: &str) -> Vec<Line<'_>> {
         .collect()
 }
 
-/// Whether a sign after this one stands before a value, and not between two.
+/// Whether a sign after this one stands before a value, and not between two. No minus follows the `>`
+/// of a type, so that one is a comparison.
 fn begins_value(token: &Token<'_>) -> bool {
     match token.part {
-        Part::Sign => !matches!(token.text, ")" | "]" | "}" | "..." | "?" | ">"),
+        Part::Sign => !matches!(token.text, ")" | "]" | "}" | "..." | "?"),
         Part::Keyword => token.text != "end",
         _ => false,
     }
@@ -437,6 +438,10 @@ mod tests {
         for (old, new) in [
             ("local a=1+ 2*-3", "local a = 1 + 2 * -3"),
             ("a = - -b", "a = - -b"),
+            (
+                "a = if b > - 3 then c>-3 else 2 < -3",
+                "a = if b > -3 then c>-3 else 2 < -3",
+            ),
             ("f ( a,b )", "f(a, b)"),
             ("t = {1,2,[ 3 ]=4,x=- 1}", "t = { 1, 2, [3] = 4, x = -1 }"),
             ("t = { }", "t = {}"),

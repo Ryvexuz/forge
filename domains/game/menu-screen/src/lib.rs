@@ -105,15 +105,32 @@ fn delete(document: &mut Document, chosen: &mut Chosen, ids: &[u32]) {
 
 /// Writes a new screen that is still empty. An existing file is not replaced.
 pub fn create(root: &Path, path: &str) -> Result<(), String> {
-    let file = root.join(path);
-    if file.symlink_metadata().is_ok() {
-        return Err(format!("`{path}` is already there"));
-    }
     let screen = ScreenDef {
         root: PartDef::new(Part::Stack),
         ..ScreenDef::default()
     };
-    studio_ui::document::write(&file, &ScreenFormat::write(&screen)?)
+    write_new(root, path, &screen)
+}
+
+/// The same with one of the ready-made screens.
+pub fn create_ready(root: &Path, path: &str, ready: &str) -> Result<(), String> {
+    let known = game_ui::READY_MADE.iter().map(|(name, _)| *name);
+    let known: Vec<&str> = known.collect();
+    if !known.contains(&ready) {
+        let known = known.join("`, `");
+        return Err(format!(
+            "there is no ready-made menu `{ready}`, only `{known}`"
+        ));
+    }
+    write_new(root, path, &ScreenDef::ready_made(ready)?)
+}
+
+fn write_new(root: &Path, path: &str, screen: &ScreenDef) -> Result<(), String> {
+    let file = root.join(path);
+    if file.symlink_metadata().is_ok() {
+        return Err(format!("`{path}` is already there"));
+    }
+    studio_ui::document::write(&file, &ScreenFormat::write(screen)?)
 }
 
 /// Files of the project that a screen can use, by their paths.

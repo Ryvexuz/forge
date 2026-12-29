@@ -723,6 +723,8 @@ level, and from a roughness of 0.5 on they do without.
   times, which takes the noise out, and then rests until something changes near it. Until its turn comes it is as much
   darker or brighter as the probes say that the place has become, so a lamp that goes out is gone from windows as soon
   as from walls.
+- Rays end after 400 metres. What is further away than 180 metres counts if it is at least a tenth as large as its
+  distance, such as hills.
 - Each triangle has one colour there, as for all rays, so a mirrored wall has no bricks. Figures with joints and grass
   are missing, and a texel is a degree wide: right for windows, paint and wet stone, and too little for a large clean
   mirror, which wants a picture of its own.
@@ -823,29 +825,38 @@ With `Clouds::layer`, under a [computed sky](#computed-sky), clouds are a layer 
 [Schneider 2015](https://advances.realtimerendering.com/s2015/), and what is seen of them is the light of the sun,
 the sky and the land that gets through them to the eye.
 
-- One picture holds the whole sky, 1024 texels a side at `high` and `best` and 512 at `medium`. Each frame works out a
-  128th part of the next one, and the sky shows what lies between the last two, moved by as much as the clouds and
-  the eye have since. When the eye or the time jumps, one frame makes all of it.
+- What the eye sees of them has a picture of its own with half as many texels each way as the one on the screen. In
+  each frame one texel in sixteen has a new ray, where the sky is open, and the rest is where the last picture had
+  it, moved by as much as the clouds and the eye have since. A picture that stands alone has four rays for each.
+- Another picture holds the whole sky, 1024 texels a side at `best` and 512 at `high` and `medium`. Each frame works
+  out a 128th part of the next one, and what lies between the last two is for mirrors, for the light of the sky and
+  for places that have just come into view, until they have rays of their own a quarter of a second later. When the
+  eye or the time jumps, one frame makes all of it.
+- Heads swell out of each other above, and below there are wisps. Rays towards the sun go through the fine parts too,
+  which gives the undersides their folds.
 - They shade what is below them: land, plants, puffs, the light in the air and what bounces. That comes from a
   second picture, 12 km wide with 31 metres a texel, made in the same way. Mirrors and the light of the sky have
   them too, as they were when the light last changed.
 - `Clouds::cover` is the share of the land that has no sun when it stands high. 0 is clear and 1 is overcast.
+- `CloudLayer::ice` adds thin clouds of ice, 6.5 km above the others: single threads at 0.2, a veil over all of the sky
+  at 1. They have no depth and shade nothing.
 - They pass over with `CloudLayer::drift`, and do not change their form on the way.
 - At `low`, and without a computed sky, they are painted on the sky and shade nothing.
 - The eye is below them. One that is among them sees them as if from right below, and there are none to look down
-  on. There is one kind, no rain and no map of where they are.
+  on. There is one kind besides those of ice, no rain and no map of where they are.
 
 `tests/scene/clouds.rs` checks that a cloud hides the sun from where the land is in the shade, that the shaded share
 is the one that was asked for within 3 % from clear to overcast, that a sky made in parts is the same as one made
-at once, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
+at once within 0.4 of 255 steps while they pass over, that they stay sharp while the view turns, and that an overcast noon is 13 % as bright as a clear one, in the range of what theory gives for layers that
 thick.
 
-On an integrated Radeon 740M at 1920 × 1080 they take 0.4 to 0.5 ms of each frame in the Foundry in the evening and 0.7 ms
-in the wood at noon. A frame that makes all at once, after a sudden change, does the work of 128.
+On an integrated Radeon 740M at 1920 × 1080 they take 0.8 ms of each frame in the Foundry in the evening, 1.0 ms
+there at night and 0.6 to 0.8 ms in the wood at noon. A frame that makes the whole sky at once,
+after a sudden change, does the work of 128.
 
 | | What it is | What it leaves out |
 |---|---|---|
-| Here | One picture of the whole sky, a part in each frame | Being in or above them, other kinds, painted maps of them |
+| Here | Rays for each view at half its size, a sixteenth in each frame, and one picture of the whole sky for all else | Being in or above them, other kinds, painted maps of them |
 | [Unreal's volumetric clouds](https://dev.epicgames.com/documentation/en-us/unreal-engine/volumetric-cloud-component-in-unreal-engine) | Rays for each view at a quarter to all of its size, from materials that can be anything; shade from maps | The page gives no cost |
 | [Unity's volumetric clouds](https://docs.unity3d.com/Packages/com.unity.render-pipelines.high-definition@17.0/manual/create-realistic-clouds-volumetric-clouds.html) | Clouds with shade that one can fly through, in its high definition renderer | The page gives no cost |
 
@@ -1009,26 +1020,42 @@ along shores, on the crests of high waves and where a river is steep.
   ground of a lake where it cannot find the picture of its surface.
 - How far it is to the ground comes from a picture of half the size, so the edge of a bank below the surface
   has small steps where deep water begins behind it.
-- Where light bounces, water takes from [outlooks](#outlooks) what is not in the picture, such as a wall above its
-  upper edge.
+- From a low angle only those sides of waves are seen that turn to the eye. So far water mirrors what is higher up than
+  a flat surface would, as a band that is taller than wide, and sends back less. Waves and ripples that a pixel is too
+  large for widen that band. Its shape is fitted to a million facets.
+- The sun, the moon and lamps glint on the slopes of the waves alone, without the wide glow of rougher things. That
+  makes long, narrow columns that waves break up.
+- What the picture has at its left and right edge is taken to go on beyond it, as hills and shores do. What something
+  near hides, such as a post before the far shore, is taken to be as what is beside it. Both are guesses: a tower next
+  to the picture is not in the water, and half of a gap in the hills behind a post may be missing.
+- Where light bounces, water takes from [outlooks](#outlooks) what is above the picture, such as a high wall. Outside of
+  their grids it asks the outermost of them.
 - What a mirror cannot find is the sky, never the ground below the horizon, as beyond open water is more water.
 - From close above the surface, what lies on the ground jumps to the side where a post stands before it, as what
-  is in front of the water is not looked through, and edges of what the water mirrors have small steps.
+  is in front of the water is not looked through.
+- Something small that glows without being a light, such as a lit sign far away, is hardly seen in ripples, as one ray
+  for each pixel seldom meets it. Lamps are found without rays.
 - Light does not gather on the ground below waves, and nothing that moves leaves a wake.
+
+`tests/scene/lakes.rs` looks over a lake from two metres above it and compares it with rays that meet the waves and
+random facets on them. A mirrored wall is 0.02 off on the mean where it has 0.5 itself, and the column of a
+lamp has 0.8 to 1.3 times the light and is 0.95 to 1.1 times as wide. There is no brighter line below a far shore, and a
+lantern before it changes nothing.
 
 On a Radeon 740M with 1920 × 1080 pixels at `Quality::HIGH` (`cargo run --release --example water_view FOLDER
 --measure`, in a level with a sea, a lake and a river):
 
 | In view | Samples | Without mirrors | Temporal | Without mirrors |
 |---|---|---|---|---|
-| A lake over half of the picture | 2.5 ms | 1.7 ms | 2.0 ms | 1.2 ms |
-| The same from close to its surface | 2.8 ms | 2.0 ms | 2.2 ms | 1.4 ms |
-| The sea behind a beach | 1.6 ms | 1.3 ms | 1.1 ms | 0.7 ms |
-| The sea over half of the picture, from 40 m above it | 3.2 ms | 2.6 ms | 2.4 ms | 1.8 ms |
-| From below the surface | 2.8 ms | 2.6 ms | 1.5 ms | 1.4 ms |
+| A lake over half of the picture | 3.0 ms | 1.8 ms | 2.5 ms | 1.4 ms |
+| The same from its shore, over most of the picture | 4.1 ms | 2.5 ms | 3.6 ms | 2.0 ms |
+| The same from close to its surface | 3.4 ms | 2.1 ms | 2.9 ms | 1.7 ms |
+| The sea behind a beach | 1.8 ms | 1.3 ms | 1.3 ms | 0.8 ms |
+| The sea over half of the picture, from 40 m above it | 3.4 ms | 2.6 ms | 2.9 ms | 2.0 ms |
+| From below the surface | 2.8 ms | 2.8 ms | 1.6 ms | 1.5 ms |
 
 Of the first one with samples about 0.3 ms are the copy of what is behind the surface, 0.9 ms drawing anything over that many
-pixels with four samples each, 0.5 ms light and waves, and 0.8 ms mirrors.
+pixels with four samples each, 0.6 ms light and waves, and 1.2 ms mirrors.
 
 ## Decals and tracks
 

@@ -1,0 +1,18 @@
+{
+  "angle_fade": [
+    35,
+    55
+  ],
+  "color": "trodden.png",
+  "depth": 0.7,
+  "format": "decal",
+  "on": [
+    "world"
+  ],
+  "roughness": 0.98,
+  "size": [
+    2.2,
+    1.8
+  ],
+  "version": 1
+}

@@ -42,7 +42,7 @@ requires it is used, saved or played.
 ## Scripts for the editor
 
 `run_tool` runs a script with the commands of an editor instead of the functions of a game, in the same
-sandbox and with the same limits. `types/tools.d.luau` and `tool_definitions` have its types. What there is to
+sandbox and with [limits](#limits-and-errors) that are wide enough to work out a whole ground. `types/tools.d.luau` and `tool_definitions` have its types. What there is to
 call is in [the commands of the level editor](../../domains/game/game-editor/docs/COMMANDS.md).
 
 ## Checking and writing
@@ -195,7 +195,8 @@ place. What is gone stays gone for everybody who plays along, for walkers and in
 
 How things look can change while the game goes on:
 
-- `entity.visible = false` hides the entity and all that hangs on it.
+- `entity.visible = false` hides the entity and all that hangs on it. One with the word `hidden` in the level begins
+  like that.
 - `lamp:set_light({ on = true, color = vector.create(1, 0.4, 0.1), intensity = 40, range = 12 })` changes a
   light, and `lamp:light()` says what it is like now.
 - `camera:set_camera({ focus = 3, stop = 1.8, fov = 40 })` changes a camera: things are sharp that many metres
@@ -276,6 +277,29 @@ world.picture({ warmth = -0.4, saturation = 0.6, grain = 0.3, shutter = 0.5 }) -
 
 - **`world.picture`** takes the words of [`finish`](../../core/live-link/docs/LEVEL2.md) in a level. What a call does
   not name is as the level has it.
+- **`world.daylight`** moves the sun and changes the sky: `from` is the way to the sun, `color` and `strength` are
+  its light, `sky` the light of the sky, then `clouds`, `ice` (thin clouds, far above the others),
+  `stars` and `mist`. `moon` is the day of the month,
+  `moonlight` how strong the moon shines, and `moon_from` the way to it. Without them it is as in the level, by itself a
+  full moon that comes up when the sun sets. In a sky with
+  [`air`](../../core/live-link/docs/LEVEL2.md) a low sun is red by itself, and it is night when it is well below the horizon.
+  Leave `strength` alone there: it is the sun outside of the air, so a weaker one makes the evening sky black.
+  Within `seconds` the sun goes along the shortest arc. Like `world.picture` it is about the computer that it is
+  called at, and what a call does not name is as the level has it. So guests see nothing of a call in `start` or
+  `fixed_update`, which only run at the server. A property that they get as well, and `frame_update`, make a day for
+  everybody, also for those who come later. A saved game of a level with [`remember`](../../core/live-link/docs/LEVEL2.md)
+  keeps both, the property and the light:
+
+  ```lua
+  replicate({ hours = "all" })
+  function fixed_update(dt)
+      entity:set("hours", (entity:get("hours") or 15) + dt / 60)      -- a minute is an hour
+  end
+  function frame_update()
+      local turn = ((entity:get("hours") or 15) - 6) / 12 * math.pi   -- up at 6, down at 18
+      world.daylight({ from = vector.create(math.cos(turn), math.sin(turn), 0.4) })
+  end
+  ```
 - **In a pause** `fixed_update`, `control`, timers, contacts, physics, walkers, animation and particles
   wait. Screens and their handlers, events, calls, `frame_update`, `on_quit`, going to another level and
   saving go on. Sounds do too; `audio.bus` can lower them. `fixed_update` cannot end a pause, because
@@ -919,11 +943,15 @@ the engine. `ScriptRuntime::checksum` shows after every step whether two runs ag
 
 ## Limits and errors
 
-| Limit | Default | Counts |
-|---|---|---|
-| `memory_per_script` | 16 MiB | all entities with the same script together |
-| `work_per_step` | 200,000 | calls and loop passes of one entity in a step, and again in a frame |
-| `max_call_time` | 2 s | one call |
+| Limit | Games | Tools | Counts |
+|---|---|---|---|
+| `memory_per_script` | 16 MiB | 96 MiB | all entities with the same script together |
+| `work_per_step` | 200,000 | 20,000,000 | calls and loop passes of one entity in a step, and again in a frame; for a tool, all of it |
+| `values_at_once` | 65,536 | 1,100,000 | values in the tables that one call hands over |
+| `max_call_time` | 2 s | 2 s | one call; of a tool, one stretch without a safepoint to rest at |
+
+The limits of games are `ScriptLimits::default()`, and nothing in a script or a project changes them. Those of tools
+are `ScriptLimits::tools()`, which only `run_tool` is given.
 
 A script that fails or goes over a limit is stopped for that entity, even if it catches the error
 itself. The game goes on. `take_faults` and the host's log give file, line, message and stack. When

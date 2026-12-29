@@ -1,0 +1,18 @@
+# One lamp is not enough. The ferry goes by, and the evening begins anew.
+until 60 open title
+press "Begin"
+until 60 closed title
+go Walker 5.2 38.6 by camera
+tap e
+until 200 Evening lit = 1
+until 7600 Evening phase = passes
+expect heard crickets
+expect heard horn
+until 1500 open end
+expect reads morning
+press "Once more"
+# The title does not come again.
+until 120 Evening phase = evening
+wait 60
+expect closed title
+expect Evening lit = 0

@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
-use game_runtime::world::{GameOptions, STEP};
+use game_runtime::world::{Game, GameOptions, STEP};
 use game_script::LogLevel;
 use live_link::level_document::{
-    Components, Content, Entity, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance, PrefabNode,
-    WorldSettings,
+    Components, Content, Entity, LightKind, MAX_PREFAB_NODE_ID, Prefab as Parts, PrefabInstance,
+    PrefabNode, WorldSettings,
 };
 use reflect::command::{Commands, Effect, Nothing};
 use reflect::reflect;
@@ -19,6 +19,7 @@ use super::{
     Desk, ObjectParts, Paths, With, WorldParts, command, degrees, in_project, meant, meant_one,
     numbers, parts, shown, table, turned, vector, world,
 };
+use crate::level_edit::LevelEditor;
 use crate::session::Session;
 
 reflect! {
@@ -264,30 +265,55 @@ const NODES: f64 = MAX_PREFAB_NODE_ID as f64;
 /// Lines of a game that are kept.
 const MOST_LINES: usize = 1_000;
 
-/// Plays the level as it is now, without a window, sound or input, as fast as it goes.
-fn play<D: Desk>(desk: &mut D, what: Play) -> Result<Played, String> {
-    let mut game = desk.session_mut().play(GameOptions::default())?;
-    let (mut printed, mut errors) = (Vec::new(), Vec::new());
-    let frames = (what.seconds / STEP).round().max(1.0) as u32;
-    let mut played = 0;
-    while played < frames && !game.wants_to_quit() {
-        game.frame(STEP)?;
-        played += 1;
-        for (level, line) in game.world_mut().take_log() {
+/// The level as it is now while it plays, without a window, sound or input, as fast as it goes.
+pub(super) struct Playing {
+    game: Game,
+    frames: u32,
+    played: u32,
+    printed: Vec<String>,
+    errors: Vec<String>,
+}
+
+impl Playing {
+    pub fn start(session: &mut Session, what: &Play) -> Result<Self, String> {
+        Ok(Self {
+            game: session.play(GameOptions::default())?,
+            frames: (what.seconds / STEP).round().max(1.0) as u32,
+            played: 0,
+            printed: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+
+    /// One step. `false` if it was the last one.
+    pub fn go_on(&mut self) -> Result<bool, String> {
+        self.game.frame(STEP)?;
+        self.played += 1;
+        for (level, line) in self.game.world_mut().take_log() {
             let lines = match level {
-                LogLevel::Error => &mut errors,
-                _ => &mut printed,
+                LogLevel::Error => &mut self.errors,
+                _ => &mut self.printed,
             };
             if lines.len() < MOST_LINES {
                 lines.push(line);
             }
         }
+        Ok(self.played < self.frames && !self.game.wants_to_quit())
     }
-    Ok(Played {
-        seconds: f64::from(played) * STEP,
-        printed,
-        errors,
-    })
+
+    pub fn finish(self) -> Played {
+        Played {
+            seconds: f64::from(self.played) * STEP,
+            printed: self.printed,
+            errors: self.errors,
+        }
+    }
+}
+
+fn play<D: Desk>(desk: &mut D, what: Play) -> Result<Played, String> {
+    let mut playing = Playing::start(desk.session_mut(), &what)?;
+    while playing.go_on()? {}
+    Ok(playing.finish())
 }
 
 /// Where the level is in its project.
@@ -333,7 +359,7 @@ fn check<D: Desk>(desk: &mut D, _: Nothing) -> Result<Problems, String> {
     if !desk.session_mut().read_all() {
         return Err("the files are still being read".to_owned());
     }
-    let session = desk.session();
+    let session = desk.session_mut();
     let level = session.editor.level();
     let path = |name: &str| {
         level
@@ -344,10 +370,38 @@ fn check<D: Desk>(desk: &mut D, _: Nothing) -> Result<Problems, String> {
     };
     let files = session.problems().into_iter();
     let files = files.map(|(name, problem)| format!("{}: {problem}", path(name)));
-    let problems = files
-        .chain(session.path_problems().iter().cloned())
-        .collect();
+    let problems = files.chain(session.path_problems().iter().cloned());
+    let mut problems: Vec<String> = problems.collect();
+    // Files can be all right by themselves and not go together, which the game knows best.
+    if problems.is_empty() {
+        problems = session.refused_by_game();
+    }
+    problems.extend(lights_too_many(&session.editor));
     Ok(Problems { problems })
+}
+
+/// Only one light shines on everything from one side, and the sun of the level goes first.
+fn lights_too_many(editor: &LevelEditor) -> Option<String> {
+    let level = editor.level();
+    let sun = level.world.sun.is_some();
+    let shines = |id: &&u64| {
+        let light = editor.light(**id);
+        light.is_some_and(|light| light.kind == LightKind::Directional)
+    };
+    let lights = level.entities.keys().filter(shines);
+    let dark = lights.skip(usize::from(!sun)).map(u64::to_string);
+    let dark: Vec<_> = dark.collect();
+    let why = if sun {
+        "the level has a sun"
+    } else {
+        "there is another one"
+    };
+    (!dark.is_empty()).then(|| {
+        format!(
+            "directional lights that do not shine, because {why} and only one is drawn: {}",
+            dark.join(", ")
+        )
+    })
 }
 
 /// Steps back or forth. In a script they would mix up what is one step in the end.
@@ -497,7 +551,8 @@ pub(super) fn add<D: Desk + 'static>(all: &mut Commands<D>) {
     use Effect::{Changes, Files, Looks};
     let help = "Says what the level is called, where it is and what can be undone.";
     all.add(command(("level.read", "Read Level", help), Looks, describe));
-    let help = "Looks for files that are missing and for other problems.";
+    let help = "Says what keeps the game from starting: files that are missing or damaged, and what \
+                does not go together. Also directional lights that would not shine.";
     all.add(command(("level.check", "Check Level", help), Looks, check));
     let help = "Plays the level as it is now, without a window, and says what its scripts said.";
     all.add(command(("level.play", "Play Level", help), Looks, play));

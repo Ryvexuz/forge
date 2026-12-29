@@ -76,10 +76,10 @@ struct Host {
 }
 
 impl ToolHost for Host {
-    fn call(&mut self, name: &str, inputs: &Loose) -> Result<Loose, String> {
+    fn call(&mut self, name: &str, inputs: Loose) -> Result<Loose, String> {
         let command = self.all.get(name).map_err(|e| e.to_string())?;
         command
-            .run(&mut self.bench, inputs)
+            .run(&mut self.bench, &inputs)
             .map_err(|e| e.to_string())
     }
 
@@ -174,6 +174,16 @@ fn a_command_that_is_refused_is_an_error_with_its_line() {
         fault.message.contains("Did you mean `thing.make`"),
         "{fault}"
     );
+}
+
+#[test]
+fn a_command_that_is_not_there_is_named() {
+    for text in ["\nthing.mke({ name = \"a\" })", "\nlocal make = thing.mke"] {
+        let fault = run(text).0.unwrap_err();
+        assert_eq!((fault.kind, fault.line), (FaultKind::Error, Some(2)));
+        let said = "there is no command `thing.mke`. Did you mean `thing.make`?";
+        assert!(fault.message.contains(said), "{}", fault.message);
+    }
 }
 
 #[test]

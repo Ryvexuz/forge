@@ -447,6 +447,8 @@ pub struct CloudLayer {
     pub high: f32,
     /// Metres that they go in a second along X and Z.
     pub drift: [f32; 2],
+    /// How much of the sky has thin clouds of ice, far above the others, from 0 to 1. They shade nothing.
+    pub ice: f32,
 }
 
 impl Default for CloudLayer {
@@ -456,6 +458,7 @@ impl Default for CloudLayer {
             from: 1200.0,
             high: 1400.0,
             drift: [6.0, 4.0],
+            ice: 0.0,
         }
     }
 }
@@ -1231,8 +1234,9 @@ pub struct Quality {
     /// Bytes on the graphics card for the pictures of models, see
     /// [`super::SceneRenderer::fit_pictures`].
     pub picture_room: u64,
-    /// Texels along each side of the picture of the sky in which clouds have depth, see [`Clouds::layer`]. A part
-    /// of it is worked out in each frame. With zero they are painted on the sky.
+    /// Texels along each side of the picture of the whole sky in which clouds have depth, see [`Clouds::layer`].
+    /// A part of it is worked out in each frame. Mirrors and light have it from there, while what the eye sees of
+    /// them is always as fine as the picture. With zero they are painted on the sky.
     pub clouds: u32,
     /// Surfaces from pictures have the depth that their material or the ground says, see [`GroundLaying::depth`].
     /// Otherwise they are flat.
@@ -1315,7 +1319,6 @@ impl Quality {
         mist: 128,
         pictures: u32::MAX,
         picture_room: 1 << 30,
-        clouds: 1024,
         hiding: true,
         ..Self::MEDIUM
     };
@@ -1323,6 +1326,7 @@ impl Quality {
         lamp_updates: u32::MAX,
         models: 50,
         picture_room: 2 << 30,
+        clouds: 1024,
         bounce: 512,
         mirrors: 128,
         outlooks: 128,

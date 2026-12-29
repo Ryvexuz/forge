@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
 use live_link::level_document::{
-    Components, Content, Entity, GroundLayer, LevelDocument, Plant, PrefabInstance, Terrain,
-    WorldSettings, prefab_child_id,
+    Clearing, Components, Content, Entity, GroundLayer, LevelDocument, Plant, PrefabInstance,
+    Terrain, WorldSettings, prefab_child_id,
 };
 use reflect::command::{Call, Loose, write};
 use reflect::desc::{FieldDesc, Kind, TypeDesc};
@@ -178,7 +178,7 @@ impl Work<'_> {
         let (old, new) = (&self.before.level().terrain, &self.after.level().terrain);
         let (old, new) = match (old, new) {
             (old, new) if old == new => return,
-            (_, None) => return self.cannot("the ground is gone"),
+            (_, None) => return self.call("ground.remove", Loose::Map(Inputs::new())),
             (None, Some(new)) => {
                 if new.file.is_some() {
                     return self.cannot("large ground has a file of its own");
@@ -194,8 +194,8 @@ impl Work<'_> {
         if old.size != new.size || old.height_scale != new.height_scale {
             self.cannot("the ground has another size");
         }
-        if old.stamps != new.stamps || old.clearings != new.clearings {
-            self.cannot("places where the ground was pressed or cleared");
+        if old.stamps != new.stamps {
+            self.cannot("places where the ground was pressed");
         }
         if old.surface != new.surface {
             let surface = new.surface.as_str().into();
@@ -301,13 +301,12 @@ impl Work<'_> {
             let usual = Plant::blades(plant.name.clone());
             let from = before.unwrap_or(&usual);
             let mut change = different((from, plant), level, &kind, world::plant);
-            // With its model it gets the values that suit models, and what differs from those has to be told.
-            if from.model.is_none()
-                && let Some(model) = change.remove("model")
-            {
+            if from.model.is_some() != plant.model.is_some() {
+                // With a model, or without one now, it begins with other values.
+                let model = change.remove("model");
                 let from = become_of(from, plant.model.clone());
                 change = different((&from, plant), level, &kind, world::plant);
-                change.insert("model".into(), model);
+                change.extend(model.map(|model| ("model".to_owned(), model)));
             }
             let name = plant.name.as_str().into();
             if before.is_none() {
@@ -318,6 +317,25 @@ impl Work<'_> {
                 self.call("plant.change", Loose::Map(change));
             }
         }
+        if old.clearings == new.clearings {
+            return;
+        }
+        let place = |clearing: &Clearing| {
+            let numbers = clearing.at.map(|value| f64::from(value).into());
+            let mut place = BTreeMap::from([
+                ("at".to_owned(), Loose::List(numbers.to_vec())),
+                ("radius".to_owned(), f64::from(clearing.radius).into()),
+            ]);
+            if let Some(plant) = &clearing.of {
+                place.insert("plant".to_owned(), plant.as_str().into());
+            }
+            Loose::Map(place)
+        };
+        let places = Loose::List(new.clearings.iter().map(place).collect());
+        self.call(
+            "plant.clear",
+            [("places", places), ("replace", true.into())],
+        );
     }
 
     // --- Objects -----------------------------------------------------------

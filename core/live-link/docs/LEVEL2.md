@@ -116,6 +116,7 @@ spawn GROUP
 mind ASSET
 senses [sight METRES] [angle DEGREES] [near METRES] [notice SECONDS] [hearing H] [remember SECONDS] of TAG ...
 script ASSET
+hidden
 tags TAG ...
 property NAME TYPE VALUE
 ```
@@ -142,12 +143,13 @@ property NAME TYPE VALUE
 | `water` | See [Water](#water) |
 | `sequence` | See [Cutscenes](#cutscenes). `role "NAME" ENTITY` lines after it say who plays |
 | `script` | `param NAME TYPE VALUE` lines after it set its parameters |
+| `hidden` | It is not seen from the start, with all that hangs on it: models, lights, effects, marks and water. It still collides, and its scripts go on. A script shows it with `entity.visible = true`, and a cutscene with its `visible`. The editor always shows it, so that it can be placed |
 | `tags` | For `world.find_all` |
 
 The lines of `world` that have several words:
 
 ```world
-sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [above METRES] [stars STRENGTH] [land R G B]
+sky-air DUST [density AIR] [clouds SHARE] [clouds-from METRES] [clouds-high METRES] [ice SHARE] [above METRES] [stars STRENGTH] [land R G B] [moon DAY] [moonlight STRENGTH] [moon-from X Y Z] [moon-color R G B] [moon-size DEGREES] [moon-full]
 sun X Y Z [color R G B] [intensity I] [shadows]
 fog R G B [density D] [start METRES]
 mist DENSITY [height METRES] [floor Y] [forward SHARE] [color R G B]
@@ -533,13 +535,30 @@ painted from `sky-top` and `sky-horizon`.
 has set. The `color` and `intensity` of the sun are then what it sends to the top of the air. What gets through
 to the level is less and redder the lower it stands, and clouds, shade and what is far away follow as well. A
 clear day has a `DUST` of 1, and at 10 it is hazy, with a white glow around the sun. `density` is how much air
-there is, 1 as on Earth, `above` how high the level is over the sea `stars` how bright they are at
+there is, 1 as on Earth, `above` how high the level is over the sea, `stars` how bright they are at
 night, 1 as they look to eyes that are used to the dark, and `land` the colour of the land around it.
 `clouds` is the share of the sky behind clouds, 0.25 if nothing is said. They begin at a height of `clouds-from`
 metres in the level, 1200 if nothing is said, and the highest are `clouds-high` metres high, 1400 if nothing is said.
-They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat. With a sun that is no line in `world` but a
+They go with the `wind`, and their shade goes over the land. At the quality `low` they are flat.
+`ice` is how much of the sky has thin clouds of ice, far above the others: single threads at 0.2, many at 0.5, and a
+veil over all of it at 1. There is none if nothing is said. They shade nothing, and `clouds 0` leaves them alone. With a sun that is no line in `world` but a
 `light directional` of an entity, a script that turns the entity makes days and nights.
 [How it works and what it costs](../../../platform/gpu/README.md#computed-sky).
+
+Such a sky has a moon as well, without any words for it. It is a full one, so it stands across from the sun: it is
+not there by day, comes up while the sun sets, and lights the night. The rest is for those who want another one.
+
+- `moon DAY` is the day of the month, from 0 to 29.5. The moon is new at 0 and beside the sun, half at 7.4, when it
+  stands high at sunset, full at 14.8, and half again at 22.1, when it comes up at midnight. How much of it shines,
+  how much light it gives and where it stands all follow from that and from the sun. North is towards −Z and the sun
+  sets towards −X, so where a level has its evening sun elsewhere only a new and a full moon stand right without
+  `moon-from`.
+- `moonlight STRENGTH` is how strong its light is, 1 as it looks to eyes that are used to the dark. With 0 there is no
+  moon, and nights only have their stars.
+- `moon-from X Y Z` is the way to it, for a place of its own. The sun still says how much of it shines, unless it has
+  the word `moon-full`.
+- `moon-color R G B` is the colour of its light, and `moon-size DEGREES` how wide it is, 0.53 as the real one if nothing
+  is said and up to 20.
 
 `bounce AMOUNT` from 0 to 1 lets surfaces pass light on to each other: 1 is as much as they do in the
 world, and without the line they pass on none. A room then gets light only through its windows and
@@ -652,7 +671,9 @@ The words come in this order, and all but the name may be left out:
 
 A level has at most 32 kinds. Two solid ones are at least 0.5 m apart, others 0.05 m, and `reach` is at most 1,000
 times `every`. The foot of a model is its origin, and +Y is up. A model needs no simpler versions for the
-distance: the game makes them. Those that its file has (`MSFT_lod` on a node of the scene) are used instead. A material whose light goes through (`KHR_materials_diffuse_transmission`) makes
+distance: the game makes them. Those that its file has (`MSFT_lod` on a node of the scene) are used instead. It wears the
+materials in its own file: a [material of nodes](../../../platform/materials/docs/MATERIALS.md) cannot be put on plants. A
+material whose light goes through (`KHR_materials_diffuse_transmission`) makes
 leaves glow against the sun.
 
 A `clear` line keeps plants away from a round place: where a house stands, along a path, at a camp. With `of` it is

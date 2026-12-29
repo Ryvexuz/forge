@@ -1,0 +1,11 @@
+# Which controls drive which action. A minus sign turns a control around.
+# Actions that are not here have their usual controls.
+[actions]
+look_x = ["mouse:x"]
+look_y = ["mouse:y"]
+move_x = ["d", "-a", "pad:left_x"]
+move_z = ["s", "-w", "pad:left_y"]
+run = ["shift", "pad:left_trigger"]
+turn_x = ["pad:right_x", "right", "-left"]
+turn_y = ["pad:right_y", "down", "-up"]
+use = ["e", "pad:south"]

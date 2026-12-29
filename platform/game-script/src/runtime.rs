@@ -1413,7 +1413,7 @@ impl ScriptRuntime {
                     let _ = vm.lua.gc_collect();
                 }
             }
-            FaultKind::Budget | FaultKind::Stalled => {
+            FaultKind::Budget | FaultKind::Stalled | FaultKind::Stopped => {
                 let copies = self.runaways.entry(script.clone()).or_default();
                 *copies += 1;
                 if *copies == RUNAWAY_COPIES {

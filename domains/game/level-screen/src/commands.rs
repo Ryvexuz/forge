@@ -56,6 +56,7 @@ pub fn all() -> CommandSet {
         new("open", "File", "Open…")
             .calls("ask.open", NONE)
             .shortcut(ctrl(Key::O)),
+        new("export", "File", "Export Game…").calls("ask.export", NONE),
         new("close", "File", "Close Level")
             .calls("ask.close", NONE)
             .shortcut(ctrl(Key::W)),
@@ -318,6 +319,9 @@ pub fn all() -> CommandSet {
             .icon(Icon::Grid)
             .shortcut(plain(Key::G))
             .checked(true),
+        new("marks", "View", "Icons and Outlines")
+            .calls("view.show", [("what", "marks".into())])
+            .checked(true),
         new("colliders", "View", "All Physics Shapes")
             .calls("view.show", [("what", "colliders".into())])
             .icon(Icon::Zone)
@@ -347,6 +351,12 @@ pub fn all() -> CommandSet {
         new("texts", "View", "Texts and Languages")
             .calls("panel.open", [("panel", "texts".into())])
             .icon(Icon::Letter),
+        new("controls", "View", "Controls of the Game")
+            .calls("panel.open", [("panel", "controls".into())])
+            .icon(Icon::Settings),
+        new("network", "View", "Network of the Game")
+            .calls("panel.open", [("panel", "network".into())])
+            .icon(Icon::Settings),
         new("panel_debugger", "View", "Debugger")
             .calls("panel.open", [("panel", "debugger".into())]),
         new("rescan", "View", "Look for New Files").calls("file.look_for_new", NONE),
@@ -490,6 +500,8 @@ pub fn menus() -> Vec<Menu> {
                 Command("save_as"),
                 Command("reload"),
                 Separator,
+                Command("export"),
+                Separator,
                 Command("close"),
                 Command("quit"),
             ],
@@ -554,6 +566,7 @@ pub fn menus() -> Vec<Menu> {
                 )),
                 Separator,
                 Command("grid"),
+                Command("marks"),
                 Command("colliders"),
                 Command("effects"),
                 Command("navigation"),
@@ -572,6 +585,8 @@ pub fn menus() -> Vec<Menu> {
                     ]),
                 )),
                 Command("texts"),
+                Command("controls"),
+                Command("network"),
                 Command("rescan"),
                 Command("palette"),
             ],
@@ -790,6 +805,8 @@ mod tests {
         let allowed = [
             // What a command of the screen itself does.
             ("doing.rs", ".delete_selected("),
+            // The file of the controls, which is no level.
+            ("settings.rs", ".edit("),
             // Heights are read beside the screen, from anywhere on the disk, and the level takes
             // them later. `ground.from_picture` does it at once, for pictures of the project.
             ("heights.rs", ".take_heights("),

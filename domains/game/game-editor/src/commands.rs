@@ -22,7 +22,7 @@ use reflect::macros::Field;
 use reflect::value::Value;
 
 pub use levels::prefab_name;
-pub use scripts::definitions;
+pub use scripts::{Script, definitions};
 
 use crate::level_edit::{EditError, LevelEditor, Shapes};
 use crate::session::{Session, kind_of};
@@ -353,7 +353,12 @@ impl fields::Files for Table<'_> {
         let level = self.0.editor.level();
         let known = level.assets.iter().find(|(_, asset)| asset.path == path);
         if let Some((name, _)) = known {
-            return Ok(name.clone());
+            let name = name.clone();
+            // It may have been made again just now.
+            if found == Some(AssetKind::Model) && self.0.unseen() {
+                self.0.read_all();
+            }
+            return Ok(name);
         }
         let name = self.0.use_file(path, "Use File", 0).map_err(shown)?;
         if found == Some(AssetKind::Model) {
@@ -385,9 +390,10 @@ impl Session {
         let start = Instant::now();
         loop {
             if self.patient {
-                self.update();
+                self.read_on();
             }
-            if self.loading() == 0 && !self.laying() {
+            let changed = self.patient && self.unseen();
+            if self.loading() == 0 && !self.laying() && !changed {
                 return true;
             }
             if !self.patient || start.elapsed() > PATIENCE {
@@ -458,7 +464,7 @@ fn with_chosen<R>(
 }
 
 /// Turns in degrees around x, then y, then z.
-fn turned(degrees: [f64; 3]) -> Quat {
+pub fn turned(degrees: [f64; 3]) -> Quat {
     // Angles that are short enough are the ones that people write, and mean what they mean in the
     // file of a level.
     if degrees.iter().all(|&angle| tidy(angle as f32) == angle) {

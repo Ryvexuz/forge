@@ -529,19 +529,13 @@ def plaster():
     for _ in range(5):
         paths += torn(r, *r.uniform(0, N, 2), r.uniform(0, 6.3), N * r.uniform(0.12, 0.4), 2)
     crack = cracks(paths, 0.8 * FINE)
-    # Where it has come off, the coarse coat below shows.
-    gone = waves(117, 2, 40, 1.5) + 0.03 * waves(108, 20, 90, 0.4)
-    off = step(1.12, 1.15, gone)
-    height = (hand * 0.0016 + float_ * 0.0006 + sand * 0.00030 - crack * 0.0016) * (1 - off) \
-        + (-0.0050 + sand * 0.0009 + waves(118, 20, 120, 0.5) * 0.0012) * off
+    # Nothing that catches the eye, such as a place where it has come off: every wall would show it every two metres.
+    height = hand * 0.0016 + float_ * 0.0006 + sand * 0.00030 - crack * 0.0010
     color = np.array([0.73, 0.68, 0.58]) * (1 + 0.035 * hand + 0.04 * float_ + 0.03 * sand)[..., None]
     old = step(-0.2, 1.4, waves(119, 2, 24, 0.9))
     color = mix(color, (0.60, 0.53, 0.42), old * 0.42)
-    color = mix(color, (0.80, 0.76, 0.68), step(0.95, 1.12, gone) * 0.4)
-    below = np.array([0.49, 0.44, 0.37]) * (1 + 0.14 * sand)[..., None]
-    color = mix(color, (0.34, 0.29, 0.23), crack * 0.6)
-    color = color * (1 - off[..., None]) + below * off[..., None]
-    save("plaster", metres, height, color, 0.90 + 0.05 * sand + 0.04 * off, 0.9)
+    color = mix(color, (0.34, 0.29, 0.23), crack * 0.35)
+    save("plaster", metres, height, color, 0.90 + 0.05 * sand, 0.9)
 
 
 def bark():

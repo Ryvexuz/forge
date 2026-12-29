@@ -153,7 +153,7 @@ FELLED = [("ash_a", 0.17, 7, 400), ("ash_b", 0.17, 9, 500), ("ash_c", 0.16, 6.5,
 def level():
     level = levelfile.Level("A walk in the wood")
     level.world = [f"size {SIZE} 120 {SIZE}", "gravity 0 -9.81 0", "wind 2.6 0 1.4",
-                   "sky-top 0.12 0.28 0.62", "sky-horizon 0.62 0.72 0.82", "sky-ambient 0.3", "sky-air 1.5 clouds 0.15", "bounce 1",
+                   "sky-top 0.12 0.28 0.62", "sky-horizon 0.62 0.72 0.82", "sky-ambient 0.3", "sky-air 1.5 clouds 0.15 ice 0.3", "bounce 1",
                    "sun -0.55 -0.62 0.42 color 1 1 1 intensity 3 shadows",
                    "mist 0.003 height 6", "look natural adapt 0.6 even 0.1 0.15",
                    "navigation radius 0.4 height 1.8 climb 0.4 slope 45"]

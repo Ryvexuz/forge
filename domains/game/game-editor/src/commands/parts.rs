@@ -46,6 +46,9 @@ pub fn parts(f: &mut Fields<'_>, c: &mut Components) {
     f.maybe_file(of("mind", help), AssetKind::Mind, &mut c.mind);
     senses(f, c);
     script(f, c);
+    let help = "Whether it is not seen when the level starts, with all that hangs on it. A script shows it \
+                with `entity.visible = true`, and a cutscene with `visible`. The editor shows it all the same.";
+    f.flag(of("hidden", help), &mut c.hidden);
     let mut tags = c.tags.iter().cloned().collect();
     f.texts(
         of("tags", "Words that scripts find it by. All of them."),

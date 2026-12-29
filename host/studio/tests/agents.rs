@@ -117,7 +117,7 @@ fn an_agent_finds_commands_and_changes_the_level_with_them() {
     let level = folder.file("levels/main.bslevel");
     let before = std::fs::read(&level).unwrap();
     let mut talk = Talk::new(&level, false);
-    assert_eq!(talk.tools(), ["commands", "run", "script", "look"]);
+    assert_eq!(talk.tools(), ["commands", "run", "script", "look", "play"]);
 
     let all = talk.works("commands", "{}");
     assert!(all.contains("object.create@1 – "), "{all}");
@@ -171,7 +171,8 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
     std::fs::write(folder.0.join("secret.luau"), "return 1").unwrap();
     let mut talk = Talk::new(&folder.game(), false);
     let secret = folder.0.join("secret.luau");
-    let secret = secret.display();
+    // As it is written in JSON.
+    let secret = secret.display().to_string().replace('\\', "\\\\");
     talk.fails("run", r#"{"command": "object.creat"}"#, "unknown: ");
     talk.fails(
         "run",
@@ -189,7 +190,7 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
         "picture_",
     );
     talk.fails("look", r#"{"width": 100000}"#, "width");
-    for path in ["../secret.luau", &secret.to_string()] {
+    for path in ["../secret.luau", &secret] {
         let inputs = format!(r#"{{"path": "{path}"}}"#);
         talk.fails("script", &inputs, "tools/");
         for command in [
@@ -218,7 +219,7 @@ fn an_agent_gets_reasons_and_stays_in_the_project() {
 fn an_agent_that_only_looks_changes_nothing() {
     let folder = Folder::new("looks");
     let mut talk = Talk::new(&folder.game(), true);
-    assert_eq!(talk.tools(), ["commands", "run", "look"]);
+    assert_eq!(talk.tools(), ["commands", "run", "look", "play"]);
     let all = talk.works("commands", "{}");
     assert!(
         all.contains("object.list") && !all.contains("object.create"),
@@ -230,6 +231,41 @@ fn an_agent_that_only_looks_changes_nothing() {
         talk.fails("run", &inputs, "cannot be used from here");
     }
     assert!(!talk.server.tools.level.unsaved());
+}
+
+/// Text as an input of a tool.
+fn quoted(text: &str) -> String {
+    line(&JsonValue::String(text.to_owned()))
+}
+
+#[test]
+fn an_agent_plays_what_it_made() {
+    let folder = Folder::new("play");
+    let mut talk = Talk::new(&folder.game(), false);
+    let walks =
+        "show Player\nnote Player x\nhold d\nwait 60\nlet go d\nexpect Player x > noted + 1";
+    let doing = quoted(walks);
+    let doing = format!(r#"{{ "doing": {doing}, "keep": "rehearsals/walk.txt" }}"#);
+    let said = talk.works("play", &doing);
+    assert!(
+        said.contains("steps=60") && said.contains("walk.txt"),
+        "{said}"
+    );
+    let kept = std::fs::read_to_string(folder.game().join("rehearsals/walk.txt")).unwrap();
+    assert_eq!(kept.trim_end(), walks);
+    // What did not go as it should is told and not kept.
+    let lost = r#"{ "doing": "wait 5\nexpect won", "keep": "rehearsals/no.txt" }"#;
+    let said = talk.works("play", lost);
+    assert!(said.contains("ended early: line 2, step 5"), "{said}");
+    assert!(!folder.game().join("rehearsals/no.txt").exists());
+    let out = r#"{ "doing": "wait 5", "keep": "../walk.txt" }"#;
+    talk.fails("play", out, "rehearsals/");
+    let out = r#"{ "doing": "wait 5", "keep": "rehearsals/../../walk.txt" }"#;
+    talk.fails("play", out, "..");
+    let mut looks = Talk::new(&folder.game(), true);
+    looks.works("play", r#"{ "doing": "wait 5" }"#);
+    let out = r#"{ "doing": "wait 5", "keep": "rehearsals/walk.txt" }"#;
+    looks.fails("play", out, "keep");
 }
 
 /// With `STUDIO_PICTURES` set to a folder, the picture is kept there.
@@ -249,8 +285,40 @@ fn an_agent_sees_what_it_made() {
     // Another view is another picture, and the same view the same.
     assert_ne!(*camp, sky[0]);
     assert_eq!(sky, same);
+    // The same place through a longer lens, and then as usual again.
+    let at_camp = |more: &str| format!(r#"{{"from": [9, 6, 9], "at": [0, 1, 0]{more}}}"#);
+    let (_, _, usual) = talk.call("look", &at_camp(""));
+    let (failed, words, long) = talk.call("look", &at_camp(r#", "fov": 15"#));
+    assert!(!failed, "{words}");
+    let (_, _, again) = talk.call("look", &at_camp(""));
+    assert_ne!(usual, long);
+    assert_eq!(usual, again);
+    talk.fails("look", &at_camp(r#", "fov": 400"#), "fov");
     let (failed, _, small) = talk.call("look", r#"{"whole": true, "width": 320, "height": 200}"#);
     assert!(!failed && small[0].len() < camp.len());
+
+    // A model that is made again looks like that at once.
+    let near = r#"{"from": [205, 3, 6], "at": [200, 1.5, 0], "width": 320, "height": 200}"#;
+    let make = |form: &str| {
+        let parts = format!(r#"[{{"form": "{form}", "size": [2, 2, 2], "at": [0, 1, 0]}}]"#);
+        let inputs = format!(r#"{{"path": "models/thing", "replace": true, "parts": {parts}}}"#);
+        format!(r#"{{"command": "model.make", "inputs": {inputs}}}"#)
+    };
+    talk.works("run", &make("box"));
+    let thing = r#"{"command": "object.create", "inputs": {"name": "Thing", "at": [200, 0, 0],
+        "model": {"file": "models/thing.glb"}}}"#;
+    talk.works("run", thing);
+    let (_, _, before) = talk.call("look", near);
+    talk.works("run", &make("cylinder"));
+    let (_, _, after) = talk.call("look", near);
+    assert_ne!(before, after);
+    // One thing that cannot be shown is said, and the rest shows.
+    let light = r#"{"command": "object.create", "inputs": {"light": {"kind": "directional"}}}"#;
+    talk.works("run", light);
+    let (failed, words, pictures) = talk.call("look", near);
+    assert!(!failed && pictures.len() == 1, "{words}");
+    assert!(words.contains("only one directional light"), "{words}");
+    talk.works("run", r#"{"command": "level.undo"}"#);
 
     if let Some(to) = std::env::var_os("STUDIO_PICTURES") {
         std::fs::create_dir_all(&to).unwrap();

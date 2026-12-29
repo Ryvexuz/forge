@@ -17,7 +17,7 @@ use gpu::scene::{
     Adapt, Camera, CloudLayer, Clouds, Cone, Detail, Environment, Frame, Grade, LoadedModel,
     Lookup, ModelId, Placed, PointLight, Post, Quality, SceneRenderer, Surrounded, Tone,
 };
-use live_link::level_document::{Curve, LightKind, Sky, Terrain};
+use live_link::level_document::{Curve, LightKind, Moon, Sky, Terrain};
 use picture_blocks::Store;
 
 use super::crew::{Crew, Task};
@@ -38,6 +38,11 @@ use super::puffs::Puffs;
 const SUN: f32 = 1.6;
 /// The format's default sky strength, which the renderer calls 1.
 const SKY: f32 = 0.3;
+/// What the renderer's moon gives, in terms of the format's strength of it.
+const MOON: f32 = 0.055;
+/// How high the upper edge of the moon is before the sky gets light from it, in radians. From mountains
+/// one sees below the horizon.
+const MOONRISE: f32 = -0.05;
 /// Images for which a model has to keep its place to count as standing still again.
 const SETTLED: u8 = 60;
 /// Bytes that the graphics card may copy per frame, in a world that is loaded in parts. That is a
@@ -616,6 +621,11 @@ impl Show {
                 }
             }
         }
+        // It follows a sun that is a light of the level as well.
+        environment.sky.moon = picture
+            .sky
+            .air
+            .and_then(|air| moon(&air.moon, &environment.sun));
         let view = &picture.view;
         self.eye = Some(view.eye);
         let [_, now] = picture.lenses;
@@ -762,6 +772,29 @@ fn add_model(
     Ok(Look::Ready(id))
 }
 
+/// The moon beside this sun, while there is something of it to see.
+fn moon(moon: &Moon, sun: &gpu::scene::Sun) -> Option<gpu::scene::Moon> {
+    let shines = sun.color.iter().any(|c| *c > 0.0);
+    // Its face is lit by the sun.
+    if moon.light <= 0.0 || !(shines || moon.full) {
+        return None;
+    }
+    let to_sun = Vec3::from_array(sun.direction);
+    let way = match moon.from {
+        Some(from) => Vec3::from_array(from).normalize(),
+        None => Moon::toward(moon.day, to_sun),
+    };
+    let size = 0.5 * moon.size.to_radians();
+    // By day a full one is on the other side of the world, and a sky without a moon costs less.
+    (way.y.clamp(-1.0, 1.0).asin() + size > MOONRISE).then(|| gpu::scene::Moon {
+        direction: way.to_array(),
+        color: moon.color.map(|c| c * moon.light * MOON),
+        size,
+        full: moon.full,
+        ..gpu::scene::Moon::default()
+    })
+}
+
 fn environment(picture: &Picture<'_>) -> Environment {
     let Sky {
         top,
@@ -771,7 +804,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         mirrors,
         air,
         ..
-    } = *picture.sky;
+    } = picture.sky;
     let mut out = Environment::default();
     let [x, _, z] = picture.wind;
     let speed = x.hypot(z);
@@ -780,7 +813,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         let strength = (speed / BREEZE).min(STORM);
         out.wind = [x, z].map(|v| v / speed * strength);
     }
-    match picture.sun {
+    match &picture.sun {
         Some(sun) => {
             out.sun.direction = sun.direction.map(|v| -v);
             out.sun.color = sun.color.map(|v| v * sun.intensity * SUN);
@@ -804,6 +837,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
             high: air.clouds_high,
             // It blows harder up there.
             drift: [x, z].map(|v| v * ALOFT),
+            ice: air.ice,
         }),
         ..clouds
     });
@@ -826,7 +860,7 @@ fn environment(picture: &Picture<'_>) -> Environment {
         }
         None => out.fog.limit = 0.0,
     }
-    out.mist = picture.mist.map(|mist| gpu::scene::Mist {
+    out.mist = picture.mist.as_ref().map(|mist| gpu::scene::Mist {
         density: mist.density,
         height: (mist.height > 0.0).then_some(mist.height),
         floor: mist.floor,

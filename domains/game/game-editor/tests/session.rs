@@ -702,6 +702,47 @@ fn files_for_scripts_are_listed_renamed_and_removed_with_their_parts() {
     assert_eq!(names(&mut session).len(), there.len() + 1);
 }
 
+/// The commands that make a level again add its files by their names, whatever others bring along.
+#[test]
+fn a_file_gets_its_name_from_one_that_only_came_along() {
+    let folder = Folder::new("names");
+    let root = &folder.0;
+    let fire = vfx::ReadyMade::named("Campfire").unwrap();
+    fire.bring(root).unwrap();
+    let fire = vfx::EffectDef::from_json(fire.text).unwrap();
+    let picture = *fire.pictures().first().unwrap();
+    let screen = |picture: Option<&str>| {
+        let mut image = game_ui::PartDef::new(game_ui::Part::Image);
+        if let Some(picture) = picture {
+            image = image.with("picture", picture);
+        }
+        let screen = game_ui::ScreenDef {
+            root: image,
+            ..Default::default()
+        };
+        screen.to_json().unwrap()
+    };
+    fs::write(root.join("pause.bsui"), screen(Some(picture))).unwrap();
+    let mut session = folder.open();
+    session.use_file_as("pause.bsui", "pause", 1).unwrap();
+    let of = |session: &Session, path: &str| {
+        let mut all = session.editor.level().assets.iter();
+        all.find(|(_, asset)| asset.path == path).unwrap().0.clone()
+    };
+    let taken = of(&session, picture);
+    fs::write(root.join("other.bsui"), screen(None)).unwrap();
+    session.files_changed();
+    session.use_file_as("other.bsui", &taken, 2).unwrap();
+    assert_eq!(of(&session, "other.bsui"), taken);
+    // The picture is still there, and can have a name of its own.
+    assert_ne!(of(&session, picture), taken);
+    session.use_file_as(picture, "flames", 3).unwrap();
+    assert_eq!(of(&session, picture), "flames");
+    // A file that scripts know by its name keeps it.
+    let error = session.use_file_as(picture, "pause", 4).unwrap_err();
+    assert!(error.to_string().contains("already"), "{error}");
+}
+
 #[test]
 fn a_sword_hangs_in_the_hand_of_a_figure() {
     let folder = Folder::new("joint");

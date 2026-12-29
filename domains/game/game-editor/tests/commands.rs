@@ -8,7 +8,7 @@ use game_editor::commands::fields::{self, Files};
 use game_editor::commands::{Paths, Step, call, degrees, level_commands, parts, world};
 use game_editor::session::Session;
 use live_link::level_document::{
-    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Plant, Shape, ZoneShape,
+    AssetKind, Body, Components, Content, GroundLayer, LevelDocument, Moon, Plant, Shape, ZoneShape,
 };
 use reflect::command::{Commands, Effect, Loose, Refusal, read, write};
 use reflect::desc::Kind;
@@ -388,6 +388,64 @@ fn lenses_and_the_finish_of_pictures_are_set() {
 }
 
 #[test]
+fn a_level_gets_another_moon_and_ice_by_a_command() {
+    let folder = Folder::new("moon");
+    let mut bench = Bench::new(folder.session());
+    fn sky<const N: usize>(moon: [(&str, Loose); N]) -> [(&'static str, Loose); 1] {
+        [("sky", map([("air", map([("moon", map(moon))]))]))]
+    }
+    let moon = |bench: &Bench| bench.session.editor.level().world.sky.air.unwrap().moon;
+    bench.run("world.change", sky([("day", 7.5.into())]));
+    assert_eq!(
+        moon(&bench),
+        Moon {
+            day: 7.5,
+            ..Moon::default()
+        }
+    );
+    let own = [
+        ("from", list([0.0, 1.0, 1.0])),
+        ("light", 3.0.into()),
+        ("full", true.into()),
+    ];
+    bench.run("world.change", sky(own));
+    let now = moon(&bench);
+    assert_eq!(
+        (now.day, now.light, now.from, now.full),
+        (7.5, 3.0, Some([0.0, 1.0, 1.0]), true)
+    );
+    bench.run("world.change", sky([("from", false.into())]));
+    assert_eq!(moon(&bench).from, None);
+    bench.fails("world.change", sky([("day", 31.0.into())]), "day");
+    let nowhere = sky([("from", list([0.0; 3]))]);
+    bench.fails("world.change", nowhere, "moon direction");
+    let ice = |share: f64| [("sky", map([("air", map([("ice", share.into())]))]))];
+    bench.run("world.change", ice(0.5));
+    let air = bench.session.editor.level().world.sky.air.unwrap();
+    assert_eq!((air.ice, air.moon.day), (0.5, 7.5));
+    bench.fails("world.change", ice(1.5), "ice");
+}
+
+#[test]
+fn an_object_is_hidden_from_the_start() {
+    let folder = Folder::new("hidden");
+    let mut bench = Bench::new(folder.session());
+    let ghost = bench.made("object.create", [("hidden", true.into())]);
+    let plain = bench.made("object.create", Loose::None);
+    assert!(bench.parts(ghost).hidden && !bench.parts(plain).hidden);
+    let mut hidden = |id: u64| {
+        let look = bench.run("object.read", [("id", (id as f64).into())]);
+        look.get("hidden").cloned()
+    };
+    // Only what there is to say is said.
+    assert_eq!(hidden(ghost), Some(true.into()));
+    assert!(matches!(hidden(plain), None | Some(Loose::None)));
+    let seen = [("ids", list([ghost as f64])), ("hidden", false.into())];
+    bench.run("object.change", seen);
+    assert!(!bench.parts(ghost).hidden);
+}
+
+#[test]
 fn a_command_that_fails_says_why_and_changes_nothing() {
     let folder = Folder::new("fails");
     let mut bench = Bench::new(folder.session());
@@ -490,6 +548,12 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     let mut bench = Bench::new(folder.session());
     bench.run("level.rename", [("name", "Meadow".into())]);
     bench.run("ground.create", [("size", 120.0.into())]);
+    // Heights for all of these can be given at once, also while it is flat.
+    let points = bench.run("ground.read", NONE);
+    let points = points.get("points").and_then(Loose::number).unwrap();
+    let flat = vec![Loose::Number(0.0); (points * points) as usize];
+    bench.run("ground.set_heights", [("heights", Loose::List(flat))]);
+    bench.run("level.undo", NONE);
     let shape = [
         ("tool", "raise".into()),
         (
@@ -525,10 +589,37 @@ fn a_level_is_made_from_nothing_and_opened_again() {
     assert!(bench.session.editor.ground_shares([32.0, 0.0])[1] > 0.5);
     bench.run("plant.add", [("on", "Grass".into())]);
     bench.fails("plant.change", [("plant", "Moss".into())], "only Plant1");
+    let wears = [
+        ("plant", "Plant1".into()),
+        ("material", "moss.bsmat".into()),
+    ];
+    bench.fails(
+        "plant.change",
+        wears,
+        "materials in the file of their model",
+    );
     bench.run(
         "plant.change",
         [("plant", "Plant1".into()), ("name", "Blades".into())],
     );
+    let place = |radius: f64, plant: &str| {
+        let at = ("at", list([4.0, -8.0]));
+        map([at, ("radius", radius.into()), ("plant", plant.into())])
+    };
+    let two = Loose::List(vec![place(3.0, "Blades"), place(5.0, "Blades")]);
+    bench.run("plant.clear", [("places", two)]);
+    let one = || Loose::List(vec![place(2.5, "Blades")]);
+    bench.run("plant.clear", [("places", one()), ("replace", true.into())]);
+    let read = bench.run("ground.read", NONE);
+    assert_eq!(read.get("clearings").and_then(Loose::number), Some(1.0));
+    let moss = Loose::List(vec![place(1.0, "Moss")]);
+    bench.fails("plant.clear", [("places", moss)], "only Blades");
+    // All of it can go, and comes back with one step.
+    bench.run("ground.remove", NONE);
+    assert!(bench.session.editor.level().terrain.is_none());
+    bench.run("level.undo", NONE);
+    let ground = bench.session.editor.level().terrain.as_ref().unwrap();
+    assert_eq!(ground.clearings[0].radius, 2.5);
     bench.run(
         "world.change",
         [

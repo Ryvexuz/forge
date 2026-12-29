@@ -1,0 +1,55 @@
+# Lights the five lamps: by the road, on the headland, at the landing, on the spit and on the jetty.
+# The ferry comes, and somebody walks off it. Whoever runs has it done while there is still some light.
+until 60 open title
+expect heard wind
+press "Begin"
+until 60 closed title
+wait 30
+expect reads road
+hold shift
+go Walker 5.2 38.6 by camera
+tap e
+until 200 Evening lit = 1
+expect heard match
+go Walker 6 31.4 by camera
+go Walker 11 33.4 by camera
+go Walker 19 34.5 by camera
+go Walker 27 31 by camera
+go Walker 32 25 by camera
+go Walker 36.6 15.6 by camera
+tap e
+until 200 Evening lit = 2
+go Walker 32 25 by camera
+go Walker 27 31 by camera
+go Walker 19 34.5 by camera
+go Walker 11 33.4 by camera
+go Walker 6 31 by camera
+go Walker 2 28 by camera
+go Walker -1.8 15.6 by camera
+tap e
+until 200 Evening lit = 3
+go Walker -1 11 by camera
+go Walker -5 7.6 by camera
+go Walker -14 4.6 by camera
+go Walker -24 4.6 by camera
+go Walker -32 3 by camera
+go Walker -36 -6 by camera
+go Walker -37.6 -12.8 by camera
+tap e
+until 200 Evening lit = 4
+go Walker -36 -6 by camera
+go Walker -32 3 by camera
+go Walker -24 4.6 by camera
+go Walker -14 4.6 by camera
+go Walker -5 7.6 by camera
+go Walker 0 11 by camera
+go Walker 0.6 -18.4 by camera
+tap e
+until 200 Evening lit = 5
+expect heard horn
+until 400 Evening moon = true
+expect heard engine
+until 2000 Evening phase = over
+expect heard bell
+until 900 open end
+expect reads home

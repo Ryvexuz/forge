@@ -18,6 +18,8 @@ pub enum Question {
     /// A picture of heights to read, and where to write one.
     HeightsFrom,
     HeightsTo,
+    /// The folder that the folder of an exported game goes into.
+    ExportTo,
 }
 
 const HEIGHTS: &[&str] = &["png", "r16", "raw"];
@@ -89,6 +91,7 @@ pub fn system_dialogs() -> Asker {
                     .add_filter("Heights", HEIGHTS)
                     .set_file_name("heights.png")
                     .save_file()),
+                Question::ExportTo => one(dialog.set_title("Export Game Into").pick_folder()),
                 Question::NewProject(template) => one(dialog
                     .set_title("New Project")
                     .set_file_name(template.name())

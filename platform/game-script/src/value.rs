@@ -9,7 +9,7 @@ use crate::host::EntityId;
 
 /// How deep tables may nest. Also what stops a table that contains itself.
 pub(crate) const MAX_DEPTH: usize = 16;
-/// Items of one value, all levels together.
+/// Items of one value, all levels together. Scripts for tools have [`crate::ScriptLimits::tools`].
 pub(crate) const MAX_ITEMS: usize = 65_536;
 
 /// Data without functions or references. Scripts run in separate interpreters, so events, saved

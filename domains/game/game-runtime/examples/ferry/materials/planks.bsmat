@@ -1,0 +1,990 @@
+{
+  "format": "material",
+  "nodes": [
+    {
+      "at": [
+        -2600,
+        0
+      ],
+      "id": 1,
+      "kind": "parameter",
+      "set": {
+        "name": "tint"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        190
+      ],
+      "id": 2,
+      "kind": "parameter",
+      "set": {
+        "name": "scale"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        380
+      ],
+      "id": 3,
+      "kind": "parameter",
+      "set": {
+        "name": "relief"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        570
+      ],
+      "id": 4,
+      "kind": "parameter",
+      "set": {
+        "name": "moves"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        760
+      ],
+      "id": 5,
+      "kind": "parameter",
+      "set": {
+        "name": "along"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        950
+      ],
+      "id": 6,
+      "kind": "parameter",
+      "set": {
+        "name": "dirt"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        1140
+      ],
+      "id": 7,
+      "kind": "parameter",
+      "set": {
+        "name": "dirt_color"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        1330
+      ],
+      "id": 8,
+      "kind": "parameter",
+      "set": {
+        "name": "turn"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        1520
+      ],
+      "id": 9,
+      "kind": "parameter",
+      "set": {
+        "name": "each_hue"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        1710
+      ],
+      "id": 10,
+      "kind": "parameter",
+      "set": {
+        "name": "each_light"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        1900
+      ],
+      "id": 11,
+      "kind": "parameter",
+      "set": {
+        "name": "each_rough"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        2090
+      ],
+      "id": 12,
+      "kind": "parameter",
+      "set": {
+        "name": "each_place"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        2280
+      ],
+      "id": 13,
+      "kind": "chance"
+    },
+    {
+      "at": [
+        -2600,
+        2470
+      ],
+      "id": 14,
+      "in": {
+        "a": "13.x",
+        "b": "12"
+      },
+      "kind": "multiply",
+      "name": "Its Pieces"
+    },
+    {
+      "at": [
+        -2340,
+        0
+      ],
+      "id": 15,
+      "in": {
+        "x": "13"
+      },
+      "kind": "remap",
+      "name": "Below and Above",
+      "set": {
+        "new_high": 1,
+        "new_low": -1
+      }
+    },
+    {
+      "at": [
+        -2080,
+        0
+      ],
+      "id": 16,
+      "in": {
+        "x": "15"
+      },
+      "kind": "split",
+      "name": "How It Differs"
+    },
+    {
+      "at": [
+        -2340,
+        190
+      ],
+      "id": 17,
+      "in": {
+        "along": "5",
+        "moves": "4",
+        "other": "14",
+        "scale": "2",
+        "strength": "3",
+        "turn": "8"
+      },
+      "kind": "surface",
+      "name": "The Surface",
+      "set": {
+        "cells": [
+          1,
+          8
+        ],
+        "color": "pictures/planks_color.jpg",
+        "data": "pictures/planks_data.jpg",
+        "lay": "boards",
+        "relief": "pictures/planks_relief.jpg",
+        "size": [
+          2.4,
+          1.2
+        ]
+      }
+    },
+    {
+      "at": [
+        -2340,
+        380
+      ],
+      "id": 18,
+      "kind": "vertex_color"
+    },
+    {
+      "at": [
+        -2080,
+        190
+      ],
+      "id": 19,
+      "in": {
+        "x": "18"
+      },
+      "kind": "split",
+      "name": "Painted on the Model"
+    },
+    {
+      "at": [
+        -2080,
+        380
+      ],
+      "id": 20,
+      "in": {
+        "x": "17.broad"
+      },
+      "kind": "remap",
+      "name": "Patches Differ",
+      "set": {
+        "new_high": 1.11,
+        "new_low": 0.89
+      }
+    },
+    {
+      "at": [
+        -2080,
+        570
+      ],
+      "id": 21,
+      "in": {
+        "x": "17.piece"
+      },
+      "kind": "remap",
+      "name": "Pieces Differ",
+      "set": {
+        "new_high": 1.28,
+        "new_low": 0.72
+      }
+    },
+    {
+      "at": [
+        -1820,
+        0
+      ],
+      "id": 22,
+      "in": {
+        "a": "20",
+        "b": "21"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -1560,
+        0
+      ],
+      "id": 23,
+      "in": {
+        "a": "17.color",
+        "b": "1"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -1820,
+        190
+      ],
+      "id": 24,
+      "in": {
+        "a": "16.y",
+        "b": "10"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -1560,
+        190
+      ],
+      "id": 25,
+      "in": {
+        "a": "24"
+      },
+      "kind": "add",
+      "name": "Each Its Brightness",
+      "set": {
+        "b": 1
+      }
+    },
+    {
+      "at": [
+        -1560,
+        380
+      ],
+      "id": 26,
+      "in": {
+        "a": "22",
+        "b": "25"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -1820,
+        380
+      ],
+      "id": 27,
+      "in": {
+        "a": "16.x",
+        "b": "9"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -1560,
+        570
+      ],
+      "id": 28,
+      "in": {
+        "color": "23",
+        "turn": "27"
+      },
+      "kind": "hue",
+      "name": "Each Its Hue"
+    },
+    {
+      "at": [
+        -1300,
+        0
+      ],
+      "id": 29,
+      "in": {
+        "a": "28",
+        "b": "26"
+      },
+      "kind": "multiply",
+      "name": "Clean"
+    },
+    {
+      "at": [
+        -2080,
+        760
+      ],
+      "id": 30,
+      "in": {
+        "x": "17.height"
+      },
+      "kind": "invert",
+      "name": "Hollows"
+    },
+    {
+      "at": [
+        -1820,
+        570
+      ],
+      "id": 31,
+      "in": {
+        "x": "19.x"
+      },
+      "kind": "invert",
+      "name": "Where Things Meet"
+    },
+    {
+      "at": [
+        -2340,
+        570
+      ],
+      "id": 32,
+      "kind": "edges"
+    },
+    {
+      "at": [
+        -2080,
+        950
+      ],
+      "id": 33,
+      "in": {
+        "x": "32.corner"
+      },
+      "kind": "smoothstep",
+      "name": "In Its Corners",
+      "set": {
+        "high": 0,
+        "low": 0.15
+      }
+    },
+    {
+      "at": [
+        -1560,
+        760
+      ],
+      "id": 34,
+      "in": {
+        "a": "31",
+        "b": "33"
+      },
+      "kind": "greatest"
+    },
+    {
+      "at": [
+        -1820,
+        760
+      ],
+      "id": 35,
+      "in": {
+        "a": "30",
+        "b": "17.broad"
+      },
+      "kind": "add"
+    },
+    {
+      "at": [
+        -1560,
+        950
+      ],
+      "id": 36,
+      "in": {
+        "a": "35"
+      },
+      "kind": "multiply",
+      "set": {
+        "b": 0.5
+      }
+    },
+    {
+      "at": [
+        -1300,
+        190
+      ],
+      "id": 37,
+      "in": {
+        "a": "36",
+        "b": "34"
+      },
+      "kind": "add"
+    },
+    {
+      "at": [
+        -2600,
+        2660
+      ],
+      "id": 38,
+      "kind": "parameter",
+      "set": {
+        "name": "foot"
+      }
+    },
+    {
+      "at": [
+        -1820,
+        950
+      ],
+      "id": 39,
+      "in": {
+        "a": "38"
+      },
+      "kind": "greatest",
+      "set": {
+        "b": 0.001
+      }
+    },
+    {
+      "at": [
+        -1560,
+        1140
+      ],
+      "id": 40,
+      "in": {
+        "a": "32.foot",
+        "b": "39"
+      },
+      "kind": "divide"
+    },
+    {
+      "at": [
+        -1300,
+        380
+      ],
+      "id": 41,
+      "in": {
+        "x": "40"
+      },
+      "kind": "smoothstep",
+      "name": "Splashed",
+      "set": {
+        "high": 0,
+        "low": 1
+      }
+    },
+    {
+      "at": [
+        -1560,
+        1330
+      ],
+      "id": 42,
+      "in": {
+        "a": "38"
+      },
+      "kind": "choose",
+      "name": "With a Foot",
+      "set": {
+        "b": 0.001,
+        "else": 0,
+        "then": 0.7
+      }
+    },
+    {
+      "at": [
+        -1040,
+        0
+      ],
+      "id": 43,
+      "in": {
+        "a": "41",
+        "b": "42"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -780,
+        0
+      ],
+      "id": 44,
+      "in": {
+        "a": "37",
+        "b": "43"
+      },
+      "kind": "add"
+    },
+    {
+      "at": [
+        -520,
+        0
+      ],
+      "id": 45,
+      "in": {
+        "a": "44",
+        "b": "6"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -260,
+        0
+      ],
+      "id": 46,
+      "in": {
+        "x": "45"
+      },
+      "kind": "smoothstep",
+      "name": "Dirty",
+      "set": {
+        "high": 0.56,
+        "low": 0.16
+      }
+    },
+    {
+      "at": [
+        -1040,
+        190
+      ],
+      "id": 47,
+      "in": {
+        "x": "17.height"
+      },
+      "kind": "remap",
+      "set": {
+        "new_high": 1.3,
+        "new_low": 0.6
+      }
+    },
+    {
+      "at": [
+        -780,
+        190
+      ],
+      "id": 48,
+      "in": {
+        "a": "7",
+        "b": "47"
+      },
+      "kind": "multiply",
+      "name": "Dirt"
+    },
+    {
+      "at": [
+        -2600,
+        2850
+      ],
+      "id": 49,
+      "kind": "parameter",
+      "set": {
+        "name": "wear"
+      }
+    },
+    {
+      "at": [
+        -2600,
+        3040
+      ],
+      "id": 50,
+      "kind": "parameter",
+      "set": {
+        "name": "edge"
+      }
+    },
+    {
+      "at": [
+        -1820,
+        1140
+      ],
+      "id": 51,
+      "in": {
+        "x": "19.y"
+      },
+      "kind": "invert",
+      "name": "Painted Edges"
+    },
+    {
+      "at": [
+        -2340,
+        760
+      ],
+      "id": 52,
+      "in": {
+        "a": "50"
+      },
+      "kind": "greatest",
+      "set": {
+        "b": 0.0001
+      }
+    },
+    {
+      "at": [
+        -2080,
+        1140
+      ],
+      "id": 53,
+      "in": {
+        "low": "52",
+        "x": "32.edge"
+      },
+      "kind": "smoothstep",
+      "name": "Edges",
+      "set": {
+        "high": 0
+      }
+    },
+    {
+      "at": [
+        -1560,
+        1520
+      ],
+      "id": 54,
+      "in": {
+        "a": "51",
+        "b": "53"
+      },
+      "kind": "greatest"
+    },
+    {
+      "at": [
+        -1560,
+        1710
+      ],
+      "id": 55,
+      "in": {
+        "a": "17.height"
+      },
+      "kind": "multiply",
+      "set": {
+        "b": 0.6
+      }
+    },
+    {
+      "at": [
+        -1300,
+        570
+      ],
+      "id": 56,
+      "in": {
+        "a": "54",
+        "b": "55"
+      },
+      "kind": "add"
+    },
+    {
+      "at": [
+        -1040,
+        380
+      ],
+      "id": 57,
+      "in": {
+        "a": "56",
+        "b": "49"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -780,
+        380
+      ],
+      "id": 58,
+      "in": {
+        "x": "57"
+      },
+      "kind": "smoothstep",
+      "name": "Worn",
+      "set": {
+        "high": 0.62,
+        "low": 0.22
+      }
+    },
+    {
+      "at": [
+        -520,
+        190
+      ],
+      "id": 59,
+      "in": {
+        "x": "58"
+      },
+      "kind": "remap",
+      "set": {
+        "new_high": 1.45,
+        "new_low": 1
+      }
+    },
+    {
+      "at": [
+        -260,
+        190
+      ],
+      "id": 60,
+      "in": {
+        "a": "29",
+        "b": "59"
+      },
+      "kind": "multiply",
+      "name": "Clean and Worn"
+    },
+    {
+      "id": 61,
+      "in": {
+        "a": "60",
+        "b": "48",
+        "share": "46"
+      },
+      "kind": "mix",
+      "name": "Color"
+    },
+    {
+      "at": [
+        -1820,
+        1330
+      ],
+      "id": 62,
+      "in": {
+        "a": "16.z",
+        "b": "11"
+      },
+      "kind": "multiply"
+    },
+    {
+      "at": [
+        -260,
+        380
+      ],
+      "id": 63,
+      "in": {
+        "a": "17.roughness",
+        "b": "62"
+      },
+      "kind": "add",
+      "name": "Each Its Roughness"
+    },
+    {
+      "at": [
+        0,
+        190
+      ],
+      "id": 64,
+      "in": {
+        "a": "63",
+        "share": "46"
+      },
+      "kind": "mix",
+      "name": "Dirt Is Dull",
+      "set": {
+        "b": 0.95
+      }
+    }
+  ],
+  "output": {
+    "at": [
+      260,
+      0
+    ],
+    "in": {
+      "color": "61",
+      "normal": "17.normal",
+      "occlusion": "17.occlusion",
+      "roughness": "64"
+    }
+  },
+  "parameters": [
+    {
+      "about": "What its colour is multiplied with",
+      "name": "tint",
+      "type": "color"
+    },
+    {
+      "about": "How much larger everything on it is",
+      "name": "scale",
+      "range": [
+        0,
+        4
+      ],
+      "type": "number",
+      "value": 1
+    },
+    {
+      "about": "How deep it looks",
+      "name": "relief",
+      "range": [
+        0,
+        2
+      ],
+      "type": "number",
+      "value": 1
+    },
+    {
+      "about": "1 for things that move, so that it goes along with them",
+      "name": "moves",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number"
+    },
+    {
+      "about": "1 for pieces that turn with a road. Roads of a level have that by themselves",
+      "name": "along",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number"
+    },
+    {
+      "about": "Dirt in hollows, in patches, and where the model is painted less red",
+      "name": "dirt",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 0.35
+    },
+    {
+      "about": "The colour of the dirt",
+      "name": "dirt_color",
+      "type": "color",
+      "value": [
+        0.055,
+        0.042,
+        0.03,
+        1
+      ]
+    },
+    {
+      "about": "1 for a quarter turn, such as boards that stand",
+      "name": "turn",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number"
+    },
+    {
+      "about": "How far the hue of one thing is from another, 1 for all the way around",
+      "name": "each_hue",
+      "range": [
+        0,
+        0.5
+      ],
+      "type": "number",
+      "value": 0.012
+    },
+    {
+      "about": "How much brighter or darker one thing is than another",
+      "name": "each_light",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 0.1
+    },
+    {
+      "about": "How much rougher or smoother one thing is than another",
+      "name": "each_rough",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 0.06
+    },
+    {
+      "about": "1 for other pieces of the pictures on each thing, 0 for the same",
+      "name": "each_place",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 1
+    },
+    {
+      "about": "Metres that dirt goes up from its lowest point. 0 for none",
+      "name": "foot",
+      "range": [
+        0,
+        3
+      ],
+      "type": "number"
+    },
+    {
+      "about": "Lighter edges, where flat sides end and where the model is painted less green",
+      "name": "wear",
+      "range": [
+        0,
+        1
+      ],
+      "type": "number",
+      "value": 0.4
+    },
+    {
+      "about": "Metres that are worn along the edges of flat sides",
+      "name": "edge",
+      "range": [
+        0,
+        0.5
+      ],
+      "type": "number",
+      "value": 0.03
+    }
+  ],
+  "touch": {
+    "dust": "effects/dust_earth.bsfx",
+    "grip": 0.8,
+    "hit": "sounds/hit_wood.wav",
+    "step": "sounds/step_wood.wav"
+  },
+  "version": 1
+}

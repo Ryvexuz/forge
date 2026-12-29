@@ -40,7 +40,7 @@ def looks(level, night, evening=False):
                         "sun -0.45 -0.75 0.50 color 0.62 0.74 1 intensity 0.4 shadows", "mist 0.008 height 15",
                         "look natural adapt 0.25 even 0.1 0.15"]
     elif evening:
-        level.world += ["sky-ambient 0.3", "sky-air 3 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
+        level.world += ["sky-ambient 0.3", "sky-air 3 ice 0.25 land 0.12 0.1 0.09", "sun -0.50 -0.12 0.86 color 1 1 1 intensity 3 shadows",
                         "mist 0.006 height 15", "look natural adapt 0.4 even 0.1 0.15"]
     else:
         level.world += ["sky-top 0.05 0.09 0.22", "sky-horizon 0.9 0.45 0.2", "sky-ambient 0.62", "sky-texture @textures/sky_dusk.jpg",

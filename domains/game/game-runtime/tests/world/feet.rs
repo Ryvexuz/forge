@@ -119,6 +119,59 @@ fn feet_find_steps_and_let_go_in_the_air() {
     assert_heights(&game, -0.15, 0.0);
 }
 
+/// The feet stay on the ground then, which hides what is wrong.
+#[test]
+fn a_cutscene_that_leads_somebody_below_the_ground_says_so() {
+    let play = "function start() entity:play_sequence() end";
+    // Along a floor whose top is at 0, at three heights, and once so deep only for a moment.
+    for (name, height, warns) in [
+        ("feet-path-on", "0", false),
+        ("feet-path-low", "-0.05", false),
+        (
+            "feet-path-short",
+            "[[0, 0, \"linear\"], [1, 0], [1.2, -0.25], [1.4, 0]]",
+            false,
+        ),
+        (
+            "feet-path-below",
+            "[[0, 0, \"linear\"], [1, 0], [2, -0.25]]",
+            true,
+        ),
+        ("feet-path-deep", "-0.6", true),
+    ] {
+        let folder = Folder::new(name);
+        folder.write("figure.glb", &figure());
+        folder.write("stands.bsanim", GRAPH.as_bytes());
+        folder.write("play.luau", play.as_bytes());
+        let scene = format!(
+            r#"{{"format": "sequence", "version": 1, "length": 4, "ends": "stay", "roles": [{{ "name": "Guest",
+                "position": [[[0, 0, "linear"], [4, 4]], {height}, 0] }}]}}"#
+        );
+        folder.write("walk.bsseq", scene.as_bytes());
+        let assets = [
+            ("figure", "figure.glb"),
+            ("stands", "stands.bsanim"),
+            ("play", "play.luau"),
+            ("walk", "walk.bsseq"),
+        ];
+        let body = format!(
+            "{FLOOR}entity 1 \"Scene\"\n  script play\n  sequence walk\n  role \"Guest\" 2\n\
+             entity 2 \"Guest\"\n  model figure graph stands\n"
+        );
+        let mut game = start(&folder.level(name, &assets, &body));
+        wait(&mut game, 200);
+        let log = game.world_mut().take_log();
+        let log: Vec<&String> = log.iter().map(|(_, line)| line).collect();
+        assert_eq!(log.len(), usize::from(warns), "{name}: {log:?}");
+        if warns {
+            assert!(
+                log[0].contains("role `Guest`") && log[0].contains("bent knees"),
+                "{log:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn feet_lie_on_a_slope_whichever_way_the_figure_looks() {
     // The slope goes up by a quarter of its length along x. The hero looks along x.
