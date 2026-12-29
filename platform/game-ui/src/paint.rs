@@ -1,7 +1,7 @@
 //! What a renderer has to draw: boxes in order, from back to front.
 
 use crate::fonts::{Atlas, Fonts};
-use crate::layout::{Images, Texts, text_of};
+use crate::layout::{Images, Texts};
 use crate::node::{Fit, Kind};
 use crate::screen::{Affine, Busy, Held, Item};
 use crate::style::{Fill, Shadow, TextAlign as Align, TextStyle};
@@ -62,6 +62,33 @@ pub struct Paint {
     pub clips: Vec<Clip>,
     /// Names of the pictures.
     pub images: Vec<String>,
+}
+
+impl Paint {
+    /// Puts another one in front, whose letters are in pixels of an atlas `side` pixels wide.
+    pub(crate) fn add(&mut self, front: &Self, side: f32) {
+        let clips = self.clips.len() as u32;
+        let images: Vec<usize> = (front.images.iter())
+            .map(|name| {
+                let known = self.images.iter().position(|known| known == name);
+                known.unwrap_or_else(|| {
+                    self.images.push(name.clone());
+                    self.images.len() - 1
+                })
+            })
+            .collect();
+        self.clips.extend_from_slice(&front.clips);
+        self.quads.extend(front.quads.iter().map(|quad| {
+            let mut quad = *quad;
+            quad.clip = quad.clip.map(|clip| clip + clips);
+            match &mut quad.source {
+                Source::Plain => {}
+                Source::Letters => quad.part = quad.part.map(|pixels| pixels / side),
+                Source::Image(image) => *image = images[*image],
+            }
+            quad
+        }));
+    }
 }
 
 pub(crate) struct Brush<'a> {
@@ -211,7 +238,7 @@ impl Brush<'_> {
     }
 
     fn text(&mut self, item: &Item, tray: Tray) {
-        let Some((text, spans)) = text_of(item, self.words) else {
+        let Some(text) = item.written(self.words) else {
             return;
         };
         let [left, top, width, _] = inner(item, self.scale);
@@ -219,27 +246,28 @@ impl Brush<'_> {
             true => width + 0.5,
             false => f32::INFINITY,
         };
-        let layout = (self.texts).lay_out(self.fonts, &text, &spans, self.scale, most);
+        let layout = text.lay_out(self.fonts, self.texts, self.scale, most);
         // The colour of the node may be on its way to another one.
-        let mut looks: Vec<TextStyle> = spans.into_iter().map(|(_, look)| look).collect();
-        for look in &mut looks {
-            if look.color == item.style.text.color {
-                look.color = item.shown.color;
-            }
-        }
+        let color = (item.style.text.color, item.shown.color);
         let align = match (item.style.turned(), item.style.text_align) {
             (_, Align::Center) => Lines::Center,
             (false, Align::Start) => Lines::Start,
             (true, Align::End) => Lines::Left,
             (true, Align::Start) | (false, Align::End) => Lines::Right,
         };
-        self.letters(&layout, &looks, [left, top], (width, align), tray);
+        self.letters(
+            &layout,
+            (&text.spans, color),
+            [left, top],
+            (width, align),
+            tray,
+        );
     }
 
     fn letters(
         &mut self,
         layout: &TextLayout,
-        looks: &[TextStyle],
+        (looks, (usual, shown)): (&[(usize, TextStyle)], (Color, Color)),
         [left, top]: [f32; 2],
         (width, align): (f32, Lines),
         tray: Tray,
@@ -250,7 +278,7 @@ impl Brush<'_> {
                 let x = left + shift(line, width, align);
                 let y = top + line.baseline_y;
                 for run in &line.runs {
-                    let Some(look) = looks.get(u32::from_le_bytes(run.color) as usize) else {
+                    let Some((_, look)) = looks.get(u32::from_le_bytes(run.color) as usize) else {
                         continue;
                     };
                     let outline = look.outline * self.scale;
@@ -265,6 +293,7 @@ impl Brush<'_> {
                         }
                         1 if outline > 0.0 => (look.outline_color, outline, [0.0; 2]),
                         1 => continue,
+                        _ if look.color == usual => (shown, 0.0, [0.0; 2]),
                         _ => (look.color, 0.0, [0.0; 2]),
                     };
                     if color[3] <= 0.0 {
@@ -465,11 +494,11 @@ impl Brush<'_> {
         let Held::Text(typed) = &item.held else {
             return;
         };
-        let Some((text, spans)) = text_of(item, self.words) else {
+        let Some(text) = item.written(self.words) else {
             return;
         };
         let [left, top, width, height] = inner(item, self.scale);
-        let layout = (self.texts).lay_out(self.fonts, &text, &spans, self.scale, f32::INFINITY);
+        let layout = text.lay_out(self.fonts, self.texts, self.scale, f32::INFINITY);
         let used = self.busy.focus == Some(item.id);
         let places = caret_places((self.fonts, self.words), self.texts, item, self.scale);
         let caret = caret_at(&places, item.caret);
@@ -482,7 +511,9 @@ impl Brush<'_> {
         }
         let y = top + ((height - layout.height) / 2.0).max(0.0);
         let align = (width, Lines::Left);
-        self.letters(&layout, &[look], [left + shift, y], align, tray);
+        let colors = (look.color, look.color);
+        let look = [(text.text.len(), look)];
+        self.letters(&layout, (&look, colors), [left + shift, y], align, tray);
         if used && self.blink {
             let rect = [(left + shift + caret).round(), y, thick, layout.height];
             self.quad(tray, rect, [0.0; 4], Fill::plain(item.shown.accent), |_| {});
@@ -620,13 +651,14 @@ pub(crate) fn caret_places(
     item: &Item,
     scale: f32,
 ) -> Vec<(usize, f32)> {
-    let (Held::Text(typed), Some((shown, spans))) = (&item.held, text_of(item, words)) else {
+    let (Held::Text(typed), Some(text)) = (&item.held, item.written(words)) else {
         return Vec::new();
     };
     if typed.is_empty() {
         return vec![(0, 0.0)];
     }
-    let layout = texts.lay_out(fonts, &shown, &spans, scale, f32::INFINITY);
+    let shown = &text.text;
+    let layout = text.lay_out(fonts, texts, scale, f32::INFINITY);
     let mut out = Vec::new();
     // What is shown has as many characters as what was typed.
     let bytes = typed.char_indices().map(|(at, _)| at).chain([typed.len()]);
