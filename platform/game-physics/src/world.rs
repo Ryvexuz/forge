@@ -165,6 +165,9 @@ pub struct World {
     pub(crate) touching: BTreeMap<(Id, Id), bool>,
     /// Pairs of a resized entity, waiting to be found again.
     recheck: BTreeMap<(Id, Id), bool>,
+    /// Those of `touching` that characters found by their distance in the last
+    /// step, so as not to look through all for them.
+    pub(crate) by_distance: Vec<(Id, Id)>,
     /// Bodies with a force on them, until the next step is over.
     pub(crate) forced: BTreeSet<Id>,
     /// Of what has been in water.
@@ -231,6 +234,7 @@ impl World {
             broken_joints: Vec::new(),
             touching: BTreeMap::new(),
             recheck: BTreeMap::new(),
+            by_distance: Vec::new(),
             forced: BTreeSet::new(),
             volumes: BTreeMap::new(),
             removed: Vec::new(),
@@ -1292,7 +1296,7 @@ impl World {
         }
     }
 
-    fn of_a_character(&self, (a, b): (Id, Id)) -> bool {
+    pub(crate) fn of_a_character(&self, (a, b): (Id, Id)) -> bool {
         self.characters.contains_key(&a) || self.characters.contains_key(&b)
     }
 
