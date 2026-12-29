@@ -139,6 +139,7 @@ macro_rules! impl_intersect {
         }
 
         /// Möller-Trumbore ray-triangle intersection (returns `(t, u, v)` for `t >= 0`).
+        #[inline]
         pub fn $fn_tri(ray: $ray, tri: $tri) -> Option<($scalar, $scalar, $scalar)> {
             let e1 = tri.b - tri.a;
             let e2 = tri.c - tri.a;
