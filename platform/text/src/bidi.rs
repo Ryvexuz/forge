@@ -113,6 +113,22 @@ pub fn itemize_runs(text: &str, base_level: Option<u8>, disable_bidi: bool) -> V
         return Vec::new();
     }
 
+    // Fast path for single-line printable ASCII (plus tabs) at LTR base level 0:
+    // every byte resolves to bidi level 0 and script Latin (with Common inheriting Latin).
+    if (disable_bidi || base_level.unwrap_or(0) == 0)
+        && text
+            .bytes()
+            .all(|b| (0x20..=0x7E).contains(&b) || b == b'\t')
+    {
+        return vec![TextRun {
+            byte_start: 0,
+            byte_end: text.len(),
+            level: 0,
+            direction: TextDirection::Ltr,
+            script: ScriptTag::Latin,
+        }];
+    }
+
     if disable_bidi {
         // Fault path: ignore bidi levels/reordering and treat whole text as LTR.
         return split_by_script(text, 0, text.len(), 0);

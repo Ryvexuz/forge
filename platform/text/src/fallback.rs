@@ -46,24 +46,35 @@ pub fn select_font_for_run(
     prefer_bold: bool,
     prefer_italic: bool,
 ) -> Option<usize> {
+    select_font_with_coverage(fonts, text, script, prefer_bold, prefer_italic).map(|(idx, _)| idx)
+}
+
+fn select_font_with_coverage(
+    fonts: &[FontFace],
+    text: &str,
+    script: ScriptTag,
+    prefer_bold: bool,
+    prefer_italic: bool,
+) -> Option<(usize, bool)> {
     if fonts.is_empty() {
         return None;
     }
 
-    let chars: Vec<char> = text.chars().filter(|c| !is_invisible(*c)).collect();
-    if chars.is_empty() {
-        return Some(0);
+    let visible_count = text.chars().filter(|&c| !is_invisible(c)).count();
+    if visible_count == 0 {
+        return Some((0, true));
     }
 
     let mut best_idx = 0usize;
     let mut best_score = i64::MIN;
+    let mut best_all_covered = false;
 
     for (idx, font) in fonts.iter().enumerate() {
-        let covered = chars
-            .iter()
-            .filter(|&&ch| font.glyph_index(ch).is_some())
+        let covered = text
+            .chars()
+            .filter(|&ch| !is_invisible(ch) && font.glyph_index(ch).is_some())
             .count();
-        let all_covered = covered == chars.len();
+        let all_covered = covered == visible_count;
 
         let mut score = (covered as i64) * 1000;
         if all_covered {
@@ -84,10 +95,11 @@ pub fn select_font_for_run(
         if score > best_score {
             best_score = score;
             best_idx = idx;
+            best_all_covered = all_covered;
         }
     }
 
-    Some(best_idx)
+    Some((best_idx, best_all_covered))
 }
 
 /// Splits a text slice into sub-slices `[byte_start..byte_end]` with chosen font index
@@ -103,16 +115,15 @@ pub fn split_run_by_fallback(
     if text.is_empty() || fonts.is_empty() {
         return Vec::new();
     }
+    if fonts.len() == 1 {
+        return vec![(base_offset, base_offset + text.len(), 0)];
+    }
 
     // Fast path: a single font covers the entire slice.
-    if let Some(primary) = select_font_for_run(fonts, text, script, prefer_bold, prefer_italic) {
-        let all_ok = text
-            .chars()
-            .filter(|c| !is_invisible(*c))
-            .all(|ch| fonts[primary].glyph_index(ch).is_some());
-        if all_ok {
-            return vec![(base_offset, base_offset + text.len(), primary)];
-        }
+    if let Some((primary, true)) =
+        select_font_with_coverage(fonts, text, script, prefer_bold, prefer_italic)
+    {
+        return vec![(base_offset, base_offset + text.len(), primary)];
     }
 
     let mut segments: Vec<(usize, usize, usize)> = Vec::new();
@@ -191,7 +202,7 @@ fn find_char_font(
 }
 
 fn font_matches_script(font: &FontFace, script: ScriptTag) -> bool {
-    let fam = font.family().to_ascii_lowercase();
+    let fam = font.family_lower();
     match script {
         ScriptTag::Latin
         | ScriptTag::Common
