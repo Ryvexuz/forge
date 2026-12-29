@@ -319,60 +319,321 @@ fn stencil(u: &Grid2, i: usize, j: usize, bc: Boundary) -> (f64, f64) {
     (diag, sum)
 }
 
-fn residual_unchecked(u: &Grid2, f: &Grid2, bc: Boundary) -> Grid2 {
+fn residual_into(u: &Grid2, f: &Grid2, bc: Boundary, out: &mut Grid2) {
+    let (nx, ny) = (u.nx, u.ny);
     let inv_h2 = 1.0 / (u.h * u.h);
-    let mut r = Grid2::zeros_like_unchecked(u.nx, u.ny, u.h);
-    for j in 0..u.ny {
-        for i in 0..u.nx {
-            let k = j * u.nx + i;
-            let (diag, sum) = stencil(u, i, j, bc);
-            r.data[k] = f.data[k] - (diag * u.data[k] - sum) * inv_h2;
+    let ud = &u.data;
+    let fd = &f.data;
+    let rd = &mut out.data;
+    if nx < 2 || ny < 2 {
+        for j in 0..ny {
+            for i in 0..nx {
+                let k = j * nx + i;
+                let (diag, sum) = stencil(u, i, j, bc);
+                rd[k] = fd[k] - (diag * ud[k] - sum) * inv_h2;
+            }
+        }
+        return;
+    }
+    let last_x = nx - 1;
+    let last_y = ny - 1;
+    // Bottom row (j = 0)
+    for i in 0..nx {
+        let (diag, sum) = stencil(u, i, 0, bc);
+        rd[i] = fd[i] - (diag * ud[i] - sum) * inv_h2;
+    }
+    // Interior rows (1..ny-1)
+    for j in 1..last_y {
+        let row = j * nx;
+        {
+            let (diag, sum) = stencil(u, 0, j, bc);
+            rd[row] = fd[row] - (diag * ud[row] - sum) * inv_h2;
+        }
+        let prev = &ud[row - nx..row];
+        let curr = &ud[row..row + nx];
+        let next = &ud[row + nx..row + 2 * nx];
+        let f_row = &fd[row..row + nx];
+        let r_row = &mut rd[row..row + nx];
+        for i in 1..last_x {
+            let sum = curr[i - 1] + curr[i + 1] + prev[i] + next[i];
+            r_row[i] = f_row[i] - (4.0 * curr[i] - sum) * inv_h2;
+        }
+        {
+            let k = row + last_x;
+            let (diag, sum) = stencil(u, last_x, j, bc);
+            rd[k] = fd[k] - (diag * ud[k] - sum) * inv_h2;
         }
     }
+    // Top row (j = ny - 1)
+    let top = last_y * nx;
+    for i in 0..nx {
+        let k = top + i;
+        let (diag, sum) = stencil(u, i, last_y, bc);
+        rd[k] = fd[k] - (diag * ud[k] - sum) * inv_h2;
+    }
+}
+
+fn residual_norm_unchecked(u: &Grid2, f: &Grid2, bc: Boundary) -> f64 {
+    let (nx, ny) = (u.nx, u.ny);
+    let inv_h2 = 1.0 / (u.h * u.h);
+    let ud = &u.data;
+    let fd = &f.data;
+    let mut sq = 0.0_f64;
+    if nx < 2 || ny < 2 {
+        for j in 0..ny {
+            for i in 0..nx {
+                let k = j * nx + i;
+                let (diag, sum) = stencil(u, i, j, bc);
+                let r = fd[k] - (diag * ud[k] - sum) * inv_h2;
+                sq += r * r;
+            }
+        }
+        return u.h * sq.sqrt();
+    }
+    let last_x = nx - 1;
+    let last_y = ny - 1;
+    for i in 0..nx {
+        let (diag, sum) = stencil(u, i, 0, bc);
+        let r = fd[i] - (diag * ud[i] - sum) * inv_h2;
+        sq += r * r;
+    }
+    for j in 1..last_y {
+        let row = j * nx;
+        {
+            let (diag, sum) = stencil(u, 0, j, bc);
+            let r = fd[row] - (diag * ud[row] - sum) * inv_h2;
+            sq += r * r;
+        }
+        let prev = &ud[row - nx..row];
+        let curr = &ud[row..row + nx];
+        let next = &ud[row + nx..row + 2 * nx];
+        let f_row = &fd[row..row + nx];
+        for i in 1..last_x {
+            let sum = curr[i - 1] + curr[i + 1] + prev[i] + next[i];
+            let r = f_row[i] - (4.0 * curr[i] - sum) * inv_h2;
+            sq += r * r;
+        }
+        {
+            let k = row + last_x;
+            let (diag, sum) = stencil(u, last_x, j, bc);
+            let r = fd[k] - (diag * ud[k] - sum) * inv_h2;
+            sq += r * r;
+        }
+    }
+    let top = last_y * nx;
+    for i in 0..nx {
+        let k = top + i;
+        let (diag, sum) = stencil(u, i, last_y, bc);
+        let r = fd[k] - (diag * ud[k] - sum) * inv_h2;
+        sq += r * r;
+    }
+    u.h * sq.sqrt()
+}
+
+fn residual_unchecked(u: &Grid2, f: &Grid2, bc: Boundary) -> Grid2 {
+    let mut r = Grid2::zeros_like_unchecked(u.nx, u.ny, u.h);
+    residual_into(u, f, bc, &mut r);
     r
 }
 
 /// One red-black sweep (red: `(i + j)` even, then black) with SOR factor `omega`.
 fn smooth(u: &mut Grid2, f: &Grid2, bc: Boundary, omega: f64) {
+    let (nx, ny) = (u.nx, u.ny);
     let h2 = u.h * u.h;
-    for color in 0..2 {
-        for j in 0..u.ny {
-            let start = (j + color) % 2;
-            for i in (start..u.nx).step_by(2) {
-                let (diag, sum) = stencil(u, i, j, bc);
-                if diag == 0.0 {
-                    // 1x1 pure-Neumann cell: the operator is identically zero.
-                    continue;
+    if nx < 2 || ny < 2 {
+        for color in 0..2 {
+            for j in 0..ny {
+                let start = (j + color) & 1;
+                for i in (start..nx).step_by(2) {
+                    let (diag, sum) = stencil(u, i, j, bc);
+                    if diag == 0.0 {
+                        // 1x1 pure-Neumann cell: the operator is identically zero.
+                        continue;
+                    }
+                    let k = j * nx + i;
+                    let gs = (h2 * f.data[k] + sum) / diag;
+                    u.data[k] += omega * (gs - u.data[k]);
                 }
-                let k = j * u.nx + i;
-                let gs = (h2 * f.data[k] + sum) / diag;
-                u.data[k] += omega * (gs - u.data[k]);
+            }
+        }
+        return;
+    }
+    let last_x = nx - 1;
+    let last_y = ny - 1;
+    let (wall_diag, wall_sum) = match bc {
+        Boundary::Dirichlet(g) => (1.0, 2.0 * g),
+        Boundary::Neumann => (-1.0, 0.0),
+    };
+    let inv_edge = 1.0 / (4.0 + wall_diag);
+    let inv_corner = 1.0 / (4.0 + 2.0 * wall_diag);
+    let two_wall_sum = 2.0 * wall_sum;
+    let plain_gs = omega == 1.0;
+    let ud = &mut u.data;
+    let fd = &f.data;
+
+    for color in 0..2 {
+        // Bottom row (j = 0)
+        {
+            let mut i = color;
+            if i == 0 {
+                let gs = (h2 * fd[0] + ud[1] + ud[nx] + two_wall_sum) * inv_corner;
+                ud[0] = if plain_gs {
+                    gs
+                } else {
+                    ud[0] + omega * (gs - ud[0])
+                };
+                i = 2;
+            }
+            while i < last_x {
+                let gs = (h2 * fd[i] + ud[i - 1] + ud[i + 1] + ud[nx + i] + wall_sum) * inv_edge;
+                ud[i] = if plain_gs {
+                    gs
+                } else {
+                    ud[i] + omega * (gs - ud[i])
+                };
+                i += 2;
+            }
+            if i == last_x {
+                let gs =
+                    (h2 * fd[last_x] + ud[last_x - 1] + ud[nx + last_x] + two_wall_sum) * inv_corner;
+                ud[last_x] = if plain_gs {
+                    gs
+                } else {
+                    ud[last_x] + omega * (gs - ud[last_x])
+                };
+            }
+        }
+        // Interior rows (1..ny-1)
+        if plain_gs {
+            for j in 1..last_y {
+                let row = j * nx;
+                let prev = row - nx;
+                let next = row + nx;
+                let mut i = (j + color) & 1;
+                if i == 0 {
+                    ud[row] = (h2 * fd[row] + ud[row + 1] + ud[prev] + ud[next] + wall_sum) * inv_edge;
+                    i = 2;
+                }
+                while i < last_x {
+                    let k = row + i;
+                    ud[k] = 0.25 * (h2 * fd[k] + ud[k - 1] + ud[k + 1] + ud[prev + i] + ud[next + i]);
+                    i += 2;
+                }
+                if i == last_x {
+                    let k = row + last_x;
+                    ud[k] = (h2 * fd[k] + ud[k - 1] + ud[prev + last_x] + ud[next + last_x] + wall_sum)
+                        * inv_edge;
+                }
+            }
+        } else {
+            for j in 1..last_y {
+                let row = j * nx;
+                let prev = row - nx;
+                let next = row + nx;
+                let mut i = (j + color) & 1;
+                if i == 0 {
+                    let gs =
+                        (h2 * fd[row] + ud[row + 1] + ud[prev] + ud[next] + wall_sum) * inv_edge;
+                    ud[row] += omega * (gs - ud[row]);
+                    i = 2;
+                }
+                while i < last_x {
+                    let k = row + i;
+                    let gs =
+                        0.25 * (h2 * fd[k] + ud[k - 1] + ud[k + 1] + ud[prev + i] + ud[next + i]);
+                    ud[k] += omega * (gs - ud[k]);
+                    i += 2;
+                }
+                if i == last_x {
+                    let k = row + last_x;
+                    let gs = (h2 * fd[k]
+                        + ud[k - 1]
+                        + ud[prev + last_x]
+                        + ud[next + last_x]
+                        + wall_sum)
+                        * inv_edge;
+                    ud[k] += omega * (gs - ud[k]);
+                }
+            }
+        }
+        // Top row (j = ny - 1)
+        {
+            let row = last_y * nx;
+            let prev = row - nx;
+            let mut i = (last_y + color) & 1;
+            if i == 0 {
+                let gs = (h2 * fd[row] + ud[row + 1] + ud[prev] + two_wall_sum) * inv_corner;
+                ud[row] = if plain_gs {
+                    gs
+                } else {
+                    ud[row] + omega * (gs - ud[row])
+                };
+                i = 2;
+            }
+            while i < last_x {
+                let k = row + i;
+                let gs = (h2 * fd[k] + ud[k - 1] + ud[k + 1] + ud[prev + i] + wall_sum) * inv_edge;
+                ud[k] = if plain_gs {
+                    gs
+                } else {
+                    ud[k] + omega * (gs - ud[k])
+                };
+                i += 2;
+            }
+            if i == last_x {
+                let k = row + last_x;
+                let gs = (h2 * fd[k] + ud[k - 1] + ud[prev + last_x] + two_wall_sum) * inv_corner;
+                ud[k] = if plain_gs {
+                    gs
+                } else {
+                    ud[k] + omega * (gs - ud[k])
+                };
             }
         }
     }
 }
 
-fn restrict_unchecked(fine: &Grid2) -> Grid2 {
-    let (cnx, cny) = (fine.nx / 2, fine.ny / 2);
-    let mut c = Grid2::zeros_like_unchecked(cnx, cny, 2.0 * fine.h);
+fn restrict_into(fine: &Grid2, coarse: &mut Grid2) {
+    let (fnx, cnx, cny) = (fine.nx, coarse.nx, coarse.ny);
+    let fd = &fine.data;
+    let cd = &mut coarse.data;
     for jc in 0..cny {
-        for ic in 0..cnx {
-            let k = 2 * jc * fine.nx + 2 * ic;
-            let a = fine.data[k] + fine.data[k + 1];
-            let b = fine.data[k + fine.nx] + fine.data[k + fine.nx + 1];
-            c.data[jc * cnx + ic] = 0.25 * (a + b);
+        let r0 = &fd[2 * jc * fnx..2 * jc * fnx + fnx];
+        let r1 = &fd[(2 * jc + 1) * fnx..(2 * jc + 1) * fnx + fnx];
+        let dst = &mut cd[jc * cnx..jc * cnx + cnx];
+        for (ic, dst_val) in dst.iter_mut().enumerate() {
+            let fi = 2 * ic;
+            *dst_val = 0.25 * ((r0[fi] + r0[fi + 1]) + (r1[fi] + r1[fi + 1]));
         }
     }
+}
+
+fn restrict_unchecked(fine: &Grid2) -> Grid2 {
+    let mut c = Grid2::zeros_like_unchecked(fine.nx / 2, fine.ny / 2, 2.0 * fine.h);
+    restrict_into(fine, &mut c);
     c
+}
+
+fn prolong_add(coarse: &Grid2, fine: &mut Grid2) {
+    let (fnx, cnx, cny) = (fine.nx, coarse.nx, coarse.ny);
+    let cd = &coarse.data;
+    let fd = &mut fine.data;
+    for jc in 0..cny {
+        let src = &cd[jc * cnx..jc * cnx + cnx];
+        let (r0, r1) = fd[2 * jc * fnx..(2 * jc + 2) * fnx].split_at_mut(fnx);
+        for (ic, &val) in src.iter().enumerate() {
+            let fi = 2 * ic;
+            r0[fi] += val;
+            r0[fi + 1] += val;
+            r1[fi] += val;
+            r1[fi + 1] += val;
+        }
+    }
 }
 
 fn prolong_unchecked(coarse: &Grid2, nx: usize, ny: usize) -> Grid2 {
     let mut fine = Grid2::zeros_like_unchecked(nx, ny, 0.5 * coarse.h);
-    for j in 0..ny {
-        for i in 0..nx {
-            fine.data[j * nx + i] = coarse.data[(j / 2) * coarse.nx + i / 2];
-        }
-    }
+    prolong_add(coarse, &mut fine);
     fine
 }
 
@@ -464,33 +725,59 @@ pub fn prolong(coarse: &Grid2, nx: usize, ny: usize) -> Result<Grid2, MultigridE
     Ok(prolong_unchecked(coarse, nx, ny))
 }
 
-fn v_cycle_rec(u: &mut Grid2, f: &Grid2, bc: Boundary, cfg: &MultigridConfig) {
-    if u.nx <= cfg.coarsest || u.ny <= cfg.coarsest {
+struct LevelScratch {
+    r: Grid2,
+    rc: Grid2,
+    ec: Grid2,
+}
+
+fn build_workspace(nx: usize, ny: usize, h: f64, coarsest: usize) -> Vec<LevelScratch> {
+    let mut levels = Vec::new();
+    let (mut cur_nx, mut cur_ny, mut cur_h) = (nx, ny, h);
+    while cur_nx > coarsest && cur_ny > coarsest {
+        let (cnx, cny, ch) = (cur_nx / 2, cur_ny / 2, 2.0 * cur_h);
+        levels.push(LevelScratch {
+            r: Grid2::zeros_like_unchecked(cur_nx, cur_ny, cur_h),
+            rc: Grid2::zeros_like_unchecked(cnx, cny, ch),
+            ec: Grid2::zeros_like_unchecked(cnx, cny, ch),
+        });
+        cur_nx = cnx;
+        cur_ny = cny;
+        cur_h = ch;
+    }
+    levels
+}
+
+fn v_cycle_ws(
+    u: &mut Grid2,
+    f: &Grid2,
+    bc: Boundary,
+    cfg: &MultigridConfig,
+    ws: &mut [LevelScratch],
+) {
+    let Some((level, rest)) = ws.split_first_mut() else {
         for _ in 0..COARSEST_SWEEPS {
             smooth(u, f, bc, 1.0);
         }
         return;
-    }
+    };
     for _ in 0..cfg.pre_smooth {
         smooth(u, f, bc, cfg.omega);
     }
-    let mut r = residual_unchecked(u, f, bc);
+    residual_into(u, f, bc, &mut level.r);
     if bc == Boundary::Neumann {
-        let m = r.mean();
-        r.subtract(m);
+        let m = level.r.mean();
+        level.r.subtract(m);
     }
-    let rc = restrict_unchecked(&r);
+    restrict_into(&level.r, &mut level.rc);
     // The correction equation is homogeneous: the boundary data are already in `u`.
     let cbc = match bc {
         Boundary::Dirichlet(_) => Boundary::Dirichlet(0.0),
         Boundary::Neumann => Boundary::Neumann,
     };
-    let mut ec = Grid2::zeros_like_unchecked(rc.nx, rc.ny, rc.h);
-    v_cycle_rec(&mut ec, &rc, cbc, cfg);
-    let e = prolong_unchecked(&ec, u.nx, u.ny);
-    for (v, d) in u.data.iter_mut().zip(&e.data) {
-        *v += d;
-    }
+    level.ec.data.fill(0.0);
+    v_cycle_ws(&mut level.ec, &level.rc, cbc, cfg, rest);
+    prolong_add(&level.ec, u);
     for _ in 0..cfg.post_smooth {
         smooth(u, f, bc, cfg.omega);
     }
@@ -521,7 +808,8 @@ pub fn v_cycle(
     u.validate("u")?;
     check_same_shape(u, f)?;
     let fe = validate_problem(f, bc, cfg)?;
-    v_cycle_rec(u, &fe, bc, cfg);
+    let mut ws = build_workspace(u.nx, u.ny, u.h, cfg.coarsest);
+    v_cycle_ws(u, &fe, bc, cfg, &mut ws);
     Ok(())
 }
 
@@ -534,7 +822,7 @@ pub fn solve(
 ) -> Result<MultigridReport, MultigridError> {
     let fe = validate_problem(f, bc, cfg)?;
     let mut u = Grid2::zeros_like_unchecked(f.nx, f.ny, f.h);
-    let r0 = residual_norm(&residual_unchecked(&u, &fe, bc));
+    let r0 = residual_norm_unchecked(&u, &fe, bc);
     if !r0.is_finite() {
         return Err(MultigridError::Diverged { cycle: 0 });
     }
@@ -547,17 +835,18 @@ pub fn solve(
             converged: true,
         });
     }
+    let mut ws = build_workspace(f.nx, f.ny, f.h, cfg.coarsest);
     let target = cfg.tolerance * r0;
     let mut cycles = 0;
     let mut converged = false;
     while cycles < cfg.max_cycles {
-        v_cycle_rec(&mut u, &fe, bc, cfg);
+        v_cycle_ws(&mut u, &fe, bc, cfg, &mut ws);
         cycles += 1;
         if bc == Boundary::Neumann {
             let m = u.mean();
             u.subtract(m);
         }
-        let r = residual_norm(&residual_unchecked(&u, &fe, bc));
+        let r = residual_norm_unchecked(&u, &fe, bc);
         if !r.is_finite() {
             return Err(MultigridError::Diverged { cycle: cycles });
         }

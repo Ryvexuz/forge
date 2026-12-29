@@ -200,79 +200,192 @@ impl MacCavity {
         let inv_dy = 1.0 / self.dy;
         let inv_dx2 = inv_dx * inv_dx;
         let inv_dy2 = inv_dy * inv_dy;
-        // Relaxed atomics let the bands share one field in safe code. The
-        // barrier after each colour orders every cross-band read.
-        let field: Vec<AtomicU64> = self.p.iter().map(|p| AtomicU64::new(p.to_bits())).collect();
-        let load = |idx: usize| f64::from_bits(field[idx].load(Ordering::Relaxed));
+        let inv_interior = 1.0 / (2.0 * inv_dx2 + 2.0 * inv_dy2);
+        let inv_horiz_wall = 1.0 / (2.0 * inv_dx2 + inv_dy2);
+        let inv_vert_wall = 1.0 / (inv_dx2 + 2.0 * inv_dy2);
+        let inv_corner = 1.0 / (inv_dx2 + inv_dy2);
 
-        let relax_rows = |rows: Range<usize>, barrier: &Barrier| {
+        // Exact same per-cell arithmetic in both single-worker and multi-worker paths so
+        // results are bit-identical for every nonzero `workers`.
+        let mut pressure = if workers == 1 || ny <= 1 {
+            let mut p = self.p.clone();
             for _ in 0..sor_iters {
                 for colour in 0..2 {
-                    for j in rows.clone() {
-                        for i in ((j + colour) % 2..nx).step_by(2) {
-                            let idx = j * nx + i;
-                            let mut sum_nb = 0.0;
-                            let mut coeff = 0.0;
-                            if i > 0 {
-                                sum_nb += load(idx - 1) * inv_dx2;
-                                coeff += inv_dx2;
+                    for j in 0..ny {
+                        let row = j * nx;
+                        let start = (j + colour) & 1;
+                        let interior_j = j > 0 && j + 1 < ny;
+                        if interior_j {
+                            let mut i = start;
+                            if i == 0 {
+                                let sum_nb = p[row + 1] * inv_dx2
+                                    + (p[row - nx] + p[row + nx]) * inv_dy2;
+                                let p_gs = (sum_nb + rhs[row]) * inv_vert_wall;
+                                p[row] += sor_omega * (p_gs - p[row]);
+                                i = 2;
                             }
-                            if i + 1 < nx {
-                                sum_nb += load(idx + 1) * inv_dx2;
-                                coeff += inv_dx2;
+                            let last = nx - 1;
+                            while i < last {
+                                let idx = row + i;
+                                let sum_nb = (p[idx - 1] + p[idx + 1]) * inv_dx2
+                                    + (p[idx - nx] + p[idx + nx]) * inv_dy2;
+                                let p_gs = (sum_nb + rhs[idx]) * inv_interior;
+                                p[idx] += sor_omega * (p_gs - p[idx]);
+                                i += 2;
                             }
-                            if j > 0 {
-                                sum_nb += load(idx - nx) * inv_dy2;
-                                coeff += inv_dy2;
+                            if i == last {
+                                let idx = row + last;
+                                let sum_nb = p[idx - 1] * inv_dx2
+                                    + (p[idx - nx] + p[idx + nx]) * inv_dy2;
+                                let p_gs = (sum_nb + rhs[idx]) * inv_vert_wall;
+                                p[idx] += sor_omega * (p_gs - p[idx]);
                             }
-                            if j + 1 < ny {
-                                sum_nb += load(idx + nx) * inv_dy2;
-                                coeff += inv_dy2;
+                        } else {
+                            let y_nb_off = if j == 0 { row + nx } else { row - nx };
+                            let mut i = start;
+                            if i == 0 {
+                                let sum_nb = p[row + 1] * inv_dx2 + p[y_nb_off] * inv_dy2;
+                                let p_gs = (sum_nb + rhs[row]) * inv_corner;
+                                p[row] += sor_omega * (p_gs - p[row]);
+                                i = 2;
                             }
-                            let p_gs = (sum_nb + rhs[idx]) / coeff;
-                            let old = load(idx);
-                            let new = old + sor_omega * (p_gs - old);
-                            field[idx].store(new.to_bits(), Ordering::Relaxed);
+                            let last = nx - 1;
+                            while i < last {
+                                let idx = row + i;
+                                let sum_nb = (p[idx - 1] + p[idx + 1]) * inv_dx2
+                                    + p[y_nb_off + i] * inv_dy2;
+                                let p_gs = (sum_nb + rhs[idx]) * inv_horiz_wall;
+                                p[idx] += sor_omega * (p_gs - p[idx]);
+                                i += 2;
+                            }
+                            if i == last {
+                                let idx = row + last;
+                                let sum_nb =
+                                    p[idx - 1] * inv_dx2 + p[y_nb_off + last] * inv_dy2;
+                                let p_gs = (sum_nb + rhs[idx]) * inv_corner;
+                                p[idx] += sor_omega * (p_gs - p[idx]);
+                            }
                         }
                     }
-                    barrier.wait();
                 }
             }
-        };
+            p
+        } else {
+            // Relaxed atomics let the bands share one field in safe code. The
+            // barrier after each colour orders every cross-band read.
+            let field: Vec<AtomicU64> =
+                self.p.iter().map(|p| AtomicU64::new(p.to_bits())).collect();
+            let load = |idx: usize| f64::from_bits(field[idx].load(Ordering::Relaxed));
 
-        thread::scope(|scope| {
-            // Bands are handed out only once the team size is known. If the OS
-            // refuses a thread, a smaller team computes the same result.
-            let relax_rows = &relax_rows;
-            let mut team = Vec::new();
-            for _ in 1..workers.min(ny) {
-                let (sender, receiver) = mpsc::channel::<(Range<usize>, Arc<Barrier>)>();
-                let spawned = thread::Builder::new().spawn_scoped(scope, move || {
-                    if let Ok((rows, barrier)) = receiver.recv() {
-                        relax_rows(rows, &barrier);
+            let relax_rows = |rows: Range<usize>, barrier: &Barrier| {
+                for _ in 0..sor_iters {
+                    for colour in 0..2 {
+                        for j in rows.clone() {
+                            let row = j * nx;
+                            let start = (j + colour) & 1;
+                            let last = nx - 1;
+                            if j > 0 && j + 1 < ny {
+                                let mut i = start;
+                                if i == 0 {
+                                    let sum_nb = load(row + 1) * inv_dx2
+                                        + (load(row - nx) + load(row + nx)) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[row]) * inv_vert_wall;
+                                    let old = load(row);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[row].store(new.to_bits(), Ordering::Relaxed);
+                                    i = 2;
+                                }
+                                while i < last {
+                                    let idx = row + i;
+                                    let sum_nb = (load(idx - 1) + load(idx + 1)) * inv_dx2
+                                        + (load(idx - nx) + load(idx + nx)) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[idx]) * inv_interior;
+                                    let old = load(idx);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[idx].store(new.to_bits(), Ordering::Relaxed);
+                                    i += 2;
+                                }
+                                if i == last {
+                                    let idx = row + last;
+                                    let sum_nb = load(idx - 1) * inv_dx2
+                                        + (load(idx - nx) + load(idx + nx)) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[idx]) * inv_vert_wall;
+                                    let old = load(idx);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[idx].store(new.to_bits(), Ordering::Relaxed);
+                                }
+                            } else {
+                                let y_nb_off = if j == 0 { row + nx } else { row - nx };
+                                let mut i = start;
+                                if i == 0 {
+                                    let sum_nb =
+                                        load(row + 1) * inv_dx2 + load(y_nb_off) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[row]) * inv_corner;
+                                    let old = load(row);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[row].store(new.to_bits(), Ordering::Relaxed);
+                                    i = 2;
+                                }
+                                while i < last {
+                                    let idx = row + i;
+                                    let sum_nb = (load(idx - 1) + load(idx + 1)) * inv_dx2
+                                        + load(y_nb_off + i) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[idx]) * inv_horiz_wall;
+                                    let old = load(idx);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[idx].store(new.to_bits(), Ordering::Relaxed);
+                                    i += 2;
+                                }
+                                if i == last {
+                                    let idx = row + last;
+                                    let sum_nb = load(idx - 1) * inv_dx2
+                                        + load(y_nb_off + last) * inv_dy2;
+                                    let p_gs = (sum_nb + rhs[idx]) * inv_corner;
+                                    let old = load(idx);
+                                    let new = old + sor_omega * (p_gs - old);
+                                    field[idx].store(new.to_bits(), Ordering::Relaxed);
+                                }
+                            }
+                        }
+                        barrier.wait();
                     }
-                });
-                if spawned.is_err() {
-                    break;
                 }
-                team.push(sender);
-            }
-            let size = team.len() + 1;
-            let barrier = Arc::new(Barrier::new(size));
-            // Spread the remainder over the first bands.
-            let start = |k: usize| k * (ny / size) + k.min(ny % size);
-            for (k, sender) in (1..size).zip(&team) {
-                sender
-                    .send((start(k)..start(k + 1), Arc::clone(&barrier)))
-                    .expect("a pressure worker waits for its band");
-            }
-            relax_rows(0..start(1), &barrier);
-        });
+            };
 
-        let mut pressure: Vec<f64> = field
-            .into_iter()
-            .map(|p| f64::from_bits(p.into_inner()))
-            .collect();
+            thread::scope(|scope| {
+                // Bands are handed out only once the team size is known. If the OS
+                // refuses a thread, a smaller team computes the same result.
+                let relax_rows = &relax_rows;
+                let mut team = Vec::new();
+                for _ in 1..workers.min(ny) {
+                    let (sender, receiver) = mpsc::channel::<(Range<usize>, Arc<Barrier>)>();
+                    let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                        if let Ok((rows, barrier)) = receiver.recv() {
+                            relax_rows(rows, &barrier);
+                        }
+                    });
+                    if spawned.is_err() {
+                        break;
+                    }
+                    team.push(sender);
+                }
+                let size = team.len() + 1;
+                let barrier = Arc::new(Barrier::new(size));
+                // Spread the remainder over the first bands.
+                let start = |k: usize| k * (ny / size) + k.min(ny % size);
+                for (k, sender) in (1..size).zip(&team) {
+                    sender
+                        .send((start(k)..start(k + 1), Arc::clone(&barrier)))
+                        .expect("a pressure worker waits for its band");
+                }
+                relax_rows(0..start(1), &barrier);
+            });
+
+            field
+                .into_iter()
+                .map(|p| f64::from_bits(p.into_inner()))
+                .collect()
+        };
         let p0 = pressure[0];
         for pv in &mut pressure {
             *pv -= p0;
@@ -343,62 +456,90 @@ impl MacCavity {
 
         let mut u_star = self.u.clone();
         let mut v_star = self.v.clone();
+        let nx = self.nx;
+        let ny = self.ny;
+        let u_stride = nx + 1;
         let inv_dx = 1.0 / self.dx;
         let inv_dy = 1.0 / self.dy;
         let inv_dx2 = inv_dx * inv_dx;
         let inv_dy2 = inv_dy * inv_dy;
 
         // 1. Intermediate u* (interior vertical faces i in 1..nx, j in 0..ny)
-        for j in 0..self.ny {
-            let jj = j as isize;
-            for i in 1..self.nx {
-                let ii = i as isize;
-                let uc = self.u_at(ii, jj);
-                let uw = self.u_at(ii - 1, jj);
-                let ue = self.u_at(ii + 1, jj);
-                let us = self.u_at(ii, jj - 1);
-                let un = self.u_at(ii, jj + 1);
-                let vn = 0.5 * (self.v_at(ii - 1, jj + 1) + self.v_at(ii, jj + 1));
-                let vs = 0.5 * (self.v_at(ii - 1, jj) + self.v_at(ii, jj));
+        let u_src = &self.u;
+        let v_src = &self.v;
+        let two_u_lid = 2.0 * self.u_lid;
+        for j in 0..ny {
+            let u_row = j * u_stride;
+            let v_row_s = j * nx;
+            let v_row_n = (j + 1) * nx;
+            let interior_j = j > 0 && j + 1 < ny;
+            for i in 1..nx {
+                let uc = u_src[u_row + i];
+                let uw = u_src[u_row + i - 1];
+                let ue = u_src[u_row + i + 1];
+                let (us, un) = if interior_j {
+                    (u_src[u_row - u_stride + i], u_src[u_row + u_stride + i])
+                } else {
+                    let us = if j == 0 {
+                        -uc
+                    } else {
+                        u_src[u_row - u_stride + i]
+                    };
+                    let un = if j + 1 == ny {
+                        two_u_lid - uc
+                    } else {
+                        u_src[u_row + u_stride + i]
+                    };
+                    (us, un)
+                };
+                let vn = 0.5 * (v_src[v_row_n + i - 1] + v_src[v_row_n + i]);
+                let vs = 0.5 * (v_src[v_row_s + i - 1] + v_src[v_row_s + i]);
                 let du2_dx =
                     (flux(0.5 * (uc + ue), uc, ue) - flux(0.5 * (uw + uc), uw, uc)) * inv_dx;
                 let duv_dy = (flux(vn, uc, un) - flux(vs, us, uc)) * inv_dy;
 
                 let lap = (ue - 2.0 * uc + uw) * inv_dx2 + (un - 2.0 * uc + us) * inv_dy2;
-                u_star[j * (self.nx + 1) + i] = uc + dt * (nu * lap - du2_dx - duv_dy);
+                u_star[u_row + i] = uc + dt * (nu * lap - du2_dx - duv_dy);
             }
         }
 
         // 2. Intermediate v* (interior horizontal faces i in 0..nx, j in 1..ny)
-        for j in 1..self.ny {
-            let jj = j as isize;
-            for i in 0..self.nx {
-                let ii = i as isize;
-                let vc = self.v_at(ii, jj);
-                let vw = self.v_at(ii - 1, jj);
-                let ve = self.v_at(ii + 1, jj);
-                let vs = self.v_at(ii, jj - 1);
-                let vn = self.v_at(ii, jj + 1);
-                let ue = 0.5 * (self.u_at(ii + 1, jj - 1) + self.u_at(ii + 1, jj));
-                let uw = 0.5 * (self.u_at(ii, jj - 1) + self.u_at(ii, jj));
+        for j in 1..ny {
+            let v_row = j * nx;
+            let u_row_s = (j - 1) * u_stride;
+            let u_row_n = j * u_stride;
+            for i in 0..nx {
+                let vc = v_src[v_row + i];
+                let vw = if i == 0 { -vc } else { v_src[v_row + i - 1] };
+                let ve = if i + 1 == nx {
+                    -vc
+                } else {
+                    v_src[v_row + i + 1]
+                };
+                let vs = v_src[v_row - nx + i];
+                let vn = v_src[v_row + nx + i];
+                let ue = 0.5 * (u_src[u_row_s + i + 1] + u_src[u_row_n + i + 1]);
+                let uw = 0.5 * (u_src[u_row_s + i] + u_src[u_row_n + i]);
                 let dv2_dy =
                     (flux(0.5 * (vc + vn), vc, vn) - flux(0.5 * (vs + vc), vs, vc)) * inv_dy;
                 let duv_dx = (flux(ue, vc, ve) - flux(uw, vw, vc)) * inv_dx;
 
                 let lap = (ve - 2.0 * vc + vw) * inv_dx2 + (vn - 2.0 * vc + vs) * inv_dy2;
-                v_star[j * self.nx + i] = vc + dt * (nu * lap - duv_dx - dv2_dy);
+                v_star[v_row + i] = vc + dt * (nu * lap - duv_dx - dv2_dy);
             }
         }
 
         // 3. Pressure Poisson SOR solve with Neumann boundary conditions
-        let mut rhs = vec![0.0_f64; self.nx * self.ny];
+        let mut rhs = vec![0.0_f64; nx * ny];
         let inv_dt = 1.0 / dt;
-        for j in 0..self.ny {
-            for i in 0..self.nx {
-                let div = (u_star[j * (self.nx + 1) + i + 1] - u_star[j * (self.nx + 1) + i])
-                    * inv_dx
-                    + (v_star[(j + 1) * self.nx + i] - v_star[j * self.nx + i]) * inv_dy;
-                rhs[j * self.nx + i] = -div * inv_dt;
+        for j in 0..ny {
+            let u_row = j * u_stride;
+            let p_row = j * nx;
+            let v_row_n = (j + 1) * nx;
+            for i in 0..nx {
+                let div = (u_star[u_row + i + 1] - u_star[u_row + i]) * inv_dx
+                    + (v_star[v_row_n + i] - v_star[p_row + i]) * inv_dy;
+                rhs[p_row + i] = -div * inv_dt;
             }
         }
 
@@ -406,31 +547,75 @@ impl MacCavity {
             self.solve_pressure_red_black(&rhs, sor_iters, sor_omega, workers)?
         } else {
             let mut pressure = self.p.clone();
+            let inv_interior = 1.0 / (2.0 * inv_dx2 + 2.0 * inv_dy2);
+            let inv_horiz_wall = 1.0 / (2.0 * inv_dx2 + inv_dy2);
+            let inv_vert_wall = 1.0 / (inv_dx2 + 2.0 * inv_dy2);
+            let inv_corner = 1.0 / (inv_dx2 + inv_dy2);
+            let last_x = nx - 1;
+            let last_y = ny - 1;
             for _ in 0..sor_iters {
-                for j in 0..self.ny {
-                    for i in 0..self.nx {
-                        let mut sum_nb = 0.0;
-                        let mut coeff = 0.0;
-                        if i > 0 {
-                            sum_nb += pressure[j * self.nx + i - 1] * inv_dx2;
-                            coeff += inv_dx2;
-                        }
-                        if i + 1 < self.nx {
-                            sum_nb += pressure[j * self.nx + i + 1] * inv_dx2;
-                            coeff += inv_dx2;
-                        }
-                        if j > 0 {
-                            sum_nb += pressure[(j - 1) * self.nx + i] * inv_dy2;
-                            coeff += inv_dy2;
-                        }
-                        if j + 1 < self.ny {
-                            sum_nb += pressure[(j + 1) * self.nx + i] * inv_dy2;
-                            coeff += inv_dy2;
-                        }
-                        let p_gs = (sum_nb + rhs[j * self.nx + i]) / coeff;
-                        let idx = j * self.nx + i;
-                        pressure[idx] = pressure[idx] + sor_omega * (p_gs - pressure[idx]);
+                // Bottom row (j = 0)
+                {
+                    let sum_nb = pressure[1] * inv_dx2 + pressure[nx] * inv_dy2;
+                    let p_gs = (sum_nb + rhs[0]) * inv_corner;
+                    pressure[0] += sor_omega * (p_gs - pressure[0]);
+                    for i in 1..last_x {
+                        let sum_nb = (pressure[i - 1] + pressure[i + 1]) * inv_dx2
+                            + pressure[nx + i] * inv_dy2;
+                        let p_gs = (sum_nb + rhs[i]) * inv_horiz_wall;
+                        pressure[i] += sor_omega * (p_gs - pressure[i]);
                     }
+                    let sum_nb = pressure[last_x - 1] * inv_dx2 + pressure[nx + last_x] * inv_dy2;
+                    let p_gs = (sum_nb + rhs[last_x]) * inv_corner;
+                    pressure[last_x] += sor_omega * (p_gs - pressure[last_x]);
+                }
+                // Interior rows (1..ny-1): branchless interior loop
+                for j in 1..last_y {
+                    let row = j * nx;
+                    let prev_row = row - nx;
+                    let next_row = row + nx;
+                    {
+                        let sum_nb = pressure[row + 1] * inv_dx2
+                            + (pressure[prev_row] + pressure[next_row]) * inv_dy2;
+                        let p_gs = (sum_nb + rhs[row]) * inv_vert_wall;
+                        pressure[row] += sor_omega * (p_gs - pressure[row]);
+                    }
+                    let mut left = pressure[row];
+                    for i in 1..last_x {
+                        let idx = row + i;
+                        let sum_nb = (left + pressure[idx + 1]) * inv_dx2
+                            + (pressure[prev_row + i] + pressure[next_row + i]) * inv_dy2;
+                        let p_gs = (sum_nb + rhs[idx]) * inv_interior;
+                        left = pressure[idx] + sor_omega * (p_gs - pressure[idx]);
+                        pressure[idx] = left;
+                    }
+                    {
+                        let idx = row + last_x;
+                        let sum_nb = left * inv_dx2
+                            + (pressure[prev_row + last_x] + pressure[next_row + last_x]) * inv_dy2;
+                        let p_gs = (sum_nb + rhs[idx]) * inv_vert_wall;
+                        pressure[idx] += sor_omega * (p_gs - pressure[idx]);
+                    }
+                }
+                // Top row (j = ny - 1)
+                {
+                    let row = last_y * nx;
+                    let prev_row = row - nx;
+                    let sum_nb = pressure[row + 1] * inv_dx2 + pressure[prev_row] * inv_dy2;
+                    let p_gs = (sum_nb + rhs[row]) * inv_corner;
+                    pressure[row] += sor_omega * (p_gs - pressure[row]);
+                    for i in 1..last_x {
+                        let idx = row + i;
+                        let sum_nb = (pressure[idx - 1] + pressure[idx + 1]) * inv_dx2
+                            + pressure[prev_row + i] * inv_dy2;
+                        let p_gs = (sum_nb + rhs[idx]) * inv_horiz_wall;
+                        pressure[idx] += sor_omega * (p_gs - pressure[idx]);
+                    }
+                    let idx = row + last_x;
+                    let sum_nb =
+                        pressure[idx - 1] * inv_dx2 + pressure[prev_row + last_x] * inv_dy2;
+                    let p_gs = (sum_nb + rhs[idx]) * inv_corner;
+                    pressure[idx] += sor_omega * (p_gs - pressure[idx]);
                 }
             }
             pressure
@@ -546,14 +731,16 @@ pub fn solve_poiseuille_channel(
         return Err(CfdError::InvalidPhysics("invalid Poiseuille parameters"));
     }
     let dy = height / ny as f64;
+    let inv_dy2 = 1.0 / (dy * dy);
     let dt = 0.25 * dy * dy / mu;
     let mut u = vec![0.0_f64; ny + 1];
+    let mut next = vec![0.0_f64; ny + 1];
     for _ in 0..steps {
-        let prev = u.clone();
         for j in 1..ny {
-            let lap = (prev[j + 1] - 2.0 * prev[j] + prev[j - 1]) / (dy * dy);
-            u[j] = prev[j] + dt * (mu * lap + neg_dp_dx);
+            let lap = (u[j + 1] - 2.0 * u[j] + u[j - 1]) * inv_dy2;
+            next[j] = u[j] + dt * (mu * lap + neg_dp_dx);
         }
+        std::mem::swap(&mut u, &mut next);
     }
     Ok(u)
 }

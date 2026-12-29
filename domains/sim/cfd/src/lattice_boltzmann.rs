@@ -248,85 +248,197 @@ pub struct Macro {
 }
 
 /// Second-order D2Q9 equilibrium populations.
+#[inline]
 pub fn equilibrium(rho: f64, u: [f64; 2]) -> [f64; Q] {
-    let usq = u[0] * u[0] + u[1] * u[1];
-    let mut feq = [0.0; Q];
-    for (i, out) in feq.iter_mut().enumerate() {
-        let cu = f64::from(VELOCITIES[i][0]) * u[0] + f64::from(VELOCITIES[i][1]) * u[1];
-        *out = WEIGHTS[i] * rho * (1.0 + 3.0 * cu + 4.5 * cu * cu - 1.5 * usq);
-    }
-    feq
+    let ux = u[0];
+    let uy = u[1];
+    let usq = 1.5 * (ux * ux + uy * uy);
+    let base = 1.0 - usq;
+    let r0 = (4.0 / 9.0) * rho;
+    let r1 = (1.0 / 9.0) * rho;
+    let r5 = (1.0 / 36.0) * rho;
+
+    let cu5 = ux + uy;
+    let cu6 = uy - ux;
+
+    let e1_p = base + 4.5 * ux * ux;
+    let e1_m = 3.0 * ux;
+    let e2_p = base + 4.5 * uy * uy;
+    let e2_m = 3.0 * uy;
+    let e5_p = base + 4.5 * cu5 * cu5;
+    let e5_m = 3.0 * cu5;
+    let e6_p = base + 4.5 * cu6 * cu6;
+    let e6_m = 3.0 * cu6;
+
+    [
+        r0 * base,
+        r1 * (e1_p + e1_m),
+        r1 * (e2_p + e2_m),
+        r1 * (e1_p - e1_m),
+        r1 * (e2_p - e2_m),
+        r5 * (e5_p + e5_m),
+        r5 * (e6_p + e6_m),
+        r5 * (e5_p - e5_m),
+        r5 * (e6_p - e6_m),
+    ]
 }
 
 /// Density and Guo-corrected velocity `u = (sum f c + F/2) / rho`.
 ///
 /// Returns `None` if the density is not strictly positive or anything is
 /// non-finite.
+#[inline]
 pub fn moments(f: &[f64; Q], force: [f64; 2]) -> Option<Macro> {
-    let mut rho = 0.0;
-    let mut mx = 0.0;
-    let mut my = 0.0;
-    for (i, &fi) in f.iter().enumerate() {
-        rho += fi;
-        mx += fi * f64::from(VELOCITIES[i][0]);
-        my += fi * f64::from(VELOCITIES[i][1]);
-    }
+    let s13 = f[1] + f[3];
+    let s24 = f[2] + f[4];
+    let s57 = f[5] + f[7];
+    let s68 = f[6] + f[8];
+    let rho = f[0] + s13 + s24 + s57 + s68;
     if !(rho.is_finite() && rho > 0.0) {
         return None;
     }
-    let ux = (mx + 0.5 * force[0]) / rho;
-    let uy = (my + 0.5 * force[1]) / rho;
+    let d13 = f[1] - f[3];
+    let d24 = f[2] - f[4];
+    let d57 = f[5] - f[7];
+    let d68 = f[6] - f[8];
+    let inv_rho = 1.0 / rho;
+    let ux = (d13 + d57 - d68 + 0.5 * force[0]) * inv_rho;
+    let uy = (d24 + d57 + d68 + 0.5 * force[1]) * inv_rho;
     if !(ux.is_finite() && uy.is_finite()) {
         return None;
     }
     Some(Macro { rho, ux, uy })
 }
 
-/// Guo forcing source `w_i [3 (c_i - u) + 9 (c_i . u) c_i] . F` (without the
-/// relaxation prefactor).
-fn guo_source(u: [f64; 2], force: [f64; 2]) -> [f64; Q] {
-    let mut s = [0.0; Q];
-    for (i, out) in s.iter_mut().enumerate() {
-        let cx = f64::from(VELOCITIES[i][0]);
-        let cy = f64::from(VELOCITIES[i][1]);
-        let cu = cx * u[0] + cy * u[1];
-        let gx = 3.0 * (cx - u[0]) + 9.0 * cu * cx;
-        let gy = 3.0 * (cy - u[1]) + 9.0 * cu * cy;
-        *out = WEIGHTS[i] * (gx * force[0] + gy * force[1]);
-    }
-    s
-}
-
 /// One TRT collision (BGK when `omega_plus == omega_minus`) with Guo forcing.
 ///
 /// Returns `None` if the cell density is not strictly positive or a value is
 /// non-finite.
+#[inline]
 pub fn collide(
     f: &[f64; Q],
     omega_plus: f64,
     omega_minus: f64,
     force: [f64; 2],
 ) -> Option<[f64; Q]> {
-    let m = moments(f, force)?;
-    let u = [m.ux, m.uy];
-    let feq = equilibrium(m.rho, u);
-    let src = guo_source(u, force);
-    let src_plus_scale = 1.0 - 0.5 * omega_plus;
-    let src_minus_scale = 1.0 - 0.5 * omega_minus;
-    let mut out = [0.0; Q];
-    for i in 0..Q {
-        let o = OPPOSITE[i];
-        let f_plus = 0.5 * (f[i] + f[o]);
-        let f_minus = 0.5 * (f[i] - f[o]);
-        let eq_plus = 0.5 * (feq[i] + feq[o]);
-        let eq_minus = 0.5 * (feq[i] - feq[o]);
-        let s_plus = 0.5 * (src[i] + src[o]);
-        let s_minus = 0.5 * (src[i] - src[o]);
-        out[i] = f[i] - omega_plus * (f_plus - eq_plus) - omega_minus * (f_minus - eq_minus)
-            + src_plus_scale * s_plus
-            + src_minus_scale * s_minus;
+    let s13 = f[1] + f[3];
+    let s24 = f[2] + f[4];
+    let s57 = f[5] + f[7];
+    let s68 = f[6] + f[8];
+    let rho = f[0] + s13 + s24 + s57 + s68;
+    if !(rho.is_finite() && rho > 0.0) {
+        return None;
     }
-    if out.iter().all(|v| v.is_finite()) {
+    let d13 = f[1] - f[3];
+    let d24 = f[2] - f[4];
+    let d57 = f[5] - f[7];
+    let d68 = f[6] - f[8];
+    let inv_rho = 1.0 / rho;
+    let fx = force[0];
+    let fy = force[1];
+    let ux = (d13 + d57 - d68 + 0.5 * fx) * inv_rho;
+    let uy = (d24 + d57 + d68 + 0.5 * fy) * inv_rho;
+    if !(ux.is_finite() && uy.is_finite()) {
+        return None;
+    }
+
+    let base = 1.0 - 1.5 * (ux * ux + uy * uy);
+    let r0 = (4.0 / 9.0) * rho;
+    let r1 = (1.0 / 9.0) * rho;
+    let r5 = (1.0 / 36.0) * rho;
+
+    let cu5 = ux + uy;
+    let cu6 = uy - ux;
+
+    let eq0 = r0 * base;
+    let eq1_p = r1 * (base + 4.5 * ux * ux);
+    let eq1_m = r1 * (3.0 * ux);
+    let eq2_p = r1 * (base + 4.5 * uy * uy);
+    let eq2_m = r1 * (3.0 * uy);
+    let eq5_p = r5 * (base + 4.5 * cu5 * cu5);
+    let eq5_m = r5 * (3.0 * cu5);
+    let eq6_p = r5 * (base + 4.5 * cu6 * cu6);
+    let eq6_m = r5 * (3.0 * cu6);
+
+    let f1_p = 0.5 * s13;
+    let f1_m = 0.5 * d13;
+    let f2_p = 0.5 * s24;
+    let f2_m = 0.5 * d24;
+    let f5_p = 0.5 * s57;
+    let f5_m = 0.5 * d57;
+    let f6_p = 0.5 * s68;
+    let f6_m = 0.5 * d68;
+
+    let out = if fx == 0.0 && fy == 0.0 {
+        let p1 = omega_plus * (f1_p - eq1_p);
+        let m1 = omega_minus * (f1_m - eq1_m);
+        let p2 = omega_plus * (f2_p - eq2_p);
+        let m2 = omega_minus * (f2_m - eq2_m);
+        let p5 = omega_plus * (f5_p - eq5_p);
+        let m5 = omega_minus * (f5_m - eq5_m);
+        let p6 = omega_plus * (f6_p - eq6_p);
+        let m6 = omega_minus * (f6_m - eq6_m);
+        [
+            f[0] - omega_plus * (f[0] - eq0),
+            f[1] - p1 - m1,
+            f[2] - p2 - m2,
+            f[3] - p1 + m1,
+            f[4] - p2 + m2,
+            f[5] - p5 - m5,
+            f[6] - p6 - m6,
+            f[7] - p5 + m5,
+            f[8] - p6 + m6,
+        ]
+    } else {
+        let sp = 1.0 - 0.5 * omega_plus;
+        let sm = 1.0 - 0.5 * omega_minus;
+        let u_dot_f = -3.0 * (ux * fx + uy * fy);
+        let f5 = fx + fy;
+        let f6 = fy - fx;
+
+        let sp0 = sp * ((4.0 / 9.0) * u_dot_f);
+        let sp1 = sp * ((1.0 / 9.0) * (u_dot_f + 9.0 * ux * fx));
+        let sm1 = sm * ((1.0 / 9.0) * (3.0 * fx));
+        let sp2 = sp * ((1.0 / 9.0) * (u_dot_f + 9.0 * uy * fy));
+        let sm2 = sm * ((1.0 / 9.0) * (3.0 * fy));
+        let sp5 = sp * ((1.0 / 36.0) * (u_dot_f + 9.0 * cu5 * f5));
+        let sm5 = sm * ((1.0 / 36.0) * (3.0 * f5));
+        let sp6 = sp * ((1.0 / 36.0) * (u_dot_f + 9.0 * cu6 * f6));
+        let sm6 = sm * ((1.0 / 36.0) * (3.0 * f6));
+
+        let p1 = omega_plus * (f1_p - eq1_p) - sp1;
+        let m1 = omega_minus * (f1_m - eq1_m) - sm1;
+        let p2 = omega_plus * (f2_p - eq2_p) - sp2;
+        let m2 = omega_minus * (f2_m - eq2_m) - sm2;
+        let p5 = omega_plus * (f5_p - eq5_p) - sp5;
+        let m5 = omega_minus * (f5_m - eq5_m) - sm5;
+        let p6 = omega_plus * (f6_p - eq6_p) - sp6;
+        let m6 = omega_minus * (f6_m - eq6_m) - sm6;
+
+        [
+            f[0] - omega_plus * (f[0] - eq0) + sp0,
+            f[1] - p1 - m1,
+            f[2] - p2 - m2,
+            f[3] - p1 + m1,
+            f[4] - p2 + m2,
+            f[5] - p5 - m5,
+            f[6] - p6 - m6,
+            f[7] - p5 + m5,
+            f[8] - p6 + m6,
+        ]
+    };
+
+    // `v * 0.0` is 0.0 for every finite f64 (never overflows) and NaN for ±Inf/NaN.
+    let finite_check = out[0] * 0.0
+        + out[1] * 0.0
+        + out[2] * 0.0
+        + out[3] * 0.0
+        + out[4] * 0.0
+        + out[5] * 0.0
+        + out[6] * 0.0
+        + out[7] * 0.0
+        + out[8] * 0.0;
+    if finite_check == 0.0 {
         Some(out)
     } else {
         None
@@ -384,6 +496,9 @@ pub struct Lattice {
     cfg: LbmConfig,
     f: Vec<[f64; Q]>,
     solid: Vec<bool>,
+    /// True for interior fluid cells (`0 < x < nx-1`, `0 < y < ny-1`) whose 8
+    /// neighbours are all fluid, allowing branchless direct-offset streaming.
+    fast_stream: Vec<bool>,
     scratch: Vec<[f64; Q]>,
     steps: u64,
 }
@@ -402,10 +517,18 @@ impl Lattice {
     pub fn new(cfg: LbmConfig) -> Result<Self, LbmError> {
         cfg.validate()?;
         let cells = cfg.nx * cfg.ny;
+        let mut fast_stream = vec![false; cells];
+        for y in 1..cfg.ny - 1 {
+            let row = y * cfg.nx;
+            for x in 1..cfg.nx - 1 {
+                fast_stream[row + x] = true;
+            }
+        }
         let mut lattice = Self {
             cfg,
             f: vec![[0.0; Q]; cells],
             solid: vec![false; cells],
+            fast_stream,
             scratch: vec![[0.0; Q]; cells],
             steps: 0,
         };
@@ -474,6 +597,15 @@ impl Lattice {
         self.solid[idx] = true;
         self.f[idx] = [0.0; Q];
         self.scratch[idx] = [0.0; Q];
+        let nx = self.cfg.nx;
+        let ny = self.cfg.ny;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let xn = wrap(x, dx, nx);
+                let yn = wrap(y, dy, ny);
+                self.fast_stream[yn * nx + xn] = false;
+            }
+        }
         Ok(())
     }
 
@@ -542,36 +674,77 @@ impl Lattice {
             y,
         };
 
+        let f = &self.f;
+        let solid = &self.solid;
+        let fast_stream = &self.fast_stream;
+        let scratch = &mut self.scratch;
+
         for y in 0..ny {
+            let row = y * nx;
             for x in 0..nx {
-                let idx = y * nx + x;
-                if self.solid[idx] {
+                let idx = row + x;
+                if solid[idx] {
                     continue;
                 }
-                let post = collide(&self.f[idx], omega_plus, omega_minus, force)
+                let post = collide(&f[idx], omega_plus, omega_minus, force)
                     .ok_or_else(|| diverged(x, y))?;
-                for (i, &value) in post.iter().enumerate() {
-                    let xn = wrap(x, VELOCITIES[i][0], nx);
-                    let yn = wrap(y, VELOCITIES[i][1], ny);
-                    let n = yn * nx + xn;
-                    if self.solid[n] {
-                        self.scratch[idx][OPPOSITE[i]] = value;
-                    } else {
-                        self.scratch[n][i] = value;
+                if fast_stream[idx] {
+                    scratch[idx][0] = post[0];
+                    scratch[idx + 1][1] = post[1];
+                    scratch[idx + nx][2] = post[2];
+                    scratch[idx - 1][3] = post[3];
+                    scratch[idx - nx][4] = post[4];
+                    scratch[idx + nx + 1][5] = post[5];
+                    scratch[idx + nx - 1][6] = post[6];
+                    scratch[idx - nx - 1][7] = post[7];
+                    scratch[idx - nx + 1][8] = post[8];
+                } else {
+                    scratch[idx][0] = post[0];
+                    let xp = if x + 1 == nx { 0 } else { x + 1 };
+                    let xm = if x == 0 { nx - 1 } else { x - 1 };
+                    let yp = if y + 1 == ny { 0 } else { y + 1 } * nx;
+                    let ym = if y == 0 { ny - 1 } else { y - 1 } * nx;
+                    let nbs = [
+                        (row + xp, 1, 3),
+                        (yp + x, 2, 4),
+                        (row + xm, 3, 1),
+                        (ym + x, 4, 2),
+                        (yp + xp, 5, 7),
+                        (yp + xm, 6, 8),
+                        (ym + xm, 7, 5),
+                        (ym + xp, 8, 6),
+                    ];
+                    for (n, dir, opp) in nbs {
+                        let val = post[dir];
+                        if solid[n] {
+                            scratch[idx][opp] = val;
+                        } else {
+                            scratch[n][dir] = val;
+                        }
                     }
                 }
             }
         }
 
         for y in 0..ny {
+            let row = y * nx;
             for x in 0..nx {
-                let idx = y * nx + x;
-                if self.solid[idx] {
+                let idx = row + x;
+                if solid[idx] {
                     continue;
                 }
-                let cell = &self.scratch[idx];
-                let rho: f64 = cell.iter().sum();
-                if !(cell.iter().all(|v| v.is_finite()) && rho.is_finite() && rho > 0.0) {
+                let cell = &scratch[idx];
+                let rho = cell[0]
+                    + cell[1]
+                    + cell[2]
+                    + cell[3]
+                    + cell[4]
+                    + cell[5]
+                    + cell[6]
+                    + cell[7]
+                    + cell[8];
+                // Any NaN or ±Inf entry makes `rho` non-finite.
+                if !(rho.is_finite() && rho > 0.0) {
                     return Err(diverged(x, y));
                 }
             }
