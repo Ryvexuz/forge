@@ -35,6 +35,8 @@ const PAUSE: f64 = 1.0;
 /// Seconds that what particles hit may be behind the level. Building it for
 /// each step of a drag would be slow in a large level.
 const BEHIND: f64 = 0.25;
+/// Seconds that new effects go on even if nobody works in Studio, so that the picture shows them.
+const START: f64 = 2.0;
 
 /// What an effect was made from.
 #[derive(Clone)]
@@ -90,6 +92,10 @@ struct Things {
 pub struct Burning {
     /// Whether time goes on. If not, the particles stay where they are.
     pub moves: bool,
+    /// Whether it does now.
+    goes: bool,
+    /// Seconds until effects may stand still because nobody works in Studio.
+    starts: f64,
     files: Library<EffectDef>,
     pictures: Pictures,
     /// By the path of the effect.
@@ -124,6 +130,8 @@ impl Burning {
     pub fn new(root: &Path) -> Self {
         Self {
             moves: true,
+            goes: true,
+            starts: 0.0,
             files: Library::new(root, read),
             pictures: Pictures::new(root, read_picture),
             known: BTreeMap::new(),
@@ -200,11 +208,17 @@ impl Burning {
         going.map(|going| going.running.count()).sum()
     }
 
-    /// Follow the level and let time go on. `changes` are those of the level
-    /// that are not steps of its editor.
+    /// Follow the level and let time go on, unless the person works in another window: then what
+    /// burns stands still. `changes` are those of the level that are not steps of its editor.
     pub fn update(&mut self, ctx: &Context, session: &Session, beside: &Beside, changes: u64) {
-        let now = ctx.input(|input| input.time);
+        let (now, focused) = ctx.input(|input| {
+            let mut windows = input.raw.viewports.values();
+            let any = windows.any(|window| window.focused == Some(true));
+            (input.time, input.focused || any)
+        });
         let passed = (now - std::mem::replace(&mut self.time, now)).clamp(0.0, LONGEST);
+        self.starts -= passed;
+        self.goes = self.moves && (focused || self.starts > 0.0);
         self.files.update();
         self.pictures.update();
         let editor = &session.editor;
@@ -229,7 +243,8 @@ impl Burning {
         self.learn(ctx, beside, wanted);
         let air = air(&editor.level().world);
         self.follow(wanted, &air);
-        if !self.moves || self.going.is_empty() {
+        self.goes |= self.moves && self.starts > 0.0;
+        if !self.goes || self.going.is_empty() {
             return;
         }
         ctx.request_repaint_after(PICTURE);
@@ -363,6 +378,7 @@ impl Burning {
                         over: 0.0,
                     };
                     self.going.insert(*id, going);
+                    self.starts = START;
                     changed = true;
                 }
                 Some(going) => {
@@ -379,7 +395,7 @@ impl Burning {
                         going.running.tuning = *tuning;
                         changed = true;
                     }
-                    if !self.moves && going.running.place() != *place {
+                    if !self.goes && going.running.place() != *place {
                         going.running.jump(*place);
                         changed = true;
                     }
