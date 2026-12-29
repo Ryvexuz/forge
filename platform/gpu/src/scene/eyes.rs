@@ -200,10 +200,13 @@ impl Works {
                 bind_group_layouts: &[Some(&layouts[i])],
                 immediate_size: 0,
             });
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(name),
-                source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
-            });
+            let module = super::pipelines::trusted(
+                device,
+                wgpu::ShaderModuleDescriptor {
+                    label: Some(name),
+                    source: wgpu::ShaderSource::Wgsl(source(Sampling::One, name).into()),
+                },
+            );
             device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some(entry),
                 layout: Some(&layout),

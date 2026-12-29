@@ -538,10 +538,13 @@ fn works(
     layouts: &Layouts,
     [roots, blades]: &[wgpu::BindGroupLayout; 2],
 ) -> Works {
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("grass"),
-        source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "grass").into()),
-    });
+    let module = super::pipelines::trusted(
+        device,
+        wgpu::ShaderModuleDescriptor {
+            label: Some("grass"),
+            source: wgpu::ShaderSource::Wgsl(source(Sampling::One, "grass").into()),
+        },
+    );
     let groups = [&layouts.frame, &layouts.world, roots, blades].map(Some);
     let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
         label: Some("grass"),

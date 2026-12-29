@@ -21,6 +21,7 @@ use super::lamps::{PackedLight, pack};
 use super::light::View;
 use super::mirrors::seen_from;
 use super::pipelines::{HDR, Hunter, OCCLUSION, Sampling, layout, module, ray_module};
+use super::plants::rank;
 use super::renderer::{bind, extent, texture};
 use super::timing::{Part, Stamps};
 use super::{Environment, PointLight, Rows, Vec3, cross, dot, sub};
@@ -115,7 +116,7 @@ pub(super) struct Placed<'a> {
 pub(super) struct Setting<'a> {
     pub eye: Vec3,
     /// Whether any of a ball is in the picture.
-    pub seen: &'a dyn Fn(Vec3, f32) -> bool,
+    pub seen: &'a (dyn Fn(Vec3, f32) -> bool + Sync),
     pub environment: &'a Environment,
     /// Which parts of a photographed sky are bright.
     pub sky: Option<&'a wgpu::TextureView>,
@@ -213,6 +214,23 @@ fn weight(rounds: u16, haste: bool) -> f32 {
     }
 }
 
+/// How many things a thread looks at in one go.
+const SHARE: usize = 512;
+
+/// The probes of a grid, counted from its lowest, that blend at places in a box.
+fn within(grid: usize, lowest: [i32; 3], [low, high]: Span) -> Option<[[i32; 3]; 2]> {
+    // Places ask from a little off their surface.
+    let from: [i32; 3] = std::array::from_fn(|k| {
+        let at = (low[k] / SPACING[grid] - 0.9).floor();
+        (at.clamp(-2e6, 2e6) as i32 - lowest[k]).max(0)
+    });
+    let to: [i32; 3] = std::array::from_fn(|k| {
+        let at = (high[k] / SPACING[grid] - 0.1).ceil();
+        (at.clamp(-2e6, 2e6) as i32 - lowest[k]).min(CELLS[k] - 1)
+    });
+    (0..3).all(|k| from[k] <= to[k]).then_some([from, to])
+}
+
 impl Grids {
     fn new() -> Self {
         Self {
@@ -239,33 +257,33 @@ impl Grids {
         self.marks = [[0; (CELLS[1] * CELLS[2]) as usize]; GRIDS];
     }
 
-    /// The probes of a grid, counted from its lowest, that blend at places in a box.
-    fn within(&self, grid: usize, [low, high]: Span) -> Option<[[i32; 3]; 2]> {
-        // Places ask from a little off their surface.
-        let from: [i32; 3] = std::array::from_fn(|k| {
-            let at = (low[k] / SPACING[grid] - 0.9).floor();
-            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).max(0)
-        });
-        let to: [i32; 3] = std::array::from_fn(|k| {
-            let at = (high[k] / SPACING[grid] - 0.1).ceil();
-            (at.clamp(-2e6, 2e6) as i32 - self.lowest[grid][k]).min(CELLS[k] - 1)
-        });
-        (0..3).all(|k| from[k] <= to[k]).then_some([from, to])
-    }
-
-    fn mark(&mut self, span: Span) {
-        self.outlooks.mark(span);
-        for grid in 0..GRIDS {
-            let Some([from, to]) = self.within(grid, span) else {
-                continue;
-            };
-            let row = (2_u32 << to[0]) - (1 << from[0]);
-            for z in from[2]..=to[2] {
-                for y in from[1]..=to[1] {
-                    self.marks[grid][(z * CELLS[1] + y) as usize] |= row as u16;
-                }
+    /// Marks what is near any of these boxes. Each thread has a grid of its own.
+    fn mark(&mut self, spans: &[Span]) {
+        let Self {
+            lowest,
+            marks,
+            outlooks,
+            ..
+        } = self;
+        threads::Pool::shared().scope(|scope| {
+            for (grid, marks) in marks.iter_mut().enumerate() {
+                let lowest = lowest[grid];
+                scope.spawn(move || {
+                    for span in spans {
+                        let Some([from, to]) = within(grid, lowest, *span) else {
+                            continue;
+                        };
+                        let row = (2_u32 << to[0]) - (1 << from[0]);
+                        for z in from[2]..=to[2] {
+                            for y in from[1]..=to[1] {
+                                marks[(z * CELLS[1] + y) as usize] |= row as u16;
+                            }
+                        }
+                    }
+                });
             }
-        }
+            scope.spawn(|| spans.iter().for_each(|span| outlooks.mark(*span)));
+        });
     }
 
     /// Makes probes in a box learn faster again.
@@ -286,7 +304,7 @@ impl Grids {
     }
 
     fn unsettle_in(&mut self, grid: usize, span: Span, rounds: u16) {
-        let Some([from, to]) = self.within(grid, span) else {
+        let Some([from, to]) = within(grid, self.lowest[grid], span) else {
             return;
         };
         let lowest = self.lowest[grid];
@@ -1455,27 +1473,35 @@ impl Works {
         let grids = &mut self.grids;
         grids.follow(eye);
 
+        let part = profiler::open!("bounce: what is near");
         // What rays may meet, from the nearest on.
         let far = SPACING[GRIDS - 1] * CELLS[0] as f32;
         let is_met = |away: f32, span: &Span| {
             let size = sub(span[1], span[0]);
             away < far || (away < SKY && dot(size, size) > (WIDE * away).powi(2))
         };
-        let mut near: Vec<(f32, Span, Placed)> = things
-            .into_iter()
-            .map(|thing| {
+        // How far away each is, and below that which it is.
+        let look = |(first, things): (usize, &[Placed])| -> Vec<(u64, Span)> {
+            let all = (first as u64..).zip(things).filter_map(|(at, thing)| {
                 let span = thing.shape.span(&thing.transform);
                 let gap: Vec3 = std::array::from_fn(|k| {
                     (span[0][k] - eye[k]).max(eye[k] - span[1][k]).max(0.0)
                 });
-                (dot(gap, gap).sqrt(), span, thing)
-            })
-            .filter(|(away, span, _)| is_met(*away, span))
-            .collect();
-        near.sort_by(|(a, ..), (b, ..)| a.total_cmp(b));
+                let away = dot(gap, gap).sqrt();
+                is_met(away, &span).then_some((rank(away) | at, span))
+            });
+            all.collect()
+        };
+        let shares = things.chunks(SHARE).enumerate();
+        let shares = shares.map(|(i, some)| (i * SHARE, some)).collect();
+        let mut near = threads::Pool::shared().map(shares, look).concat();
+        near.sort_unstable_by_key(|(key, _)| *key);
         let mut unmet = near.len().saturating_sub(THINGS);
         near.truncate(THINGS);
-        let placed: Vec<Placed> = near.iter().map(|(.., thing)| *thing).collect();
+        let placed: Vec<Placed> = near
+            .iter()
+            .map(|(key, _)| things[*key as u32 as usize])
+            .collect();
         self.pool.tidy();
         // Before there are new ones, which the card builds later in this frame.
         let mut renewed = self.pool.shrink(&ctx.queue);
@@ -1484,7 +1510,7 @@ impl Works {
         let mut solid = Vec::with_capacity(near.len());
         let mut rows = Vec::with_capacity(near.len());
         let mut trees = Vec::with_capacity(near.len());
-        for (_, span, thing) in &near {
+        for ((_, span), thing) in near.iter().zip(&placed) {
             let kept = self.pool.kept.get(&name_of(thing.shape));
             unmet += usize::from(kept.is_none());
             let (Some(kept), Some(back)) = (kept, back(&thing.transform)) else {
@@ -1516,6 +1542,8 @@ impl Works {
             .zip(solid.iter().map(|(.., span)| *span))
             .collect();
 
+        part.end();
+        let part = profiler::open!("bounce: lamps");
         // Lamps whose light gets to the grids, those first that give the most of it near the eye. A swarm of
         // sparks must not take the place of what lights a room.
         let gap = |light: &PointLight| {
@@ -1535,7 +1563,7 @@ impl Works {
             let shining =
                 |l: &&PointLight| l.range > 0.0 && l.color.iter().any(|c| *c > 0.0) && gap(l) < far;
             lamps.extend(some.iter().filter(shining));
-            lamps[first..].sort_by(|a, b| gives(b).total_cmp(&gives(a)));
+            lamps[first..].sort_by_cached_key(|lamp| std::cmp::Reverse(rank(gives(lamp))));
             no_room.extend(lamps.drain(LAMPS.min(lamps.len())..));
         }
         // Rays do not look whether something is in the way of what glows on all sides. There are many such
@@ -1548,16 +1576,23 @@ impl Works {
             .map(|l| pack(l, l.shadow.then_some((0, 0.0))))
             .collect();
 
-        for (center, half) in boxes {
-            grids.mark([
+        part.end();
+        let part = profiler::open!("bounce: marks");
+        let around = |(center, half): (Vec3, Vec3)| {
+            [
                 sub(center, half),
                 std::array::from_fn(|k| center[k] + half[k]),
-            ]);
-        }
+            ]
+        };
+        grids.mark(&boxes.into_iter().map(around).collect::<Vec<_>>());
+        part.end();
+        let part = profiler::open!("bounce: changes");
         let same = self.before.things == names;
         let hunt = [rows.len() as u32, packed.len() as u32, 0, 0];
         let lamps = [lamps, no_room];
         self.before.compare(grids, environment, lamps, names);
+        part.end();
+        let part = profiler::open!("bounce: turns");
         let (turns, sending) = match grids.fades.take() {
             // Rays would bring back what is left of the light before.
             Some(part) => (grids.faded(part), 0),
@@ -1565,6 +1600,8 @@ impl Works {
         };
         self.now = [sending as u32, turns.len() as u32];
 
+        part.end();
+        let part = profiler::open!("bounce: tree");
         let device = &ctx.device;
         let write = |buffer: &mut wgpu::Buffer, label, bytes: &[u8]| {
             let grown = buffer.size() < bytes.len() as u64;
@@ -1667,6 +1704,8 @@ impl Works {
                 ],
             ));
         }
+        part.end();
+        profiler::zone!("bounce: outlooks");
         // They take the rays that probes leave, and always some.
         let left = (most.saturating_sub(sending) as u32).max(least);
         let seen = least > 0
@@ -1834,7 +1873,7 @@ mod tests {
         (0..frames)
             .map(|_| {
                 grids.follow(eye);
-                grids.mark(ROOM);
+                grids.mark(&[ROOM]);
                 grids.turns(100, &|_, _| true)
             })
             .collect()
@@ -2088,7 +2127,7 @@ mod tests {
         let mut grids = Grids::new();
         for _ in 0..60 {
             grids.follow([0.0, 1.5, 0.0]);
-            grids.mark([[-9.0, 0.0, -9.0], [9.0, 3.0, 9.0]]);
+            grids.mark(&[[[-9.0, 0.0, -9.0], [9.0, 3.0, 9.0]]]);
             grids.turns(100, &|at, _| at[0] > 0.0);
         }
         let rounds = |ahead: bool| {
