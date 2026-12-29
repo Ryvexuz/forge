@@ -621,6 +621,11 @@ impl ModelBatch {
 }
 
 impl Drawn {
+    /// Whether it has holes.
+    pub(super) const fn is_cut(&self) -> bool {
+        self.key.cut
+    }
+
     pub(super) fn triangles(&self) -> u64 {
         u64::from(self.indices / 3)
     }
