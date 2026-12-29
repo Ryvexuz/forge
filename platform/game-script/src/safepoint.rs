@@ -68,7 +68,8 @@ unsafe extern "C-unwind" fn count(state: *mut ffi::lua_State, gc: c_int) {
             // the `Rc` to it. `RUNNING` was set by this very interpreter, because every new one
             // forgets what was there.
             let shared = unsafe { &*running.shared };
-            if shared.count_quickly(bytes) {
+            if shared.is_free(1, bytes) {
+                shared.work.update(|work| work + 1);
                 return;
             }
         }

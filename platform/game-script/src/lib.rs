@@ -15,6 +15,7 @@ mod clock;
 #[cfg(feature = "debugger")]
 pub mod debug;
 mod decals;
+mod entity;
 mod fault;
 mod forces;
 pub mod headless;

@@ -5,9 +5,9 @@ use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use live_link::level_document::Camera;
-use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRegistry, Value, Vector};
+use mlua::{Error, Table, Value, Vector};
 
-use crate::api::{EntityRef, Library, Options, fail, finite, vec3, vector};
+use crate::api::{EntityType, Library, Options, fail, finite, vec3, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -194,7 +194,7 @@ fn effect_change(options: &Options) -> mlua::Result<EffectChange> {
     })
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_field_method_get("visible", move |_, this| {
         looks(&s, |looks| looks.is_visible(this.0))
@@ -205,7 +205,7 @@ pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sha
     });
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("set_light", move |_, this, change: Option<Table>| {
         let change = match change {

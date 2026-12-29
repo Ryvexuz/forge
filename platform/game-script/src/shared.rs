@@ -426,19 +426,18 @@ impl Shared {
         Ok(VmState::Continue)
     }
 
-    /// Counts one unit if [`Self::safepoint`] would do nothing else. `bytes` is what the
-    /// interpreter uses, without the room between its blocks.
-    pub fn count_quickly(&self, bytes: usize) -> bool {
+    /// Whether so many units can be counted without anything else that [`Self::safepoint`] does.
+    /// `bytes` is what the interpreter uses, without the room between its blocks.
+    pub fn is_free(&self, units: u32, bytes: usize) -> bool {
         let work = self.work.get();
+        let Some(after) = work.checked_add(units) else {
+            return false;
+        };
         // The clock, whoever wants to rest, and the exact use of memory have their turn at round
         // numbers. Memory also has it at once when the use is anywhere near the limit.
-        let turn = work.wrapping_add(1).is_multiple_of(CLOCK_INTERVAL);
-        let quick =
-            work < self.limits.work_per_step && !turn && bytes < self.limits.memory_per_script / 2;
-        if quick {
-            self.work.set(work + 1);
-        }
-        quick
+        after <= self.limits.work_per_step
+            && after / CLOCK_INTERVAL == work / CLOCK_INTERVAL
+            && bytes < self.limits.memory_per_script / 2
     }
 
     /// Counts work and stops the script once it has done too much.

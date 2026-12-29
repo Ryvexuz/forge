@@ -4,9 +4,9 @@ use std::rc::Rc;
 
 use foundation::vec::Vec3;
 use live_link::level_document::{AtEnd, RideTurn, is_identifier};
-use mlua::{Error, Table, UserDataFields, UserDataMethods, UserDataRef, UserDataRegistry, Vector};
+use mlua::{Error, Table, Vector};
 
-use crate::api::{EntityRef, Options, fail, vec3, vector};
+use crate::api::{EntityRef, EntityType, Options, fail, vec3, vector};
 use crate::host::EntityId;
 use crate::shared::Shared;
 
@@ -132,7 +132,7 @@ fn request(path: EntityId, table: Option<Table>) -> mlua::Result<RideRequest> {
     })
 }
 
-pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_methods(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     let s = shared.clone();
     r.add_method("path_length", move |_, this, ()| {
         ask(&s, |paths| paths.path_length(this.0))
@@ -161,7 +161,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     let s = shared.clone();
     r.add_method(
         "ride",
-        move |lua, this, (path, options): (UserDataRef<EntityRef>, Option<Table>)| {
+        move |lua, this, (path, options): (EntityRef, Option<Table>)| {
             s.need_step("entity:ride")?;
             s.charge(lua, NEAREST_WORK)?;
             let request = request(path.0, options)?;
@@ -183,7 +183,7 @@ pub(crate) fn entity_methods(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Sh
     });
 }
 
-pub(crate) fn entity_fields(r: &mut UserDataRegistry<EntityRef>, shared: &Rc<Shared>) {
+pub(crate) fn entity_fields(r: &mut EntityType<'_>, shared: &Rc<Shared>) {
     type Read = fn(Riding) -> f64;
     let fields: [(&str, Read); 2] = [
         ("ride_distance", |now| now.along),
