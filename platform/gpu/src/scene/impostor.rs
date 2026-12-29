@@ -300,6 +300,7 @@ impl Model {
                     half: [radius, radius, 0.0],
                     reach: Vec::new(),
                     joints: Vec::new(),
+                    seams: Vec::new(),
                     tangents: true,
                     twins: false,
                     ends: false,

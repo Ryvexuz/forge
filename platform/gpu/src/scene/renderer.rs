@@ -60,6 +60,7 @@ use bytemuck::{Pod, Zeroable, cast_slice};
 use foundation::file_bytes::FileBytes;
 use materials::Compiled;
 use picture_blocks::Store;
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::ops::Range;
@@ -256,6 +257,46 @@ impl Moved {
     }
 }
 
+/// Room for a copy of each shadow map of a lamp, with only what stands still in it.
+struct StillLamps {
+    layers: [wgpu::TextureView; LAMP_LAYERS],
+    /// For the pipeline that copies them.
+    groups: [wgpu::BindGroup; LAMP_LAYERS],
+}
+
+impl StillLamps {
+    fn new(ctx: &GpuContext, layouts: &Layouts) -> Self {
+        let layers = std::array::from_fn(|_| still_layer(&ctx.device));
+        let shift = shift_buffer(&ctx.device);
+        let nowhere = Shift::NONE.packed(MAP_SIZE);
+        ctx.queue
+            .write_buffer(&shift, 0, bytemuck::bytes_of(&nowhere));
+        let groups = std::array::from_fn(|i| {
+            let from = wgpu::BindingResource::TextureView(&layers[i]);
+            let entries = [shift.as_entire_binding(), from];
+            bind(&ctx.device, "kept shadows", &layouts.kept, &entries)
+        });
+        Self { layers, groups }
+    }
+}
+
+fn still_layer(device: &wgpu::Device) -> wgpu::TextureView {
+    let still = device.create_texture(&wgpu::TextureDescriptor {
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        ..texture("still shadows", extent(MAP_SIZE, MAP_SIZE, 1), SHADOW, 1)
+    });
+    still.create_view(&Default::default())
+}
+
+fn shift_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("shift"),
+        size: size_of::<PackedShift>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
 /// What casts a shadow in one shadow map.
 #[derive(Default)]
 struct Casters {
@@ -302,10 +343,25 @@ struct Item {
     glass: bool,
 }
 
+impl Item {
+    /// Names what its shadow looks like, in the given frame.
+    fn sign(&self, frame: u64, hash: &mut impl Hasher) {
+        if let Shape::Soup { .. } = self.shape {
+            // Different in every frame.
+            frame.hash(hash);
+        }
+        self.shape.hash(hash);
+        hash.write(cast_slice(self.packed.transform.as_flattened()));
+    }
+}
+
 struct Batch {
     shape: Shape,
     instances: Range<u32>,
 }
+
+/// What covers more texels than this in the shadow map of a lamp is looked at joint by joint.
+const LARGE_IN_A_MAP: u64 = 64 * 64;
 
 /// So many draws take a thread about as long to hand to the driver as to wake it takes several times over.
 const WORTH_A_THREAD: u32 = 120;
@@ -709,6 +765,8 @@ pub struct SceneRenderer {
     kept: [Kept; CASCADES],
     /// The first two without what moves, and room to move one of the maps on. They change places.
     still_layers: [wgpu::TextureView; CASCADES],
+    /// The same for lamps, once something moves in their light.
+    still_lamps: Option<StillLamps>,
     /// Where things moved over the first two in the last frame.
     crossed: [Vec<Rect>; CASCADES - 1],
     /// None, and that of each map.
@@ -786,24 +844,8 @@ impl SceneRenderer {
                 })
             })
             .collect();
-        let still_layers = std::array::from_fn(|_| {
-            let size = extent(MAP_SIZE, MAP_SIZE, 1);
-            let usage =
-                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-            let still = device.create_texture(&wgpu::TextureDescriptor {
-                usage,
-                ..texture("still shadows", size, SHADOW, 1)
-            });
-            still.create_view(&Default::default())
-        });
-        let shifts = std::array::from_fn(|_| {
-            device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("shift"),
-                size: size_of::<PackedShift>() as u64,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-        });
+        let still_layers = std::array::from_fn(|_| still_layer(device));
+        let shifts = std::array::from_fn(|_| shift_buffer(device));
         let sampler = |label, address, compare, anisotropy_clamp| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
@@ -930,6 +972,7 @@ impl SceneRenderer {
             followed: Followed::default(),
             kept: Default::default(),
             still_layers,
+            still_lamps: None,
             crossed: Default::default(),
             shifts,
             timer: Timer::new(&ctx),
@@ -2079,7 +2122,12 @@ impl SceneRenderer {
             }
         }
         let frames = self.frames;
-        let lamp_shadows = &self.lamp_shadows;
+        let called = |say: &dyn Fn(&mut Mixed)| {
+            let mut hash = Mixed::default();
+            say(&mut hash);
+            hash.finish()
+        };
+        let (lamp_shadows, given) = (&self.lamp_shadows, &self.models);
         let in_maps = |(light, own): (&PointLight, usize)| {
             let near = |center: Vec3, radius: f32| {
                 let gap = sub(center, light.position);
@@ -2090,39 +2138,46 @@ impl SceneRenderer {
                 .filter(|i| near(i.center, i.radius))
                 .collect();
             let dark = |d: &&Drawn| near(d.center, d.radius) && !d.covers(light.position);
-            let models: Vec<&Drawn> = solids.iter().filter(dark).collect();
-            let maps = lamp_shadows.maps(own).iter().enumerate();
-            let shown = maps.map(|(m, map)| {
+            let models = solids.iter().filter(dark).map(|d| (d, OnceCell::new()));
+            let models: Vec<_> = models.collect();
+            let shown = lamp_shadows.maps(own).iter().enumerate().map(|(m, map)| {
                 let mut shading = Vec::new();
-                let mut add = |ball: (Vec3, f32), say: &dyn Fn(&mut Mixed)| {
-                    let mut hash = Mixed::default();
-                    say(&mut hash);
-                    let name = hash.finish();
-                    shading.push(Shading { name, ball });
+                let whole = |ball: (Vec3, f32), say: &dyn Fn(&mut Mixed)| {
+                    let name = called(say);
+                    let thing = name;
+                    Shading { thing, name, ball }
                 };
                 let everywhere = ([0.0; 3], f32::INFINITY);
                 for item in world.iter().filter(|i| map.view.holds(i.center, i.radius)) {
-                    add((item.center, item.radius), &|hash| {
-                        if let Shape::Soup { .. } = item.shape {
-                            // Different in every frame.
-                            frames.hash(hash);
-                        }
-                        item.shape.hash(hash);
-                        hash.write(cast_slice(item.packed.transform.as_flattened()));
-                    });
+                    shading.push(whole(sphere(item), &|hash| item.sign(frames, hash)));
                 }
-                for model in models.iter().filter(|d| map.view.holds(d.center, d.radius)) {
-                    add((model.center, model.radius), &|mut hash| {
-                        model.sign(frame.models, &mut hash);
-                    });
+                for (model, joints) in models
+                    .iter()
+                    .filter(|(d, _)| map.view.holds(d.center, d.radius))
+                {
+                    let all = whole(ball(model), &|mut hash| model.sign(frame.models, &mut hash));
+                    let texels = map.view.texels(model.center, model.radius, map.place.size);
+                    // Of what is large there often is only a part that moves.
+                    let large = texels.is_some_and(|texels| texels.area() > LARGE_IN_A_MAP);
+                    let joints = || joints.get_or_init(|| given.joints(model, frame.models));
+                    if !large || joints().is_empty() {
+                        shading.push(all);
+                        continue;
+                    }
+                    let inside = joints().iter().filter(|(_, (c, r))| map.view.holds(*c, *r));
+                    let thing = all.thing;
+                    shading.extend(inside.map(|&(name, ball)| Shading { thing, name, ball }));
                 }
-                for name in plants::lamp_names(frame.stands, &map.view) {
-                    add(everywhere, &|hash| name.hash(hash));
+                // All together, as they are drawn together.
+                let plants = || plants::lamp_names(frame.stands, &map.view);
+                if plants().next().is_some() {
+                    let say = |hash: &mut Mixed| plants().for_each(|name| name.hash(hash));
+                    shading.push(whole(everywhere, &say));
                 }
                 for spread in &spreads {
                     let mut pieces = spread.pieces.iter();
                     if pieces.any(|p| map.view.holds(p.center, p.radius)) {
-                        add(everywhere, &|hash| still_grounds.hash(hash));
+                        shading.push(whole(everywhere, &|hash| still_grounds.hash(hash)));
                     }
                 }
                 ((own, m), shading)
@@ -2244,37 +2299,66 @@ impl SceneRenderer {
         }
         part.end();
         let part = profiler::open!("lamps: draws");
-        let tile_draws: Vec<Casters> = renewed
-            .iter()
-            .map(|&(own, m, part)| {
-                let map = &self.lamp_shadows.maps(own)[m];
-                let (tile, size) = (&map.view, map.place.size);
-                let inside = |center: Vec3, radius: f32| {
-                    let texels = || tile.texels(center, radius, size);
-                    tile.holds(center, radius)
-                        && (part == Rect::all(size)
-                            || texels().is_some_and(|t| t.within(part).is_some()))
-                };
-                let items = loaded.items.iter().chain(&moving).filter(casts);
-                let items = items.filter(|i| inside(i.center, i.radius));
-                let models = (0..).zip(&solids);
-                let models =
-                    models.filter(|(_, d)| inside(d.center, d.radius) && !d.covers(tile.eye));
-                Casters {
-                    world: batch(items, &mut stream),
-                    models: self.models.batch(
-                        gpu,
-                        (Stage::Shadow, None),
-                        &solids,
-                        models.map(|(at, _)| at),
-                        Order::From(tile.eye),
-                        &mut rows,
-                    ),
-                    plants: shapes.lamp(frame.stands, &sight, tile).gather(&mut rows),
-                    ground: Grounds::batch(&spreads, |c, r| tile.holds(c, r), &mut pieces),
-                }
+        // With `among` only what is, or is not, in the copy of what stands still.
+        let mut in_map = |models: &mut Models,
+                          map: &lamps::Map,
+                          parts: &[Rect],
+                          among: Option<(&_, bool)>| {
+            let (tile, size) = (&map.view, map.place.size);
+            let inside = |center: Vec3, radius: f32| {
+                let texels = || tile.texels(center, radius, size);
+                let touches = |t: Rect| parts.iter().any(|part| t.within(*part).is_some());
+                tile.holds(center, radius)
+                    && (parts == [Rect::all(size)] || texels().is_some_and(touches))
+            };
+            let items = loaded.items.iter().chain(&moving).filter(casts);
+            let wanted = |say: &dyn Fn(&mut Mixed)| {
+                among.is_none_or(|(still, of): (&lamps::Still, bool)| still.has(called(say)) == of)
+            };
+            let items = items.filter(|i| inside(i.center, i.radius));
+            let items = items.filter(|i| wanted(&|hash| i.sign(frames, hash)));
+            let chosen = (0..).zip(&solids);
+            let chosen = chosen.filter(|(_, d)| inside(d.center, d.radius) && !d.covers(tile.eye));
+            let chosen =
+                chosen.filter(|(_, d)| wanted(&|mut hash| d.sign(frame.models, &mut hash)));
+            let names = || plants::lamp_names(frame.stands, tile);
+            let plants = wanted(&|hash| names().for_each(|name| name.hash(hash)));
+            let ground = wanted(&|hash| still_grounds.hash(hash));
+            Casters {
+                world: batch(items, &mut stream),
+                models: models.batch(
+                    gpu,
+                    (Stage::Shadow, None),
+                    &solids,
+                    chosen.map(|(at, _)| at),
+                    Order::From(tile.eye),
+                    &mut rows,
+                ),
+                plants: if plants {
+                    shapes.lamp(frame.stands, &sight, tile).gather(&mut rows)
+                } else {
+                    Vec::new()
+                },
+                ground: Grounds::batch(&spreads, |c, r| ground && tile.holds(c, r), &mut pieces),
+            }
+        };
+        // For each what is new in the copy, and what goes into the map itself.
+        let tile_draws: Vec<(Option<Casters>, Casters)> = (renewed.iter())
+            .map(|to| {
+                let map = &self.lamp_shadows.maps(to.light)[to.map];
+                let still = to.still.as_ref();
+                let fresh = still.filter(|still| still.is_new).map(|still| {
+                    let all = [Rect::all(map.place.size)];
+                    in_map(&mut self.models, map, &all, Some((still, true)))
+                });
+                let among = still.map(|still| (still, false));
+                (fresh, in_map(&mut self.models, map, &to.parts, among))
             })
             .collect();
+        if renewed.iter().any(|to| to.still.is_some()) {
+            self.still_lamps
+                .get_or_insert_with(|| StillLamps::new(&ctx, &self.layouts));
+        }
         part.end();
         let part = profiler::open!("draws");
         let visible = |item: &&Item| view.sees(item.center, item.radius);
@@ -2336,7 +2420,10 @@ impl SceneRenderer {
             let kept = m.fresh.iter().map(|(_, all)| all);
             kept.chain([&m.movers])
         });
-        for casters in sunny.chain(&tile_draws) {
+        let lamps = tile_draws
+            .iter()
+            .flat_map(|(fresh, own)| fresh.iter().chain([own]));
+        for casters in sunny.chain(lamps) {
             let (list, shadows) = (&shapes.list, &casters.plants);
             self.models.need(gpu, Stage::Shadow, list, shadows);
         }
@@ -2598,7 +2685,7 @@ impl SceneRenderer {
         let renewed_maps = || {
             let maps = renewed
                 .iter()
-                .map(|&(own, m, part)| (&self.lamp_shadows.maps(own)[m], part));
+                .map(|to| (&self.lamp_shadows.maps(to.light)[to.map], to));
             maps.zip(&tile_draws).enumerate()
         };
         let lamps = renewed_maps().map(|(_, ((map, _), _))| &map.view.matrix);
@@ -2650,14 +2737,7 @@ impl SceneRenderer {
 
         let own = moved.iter().map(|m| m.shift.unwrap_or(Shift::NONE));
         for (buffer, shift) in self.shifts.iter().zip([Shift::NONE].into_iter().chain(own)) {
-            let packed = PackedShift {
-                texels: shift.texels,
-                scale: shift.scale,
-                offset: shift.offset,
-                size: map_size as i32,
-                pad: [0; 3],
-            };
-            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&packed));
+            queue.write_buffer(buffer, 0, bytemuck::bytes_of(&shift.packed(map_size)));
         }
 
         part.end();
@@ -2765,11 +2845,51 @@ impl SceneRenderer {
             }
         };
 
+        let draw_casters = |pass: &mut wgpu::RenderPass, casters: &Casters| {
+            pass.set_pipeline(&p.shadow);
+            draw_all(pass, &casters.world);
+            draw_models(pass, Stage::Shadow, &casters.models);
+            draw_plants(pass, Stage::Shadow, &casters.plants);
+            draw_ground(pass, Stage::Shadow, &casters.ground);
+        };
+        // Has a pass draw only a part of a map.
+        let aim = |pass: &mut wgpu::RenderPass,
+                   place: lamps::Place,
+                   Rect([left, top, right, bottom]): Rect| {
+            let lamps::Place { x, y, size, .. } = place;
+            pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
+            pass.set_scissor_rect(x + left, y + top, right - left, bottom - top);
+        };
         for layer in 0..LAMP_LAYERS as u32 {
             let mut here = renewed_maps().filter(|(_, ((map, _), _))| map.place.layer == layer);
             let Some(first) = here.next() else {
                 continue;
             };
+            let fresh = (renewed_maps())
+                .filter(|(_, ((map, _), _))| map.place.layer == layer)
+                .filter_map(|(i, ((map, _), (fresh, _)))| Some((i, map, fresh.as_ref()?)));
+            let mut fresh = fresh.peekable();
+            if let (Some(_), Some(copy)) = (fresh.peek(), &self.still_lamps) {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("lamp shadows of what stands still"),
+                    color_attachments: &[],
+                    depth_stencil_attachment: Some(depth_target(
+                        &copy.layers[layer as usize],
+                        None,
+                        true,
+                    )),
+                    timestamp_writes: stamps.pass(Part::LampShadows),
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                for (i, map, casters) in fresh {
+                    aim(&mut pass, map.place, Rect::all(map.place.size));
+                    pass.set_bind_group(0, &self.casters[CASCADES + i].1, &[]);
+                    pass.set_pipeline(&p.wipe);
+                    pass.draw(0..3, 0..1);
+                    draw_casters(&mut pass, casters);
+                }
+            }
             let empty = self.lamp_shadows.only_holds(layer, &renewed);
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("lamp shadows"),
@@ -2783,33 +2903,34 @@ impl SceneRenderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            for (i, ((map, part), casters)) in std::iter::once(first).chain(here) {
-                let lamps::Place { x, y, size, .. } = map.place;
-                pass.set_viewport(x as f32, y as f32, size as f32, size as f32, 0.0, 1.0);
-                let Rect([left, top, right, bottom]) = part;
-                pass.set_scissor_rect(x + left, y + top, right - left, bottom - top);
-                pass.set_bind_group(0, &self.casters[CASCADES + i].1, &[]);
-                if !empty {
+            for (i, ((map, to), (_, casters))) in std::iter::once(first).chain(here) {
+                let Some(all) = to.parts.iter().copied().reduce(Rect::with) else {
+                    continue;
+                };
+                let copy = to.still.as_ref().and(self.still_lamps.as_ref());
+                let caster = &self.casters[CASCADES + i].1;
+                if let Some(copy) = copy {
+                    pass.set_pipeline(&p.keep);
+                    pass.set_bind_group(0, &copy.groups[layer as usize], &[]);
+                } else {
                     pass.set_pipeline(&p.wipe);
-                    pass.draw(0..3, 0..1);
+                    pass.set_bind_group(0, caster, &[]);
                 }
-                pass.set_pipeline(&p.shadow);
-                draw_all(&mut pass, &casters.world);
-                draw_models(&mut pass, Stage::Shadow, &casters.models);
-                draw_plants(&mut pass, Stage::Shadow, &casters.plants);
-                draw_ground(&mut pass, Stage::Shadow, &casters.ground);
+                if copy.is_some() || !empty {
+                    for part in &to.parts {
+                        aim(&mut pass, map.place, *part);
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                // Between those parts everything is there already.
+                aim(&mut pass, map.place, all);
+                pass.set_bind_group(0, caster, &[]);
+                draw_casters(&mut pass, casters);
             }
             drop(pass);
             cut(&mut encoder, &mut parts_done);
         }
         let parts = [Part::NearShadow, Part::MiddleShadow, Part::FarShadow];
-        let draw_casters = |pass: &mut wgpu::RenderPass, casters: &Casters| {
-            pass.set_pipeline(&p.shadow);
-            draw_all(pass, &casters.world);
-            draw_models(pass, Stage::Shadow, &casters.models);
-            draw_plants(pass, Stage::Shadow, &casters.plants);
-            draw_ground(pass, Stage::Shadow, &casters.ground);
-        };
         let shadow_pass =
             |encoder: &mut wgpu::CommandEncoder, to: &wgpu::TextureView, clear, part| {
                 let mut pass = encoder

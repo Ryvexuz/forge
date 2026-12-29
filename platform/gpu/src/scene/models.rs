@@ -6,11 +6,11 @@ use super::hiding::{Gate, LIST_BYTES, Lists};
 use super::levels::{Level, Sight, choose};
 use super::light::View;
 use super::loading::{Coming, ModelLoader, Shared};
-use super::model::{Part, after, maps_of, mirrors, moved, stretch, turned_box};
+use super::model::{Part, after, around_both, maps_of, mirrors, moved, stretch, turned_box};
 use super::pieces::{Fine, Pieces, Sought};
 use super::pipelines::{Faces, GraphKey, Layouts, ModelKey, ModelPipelines, Stage, Task, When};
 use super::plants::Stand;
-use super::quick::Quick;
+use super::quick::{Mixed, Quick};
 use super::renderer::bind;
 use super::sizes::{self, Gaze, Laid, Lie, Rates};
 use super::texture::half;
@@ -237,6 +237,7 @@ impl Shelved {
             of,
             slot: p.model.slot,
             part: range.start as u32,
+            parts: range.len() as u32,
             first_index: part.geometry.first_index,
             indices: parts.iter().map(|part| part.geometry.indices).sum(),
             posed: posed.filter(|_| bends),
@@ -380,8 +381,9 @@ pub(super) struct Drawn {
     /// Which of the placed models it belongs to.
     pub of: u32,
     slot: u32,
-    /// The first of its parts.
+    /// The first of its parts, and how many it has.
     part: u32,
+    parts: u32,
     first_index: u32,
     indices: u32,
     posed: Option<u32>,
@@ -1739,6 +1741,50 @@ impl Models {
             let indices = d.first_index..d.first_index + d.indices;
             pass.draw_indexed(indices, 0, b.instances.clone());
         }
+    }
+
+    /// Where the triangles at each joint of a part are, and names that change when the joint moves. A triangle at
+    /// several of them is with each. Nothing for what does not bend, or bends in other ways too.
+    pub(super) fn joints(&self, d: &Drawn, placed: &[Placed]) -> Vec<(u64, (Vec3, f32))> {
+        let p = &placed[d.of as usize];
+        let model = self.slots[d.slot as usize].model.as_ref();
+        let parts = model.map_or(&[][..], |model| {
+            &model.parts[d.part as usize..][..d.parts as usize]
+        });
+        let bends =
+            |part: &Part| part.skinned && weights_of(part, p.weights).iter().all(|w| *w == 0.0);
+        if d.posed.is_none() || d.dress.is_some() || p.joints.is_empty() || !parts.iter().all(bends)
+        {
+            return Vec::new();
+        }
+        let grow = stretch(&p.transform);
+        let mut whole = Mixed::default();
+        (p.model, d.first_index, d.indices, d.stamp).hash(&mut whole);
+        whole.write(cast_slice(p.transform.as_flattened()));
+        let whole = whole.finish();
+        let put = |joint: u32, center: Vec3, radius: f32| {
+            let rows = &p.joints[joint as usize];
+            let center = moved(&p.transform, moved(rows, center));
+            (center, radius * stretch(rows) * grow)
+        };
+        let mut out = Vec::new();
+        for part in parts {
+            let mut seams = part.geometry.seams.iter().peekable();
+            for &(joint, center, radius) in &part.geometry.joints {
+                let mut hash = Mixed::default();
+                (whole, out.len()).hash(&mut hash);
+                hash.write(cast_slice(p.joints[joint as usize].as_flattened()));
+                // What hangs on two joints is somewhere between where each of them would have it.
+                let mut ball = put(joint, center, radius);
+                while let Some(&([_, other], center, radius)) =
+                    seams.next_if(|(joints, ..)| joints[0] == joint)
+                {
+                    ball = around_both(ball, put(other, center, radius));
+                }
+                out.push((hash.finish(), ball));
+            }
+        }
+        out
     }
 
     /// Groups those of the parts that have moved and are in view, and appends where they are and where

@@ -214,6 +214,9 @@ pub(super) struct Geometry {
     pub reach: Vec<f32>,
     /// Joints with the sphere of vertices that hang on each.
     pub joints: Vec<(u32, Vec3, f32)>,
+    /// For a joint and another, both of which hold corners of the same triangles: the sphere of those corners that
+    /// hang on the other one. In order.
+    pub seams: Vec<([u32; 2], Vec3, f32)>,
     pub tangents: bool,
     /// Each triangle shows from both sides as if the eye were before it: the file had one for either side.
     pub twins: bool,
@@ -309,6 +312,62 @@ pub(super) fn sphere(points: impl Iterator<Item = Vec3> + Clone) -> (Vec3, f32) 
         .map(|p| dot(sub(p, center), sub(p, center)))
         .fold(0.0, f32::max);
     (center, far.sqrt())
+}
+
+/// See [`Geometry::seams`]. The joints and weights are those of the corners.
+fn seams(primitive: &GlbPrimitive, skin: &[[u16; 8]]) -> Vec<([u32; 2], Vec3, f32)> {
+    let held = |v: usize| {
+        let of = skin[v];
+        (0..4).filter(move |k| of[4 + k] > 0).map(move |k| of[k])
+    };
+    // The joints of all triangles at each corner.
+    let mut near: Vec<Vec<u16>> = vec![Vec::new(); skin.len()];
+    let corners = if skin.is_empty() {
+        &[][..]
+    } else {
+        &primitive.indices
+    };
+    for triangle in corners.as_chunks::<3>().0 {
+        for &v in triangle {
+            for joint in triangle.iter().flat_map(|&other| held(other as usize)) {
+                if !near[v as usize].contains(&joint) {
+                    near[v as usize].push(joint);
+                }
+            }
+        }
+    }
+    let mut between: BTreeMap<[u32; 2], Vec<Vec3>> = BTreeMap::new();
+    for (v, near) in near.iter().enumerate() {
+        for (&one, other) in near
+            .iter()
+            .flat_map(|one| held(v).map(move |other| (one, other)))
+        {
+            if one != other {
+                let points = between.entry([one, other].map(u32::from)).or_default();
+                points.push(primitive.positions[v]);
+            }
+        }
+    }
+    let spheres = between.into_iter().map(|(joints, points)| {
+        let (center, radius) = sphere(points.into_iter());
+        (joints, center, radius)
+    });
+    spheres.collect()
+}
+
+/// The smallest sphere around two.
+pub(super) fn around_both((a, r): (Vec3, f32), (b, s): (Vec3, f32)) -> (Vec3, f32) {
+    let gap = sub(b, a);
+    let far = dot(gap, gap).sqrt();
+    if far + s <= r {
+        return (a, r);
+    }
+    if far + r <= s {
+        return (b, s);
+    }
+    let radius = 0.5 * (far + r + s);
+    let share = (radius - r) / far;
+    (std::array::from_fn(|k| a[k] + share * gap[k]), radius)
 }
 
 /// How far points reach from the middle of the box around them, along each axis.
@@ -574,6 +633,9 @@ impl Model {
             }
         }
 
+        let skin = self.skin.get(first_vertex as usize..).unwrap_or_default();
+        let seams = seams(primitive, skin);
+
         let deltas = self.deltas.len() as u32;
         let mut reach = Vec::new();
         for target in &primitive.morph_targets {
@@ -607,6 +669,7 @@ impl Model {
                     (joint, center, radius)
                 })
                 .collect(),
+            seams,
             tangents,
             twins,
             ends: primitive.texcoords_1.is_empty(),
