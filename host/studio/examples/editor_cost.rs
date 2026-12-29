@@ -250,7 +250,15 @@ fn wheel(lines: f32) -> Vec<Event> {
     }]
 }
 
+/// How long a person has waited since the program began.
+fn waited(what: &str, begun: Instant) {
+    let ms = begun.elapsed().as_secs_f64() * 1000.0;
+    println!("{what:<34}        {ms:>7.0} ms since the start");
+}
+
 fn main() {
+    let begun = Instant::now();
+    game_runtime::world::keep_pipelines("studio");
     let mut arguments: Vec<_> = std::env::args().skip(1).collect();
     let card = arguments.first().is_some_and(|first| first == "--card");
     if card {
@@ -259,7 +267,6 @@ fn main() {
     let mut arguments = arguments.into_iter();
     let level = PathBuf::from(arguments.next().expect("name a level"));
     let only = arguments.next();
-    let begun = Instant::now();
 
     let (output, took) = cost(|| {
         card.then(|| GpuOutput::without_window().expect("a graphics card"))
@@ -299,6 +306,7 @@ fn main() {
     let (_, took) = cost(|| it.studio.open(Path::new(&level)));
     once("opening the level", took);
     once("its first frame", it.frame(Vec::new()));
+    waited("the level shows after", begun);
     once("its second frame", it.frame(Vec::new()));
     let took = it.loaded();
     println!(
@@ -306,6 +314,7 @@ fn main() {
         "everything is read after",
         took.as_secs_f64() * 1000.0
     );
+    waited("all of it shows after", begun);
     {
         let level = it.studio.level().unwrap();
         println!(

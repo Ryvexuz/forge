@@ -587,6 +587,11 @@ impl ModelLoader {
         self.fitting.going.load(Ordering::Acquire) > 0 || !lock(&self.ready).is_empty()
     }
 
+    /// The same without those that other threads still work on.
+    pub(super) fn has_ready(&self) -> bool {
+        !lock(&self.ready).is_empty()
+    }
+
     /// See [`super::SceneRenderer::fit_pictures`].
     pub(super) fn fit(&self, budget: Option<u64>) {
         *lock(&self.fitting.budget) = budget;

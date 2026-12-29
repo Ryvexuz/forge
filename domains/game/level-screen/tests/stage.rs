@@ -95,9 +95,12 @@ impl Window {
         let scope = gpu.device.push_error_scope(wgpu::ErrorFilter::Validation);
         let mut app = |ui: &mut Ui| {
             let ScreenOutput { picture, .. } = screen.show(ui, stage.picture());
-            stage
+            let again = stage
                 .draw(&mut output.borrow_mut(), screen, picture)
                 .expect("the renderer works");
+            // A window that shows frames only when asked to would keep the rough picture.
+            let left = stage.is_sharpening() && stage.looks_again().is_none();
+            assert!(again || !left, "nobody asks for the better picture");
         };
         let mut out = ctx.run_ui(raw, |ui| app(ui));
         let frame = Tessellated::from_output(ctx, &mut out);

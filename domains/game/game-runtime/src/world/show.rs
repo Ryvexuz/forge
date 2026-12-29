@@ -533,6 +533,12 @@ impl Show {
             .set(terrain, file, material, renderer, &mut self.notes)
     }
 
+    /// Plants of a level come once they are ready, as models do with [`Self::bring_models`]. Without
+    /// this its first picture waits for all of them, and a window stands still for so long.
+    pub const fn bring_plants_later(&mut self) {
+        self.greenery.come_later();
+    }
+
     /// Brings large ground and what grows on it to the graphics card where it is seen from `eye`,
     /// a little in each frame. The models of plants have to be there already or come later with
     /// [`Self::set_models`]. Returns whether that goes on, so that the next picture will be another one.
