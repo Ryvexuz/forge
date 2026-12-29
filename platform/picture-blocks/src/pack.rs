@@ -227,10 +227,32 @@ fn pack_on(
     // The first is somewhere to put the pixels of a row, and serves for the next one as well.
     let row = |cells: &mut Vec<u8>,
                (y, out, size, pixels): (usize, &mut [u8], [usize; 2], &[u8])| {
-        gather(cells, pixels, size, y);
+        let [w, h] = size;
         match kind {
-            Kind::Color | Kind::Numbers => ctt_bc7f::compress_blocks_into(cells, out, care.flags()),
+            Kind::Color | Kind::Numbers => {
+                gather(cells, pixels, size, y);
+                ctt_bc7f::compress_blocks_into(cells, out, care.flags());
+            }
+            Kind::Single if w.is_multiple_of(4) && y * 4 + 3 < h => {
+                let stride = w * 4;
+                let base = y * 4 * stride;
+                let r0 = &pixels[base..base + stride];
+                let r1 = &pixels[base + stride..base + 2 * stride];
+                let r2 = &pixels[base + 2 * stride..base + 3 * stride];
+                let r3 = &pixels[base + 3 * stride..base + 4 * stride];
+                one::compress_row_rgba_single(r0, r1, r2, r3, out.as_chunks_mut::<8>().0);
+            }
+            Kind::Relief if w.is_multiple_of(4) && y * 4 + 3 < h => {
+                let stride = w * 4;
+                let base = y * 4 * stride;
+                let r0 = &pixels[base..base + stride];
+                let r1 = &pixels[base + stride..base + 2 * stride];
+                let r2 = &pixels[base + 2 * stride..base + 3 * stride];
+                let r3 = &pixels[base + 3 * stride..base + 4 * stride];
+                one::compress_row_rgba_relief(r0, r1, r2, r3, out.as_chunks_mut::<16>().0);
+            }
             Kind::Single | Kind::Relief => {
+                gather(cells, pixels, size, y);
                 let halves = out.as_chunks_mut::<8>().0;
                 let channels = kind.block() / 8;
                 let cells = cells.as_chunks::<64>().0;
