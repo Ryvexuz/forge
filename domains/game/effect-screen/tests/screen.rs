@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use effect_screen::{Chosen, EffectScreen, Moves};
 use studio_ui::accesskit::Role;
+use studio_ui::egui::RawInput;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, vec2};
 use vfx::{Blend, EffectDef, EmitterDef, Facing, READY_MADE, ReadyMade, Shape, When};
@@ -421,4 +422,30 @@ fn little_room_is_enough() {
         assert!(h.unnamed_controls().is_empty());
     }
     assert!(!h.state.is_dirty(), "looking changes nothing");
+}
+
+/// Nothing is drawn for a person who works in another window.
+#[test]
+fn the_effect_stands_still_while_nobody_works_in_studio() {
+    let folder = folder("rest", FIRE);
+    let mut h = open(&folder);
+    let mut time = 1000.0;
+    let mut changes = |h: &mut Screen, focused: bool| {
+        let before = h.state.trial().view.changes;
+        for _ in 0..60 {
+            time += 0.1;
+            h.frame_with(RawInput {
+                time: Some(time),
+                predicted_dt: 0.1,
+                focused,
+                ..RawInput::default()
+            });
+        }
+        h.state.trial().view.changes - before
+    };
+    let short = changes(&mut h, false);
+    assert!(short > 0, "what is new shows even if nobody is there");
+    assert_eq!(changes(&mut h, false), 0);
+    assert!(changes(&mut h, true) > short);
+    assert_eq!(changes(&mut h, false), 0);
 }

@@ -158,6 +158,8 @@ pub struct Trial {
     left: f64,
     /// Seconds since nothing was there any more.
     over: f64,
+    /// Seconds that it goes on without anybody there.
+    starts: f64,
     took: f64,
     framed: bool,
 }
@@ -168,6 +170,8 @@ const LONGEST: f64 = 0.1;
 const PATIENCE: Duration = Duration::from_millis(40);
 /// An effect that ended begins again after this many seconds.
 const PAUSE: f64 = 0.5;
+/// Seconds that a change goes on even if nobody works in Studio, so that the picture shows it.
+const START: f64 = 2.0;
 
 /// The effect without what `hidden` emitters show. They go on, because others
 /// may start where their particles are.
@@ -222,6 +226,7 @@ impl Default for Trial {
             time: 0.0,
             left: 0.0,
             over: 0.0,
+            starts: 0.0,
             took: 0.0,
             framed: false,
         }
@@ -265,6 +270,7 @@ impl Trial {
             return;
         }
         self.looked = Some(looked);
+        self.starts = START;
         self.waiting = false;
         self.pictures.clear();
         let (paths, problem) = picture_paths(now.path, def);
@@ -327,7 +333,7 @@ impl Trial {
         }
     }
 
-    /// Let time pass.
+    /// Let time pass, unless the person works in another window: then it stands still.
     pub fn advance(&mut self, ctx: &Context, seconds: f64) {
         // How large the picture is shows after the first frame.
         if !self.framed && self.going.is_some() && self.view.pixels() != [1, 1] {
@@ -335,6 +341,10 @@ impl Trial {
             self.look_at_all();
         }
         if self.paused || self.going.is_none() {
+            return;
+        }
+        self.starts -= seconds.min(LONGEST);
+        if self.starts <= 0.0 && !studio_ui::in_use(ctx) {
             return;
         }
         ctx.request_repaint();

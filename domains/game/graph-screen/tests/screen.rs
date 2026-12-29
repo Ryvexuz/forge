@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 use animation_core::graph_def::{CompareOp, DangleDef, GraphDef, MotionDef, WarpDef};
 use graph_screen::{Chosen, GraphScreen};
 use studio_ui::accesskit::Role;
+use studio_ui::egui::RawInput;
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, Pos2, pos2, vec2};
 
@@ -758,4 +759,30 @@ fn little_room_is_enough() {
         assert_eq!(h.state.chosen(), &Chosen::States(["go".to_owned()].into()));
     }
     assert!(!h.state.is_dirty(), "looking changes nothing");
+}
+
+/// Nothing is drawn for a person who works in another window.
+#[test]
+fn the_figure_stands_still_while_nobody_works_in_studio() {
+    let folder = folder("rest");
+    let mut h = open(&folder);
+    let mut time = 1000.0;
+    let mut changes = |h: &mut Screen, focused: bool| {
+        let before = h.state.trial().view.changes;
+        for _ in 0..60 {
+            time += 0.1;
+            h.frame_with(RawInput {
+                time: Some(time),
+                predicted_dt: 0.1,
+                focused,
+                ..RawInput::default()
+            });
+        }
+        h.state.trial().view.changes - before
+    };
+    let short = changes(&mut h, false);
+    assert!(short > 0, "what is new shows even if nobody is there");
+    assert_eq!(changes(&mut h, false), 0);
+    assert!(changes(&mut h, true) > short);
+    assert_eq!(changes(&mut h, false), 0);
 }

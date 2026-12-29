@@ -236,14 +236,10 @@ impl Burning {
         changes: u64,
         eye: Eye,
     ) {
-        let (now, focused) = ctx.input(|input| {
-            let mut windows = input.raw.viewports.values();
-            let any = windows.any(|window| window.focused == Some(true));
-            (input.time, input.focused || any)
-        });
+        let now = ctx.input(|input| input.time);
         let passed = (now - std::mem::replace(&mut self.time, now)).clamp(0.0, LONGEST);
         self.starts -= passed;
-        self.goes = self.moves && (focused || self.starts > 0.0);
+        self.goes = self.moves && (studio_ui::in_use(ctx) || self.starts > 0.0);
         self.files.update();
         self.pictures.update();
         let editor = &session.editor;

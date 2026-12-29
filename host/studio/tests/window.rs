@@ -458,7 +458,7 @@ fn an_agent_waits_while_the_person_drags_something() {
 }
 
 /// Enough to do for many frames.
-const LONG: &str = r#"{"text": "for n = 1, 4000 do object.create({ name = 'Post ' .. n, at = {n % 60, 0, n // 60} }) end content.change({ path = 'effects/fire.bsfx', to = { warm_up = 4 } }) return 'done'"}"#;
+const LONG: &str = r#"{"text": "for n = 1, 24000 do object.create({ name = 'Post ' .. n, at = {n % 60, 0, n // 60} }) end content.change({ path = 'effects/fire.bsfx', to = { warm_up = 4 } }) return 'done'"}"#;
 
 /// Runs [`LONG`] for an agent while `each` sees every frame. Gives its answer.
 fn long_script(
@@ -539,7 +539,7 @@ fn a_long_script_of_an_agent_leaves_the_window_alive_and_is_one_step() {
     let screen = window.state.level_mut().unwrap();
     assert_eq!(screen.unsaved(), ["effects/fire.bsfx"]);
     let editor = &mut screen.session_mut().editor;
-    assert_eq!(editor.level().entities.len(), before.entities.len() + 4000);
+    assert_eq!(editor.level().entities.len(), before.entities.len() + 24000);
     assert_eq!(editor.undo_label(), Some("Run Script (agent)"));
     let chosen: Vec<u64> = editor.selection().iter().copied().collect();
     assert_eq!(chosen, [stool]);

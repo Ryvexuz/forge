@@ -51,6 +51,8 @@ pub struct Trial {
     pub paused: bool,
     /// Seconds since the last step.
     left: f64,
+    /// Seconds that it goes on without anybody there.
+    starts: f64,
     /// Events that just happened, with the seconds since then.
     pub events: Vec<(String, f64)>,
     pub view: View,
@@ -60,6 +62,8 @@ pub struct Trial {
 pub const EVENT: f64 = 1.0;
 /// A slow frame should not make the figure hurry.
 const LONGEST: f64 = 0.1;
+/// Seconds that a change goes on even if nobody works in Studio, so that the picture shows it.
+const START: f64 = 2.0;
 
 impl Default for Trial {
     fn default() -> Self {
@@ -75,6 +79,7 @@ impl Default for Trial {
             values: BTreeMap::new(),
             paused: false,
             left: 0.0,
+            starts: 0.0,
             events: Vec::new(),
             view: View::default(),
         }
@@ -160,6 +165,7 @@ impl Trial {
             plain.map(str::to_owned).unwrap_or(problem)
         });
         self.tried = Some(tried);
+        self.starts = START;
         self.view.changes += 1;
     }
 
@@ -250,11 +256,15 @@ impl Trial {
         }
     }
 
-    /// Let time pass.
+    /// Let time pass, unless the person works in another window: then it stands still.
     pub fn advance(&mut self, ctx: &Context, seconds: f64) {
         let Some(moves) = self.animation.as_mut().filter(|_| !self.paused) else {
             return;
         };
+        self.starts -= seconds.min(LONGEST);
+        if self.starts <= 0.0 && !studio_ui::in_use(ctx) {
+            return;
+        }
         for (_, since) in &mut self.events {
             *since += seconds;
         }

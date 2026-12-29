@@ -48,6 +48,15 @@ pub use egui::{
 pub use egui_extras;
 pub use egui_tiles;
 
+/// Whether the person works in a window of the application. What only moves to be looked at can
+/// stand still until then.
+pub fn in_use(ctx: &Context) -> bool {
+    ctx.input(|input| {
+        let mut windows = input.raw.viewports.values();
+        input.focused || windows.any(|window| window.focused == Some(true))
+    })
+}
+
 /// Prepares a context for Studio: the fonts and both themes. Call once, before
 /// the first frame. [`app::Runner`] and [`harness::Harness`] do it themselves.
 pub fn install(ctx: &Context, theme: Theme) {
