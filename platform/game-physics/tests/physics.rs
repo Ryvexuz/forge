@@ -953,6 +953,49 @@ fn many_contacts_at_once_are_told_the_same_on_any_thread_count() {
     }
 }
 
+/// Takes half of two touching columns out, one call for each body or one for all.
+fn thinned(at_once: bool) -> (Vec<ContactEvent>, Vec<(Id, Id)>, u64) {
+    let mut w = world();
+    floor(&mut w, 1);
+    let size = cube(v(1.0, 1.0, 1.0));
+    for id in 2..10 {
+        let place = v((id % 2) as f32, 0.5 + ((id - 2) / 2) as f32, 0.0);
+        w.add(id, &dynamic(size.clone(), 1.0, place)).unwrap();
+    }
+    run(&mut w, 0.5);
+    let out = [4, 5, 2, 9];
+    if at_once {
+        w.remove_all(&out).unwrap();
+    } else {
+        out.iter().for_each(|&id| w.remove(id).unwrap());
+    }
+    let touching = w.touching().collect();
+    w.step(1.0 / 60.0).unwrap();
+    (w.events().to_vec(), touching, w.state_hash())
+}
+
+#[test]
+fn removing_several_at_once_tells_the_same_as_one_by_one() {
+    let (events, touching, state) = thinned(true);
+    assert!(
+        events.iter().any(|e| matches!(e, ContactEvent::End { .. })),
+        "{events:?}"
+    );
+    assert_eq!((events, touching, state), thinned(false));
+}
+
+#[test]
+fn removing_several_stops_at_an_unknown_one() {
+    let mut w = world();
+    floor(&mut w, 1);
+    w.add(2, &dynamic(cube(v(1.0, 1.0, 1.0)), 1.0, v(0.0, 0.5, 0.0)))
+        .unwrap();
+    run(&mut w, 0.5);
+    assert_eq!(w.remove_all(&[2, 3, 1]), Err(Error::Unknown(3)));
+    assert!(w.body(2).is_none() && w.body(1).is_some());
+    assert_eq!(w.touching().count(), 0);
+}
+
 #[test]
 fn the_same_calls_give_the_same_state_on_any_thread_count() {
     let first = busy(1);
