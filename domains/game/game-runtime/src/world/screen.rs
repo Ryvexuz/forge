@@ -86,7 +86,6 @@ pub struct Screen {
     /// Where the pointer was last, in pixels.
     pointer: Option<[f32; 2]>,
     size: [f32; 2],
-    paint: Paint,
 }
 
 impl std::fmt::Debug for Screen {
@@ -116,7 +115,6 @@ impl Default for Screen {
             mouse: false,
             pointer: None,
             size: USUAL,
-            paint: Paint::default(),
         }
     }
 }
@@ -132,7 +130,6 @@ impl Screen {
         self.notice = None;
         self.cover = Cover::default();
         self.mouse = false;
-        self.paint = Paint::default();
         for (name, bytes) in &level.fonts {
             if self.fonts.get(name).is_none_or(|has| has != bytes) {
                 self.add_font(name, bytes)?;
@@ -549,23 +546,23 @@ impl Screen {
                 self.ui.show(TEXTS, node, layer(BELOW));
             }
         }
-        if self.ui.is_empty() {
-            self.paint = Paint::default();
+        let ui = &mut self.ui;
+        if ui.is_empty() {
+            ui.repaint();
             return;
         }
-        let ui = &mut self.ui;
         self.places.retain(|name, _| ui.is_open(name));
         for (name, place) in &self.places {
             let at = locate(place).map(|[x, y]| [x * self.size[0], y * self.size[1]]);
             ui.place(name, at);
         }
         ui.frame(seconds, self.size);
-        self.paint = ui.paint();
+        ui.repaint();
     }
 
     /// What to draw over the level, in pixels, and the letters for it.
     pub fn paint(&self) -> (&Paint, &Atlas) {
-        (&self.paint, self.ui.atlas())
+        (self.ui.painted(), self.ui.atlas())
     }
 }
 

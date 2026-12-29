@@ -20,7 +20,21 @@ struct Added {
     @location(1) count: vec4<f32>,
 };
 
-var<private> shown: f32;   // from `exposure`
+var<private> dim: f32;     // one over `exposure`
+
+// As `split(compressed(light * shown))`, but four times as much of brightness and green, and twice of red against blue.
+// Each pixel of the target does this fourteen times.
+fn told(light: vec3<f32>) -> vec3<f32> {
+    let c = light / (dim + max(light.r, max(light.g, light.b)));
+    return opposed(c);
+}
+
+fn opposed(c: vec3<f32>) -> vec3<f32> {
+    let sides = c.r + c.b;
+    return vec3<f32>(2.0 * c.g + sides, c.r - c.b, 2.0 * c.g - sides);
+}
+
+const EVEN: vec3<f32> = vec3<f32>(0.25, 0.5, 0.25);
 
 // How many samples right at the pixel the history counts for at most.
 const MOST: f32 = 8.0;
@@ -34,11 +48,11 @@ const NARROW: f32 = 6.0;
 const WIDE: f32 = 0.9;
 
 fn sample_at(p: vec2<i32>) -> vec3<f32> {
-    return split(compressed(textureLoad(color, p, 0).rgb * shown));
+    return told(textureLoad(color, p, 0).rgb);
 }
 
 fn history_at(x: f32, y: f32) -> vec3<f32> {
-    return compressed(textureSampleLevel(history, smoothly, vec2<f32>(x, y), 0.0).rgb * shown);
+    return told(textureSampleLevel(history, smoothly, vec2<f32>(x, y), 0.0).rgb);
 }
 
 // Between which brightnesses the last picture was around the pixel, from `remembered`.
@@ -67,19 +81,17 @@ fn remembered(uv: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
     let c = history_at(t3.x, t12.y);
     let d = history_at(t12.x, t3.y);
     let sum = middle * own + a * sides.x + b * sides.y + c * sides.z + d * sides.w;
-    // As `split` has it.
-    let light = vec3<f32>(0.25, 0.5, 0.25);
-    let four = vec4<f32>(dot(a, light), dot(b, light), dot(c, light), dot(d, light));
+    let four = vec4<f32>(a.x, b.x, c.x, d.x);
     let two = vec2<f32>(min(four.x, four.y), max(four.x, four.y));
     let more = vec2<f32>(min(four.z, four.w), max(four.z, four.w));
     was = vec2<f32>(min(two.x, more.x), max(two.y, more.y));
-    return vec4<f32>(split(sum / (own + dot(sides, vec4<f32>(1.0)))),
+    return vec4<f32>(sum / (own + dot(sides, vec4<f32>(1.0))),
         textureSampleLevel(counts, smoothly, t12, 0.0).r);
 }
 
 @fragment
 fn fs_upscale(in: Quad) -> Added {
-    shown = exposure();
+    dim = 1.0 / exposure();
     let limit = vec2<i32>(textureDimensions(color)) - 1;
     let inner = vec2<f32>(limit + 1);
     let outer = vec2<f32>(textureDimensions(history));
@@ -121,11 +133,10 @@ fn fs_upscale(in: Quad) -> Added {
     // Nor does it when all that is around was brighter or darker than anything is now: then the light has
     // changed, and what is remembered would glow.
     let apart = max(was.x - high.x, low.x - was.y);
-    let trust = select(holds.y, 0.0, holds.y > 0.98) * (1.0 - clamp(20.0 * apart, 0.0, 1.0));
+    let trust = select(holds.y, 0.0, holds.y > 0.98) * (1.0 - clamp(5.0 * apart, 0.0, 1.0));
     let kept = mix(within, before.rgb, trust);
     // What had to give way says that the rest is not worth much either.
-    let one = vec3<f32>(1.0);
-    let gone = (1.0 - trust) * dot(abs(before.rgb - within), one) / (0.3 * dot(high - low, one) + 0.03);
+    let gone = (1.0 - trust) * dot(abs(before.rgb - within), EVEN) / (0.3 * dot(high - low, EVEN) + 0.03);
     count = count * (1.0 - 0.5 * min(gone, 1.0));
 
     // The less there is to add to, the more samples have to fill the pixels between them, or a grid stays
@@ -139,7 +150,7 @@ fn fs_upscale(in: Quad) -> Added {
     let more = max(share, 0.02);
     let blended = mix(kept, fresh, more / (count + more));
     var out: Added;
-    out.light = vec4<f32>(stored(expanded(joined(blended)) / shown, in.clip.xy), 1.0);
+    out.light = vec4<f32>(stored(expanded(joined(blended * EVEN)) * dim, in.clip.xy), 1.0);
     out.count = vec4<f32>(min(count + more, MOST) / MOST);
     return out;
 }

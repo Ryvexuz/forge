@@ -86,7 +86,6 @@ pub struct CoverScreen {
     /// The texts of the game that `ui` has, and in which language.
     words: (Arc<Book>, Option<Language>),
     cover: Cover,
-    paint: Paint,
     flat: Option<FlatRenderer>,
 }
 
@@ -98,7 +97,6 @@ impl Default for CoverScreen {
             ui,
             words: Default::default(),
             cover: Cover::default(),
-            paint: Paint::default(),
             flat: None,
         }
     }
@@ -122,12 +120,12 @@ impl CoverScreen {
         put_cover(&mut self.ui, &self.cover, cover);
         self.cover.clone_from(cover);
         self.ui.frame(0.0, size);
-        self.paint = self.ui.paint();
+        self.ui.repaint();
     }
 
     /// What to draw, in pixels, and the letters for it.
     pub fn paint(&self) -> (&Paint, &Atlas) {
-        (&self.paint, self.ui.atlas())
+        (self.ui.painted(), self.ui.atlas())
     }
 
     /// Draws `cover` over `target`, which has `size` pixels.
@@ -140,11 +138,11 @@ impl CoverScreen {
         size: (u32, u32),
     ) -> Result<(), GpuError> {
         self.show(cover, [size.0 as f32, size.1 as f32]);
-        if self.paint.quads.is_empty() {
+        if self.ui.painted().quads.is_empty() {
             return Ok(());
         }
         let flat = (self.flat).get_or_insert_with(|| FlatRenderer::new(ctx.clone(), format));
-        draw_paint(flat, (&self.paint, self.ui.atlas()), &[], target, size)
+        draw_paint(flat, (self.ui.painted(), self.ui.atlas()), &[], target, size)
     }
 
     /// Starts over, for a new graphics device.

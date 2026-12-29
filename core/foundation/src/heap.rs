@@ -5,8 +5,8 @@
 ///
 /// The GNU C library keeps such gaps for the next blocks of its size, and that is good while a level
 /// loads: taking the memory from the system each time makes the Bistro start a third slower. After its
-/// pictures were compressed for the first time, 400 MB stayed with the program for nothing. Giving
-/// those back takes 16 ms.
+/// pictures were compressed for the first time, 400 MB stayed with the program for nothing, and 40 of
+/// 500 MB after a level was read whose pictures were compressed before. Giving those back takes 16 ms.
 pub fn give_back() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {

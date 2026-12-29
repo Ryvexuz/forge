@@ -3352,11 +3352,10 @@ impl SceneRenderer {
         }
         if eyes::wanted(&frame.environment.post) && frame.display == Display::Lit {
             let post = (&frame.environment.post, frame.time);
-            let added = self.temporal.as_ref().map(|t| &t.pictures[turn]);
+            // Where pictures add up the samples of this one say as well how bright it is, and are fewer to read.
             let resolved = blurred.as_ref().or(targets.resolved.as_ref());
-            if let Some(picture) = resolved.or(added) {
-                self.eyes.look(&ctx, enc, (picture, !adds), post, stamps);
-            }
+            let picture = resolved.unwrap_or(&targets.color);
+            self.eyes.look(&ctx, enc, (picture, !adds), post, stamps);
         }
         let blooms = globals.post[1] > 0.0;
         let levels = if blooms { targets.bloom.len() } else { 0 };

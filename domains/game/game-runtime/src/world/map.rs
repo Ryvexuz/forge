@@ -1,7 +1,7 @@
 //! Which parts a level has: what stands in which square, what hangs together, and what is always
 //! there. It is worked out from the level file and never changes while the level runs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use foundation::transform::Transform;
 use foundation::vec::Vec3;
@@ -86,6 +86,8 @@ pub struct Map {
     /// Entities of the file that hang directly on another one of the file.
     children: BTreeMap<u64, Vec<u64>>,
     groups: BTreeMap<EntityId, Group>,
+    /// The outermost entities of groups that have nothing else in them.
+    alone: HashSet<EntityId>,
     /// Where to look from while nobody plays yet.
     pub start: Vec3,
     /// Things to collide with that one player has around them where most of them are.
@@ -108,6 +110,7 @@ impl Map {
         let mut map = Self {
             children,
             groups: BTreeMap::new(),
+            alone: HashSet::new(),
             start: start(entities),
             crowd: 0,
         };
@@ -125,6 +128,9 @@ impl Map {
                 continue;
             }
             let members = map.members(document, *id);
+            if members.len() == 1 {
+                map.alone.insert(*id);
+            }
             let members: Vec<_> = members.into_iter().filter_map(find).collect();
             // Water is far wider than the place it stands in.
             let water = members.iter().any(|e| e.components.water.is_some());
@@ -193,6 +199,11 @@ impl Map {
             next += 1;
         }
         out
+    }
+
+    /// Whether an entity is a group by itself.
+    pub fn is_alone(&self, root: EntityId) -> bool {
+        self.alone.contains(&root)
     }
 
     /// The ids of everything in a group, in ascending order.
@@ -399,6 +410,10 @@ mod tests {
         let map = Map::new(&level, &all, |_| 0.0);
         let child = prefab_child_id(2, 2);
         assert_eq!(map.members(&level, 9), [2, 9, child]);
+        assert_eq!(
+            [4, 5, 9, 77].map(|id| map.is_alone(id)),
+            [true, false, false, false]
+        );
         assert_eq!(map.root_of(&level, child), Some(9));
         assert_eq!(map.root_of(&level, 77), None);
         let home = |id| map.group(id).unwrap().home;

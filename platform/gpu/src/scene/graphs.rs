@@ -9,7 +9,7 @@ use super::decoded::PictureFile;
 use super::loading::{Changing, ModelLoader};
 use super::model::{Part, after, mirrors};
 use super::models::{Look, ModelId, Shelved, Tailor, feature, pack_finish};
-use super::pipelines::{Faces, GraphKey, GraphModules, ModelKey, Stage};
+use super::pipelines::{Faces, GraphKey, GraphModules, ModelKey, Stage, fresh};
 use super::renderer::{bind, guarded, texture};
 use super::{Placed, renderer::extent};
 use crate::GpuContext;
@@ -282,8 +282,11 @@ struct Plain {
 }
 
 fn made_of(compiled: &Compiled) -> [Source; 3] {
-    let [scene, depth, single] = super::pipelines::graph_parts();
-    [(scene, 3), (depth, 2), (single, 2)].map(|(parts, group)| text(compiled, parts, group))
+    let [scene, depth, single] = super::pipelines::graph_parts().map(|parts| parts.map(fresh));
+    [(&scene, 3), (&depth, 2), (&single, 2)].map(|(parts, group)| {
+        let [before, after] = parts;
+        text(compiled, [before, after], group)
+    })
 }
 
 /// The stages that have to be there before a part is drawn in a dress.
