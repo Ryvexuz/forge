@@ -25,8 +25,8 @@
 //! the discrete solution.
 
 use crate::{MultiPhysicsConfig, MultiPhysicsError};
-use fem::{CsrBuilder, SolverError, TetMesh, Vec3, tet_det6};
-use std::collections::BTreeMap;
+use fem::{CsrMatrix, DirectFactor, SolverError, TetMesh, Vec3, tet_det6};
+use std::collections::HashMap;
 
 #[path = "radiation.rs"]
 mod radiation;
@@ -154,21 +154,291 @@ pub struct CoupledThermalProblem {
     radiation: Vec<RadiativeFace>,
 }
 
+type FaceOwnerMap = HashMap<[usize; 3], u32>;
+
+#[derive(Clone, Copy)]
+struct SmallNodes {
+    data: [usize; 4],
+    len: u8,
+}
+
+impl SmallNodes {
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        &self.data[..self.len as usize]
+    }
+}
+
 struct Element {
-    nodes: Vec<usize>,
+    nodes: SmallNodes,
     volume: f64,
-    grads: Vec<Vec3>,
+    grads: [Vec3; 4],
+}
+
+impl Element {
+    #[inline]
+    fn nodes(&self) -> &[usize] {
+        self.nodes.as_slice()
+    }
+
+    #[inline]
+    fn grads(&self) -> &[Vec3] {
+        &self.grads[..self.nodes.len as usize]
+    }
 }
 
 struct Assembly {
-    stiffness: Vec<BTreeMap<usize, f64>>,
-    capacity: Vec<BTreeMap<usize, f64>>,
+    stiffness: CsrMatrix,
+    capacity: Option<CsrMatrix>,
     load: Vec<f64>,
     elements: Vec<Element>,
     /// Nodes and area of each convection, flux and wall face.
-    convection: Vec<(Vec<usize>, f64)>,
-    fluxes: Vec<(Vec<usize>, f64)>,
-    walls: Vec<Vec<(Vec<usize>, f64)>>,
+    convection: Vec<(SmallNodes, f64)>,
+    fluxes: Vec<(SmallNodes, f64)>,
+    walls: Vec<Vec<(SmallNodes, f64)>>,
+}
+
+struct TripletAccum {
+    n: usize,
+    entries: Vec<(usize, usize, f64)>,
+}
+
+impl TripletAccum {
+    fn new(n: usize, cap: usize) -> Self {
+        Self {
+            n,
+            entries: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    fn add_local(
+        &mut self,
+        nodes: &[usize],
+        scale: f64,
+        local: impl Fn(usize, usize) -> f64,
+    ) {
+        for (i, &a) in nodes.iter().enumerate() {
+            for (j, &b) in nodes.iter().enumerate() {
+                self.entries.push((a, b, scale * local(i, j)));
+            }
+        }
+    }
+
+    fn into_csr(self) -> CsrMatrix {
+        let n = self.n;
+        let mut counts = vec![0usize; n];
+        for &(r, _, _) in &self.entries {
+            counts[r] += 1;
+        }
+        let mut row_ptr = vec![0usize; n + 1];
+        for r in 0..n {
+            row_ptr[r + 1] = row_ptr[r] + counts[r];
+        }
+        let total = row_ptr[n];
+        let mut work = vec![(0usize, 0.0_f64); total];
+        let mut offsets = row_ptr[..n].to_vec();
+        for (r, c, v) in self.entries {
+            let pos = offsets[r];
+            work[pos] = (c, v);
+            offsets[r] = pos + 1;
+        }
+
+        let mut col_idx = Vec::with_capacity(total);
+        let mut values = Vec::with_capacity(total);
+        let mut new_row_ptr = Vec::with_capacity(n + 1);
+        new_row_ptr.push(0);
+        for r in 0..n {
+            let row = &mut work[row_ptr[r]..row_ptr[r + 1]];
+            row.sort_by_key(|&(c, _)| c);
+            let mut k = 0;
+            while k < row.len() {
+                let c = row[k].0;
+                let mut sum = row[k].1;
+                k += 1;
+                while k < row.len() && row[k].0 == c {
+                    sum += row[k].1;
+                    k += 1;
+                }
+                col_idx.push(c);
+                values.push(sum);
+            }
+            new_row_ptr.push(col_idx.len());
+        }
+        CsrMatrix {
+            n,
+            row_ptr: new_row_ptr,
+            col_idx,
+            values,
+        }
+    }
+}
+
+fn add_csr_scaled(a: &CsrMatrix, b: &CsrMatrix, scale_b: f64) -> CsrMatrix {
+    let n = a.n;
+    let mut row_ptr = Vec::with_capacity(n + 1);
+    let mut col_idx = Vec::with_capacity(a.col_idx.len().max(b.col_idx.len()));
+    let mut values = Vec::with_capacity(a.values.len().max(b.values.len()));
+    row_ptr.push(0);
+    for r in 0..n {
+        let mut ia = a.row_ptr[r];
+        let ea = a.row_ptr[r + 1];
+        let mut ib = b.row_ptr[r];
+        let eb = b.row_ptr[r + 1];
+        while ia < ea && ib < eb {
+            let ca = a.col_idx[ia];
+            let cb = b.col_idx[ib];
+            match ca.cmp(&cb) {
+                std::cmp::Ordering::Less => {
+                    col_idx.push(ca);
+                    values.push(a.values[ia]);
+                    ia += 1;
+                }
+                std::cmp::Ordering::Greater => {
+                    col_idx.push(cb);
+                    values.push(b.values[ib] * scale_b);
+                    ib += 1;
+                }
+                std::cmp::Ordering::Equal => {
+                    col_idx.push(ca);
+                    values.push(a.values[ia] + b.values[ib] * scale_b);
+                    ia += 1;
+                    ib += 1;
+                }
+            }
+        }
+        while ia < ea {
+            col_idx.push(a.col_idx[ia]);
+            values.push(a.values[ia]);
+            ia += 1;
+        }
+        while ib < eb {
+            col_idx.push(b.col_idx[ib]);
+            values.push(b.values[ib] * scale_b);
+            ib += 1;
+        }
+        row_ptr.push(col_idx.len());
+    }
+    CsrMatrix {
+        n,
+        row_ptr,
+        col_idx,
+        values,
+    }
+}
+
+struct PreparedLinearSystem {
+    factor: DirectFactor,
+    fixed: Vec<(usize, f64)>,
+    constrained_rows: Vec<Vec<(usize, f64)>>,
+    bc_rhs_shift: Vec<f64>,
+}
+
+impl PreparedLinearSystem {
+    fn prepare(mat: &CsrMatrix, bcs: &[(usize, f64)]) -> Result<Self, SolverError> {
+        let n = mat.n;
+        let mut fixed_val = vec![None::<f64>; n];
+        let mut constrained_rows = Vec::with_capacity(bcs.len());
+        for &(dof, val) in bcs {
+            if dof >= n || fixed_val[dof].is_some() {
+                return Err(SolverError::InvalidInput(
+                    "invalid or repeated constrained DOF",
+                ));
+            }
+            if !val.is_finite() {
+                return Err(SolverError::InvalidInput("invalid Dirichlet BC"));
+            }
+            fixed_val[dof] = Some(val);
+            let start = mat.row_ptr[dof];
+            let end = mat.row_ptr[dof + 1];
+            let mut row = Vec::with_capacity(end - start);
+            for idx in start..end {
+                row.push((mat.col_idx[idx], mat.values[idx]));
+            }
+            constrained_rows.push(row);
+        }
+
+        let mut bc_rhs_shift = vec![0.0_f64; n];
+        let mut row_ptr = Vec::with_capacity(n + 1);
+        let mut col_idx = Vec::with_capacity(mat.col_idx.len());
+        let mut values = Vec::with_capacity(mat.values.len());
+        row_ptr.push(0);
+        for r in 0..n {
+            if fixed_val[r].is_some() {
+                col_idx.push(r);
+                values.push(1.0);
+            } else {
+                let mut shift = 0.0_f64;
+                for idx in mat.row_ptr[r]..mat.row_ptr[r + 1] {
+                    let c = mat.col_idx[idx];
+                    let krc = mat.values[idx];
+                    if !krc.is_finite() {
+                        return Err(SolverError::InvalidInput("matrix contains non-finite entry"));
+                    }
+                    if let Some(val) = fixed_val[c] {
+                        shift += krc * val;
+                    } else {
+                        col_idx.push(c);
+                        values.push(krc);
+                    }
+                }
+                bc_rhs_shift[r] = shift;
+            }
+            row_ptr.push(col_idx.len());
+        }
+
+        let reduced = CsrMatrix {
+            n,
+            row_ptr,
+            col_idx,
+            values,
+        };
+        let factor = reduced.factorize_direct()?;
+        Ok(Self {
+            factor,
+            fixed: bcs.to_vec(),
+            constrained_rows,
+            bc_rhs_shift,
+        })
+    }
+
+    fn solve_with_reactions(&self, rhs_orig: &[f64]) -> Result<(Vec<f64>, Vec<f64>), SolverError> {
+        let n = self.bc_rhs_shift.len();
+        if rhs_orig.len() != n {
+            return Err(SolverError::DimensionMismatch);
+        }
+        let mut rhs_mod = Vec::with_capacity(n);
+        for r in 0..n {
+            let b = rhs_orig[r];
+            if !b.is_finite() {
+                return Err(SolverError::InvalidInput("rhs contains non-finite value"));
+            }
+            rhs_mod.push(b - self.bc_rhs_shift[r]);
+        }
+        for &(dof, val) in &self.fixed {
+            rhs_mod[dof] = val;
+        }
+        let u = self.factor.solve(&rhs_mod)?;
+        let mut reactions = Vec::with_capacity(self.fixed.len());
+        for (&(dof, _), row) in self.fixed.iter().zip(&self.constrained_rows) {
+            let force = row.iter().map(|&(j, k)| k * u[j]).sum::<f64>() - rhs_orig[dof];
+            if !force.is_finite() {
+                return Err(SolverError::InvalidInput("non-finite reaction"));
+            }
+            reactions.push(force);
+        }
+        Ok((u, reactions))
+    }
+}
+
+fn tet_face_owner_counts(mesh: &TetMesh) -> FaceOwnerMap {
+    let mut owners = HashMap::with_capacity(2 * mesh.tets.len());
+    for &[a, b, c, d] in &mesh.tets {
+        for tri in [[a, b, c], [a, b, d], [a, c, d], [b, c, d]] {
+            *owners.entry(sorted(tri)).or_insert(0) += 1;
+        }
+    }
+    owners
 }
 
 fn invalid(msg: &'static str) -> MultiPhysicsError {
@@ -188,19 +458,6 @@ fn map_solver(err: SolverError) -> MultiPhysicsError {
 fn sorted(mut face: [usize; 3]) -> [usize; 3] {
     face.sort_unstable();
     face
-}
-
-fn add_local(
-    rows: &mut [BTreeMap<usize, f64>],
-    nodes: &[usize],
-    scale: f64,
-    local: impl Fn(usize, usize) -> f64,
-) {
-    for (i, &a) in nodes.iter().enumerate() {
-        for (j, &b) in nodes.iter().enumerate() {
-            *rows[a].entry(b).or_insert(0.0) += scale * local(i, j);
-        }
-    }
 }
 
 fn mean(temps: &[f64], nodes: &[usize]) -> f64 {
@@ -316,25 +573,14 @@ impl CoupledThermalProblem {
                 n => vec![BoundaryFace::BarEnd(0), BoundaryFace::BarEnd(n - 1)],
             },
             ThermalGeometry::Tet(mesh) => {
-                let mut count = BTreeMap::<[usize; 3], usize>::new();
-                for t in &mesh.tets {
-                    for skip in 0..4 {
-                        let mut face = [0; 3];
-                        let mut k = 0;
-                        for (i, &n) in t.iter().enumerate() {
-                            if i != skip {
-                                face[k] = n;
-                                k += 1;
-                            }
-                        }
-                        *count.entry(sorted(face)).or_insert(0) += 1;
-                    }
-                }
-                count
+                let owners = tet_face_owner_counts(mesh);
+                let mut faces: Vec<[usize; 3]> = owners
                     .into_iter()
                     .filter(|&(_, c)| c == 1)
-                    .map(|(f, _)| BoundaryFace::Triangle(f))
-                    .collect()
+                    .map(|(f, _)| f)
+                    .collect();
+                faces.sort_unstable();
+                faces.into_iter().map(BoundaryFace::Triangle).collect()
             }
         }
     }
@@ -342,35 +588,64 @@ impl CoupledThermalProblem {
     /// Boundary faces whose centroid satisfies `keep`.
     #[must_use]
     pub fn boundary_faces_where(&self, keep: impl Fn(Vec3) -> bool) -> Vec<BoundaryFace> {
-        self.boundary_faces()
-            .into_iter()
-            .filter(|&face| {
-                self.face_geometry(face)
-                    .is_ok_and(|(nodes, _)| keep(self.centroid(&nodes)))
-            })
-            .collect()
-    }
-
-    fn centroid(&self, nodes: &[usize]) -> Vec3 {
-        let mut c = Vec3::new(0.0, 0.0, 0.0);
-        for &n in nodes {
-            c += self.node_position(n).unwrap_or(Vec3::new(0.0, 0.0, 0.0));
+        match &self.geometry {
+            ThermalGeometry::Bar { x_m, .. } => self
+                .boundary_faces()
+                .into_iter()
+                .filter(|&face| match face {
+                    BoundaryFace::BarEnd(n) if x_m.len() >= 2 && (n == 0 || n + 1 == x_m.len()) => {
+                        keep(Vec3::new(x_m[n], 0.0, 0.0))
+                    }
+                    _ => false,
+                })
+                .collect(),
+            ThermalGeometry::Tet(mesh) => {
+                let n_nodes = mesh.nodes.len();
+                self.boundary_faces()
+                    .into_iter()
+                    .filter(|&face| match face {
+                        BoundaryFace::Triangle([a, b, c])
+                            if a < n_nodes
+                                && b < n_nodes
+                                && c < n_nodes
+                                && a != b
+                                && b != c
+                                && a != c =>
+                        {
+                            let centroid =
+                                (mesh.nodes[a] + mesh.nodes[b] + mesh.nodes[c]) * (1.0 / 3.0);
+                            keep(centroid)
+                        }
+                        _ => false,
+                    })
+                    .collect()
+            }
         }
-        c * (1.0 / nodes.len() as f64)
     }
 
     /// Face area. Errors if the face is not on the boundary.
     pub fn face_area(&self, face: BoundaryFace) -> Result<f64, MultiPhysicsError> {
-        self.face_geometry(face).map(|(_, area)| area)
+        self.face_geometry_with_owners(face, None)
+            .map(|(_, area)| area)
     }
 
-    fn face_geometry(&self, face: BoundaryFace) -> Result<(Vec<usize>, f64), MultiPhysicsError> {
+    fn face_geometry_with_owners(
+        &self,
+        face: BoundaryFace,
+        owners_map: Option<&FaceOwnerMap>,
+    ) -> Result<(SmallNodes, f64), MultiPhysicsError> {
         match (&self.geometry, face) {
             (ThermalGeometry::Bar { x_m, area_m2 }, BoundaryFace::BarEnd(n)) => {
                 if x_m.len() < 2 || (n != 0 && n + 1 != x_m.len()) {
                     return Err(invalid("bar face must be an end node"));
                 }
-                Ok((vec![n], *area_m2))
+                Ok((
+                    SmallNodes {
+                        data: [n, 0, 0, 0],
+                        len: 1,
+                    },
+                    *area_m2,
+                ))
             }
             (ThermalGeometry::Tet(mesh), BoundaryFace::Triangle(tri)) => {
                 if tri.iter().any(|&n| n >= mesh.nodes.len()) {
@@ -380,16 +655,25 @@ impl CoupledThermalProblem {
                 if key[0] == key[1] || key[1] == key[2] {
                     return Err(invalid("face has repeated nodes"));
                 }
-                let owners = mesh
-                    .tets
-                    .iter()
-                    .filter(|t| key.iter().all(|n| t.contains(n)))
-                    .count();
+                let owners = match owners_map {
+                    Some(map) => map.get(&key).copied().unwrap_or(0) as usize,
+                    None => mesh
+                        .tets
+                        .iter()
+                        .filter(|t| key.iter().all(|n| t.contains(n)))
+                        .count(),
+                };
                 if owners != 1 {
                     return Err(invalid("face is not a boundary face of the mesh"));
                 }
                 let [a, b, c] = tri.map(|n| mesh.nodes[n]);
-                Ok((tri.to_vec(), 0.5 * (b - a).cross(c - a).length()))
+                Ok((
+                    SmallNodes {
+                        data: [tri[0], tri[1], tri[2], 0],
+                        len: 3,
+                    },
+                    0.5 * (b - a).cross(c - a).length(),
+                ))
             }
             _ => Err(invalid("face kind does not match geometry")),
         }
@@ -403,11 +687,16 @@ impl CoupledThermalProblem {
                     return Err(invalid("bar nodes must be finite and strictly increasing"));
                 }
                 Ok(Element {
-                    nodes: vec![e, e + 1],
+                    nodes: SmallNodes {
+                        data: [e, e + 1, 0, 0],
+                        len: 2,
+                    },
                     volume: area_m2 * len,
-                    grads: vec![
+                    grads: [
                         Vec3::new(-1.0 / len, 0.0, 0.0),
                         Vec3::new(1.0 / len, 0.0, 0.0),
+                        Vec3::ZERO,
+                        Vec3::ZERO,
                     ],
                 })
             }
@@ -430,9 +719,9 @@ impl CoupledThermalProblem {
                 let g3 = e1.cross(e2) * inv;
                 let g0 = (g1 + g2 + g3) * -1.0;
                 Ok(Element {
-                    nodes: tet.to_vec(),
+                    nodes: SmallNodes { data: tet, len: 4 },
                     volume: det6 / 6.0,
-                    grads: vec![g0, g1, g2, g3],
+                    grads: [g0, g1, g2, g3],
                 })
             }
         }
@@ -511,35 +800,54 @@ impl CoupledThermalProblem {
         limits: &MultiPhysicsConfig,
         with_capacity: bool,
     ) -> Result<Assembly, MultiPhysicsError> {
+        self.assemble_with_owners(limits, with_capacity, false)
+            .map(|(asm, _)| asm)
+    }
+
+    fn assemble_with_owners(
+        &self,
+        limits: &MultiPhysicsConfig,
+        with_capacity: bool,
+        keep_owners: bool,
+    ) -> Result<(Assembly, Option<FaceOwnerMap>), MultiPhysicsError> {
         let n = self.validate_static(limits)?;
-        let mut stiffness = vec![BTreeMap::new(); n];
-        let mut capacity = vec![BTreeMap::new(); if with_capacity { n } else { 0 }];
+        let n_elems = self.element_count();
+        let entries_per_el = match &self.geometry {
+            ThermalGeometry::Bar { .. } => 4,
+            ThermalGeometry::Tet(_) => 16,
+        };
+        let mut stiffness_acc = TripletAccum::new(
+            n,
+            n_elems * entries_per_el + self.convection.len() * 9,
+        );
+        let mut capacity_acc = if with_capacity {
+            Some(TripletAccum::new(n, n_elems * entries_per_el))
+        } else {
+            None
+        };
         let mut load = vec![0.0; n];
         let mut used = vec![false; n];
-        let mut source = vec![0.0; self.element_count()];
+        let mut source = vec![0.0; n_elems];
         for &(e, s) in &self.sources {
             source[e] += s;
         }
-        let mut elements = Vec::with_capacity(self.element_count());
+        let mut elements = Vec::with_capacity(n_elems);
         for (e, &s) in source.iter().enumerate() {
             let el = self.element(e)?;
             let mat = self.materials[self.element_material[e]];
-            let nn = el.nodes.len();
-            add_local(
-                &mut stiffness,
-                &el.nodes,
-                mat.conductivity_w_m_k * el.volume,
-                |i, j| el.grads[i].dot(el.grads[j]),
-            );
-            if with_capacity {
+            let nodes = el.nodes();
+            let grads = el.grads();
+            let nn = nodes.len();
+            stiffness_acc.add_local(nodes, mat.conductivity_w_m_k * el.volume, |i, j| {
+                grads[i].dot(grads[j])
+            });
+            if let Some(cap) = &mut capacity_acc {
                 // Consistent linear-element capacity: V / ((nn + 1) nn) * (1 + delta_ij).
                 let scale = mat.density_kg_m3 * mat.specific_heat_j_kg_k * el.volume
                     / ((nn + 1) * nn) as f64;
-                add_local(&mut capacity, &el.nodes, scale, |i, j| {
-                    if i == j { 2.0 } else { 1.0 }
-                });
+                cap.add_local(nodes, scale, |i, j| if i == j { 2.0 } else { 1.0 });
             }
-            for &node in &el.nodes {
+            for &node in nodes {
                 load[node] += s * el.volume / nn as f64;
                 used[node] = true;
             }
@@ -549,25 +857,34 @@ impl CoupledThermalProblem {
             return Err(invalid("every node must belong to an element"));
         }
 
+        let need_owners = keep_owners
+            || !self.convection.is_empty()
+            || !self.fluxes.is_empty()
+            || self.walls.iter().any(|w| !w.faces.is_empty());
+        let owners = match (&self.geometry, need_owners) {
+            (ThermalGeometry::Tet(mesh), true) => Some(tet_face_owner_counts(mesh)),
+            _ => None,
+        };
+
         let mut convection = Vec::with_capacity(self.convection.len());
         for c in &self.convection {
-            let (nodes, area) = self.face_geometry(c.face)?;
-            let nn = nodes.len();
+            let (nodes, area) = self.face_geometry_with_owners(c.face, owners.as_ref())?;
+            let ns = nodes.as_slice();
+            let nn = ns.len();
             // Consistent face mass: area / ((nn + 1) nn) * (1 + delta_ij); a point face is [area].
             let scale = c.h_w_m2_k * area / ((nn + 1) * nn) as f64;
-            add_local(&mut stiffness, &nodes, scale, |i, j| {
-                if i == j { 2.0 } else { 1.0 }
-            });
-            for &node in &nodes {
+            stiffness_acc.add_local(ns, scale, |i, j| if i == j { 2.0 } else { 1.0 });
+            for &node in ns {
                 load[node] += c.h_w_m2_k * c.ambient_k * area / nn as f64;
             }
             convection.push((nodes, area));
         }
         let mut add_flux =
-            |face: BoundaryFace, q: f64| -> Result<(Vec<usize>, f64), MultiPhysicsError> {
-                let (nodes, area) = self.face_geometry(face)?;
-                for &node in &nodes {
-                    load[node] += q * area / nodes.len() as f64;
+            |face: BoundaryFace, q: f64| -> Result<(SmallNodes, f64), MultiPhysicsError> {
+                let (nodes, area) = self.face_geometry_with_owners(face, owners.as_ref())?;
+                let ns = nodes.as_slice();
+                for &node in ns {
+                    load[node] += q * area / ns.len() as f64;
                 }
                 Ok((nodes, area))
             };
@@ -587,15 +904,16 @@ impl CoupledThermalProblem {
                     .collect::<Result<Vec<_>, _>>()
             })
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Assembly {
-            stiffness,
-            capacity,
+        let asm = Assembly {
+            stiffness: stiffness_acc.into_csr(),
+            capacity: capacity_acc.map(TripletAccum::into_csr),
             load,
             elements,
             convection,
             fluxes,
             walls,
-        })
+        };
+        Ok((asm, if keep_owners { owners } else { None }))
     }
 
     /// Every connected part of the mesh needs a fixed node or a face with
@@ -621,8 +939,9 @@ impl CoupledThermalProblem {
             i
         }
         for el in &asm.elements {
-            for &node in &el.nodes[1..] {
-                let (a, b) = (root(&mut parent, el.nodes[0]), root(&mut parent, node));
+            let nodes = el.nodes();
+            for &node in &nodes[1..] {
+                let (a, b) = (root(&mut parent, nodes[0]), root(&mut parent, node));
                 parent[a] = b;
             }
         }
@@ -636,7 +955,7 @@ impl CoupledThermalProblem {
                     .iter()
                     .zip(&asm.convection)
                     .filter(|(c, _)| c.h_w_m2_k > 0.0)
-                    .map(|(_, (nodes, _))| nodes[0]),
+                    .map(|(_, (nodes, _))| nodes.as_slice()[0]),
             )
             .chain(extra.iter().copied());
         for node in anchors.collect::<Vec<_>>() {
@@ -677,7 +996,9 @@ impl CoupledThermalProblem {
             .convection
             .iter()
             .zip(&asm.convection)
-            .map(|(c, (nodes, area))| c.h_w_m2_k * area * (c.ambient_k - mean(&temps, nodes)))
+            .map(|(c, (nodes, area))| {
+                c.h_w_m2_k * area * (c.ambient_k - mean(&temps, nodes.as_slice()))
+            })
             .collect();
         let flux_heat_in_w: Vec<f64> = self
             .fluxes
@@ -690,7 +1011,10 @@ impl CoupledThermalProblem {
             .iter()
             .zip(&asm.walls)
             .map(|(w, faces)| WallCoupling {
-                wall_temperature_k: faces.iter().map(|(nodes, _)| mean(&temps, nodes)).collect(),
+                wall_temperature_k: faces
+                    .iter()
+                    .map(|(nodes, _)| mean(&temps, nodes.as_slice()))
+                    .collect(),
                 area_m2: faces.iter().map(|&(_, a)| a).collect(),
                 heat_in_w: faces
                     .iter()
@@ -705,7 +1029,7 @@ impl CoupledThermalProblem {
             .zip(&self.element_material)
             .map(|(el, &m)| {
                 let mut grad = Vec3::new(0.0, 0.0, 0.0);
-                for (&node, &g) in el.nodes.iter().zip(&el.grads) {
+                for (&node, &g) in el.nodes().iter().zip(el.grads()) {
                     grad += g * temps[node];
                 }
                 grad * -self.materials[m].conductivity_w_m_k
@@ -781,7 +1105,11 @@ impl CoupledThermalProblem {
         self.reject_radiation()?;
         let asm = self.assemble(limits, false)?;
         self.check_anchored(&asm)?;
-        let (temps, reactions) = self.solve_system(&asm, 0.0, asm.load.clone())?;
+        let prepared = PreparedLinearSystem::prepare(&asm.stiffness, &self.fixed)
+            .map_err(map_solver)?;
+        let (temps, reactions) = prepared
+            .solve_with_reactions(&asm.load)
+            .map_err(map_solver)?;
         Ok(self.post(&asm, 0.0, temps, reactions, 0.0))
     }
 
@@ -812,48 +1140,38 @@ impl CoupledThermalProblem {
             return Err(invalid("initial temperatures must be finite, one per node"));
         }
         let inv_dt = 1.0 / dt_s;
+        let capacity = asm
+            .capacity
+            .as_ref()
+            .expect("capacity assembled for transient solve");
+        let k_eff = add_csr_scaled(&asm.stiffness, capacity, inv_dt);
+        let prepared =
+            PreparedLinearSystem::prepare(&k_eff, &self.fixed).map_err(map_solver)?;
+
+        let n = asm.load.len();
         let mut old = initial_k.to_vec();
+        let mut rhs = vec![0.0_f64; n];
         let mut out = Vec::with_capacity(steps);
         for step in 1..=steps {
-            let mut rhs = asm.load.clone();
-            for (r, row) in asm.capacity.iter().enumerate() {
-                rhs[r] += row.iter().map(|(&c, &m)| m * inv_dt * old[c]).sum::<f64>();
+            for r in 0..n {
+                let mut sum = asm.load[r];
+                for idx in capacity.row_ptr[r]..capacity.row_ptr[r + 1] {
+                    sum += capacity.values[idx] * inv_dt * old[capacity.col_idx[idx]];
+                }
+                rhs[r] = sum;
             }
-            let (temps, reactions) = self.solve_system(&asm, inv_dt, rhs)?;
-            let storage_rate_w: f64 = asm
-                .capacity
-                .iter()
-                .flat_map(|row| row.iter().map(|(&c, &m)| m * (temps[c] - old[c]) * inv_dt))
-                .sum();
+            let (temps, reactions) = prepared.solve_with_reactions(&rhs).map_err(map_solver)?;
+            let mut storage_rate_w = 0.0_f64;
+            for r in 0..n {
+                for idx in capacity.row_ptr[r]..capacity.row_ptr[r + 1] {
+                    let c = capacity.col_idx[idx];
+                    storage_rate_w += capacity.values[idx] * (temps[c] - old[c]) * inv_dt;
+                }
+            }
             old.clone_from(&temps);
             out.push(self.post(&asm, step as f64 * dt_s, temps, reactions, storage_rate_w));
         }
         Ok(out)
-    }
-
-    /// Solves `(K + C / dt) T = rhs` with the fixed temperatures. `inv_dt` is
-    /// zero for steady solves. Reactions are heat into the solid at fixed nodes.
-    fn solve_system(
-        &self,
-        asm: &Assembly,
-        inv_dt: f64,
-        rhs: Vec<f64>,
-    ) -> Result<(Vec<f64>, Vec<f64>), MultiPhysicsError> {
-        let n = rhs.len();
-        let mut builder = CsrBuilder::new(n, n).map_err(map_solver)?;
-        for (r, row) in asm.stiffness.iter().enumerate() {
-            for (&c, &k) in row {
-                builder.add_entry(r, c, k);
-            }
-        }
-        for (r, row) in asm.capacity.iter().enumerate() {
-            for (&c, &m) in row {
-                builder.add_entry(r, c, m * inv_dt);
-            }
-        }
-        builder
-            .solve_with_reactions(rhs, &self.fixed)
-            .map_err(map_solver)
     }
 
     /// Stored heat `integral(rho cp T dV)` in J, relative to 0 K.
@@ -874,7 +1192,7 @@ impl CoupledThermalProblem {
             total += m.density_kg_m3
                 * m.specific_heat_j_kg_k
                 * el.volume
-                * mean(temperatures_k, &el.nodes);
+                * mean(temperatures_k, el.nodes());
         }
         Ok(total)
     }
