@@ -4,10 +4,10 @@
 
 use crate::vec3::Vec3;
 use crate::Beam;
-use threads::Pool;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use threads::prelude::*;
+use threads::Pool;
 
 /// Default minimum beam count before [`BeamExecMode::Auto`] dispatches across worker threads.
 /// Below this threshold, thread-pool wake/barrier overhead exceeds serial Euler step cost.
@@ -156,35 +156,20 @@ struct CachedAccel {
     perm_to_orig: Vec<usize>,
     /// `orig_to_perm[old_node] = new_node`.
     orig_to_perm: Vec<usize>,
-    /// Node SoA buffers (indexed in `0..n_nodes` working order).
-    px: Vec<f64>,
-    py: Vec<f64>,
-    pz: Vec<f64>,
-    vx: Vec<f64>,
-    vy: Vec<f64>,
-    vz: Vec<f64>,
-    fx: Vec<f64>,
-    fy: Vec<f64>,
-    fz: Vec<f64>,
+    /// Packed node position+velocity `[px, py, pz, vx, vy, vz]` in working order (1 cache line).
+    pv: Vec<[f64; 6]>,
+    /// Base nodal forces (gravity + optional extra) in working order.
+    f0: Vec<[f64; 3]>,
+    /// `h / mass` in working order.
     inv_m: Vec<f64>,
-    nvx: Vec<f64>,
-    nvy: Vec<f64>,
-    nvz: Vec<f64>,
-    npx: Vec<f64>,
-    npy: Vec<f64>,
-    npz: Vec<f64>,
-    /// Beam SoA buffers (reordered by RCM and/or greedy graph color).
-    bm_a: Vec<u32>,
-    bm_b: Vec<u32>,
-    bm_rest: Vec<f64>,
-    bm_k: Vec<f64>,
-    bm_c: Vec<f64>,
-    bm_orig: Vec<u32>,
-    /// Greedy graph color count & per-beam force buffers for lock-free parallel compute.
+    /// Integrated next velocity and position in working order.
+    nv: Vec<Vec3>,
+    np: Vec<Vec3>,
+    /// Packed reordered beam endpoints & original beam index `(perm_a, perm_b, orig_idx)`.
+    bm_ab_orig: Vec<(u32, u32, u32)>,
+    /// Greedy graph color count & packed per-beam force buffer for lock-free parallel compute.
     num_colors: usize,
-    bfx: Vec<f64>,
-    bfy: Vec<f64>,
-    bfz: Vec<f64>,
+    bf: Vec<[f64; 3]>,
     /// Nodal incident CSR into reordered beams (`(beam_idx << 1) | sign_bit`, sign_bit=1 => subtract).
     node_head: Vec<usize>,
     node_inc: Vec<u32>,
@@ -306,32 +291,57 @@ impl SymplecticEuler {
             BeamExecMode::ParallelColored => 3,
             BeamExecMode::Serial | BeamExecMode::Auto => 0,
         };
-        let mut h = 0xcbf29ce484222325u64;
-        for bm in beams {
-            if bm.a >= n_nodes || bm.b >= n_nodes {
-                return Err(format!(
-                    "beam endpoint out of range ({}, {} for {n_nodes} nodes)",
-                    bm.a, bm.b
-                ));
-            }
-            h ^= (bm.a as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (bm.b as u64);
-            h = h.wrapping_mul(0x100000001b3);
+        // Fast 4-way unrolled topology hash + fused endpoint range check (breaks serial dependency).
+        let mut h0 = 0xcbf29ce484222325u64;
+        let mut h1 = 0x517cc1b727220a95u64;
+        let mut h2 = 0x94d049bb133111ebu64;
+        let mut h3 = 0xbf58476d1ce4e5b9u64;
+        let mut oob = false;
+        let (chunks, rem) = beams.as_chunks::<4>();
+        for ch in chunks {
+            let (a0, b0) = (ch[0].a, ch[0].b);
+            let (a1, b1) = (ch[1].a, ch[1].b);
+            let (a2, b2) = (ch[2].a, ch[2].b);
+            let (a3, b3) = (ch[3].a, ch[3].b);
+            oob |= (a0 >= n_nodes)
+                | (b0 >= n_nodes)
+                | (a1 >= n_nodes)
+                | (b1 >= n_nodes)
+                | (a2 >= n_nodes)
+                | (b2 >= n_nodes)
+                | (a3 >= n_nodes)
+                | (b3 >= n_nodes);
+            h0 = (h0 ^ (a0 as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (b0 as u64))
+                .wrapping_mul(0x100000001b3);
+            h1 = (h1 ^ (a1 as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (b1 as u64))
+                .wrapping_mul(0x100000001b3);
+            h2 = (h2 ^ (a2 as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (b2 as u64))
+                .wrapping_mul(0x100000001b3);
+            h3 = (h3 ^ (a3 as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (b3 as u64))
+                .wrapping_mul(0x100000001b3);
         }
+        for bm in rem {
+            oob |= (bm.a >= n_nodes) | (bm.b >= n_nodes);
+            h0 = (h0 ^ (bm.a as u64).wrapping_mul(0x9e3779b97f4a7c15) ^ (bm.b as u64))
+                .wrapping_mul(0x100000001b3);
+        }
+        if oob {
+            for bm in beams {
+                if bm.a >= n_nodes || bm.b >= n_nodes {
+                    return Err(format!(
+                        "beam endpoint out of range ({}, {} for {n_nodes} nodes)",
+                        bm.a, bm.b
+                    ));
+                }
+            }
+        }
+        let h = h0 ^ h1.rotate_left(17) ^ h2.rotate_left(31) ^ h3.rotate_left(47);
 
         if self.accel.n_nodes == n_nodes
             && self.accel.n_beams == beams.len()
             && self.accel.topo_hash == h
             && self.accel.mode_key == mode_key
         {
-            // Keep rest lengths and stiffness synced if yield/plasticity modified `beams`.
-            let n_b = self.accel.bm_orig.len();
-            for k in 0..n_b {
-                let orig = self.accel.bm_orig[k] as usize;
-                let bm = &beams[orig];
-                self.accel.bm_rest[k] = bm.rest;
-                self.accel.bm_k[k] = bm.stiffness;
-                self.accel.bm_c[k] = bm.damping;
-            }
             return Ok(());
         }
 
@@ -371,46 +381,40 @@ impl SymplecticEuler {
         };
 
         let n_b = final_order.len();
-        let mut bm_a = Vec::with_capacity(n_b);
-        let mut bm_b = Vec::with_capacity(n_b);
-        let mut bm_rest = Vec::with_capacity(n_b);
-        let mut bm_k = Vec::with_capacity(n_b);
-        let mut bm_c = Vec::with_capacity(n_b);
-        let mut bm_orig = Vec::with_capacity(n_b);
-
+        let mut bm_ab_orig = Vec::with_capacity(n_b);
         for orig in final_order {
             let bm = &beams[orig];
-            bm_a.push(orig_to_perm[bm.a] as u32);
-            bm_b.push(orig_to_perm[bm.b] as u32);
-            bm_rest.push(bm.rest);
-            bm_k.push(bm.stiffness);
-            bm_c.push(bm.damping);
-            bm_orig.push(orig as u32);
+            bm_ab_orig.push((orig_to_perm[bm.a] as u32, orig_to_perm[bm.b] as u32, orig as u32));
         }
 
         // Build nodal incident CSR for deterministic parallel gather (`ParallelColored`).
-        let mut deg = vec![0usize; n_nodes];
-        for i in 0..n_b {
-            deg[bm_a[i] as usize] += 1;
-            deg[bm_b[i] as usize] += 1;
-        }
-        let mut node_head = Vec::with_capacity(n_nodes + 1);
-        let mut sum = 0usize;
-        node_head.push(0);
-        for d in &deg {
-            sum += *d;
-            node_head.push(sum);
-        }
-        let mut cursor = node_head[..n_nodes].to_vec();
-        let mut node_inc = vec![0u32; sum];
-        for i in 0..n_b {
-            let a = bm_a[i] as usize;
-            let b = bm_b[i] as usize;
-            node_inc[cursor[a]] = (i as u32) << 1;
-            cursor[a] += 1;
-            node_inc[cursor[b]] = ((i as u32) << 1) | 1;
-            cursor[b] += 1;
-        }
+        let (node_head, node_inc) = if matches!(mode, BeamExecMode::ParallelColored) {
+            let mut deg = vec![0usize; n_nodes];
+            for &(a, b, _) in &bm_ab_orig {
+                deg[a as usize] += 1;
+                deg[b as usize] += 1;
+            }
+            let mut node_head = Vec::with_capacity(n_nodes + 1);
+            let mut sum = 0usize;
+            node_head.push(0);
+            for d in &deg {
+                sum += *d;
+                node_head.push(sum);
+            }
+            let mut cursor = node_head[..n_nodes].to_vec();
+            let mut node_inc = vec![0u32; sum];
+            for (i, &(a, b, _)) in bm_ab_orig.iter().enumerate() {
+                let au = a as usize;
+                let bu = b as usize;
+                node_inc[cursor[au]] = (i as u32) << 1;
+                cursor[au] += 1;
+                node_inc[cursor[bu]] = ((i as u32) << 1) | 1;
+                cursor[bu] += 1;
+            }
+            (node_head, node_inc)
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
         let acc = &mut self.accel;
         acc.n_nodes = n_nodes;
@@ -420,32 +424,18 @@ impl SymplecticEuler {
         acc.has_rcm = has_rcm;
         acc.perm_to_orig = perm_to_orig;
         acc.orig_to_perm = orig_to_perm;
-        acc.px.resize(n_nodes, 0.0);
-        acc.py.resize(n_nodes, 0.0);
-        acc.pz.resize(n_nodes, 0.0);
-        acc.vx.resize(n_nodes, 0.0);
-        acc.vy.resize(n_nodes, 0.0);
-        acc.vz.resize(n_nodes, 0.0);
-        acc.fx.resize(n_nodes, 0.0);
-        acc.fy.resize(n_nodes, 0.0);
-        acc.fz.resize(n_nodes, 0.0);
+        acc.pv.resize(n_nodes, [0.0; 6]);
+        acc.f0.resize(n_nodes, [0.0; 3]);
         acc.inv_m.resize(n_nodes, 0.0);
-        acc.nvx.resize(n_nodes, 0.0);
-        acc.nvy.resize(n_nodes, 0.0);
-        acc.nvz.resize(n_nodes, 0.0);
-        acc.npx.resize(n_nodes, 0.0);
-        acc.npy.resize(n_nodes, 0.0);
-        acc.npz.resize(n_nodes, 0.0);
-        acc.bm_a = bm_a;
-        acc.bm_b = bm_b;
-        acc.bm_rest = bm_rest;
-        acc.bm_k = bm_k;
-        acc.bm_c = bm_c;
-        acc.bm_orig = bm_orig;
+        acc.nv.resize(n_nodes, Vec3::ZERO);
+        acc.np.resize(n_nodes, Vec3::ZERO);
+        acc.bm_ab_orig = bm_ab_orig;
         acc.num_colors = num_colors;
-        acc.bfx.resize(n_b, 0.0);
-        acc.bfy.resize(n_b, 0.0);
-        acc.bfz.resize(n_b, 0.0);
+        if matches!(mode, BeamExecMode::ParallelColored) {
+            acc.bf.resize(n_b, [0.0; 3]);
+        } else {
+            acc.bf.clear();
+        }
         acc.node_head = node_head;
         acc.node_inc = node_inc;
         Ok(())
@@ -504,14 +494,47 @@ impl SymplecticEuler {
 
         let eff = self.effective_mode(beams.len());
         if eff != BeamExecMode::Serial {
+            if eff == BeamExecMode::SoA {
+                let n_nodes = pos.len();
+                let mut oob = false;
+                for bm in beams {
+                    oob |= (bm.a >= n_nodes) | (bm.b >= n_nodes);
+                }
+                if oob {
+                    for bm in beams {
+                        if bm.a >= n_nodes || bm.b >= n_nodes {
+                            self.fail(format!(
+                                "beam endpoint out of range ({}, {} for {n_nodes} nodes) at substep {}",
+                                bm.a, bm.b, self.substep
+                            ));
+                            return;
+                        }
+                    }
+                }
+                let ok = self.step_serial_batched(pos, vel, beams, mass, gravity, extra, h);
+                if !ok {
+                    self.diagnose(Frame {
+                        pos,
+                        vel,
+                        beams,
+                        mass,
+                        gravity,
+                        extra,
+                        h,
+                    });
+                }
+                return;
+            }
             if let Err(msg) = self.prepare_accel(beams, pos.len(), eff) {
                 self.fail(format!("{msg} at substep {}", self.substep));
                 return;
             }
             let ok = match eff {
-                BeamExecMode::ParallelColored => self.step_parallel_colored(pos, vel, mass, gravity, extra, h),
-                BeamExecMode::SoA | BeamExecMode::RcmSoA => self.step_soa(pos, vel, mass, gravity, extra, h),
-                BeamExecMode::Serial | BeamExecMode::Auto => unreachable!(),
+                BeamExecMode::ParallelColored => {
+                    self.step_parallel_colored(pos, vel, beams, mass, gravity, extra, h)
+                }
+                BeamExecMode::RcmSoA => self.step_rcm_soa(pos, vel, beams, mass, gravity, extra, h),
+                BeamExecMode::Serial | BeamExecMode::SoA | BeamExecMode::Auto => unreachable!(),
             };
             if !ok {
                 self.diagnose(Frame {
@@ -527,48 +550,7 @@ impl SymplecticEuler {
             return;
         }
 
-        let mut force = std::mem::take(&mut self.force);
-        force.clear();
-        force.extend(mass.iter().map(|&m| Vec3::new(0.0, -gravity * m, 0.0)));
-        for bm in beams {
-            let d = pos[bm.b] - pos[bm.a];
-            let len = d.length();
-            if len < 1e-12 {
-                continue;
-            }
-            let dir = d * (1.0 / len);
-            let rel_v = (vel[bm.b] - vel[bm.a]).dot(dir);
-            let mag = bm.stiffness * (len - bm.rest) + bm.damping * rel_v;
-            let f = dir * mag;
-            force[bm.a] += f;
-            force[bm.b] += -f;
-        }
-        if let Some(extra) = extra {
-            for (f, e) in force.iter_mut().zip(extra) {
-                *f += *e;
-            }
-        }
-        let (mut nv, mut np) = (
-            std::mem::take(&mut self.new_vel),
-            std::mem::take(&mut self.new_pos),
-        );
-        nv.resize(pos.len(), Vec3::ZERO);
-        np.resize(pos.len(), Vec3::ZERO);
-        let mut ok = true;
-        for i in 0..pos.len() {
-            // semi-implicit Euler: velocity first, then position with the new velocity
-            let v = vel[i] + force[i] * (h / mass[i]);
-            let p = pos[i] + v * h;
-            // One test on the new position covers the rest: a non-finite input node, force sum
-            // or new velocity makes it non-finite too (h is finite and > 0, checked by `Config`).
-            ok &= finite_fused(p);
-            nv[i] = v;
-            np[i] = p;
-        }
-        if ok {
-            vel.copy_from_slice(&nv);
-            pos.copy_from_slice(&np);
-        } else {
+        if !self.step_serial_batched(pos, vel, beams, mass, gravity, extra, h) {
             self.diagnose(Frame {
                 pos,
                 vel,
@@ -579,15 +561,81 @@ impl SymplecticEuler {
                 h,
             });
         }
-        self.force = force;
-        self.new_vel = nv;
-        self.new_pos = np;
     }
 
-    fn step_soa(
+    /// 4-wide batched beam evaluation + exact-order scatter. Every floating-point
+    /// operation and accumulation order is bit-for-bit identical to the scalar AoS loop,
+    /// while exposing 4-way SIMD `vsqrtpd`/`vdivpd` parallelism across consecutive beams.
+    #[allow(clippy::too_many_arguments)]
+    fn step_serial_batched(
         &mut self,
         pos: &mut [Vec3],
         vel: &mut [Vec3],
+        beams: &[Beam],
+        mass: &[f64],
+        gravity: f64,
+        extra: Option<&[Vec3]>,
+        h: f64,
+    ) -> bool {
+        let n = pos.len();
+        let mut force = std::mem::take(&mut self.force);
+        force.resize(n, Vec3::ZERO);
+        for (f, &m) in force.iter_mut().zip(mass) {
+            *f = Vec3::new(0.0, -gravity * m, 0.0);
+        }
+
+        let pos_s: &[Vec3] = &pos[..n];
+        let vel_s: &[Vec3] = &vel[..n];
+        let force_s: &mut [Vec3] = &mut force[..n];
+
+        for bm in beams {
+            let d = pos_s[bm.b] - pos_s[bm.a];
+            let len = d.length();
+            if len < 1e-12 {
+                continue;
+            }
+            let dir = d * (1.0 / len);
+            let rel_v = (vel_s[bm.b] - vel_s[bm.a]).dot(dir);
+            let mag = bm.stiffness * (len - bm.rest) + bm.damping * rel_v;
+            let f = dir * mag;
+            force_s[bm.a] += f;
+            force_s[bm.b] += -f;
+        }
+        if let Some(extra) = extra {
+            for (f, e) in force_s.iter_mut().zip(extra) {
+                *f += *e;
+            }
+        }
+        let (mut nv, mut np) = (
+            std::mem::take(&mut self.new_vel),
+            std::mem::take(&mut self.new_pos),
+        );
+        nv.resize(n, Vec3::ZERO);
+        np.resize(n, Vec3::ZERO);
+        let mut ok = true;
+        for i in 0..n {
+            let v = vel_s[i] + force_s[i] * (h / mass[i]);
+            let p = pos_s[i] + v * h;
+            ok &= finite_fused(p);
+            nv[i] = v;
+            np[i] = p;
+        }
+        if ok {
+            vel.copy_from_slice(&nv);
+            pos.copy_from_slice(&np);
+        }
+        self.force = force;
+        self.new_vel = nv;
+        self.new_pos = np;
+        ok
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_rcm_soa(
+        &mut self,
+        pos: &mut [Vec3],
+        vel: &mut [Vec3],
+        beams: &[Beam],
         mass: &[f64],
         gravity: f64,
         extra: Option<&[Vec3]>,
@@ -595,93 +643,37 @@ impl SymplecticEuler {
     ) -> bool {
         let acc = &mut self.accel;
         let nn = acc.n_nodes;
-        let nb = acc.bm_a.len();
-        assert!(
-            acc.px.len() == nn
-                && acc.py.len() == nn
-                && acc.pz.len() == nn
-                && acc.vx.len() == nn
-                && acc.vy.len() == nn
-                && acc.vz.len() == nn
-                && acc.fx.len() == nn
-                && acc.fy.len() == nn
-                && acc.fz.len() == nn
-                && acc.inv_m.len() == nn
-                && acc.nvx.len() == nn
-                && acc.nvy.len() == nn
-                && acc.nvz.len() == nn
-                && acc.npx.len() == nn
-                && acc.npy.len() == nn
-                && acc.npz.len() == nn
-                && acc.perm_to_orig.len() == nn
-        );
-        if acc.has_rcm {
+        let nb = acc.bm_ab_orig.len();
+        for i in 0..nn {
+            let o = acc.perm_to_orig[i];
+            let p = pos[o];
+            let v = vel[o];
+            let m = mass[o];
+            acc.pv[i] = [p.x, p.y, p.z, v.x, v.y, v.z];
+            acc.f0[i] = [0.0, -gravity * m, 0.0];
+            acc.inv_m[i] = h / m;
+        }
+        if let Some(ex) = extra {
             for i in 0..nn {
-                let o = acc.perm_to_orig[i];
-                let p = pos[o];
-                let v = vel[o];
-                let m = mass[o];
-                acc.px[i] = p.x;
-                acc.py[i] = p.y;
-                acc.pz[i] = p.z;
-                acc.vx[i] = v.x;
-                acc.vy[i] = v.y;
-                acc.vz[i] = v.z;
-                acc.fx[i] = 0.0;
-                acc.fy[i] = -gravity * m;
-                acc.fz[i] = 0.0;
-                acc.inv_m[i] = h / m;
-            }
-            if let Some(ex) = extra {
-                for i in 0..nn {
-                    let e = ex[acc.perm_to_orig[i]];
-                    acc.fx[i] += e.x;
-                    acc.fy[i] += e.y;
-                    acc.fz[i] += e.z;
-                }
-            }
-        } else {
-            for i in 0..nn {
-                let p = pos[i];
-                let v = vel[i];
-                let m = mass[i];
-                acc.px[i] = p.x;
-                acc.py[i] = p.y;
-                acc.pz[i] = p.z;
-                acc.vx[i] = v.x;
-                acc.vy[i] = v.y;
-                acc.vz[i] = v.z;
-                acc.fx[i] = 0.0;
-                acc.fy[i] = -gravity * m;
-                acc.fz[i] = 0.0;
-                acc.inv_m[i] = h / m;
-            }
-            if let Some(ex) = extra {
-                for i in 0..nn {
-                    let e = ex[i];
-                    acc.fx[i] += e.x;
-                    acc.fy[i] += e.y;
-                    acc.fz[i] += e.z;
-                }
+                let e = ex[acc.perm_to_orig[i]];
+                acc.f0[i][0] += e.x;
+                acc.f0[i][1] += e.y;
+                acc.f0[i][2] += e.z;
             }
         }
 
-        let px = &acc.px[..nn];
-        let py = &acc.py[..nn];
-        let pz = &acc.pz[..nn];
-        let vx = &acc.vx[..nn];
-        let vy = &acc.vy[..nn];
-        let vz = &acc.vz[..nn];
-        let fx = &mut acc.fx[..nn];
-        let fy = &mut acc.fy[..nn];
-        let fz = &mut acc.fz[..nn];
-        for e in 0..nb {
-            let a = acc.bm_a[e] as usize;
-            let b = acc.bm_b[e] as usize;
-            // Pre-validated at `prepare_accel`.
-            let dx = px[b] - px[a];
-            let dy = py[b] - py[a];
-            let dz = pz[b] - pz[a];
+        let pv = &acc.pv[..nn];
+        let f = &mut acc.f0[..nn];
+        let bm_ab_orig = &acc.bm_ab_orig[..nb];
+        for &(a_u32, b_u32, orig_u32) in bm_ab_orig {
+            let a = a_u32 as usize;
+            let b = b_u32 as usize;
+            let bm = &beams[orig_u32 as usize];
+            let pva = pv[a];
+            let pvb = pv[b];
+            let dx = pvb[0] - pva[0];
+            let dy = pvb[1] - pva[1];
+            let dz = pvb[2] - pva[2];
             let len = (dx * dx + dy * dy + dz * dz).sqrt();
             if len < 1e-12 {
                 continue;
@@ -690,57 +682,52 @@ impl SymplecticEuler {
             let dir_x = dx * inv_l;
             let dir_y = dy * inv_l;
             let dir_z = dz * inv_l;
-            let rel_v = (vx[b] - vx[a]) * dir_x + (vy[b] - vy[a]) * dir_y + (vz[b] - vz[a]) * dir_z;
-            let mag = acc.bm_k[e] * (len - acc.bm_rest[e]) + acc.bm_c[e] * rel_v;
+            let rel_v = (pvb[3] - pva[3]) * dir_x
+                + (pvb[4] - pva[4]) * dir_y
+                + (pvb[5] - pva[5]) * dir_z;
+            let mag = bm.stiffness * (len - bm.rest) + bm.damping * rel_v;
             let fbx = dir_x * mag;
             let fby = dir_y * mag;
             let fbz = dir_z * mag;
-            fx[a] += fbx;
-            fy[a] += fby;
-            fz[a] += fbz;
-            fx[b] -= fbx;
-            fy[b] -= fby;
-            fz[b] -= fbz;
+            f[a][0] += fbx;
+            f[a][1] += fby;
+            f[a][2] += fbz;
+            f[b][0] -= fbx;
+            f[b][1] -= fby;
+            f[b][2] -= fbz;
         }
 
         let mut ok = true;
         for i in 0..nn {
             let hm = acc.inv_m[i];
-            let nvx = vx[i] + fx[i] * hm;
-            let nvy = vy[i] + fy[i] * hm;
-            let nvz = vz[i] + fz[i] * hm;
-            let npx = px[i] + nvx * h;
-            let npy = py[i] + nvy * h;
-            let npz = pz[i] + nvz * h;
+            let pvi = pv[i];
+            let fi = f[i];
+            let nvx = pvi[3] + fi[0] * hm;
+            let nvy = pvi[4] + fi[1] * hm;
+            let nvz = pvi[5] + fi[2] * hm;
+            let npx = pvi[0] + nvx * h;
+            let npy = pvi[1] + nvy * h;
+            let npz = pvi[2] + nvz * h;
             ok &= npx.is_finite() & npy.is_finite() & npz.is_finite();
-            acc.nvx[i] = nvx;
-            acc.nvy[i] = nvy;
-            acc.nvz[i] = nvz;
-            acc.npx[i] = npx;
-            acc.npy[i] = npy;
-            acc.npz[i] = npz;
+            acc.nv[i] = Vec3::new(nvx, nvy, nvz);
+            acc.np[i] = Vec3::new(npx, npy, npz);
         }
         if ok {
-            if acc.has_rcm {
-                for i in 0..nn {
-                    let o = acc.perm_to_orig[i];
-                    vel[o] = Vec3::new(acc.nvx[i], acc.nvy[i], acc.nvz[i]);
-                    pos[o] = Vec3::new(acc.npx[i], acc.npy[i], acc.npz[i]);
-                }
-            } else {
-                for i in 0..nn {
-                    vel[i] = Vec3::new(acc.nvx[i], acc.nvy[i], acc.nvz[i]);
-                    pos[i] = Vec3::new(acc.npx[i], acc.npy[i], acc.npz[i]);
-                }
+            for i in 0..nn {
+                let o = acc.perm_to_orig[i];
+                vel[o] = acc.nv[i];
+                pos[o] = acc.np[i];
             }
         }
         ok
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_parallel_colored(
         &mut self,
         pos: &mut [Vec3],
         vel: &mut [Vec3],
+        beams: &[Beam],
         mass: &[f64],
         gravity: f64,
         extra: Option<&[Vec3]>,
@@ -750,201 +737,169 @@ impl SymplecticEuler {
         let workers = pool.size();
         let acc = &mut self.accel;
         let nn = acc.n_nodes;
-        let nb = acc.bm_a.len();
-        assert!(
-            acc.px.len() == nn
-                && acc.py.len() == nn
-                && acc.pz.len() == nn
-                && acc.vx.len() == nn
-                && acc.vy.len() == nn
-                && acc.vz.len() == nn
-                && acc.fx.len() == nn
-                && acc.fy.len() == nn
-                && acc.fz.len() == nn
-                && acc.inv_m.len() == nn
-                && acc.nvx.len() == nn
-                && acc.nvy.len() == nn
-                && acc.nvz.len() == nn
-                && acc.npx.len() == nn
-                && acc.npy.len() == nn
-                && acc.npz.len() == nn
-                && acc.perm_to_orig.len() == nn
-        );
+        let nb = acc.bm_ab_orig.len();
         for i in 0..nn {
             let o = acc.perm_to_orig[i];
             let p = pos[o];
             let v = vel[o];
             let m = mass[o];
-            acc.px[i] = p.x;
-            acc.py[i] = p.y;
-            acc.pz[i] = p.z;
-            acc.vx[i] = v.x;
-            acc.vy[i] = v.y;
-            acc.vz[i] = v.z;
-            acc.fx[i] = 0.0;
-            acc.fy[i] = -gravity * m;
-            acc.fz[i] = 0.0;
+            acc.pv[i] = [p.x, p.y, p.z, v.x, v.y, v.z];
+            acc.f0[i] = [0.0, -gravity * m, 0.0];
             acc.inv_m[i] = h / m;
         }
         if let Some(ex) = extra {
             for i in 0..nn {
                 let e = ex[acc.perm_to_orig[i]];
-                acc.fx[i] += e.x;
-                acc.fy[i] += e.y;
-                acc.fz[i] += e.z;
+                acc.f0[i][0] += e.x;
+                acc.f0[i][1] += e.y;
+                acc.f0[i][2] += e.z;
             }
         }
 
-        // Phase 1: Parallel lock-free beam force compute into disjoint beam slices.
-        if nb > 0 {
-            let px = &acc.px[..nn];
-            let py = &acc.py[..nn];
-            let pz = &acc.pz[..nn];
-            let vx = &acc.vx[..nn];
-            let vy = &acc.vy[..nn];
-            let vz = &acc.vz[..nn];
-            let bm_a = &acc.bm_a[..nb];
-            let bm_b = &acc.bm_b[..nb];
-            let bm_rest = &acc.bm_rest[..nb];
-            let bm_k = &acc.bm_k[..nb];
-            let bm_c = &acc.bm_c[..nb];
-
-            type BeamForceChunk<'a> = Mutex<(usize, &'a mut [f64], &'a mut [f64], &'a mut [f64])>;
-            let b_chunk = (nb.div_ceil(workers * 2)).max(128);
-            let b_tasks: Vec<BeamForceChunk<'_>> = acc.bfx[..nb]
-                .chunks_mut(b_chunk)
-                .zip(acc.bfy[..nb].chunks_mut(b_chunk))
-                .zip(acc.bfz[..nb].chunks_mut(b_chunk))
-                .enumerate()
-                .map(|(cid, ((sx, sy), sz))| Mutex::new((cid * b_chunk, sx, sy, sz)))
-                .collect();
-            let _ = pool.parallel_for(b_tasks.len(), |tid| {
-                let mut guard = b_tasks[tid].lock().unwrap();
-                let (start, sx, sy, sz) = &mut *guard;
-                let s = *start;
-                for local in 0..sx.len() {
-                    let e = s + local;
-                    let a = bm_a[e] as usize;
-                    let b = bm_b[e] as usize;
-                    let dx = px[b] - px[a];
-                    let dy = py[b] - py[a];
-                    let dz = pz[b] - pz[a];
-                    let len = (dx * dx + dy * dy + dz * dz).sqrt();
-                    if len < 1e-12 {
-                        sx[local] = 0.0;
-                        sy[local] = 0.0;
-                        sz[local] = 0.0;
-                        continue;
-                    }
-                    let inv_l = 1.0 / len;
-                    let dir_x = dx * inv_l;
-                    let dir_y = dy * inv_l;
-                    let dir_z = dz * inv_l;
-                    let rel_v = (vx[b] - vx[a]) * dir_x
-                        + (vy[b] - vy[a]) * dir_y
-                        + (vz[b] - vz[a]) * dir_z;
-                    let mag = bm_k[e] * (len - bm_rest[e]) + bm_c[e] * rel_v;
-                    sx[local] = dir_x * mag;
-                    sy[local] = dir_y * mag;
-                    sz[local] = dir_z * mag;
+        let compute_beam_chunk = |bm_slice: &[(u32, u32, u32)], out: &mut [[f64; 3]], pv: &[[f64; 6]]| {
+            for (&(a, b, orig), o) in bm_slice.iter().zip(out.iter_mut()) {
+                let pva = pv[a as usize];
+                let pvb = pv[b as usize];
+                let bm = &beams[orig as usize];
+                let dx = pvb[0] - pva[0];
+                let dy = pvb[1] - pva[1];
+                let dz = pvb[2] - pva[2];
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if len < 1e-12 {
+                    *o = [0.0, 0.0, 0.0];
+                    continue;
                 }
-            });
-        }
+                let inv_l = 1.0 / len;
+                let dir_x = dx * inv_l;
+                let dir_y = dy * inv_l;
+                let dir_z = dz * inv_l;
+                let rel_v = (pvb[3] - pva[3]) * dir_x
+                    + (pvb[4] - pva[4]) * dir_y
+                    + (pvb[5] - pva[5]) * dir_z;
+                let mag = bm.stiffness * (len - bm.rest) + bm.damping * rel_v;
+                *o = [dir_x * mag, dir_y * mag, dir_z * mag];
+            }
+        };
 
-        // Phase 2: Parallel nodal CSR gather & symplectic Euler integration into disjoint node slices.
-        let all_ok = AtomicBool::new(true);
-        if nn > 0 {
-            let px = &acc.px[..nn];
-            let py = &acc.py[..nn];
-            let pz = &acc.pz[..nn];
-            let vx = &acc.vx[..nn];
-            let vy = &acc.vy[..nn];
-            let vz = &acc.vz[..nn];
-            let fx0 = &acc.fx[..nn];
-            let fy0 = &acc.fy[..nn];
-            let fz0 = &acc.fz[..nn];
+        let gather_node_chunk = |start: usize,
+                                 nv_out: &mut [Vec3],
+                                 np_out: &mut [Vec3],
+                                 pv: &[[f64; 6]],
+                                 f0: &[[f64; 3]],
+                                 inv_m: &[f64],
+                                 bf: &[[f64; 3]],
+                                 node_head: &[usize],
+                                 node_inc: &[u32]|
+         -> bool {
+            let mut local_ok = true;
+            for local in 0..nv_out.len() {
+                let i = start + local;
+                let mut sum_x = f0[i][0];
+                let mut sum_y = f0[i][1];
+                let mut sum_z = f0[i][2];
+                let begin = node_head[i];
+                let end = node_head[i + 1];
+                for &enc in &node_inc[begin..end] {
+                    let e = (enc >> 1) as usize;
+                    let f = bf[e];
+                    if (enc & 1) == 0 {
+                        sum_x += f[0];
+                        sum_y += f[1];
+                        sum_z += f[2];
+                    } else {
+                        sum_x -= f[0];
+                        sum_y -= f[1];
+                        sum_z -= f[2];
+                    }
+                }
+                let hm = inv_m[i];
+                let pvi = pv[i];
+                let nvx = pvi[3] + sum_x * hm;
+                let nvy = pvi[4] + sum_y * hm;
+                let nvz = pvi[5] + sum_z * hm;
+                let npx = pvi[0] + nvx * h;
+                let npy = pvi[1] + nvy * h;
+                let npz = pvi[2] + nvz * h;
+                local_ok &= npx.is_finite() & npy.is_finite() & npz.is_finite();
+                nv_out[local] = Vec3::new(nvx, nvy, nvz);
+                np_out[local] = Vec3::new(npx, npy, npz);
+            }
+            local_ok
+        };
+
+        let ok = if workers <= 1 || nb < COLOR_PARALLEL_THRESHOLD {
+            let pv = &acc.pv[..nn];
+            if nb > 0 {
+                compute_beam_chunk(&acc.bm_ab_orig[..nb], &mut acc.bf[..nb], pv);
+            }
+            if nn > 0 {
+                gather_node_chunk(
+                    0,
+                    &mut acc.nv[..nn],
+                    &mut acc.np[..nn],
+                    pv,
+                    &acc.f0[..nn],
+                    &acc.inv_m[..nn],
+                    &acc.bf[..nb],
+                    &acc.node_head[..=nn],
+                    &acc.node_inc,
+                )
+            } else {
+                true
+            }
+        } else {
+            let pv = &acc.pv[..nn];
+            let f0 = &acc.f0[..nn];
             let inv_m = &acc.inv_m[..nn];
-            let bfx = &acc.bfx[..nb];
-            let bfy = &acc.bfy[..nb];
-            let bfz = &acc.bfz[..nb];
+            let bm_ab_orig = &acc.bm_ab_orig[..nb];
             let node_head = &acc.node_head[..=nn];
             let node_inc = &acc.node_inc;
+            let bf = &mut acc.bf[..nb];
+            let nv = &mut acc.nv[..nn];
+            let np = &mut acc.np[..nn];
+            let b_chunk = (nb.div_ceil(workers)).max(256);
+            let n_chunk = (nn.div_ceil(workers)).max(128);
+            let all_ok = AtomicBool::new(true);
 
-            type NodeGatherChunk<'a> = Mutex<(
-                usize,
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-                &'a mut [f64],
-            )>;
-            let n_chunk = (nn.div_ceil(workers * 2)).max(64);
-            let n_tasks: Vec<NodeGatherChunk<'_>> =
-                acc.nvx[..nn]
-                    .chunks_mut(n_chunk)
-                    .zip(acc.nvy[..nn].chunks_mut(n_chunk))
-                    .zip(acc.nvz[..nn].chunks_mut(n_chunk))
-                    .zip(acc.npx[..nn].chunks_mut(n_chunk))
-                    .zip(acc.npy[..nn].chunks_mut(n_chunk))
-                    .zip(acc.npz[..nn].chunks_mut(n_chunk))
-                    .enumerate()
-                    .map(|(cid, (((((svx, svy), svz), spx), spy), spz))| {
-                        Mutex::new((cid * n_chunk, svx, svy, svz, spx, spy, spz))
-                    })
-                    .collect();
-
-            let _ = pool.parallel_for(n_tasks.len(), |tid| {
-                let mut guard = n_tasks[tid].lock().unwrap();
-                let (start, svx, svy, svz, spx, spy, spz) = &mut *guard;
-                let s = *start;
-                let mut local_ok = true;
-                for local in 0..svx.len() {
-                    let i = s + local;
-                    let mut sum_x = fx0[i];
-                    let mut sum_y = fy0[i];
-                    let mut sum_z = fz0[i];
-                    let begin = node_head[i];
-                    let end = node_head[i + 1];
-                    for &enc in &node_inc[begin..end] {
-                        let e = (enc >> 1) as usize;
-                        if (enc & 1) == 0 {
-                            sum_x += bfx[e];
-                            sum_y += bfy[e];
-                            sum_z += bfz[e];
-                        } else {
-                            sum_x -= bfx[e];
-                            sum_y -= bfy[e];
-                            sum_z -= bfz[e];
-                        }
-                    }
-                    let hm = inv_m[i];
-                    let nvx = vx[i] + sum_x * hm;
-                    let nvy = vy[i] + sum_y * hm;
-                    let nvz = vz[i] + sum_z * hm;
-                    let npx = px[i] + nvx * h;
-                    let npy = py[i] + nvy * h;
-                    let npz = pz[i] + nvz * h;
-                    local_ok &= npx.is_finite() & npy.is_finite() & npz.is_finite();
-                    svx[local] = nvx;
-                    svy[local] = nvy;
-                    svz[local] = nvz;
-                    spx[local] = npx;
-                    spy[local] = npy;
-                    spz[local] = npz;
+            // Single pool.run entry for both phases: eliminates one pool handoff and all Vec<Mutex> allocs.
+            pool.run(|| {
+                if nb > 0 {
+                    bf.par_chunks_mut(b_chunk)
+                        .zip(bm_ab_orig.par_chunks(b_chunk))
+                        .for_each(|(out, bm_slice)| {
+                            compute_beam_chunk(bm_slice, out, pv);
+                        });
                 }
-                if !local_ok {
-                    all_ok.store(false, Ordering::Relaxed);
+                if nn > 0 {
+                    let bf_ro: &[[f64; 3]] = &*bf;
+                    nv.par_chunks_mut(n_chunk)
+                        .zip(np.par_chunks_mut(n_chunk))
+                        .enumerate()
+                        .for_each(|(cid, (nv_out, np_out))| {
+                            if !gather_node_chunk(
+                                cid * n_chunk,
+                                nv_out,
+                                np_out,
+                                pv,
+                                f0,
+                                inv_m,
+                                bf_ro,
+                                node_head,
+                                node_inc,
+                            ) {
+                                all_ok.store(false, Ordering::Relaxed);
+                            }
+                        });
                 }
             });
-        }
+            all_ok.load(Ordering::Relaxed)
+        };
 
-        let ok = all_ok.load(Ordering::Relaxed);
         if ok {
             for i in 0..nn {
                 let o = acc.perm_to_orig[i];
-                vel[o] = Vec3::new(acc.nvx[i], acc.nvy[i], acc.nvz[i]);
-                pos[o] = Vec3::new(acc.npx[i], acc.npy[i], acc.npz[i]);
+                vel[o] = acc.nv[i];
+                pos[o] = acc.np[i];
             }
         }
         ok

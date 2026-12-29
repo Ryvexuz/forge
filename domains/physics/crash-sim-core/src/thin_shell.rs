@@ -138,6 +138,30 @@ impl ShellMaterial {
         let tail_h = (self.hardening_modulus_pa * 0.1).max(1.0e6);
         (last[1] + tail_h * (eps_p - last[0]), tail_h)
     }
+
+    /// Evaluates quasi-static flow stress `sigma_y(eps_p)` without computing the tangent slope.
+    #[inline]
+    pub fn flow_stress(&self, eps_p: f64) -> f64 {
+        if self.hardening_curve.is_empty() {
+            return self.yield_stress_pa + self.hardening_modulus_pa * eps_p.max(0.0);
+        }
+        let curve = &self.hardening_curve;
+        if eps_p <= curve[0][0] {
+            return curve[0][1];
+        }
+        for w in curve.windows(2) {
+            let [e0, s0] = w[0];
+            let [e1, s1] = w[1];
+            if eps_p <= e1 {
+                let de = (e1 - e0).max(1.0e-12);
+                let slope = ((s1 - s0) / de).max(0.0);
+                return s0 + slope * (eps_p - e0);
+            }
+        }
+        let last = curve[curve.len() - 1];
+        let tail_h = (self.hardening_modulus_pa * 0.1).max(1.0e6);
+        last[1] + tail_h * (eps_p - last[0])
+    }
 }
 
 /// 6-DOF shell finite element node.
@@ -380,7 +404,17 @@ pub struct ThinShellSim {
     roll_rot: Vec<DQuat>,
     roll_omega: Vec<Vec3>,
     sc_cells: Vec<(u64, usize)>,
+    sc_table: Vec<(u64, u32, u32)>,
+    sc_mask: usize,
+    last_self_contact_pe_j: f64,
     sc_step_counter: usize,
+}
+
+const SC_EMPTY: u64 = u64::MAX;
+
+#[inline(always)]
+fn sc_slot(key: u64, mask: usize) -> usize {
+    (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask
 }
 
 #[inline]
@@ -465,6 +499,9 @@ impl ThinShellSim {
             roll_rot: vec![DQuat::IDENTITY; n],
             roll_omega: vec![Vec3::ZERO; n],
             sc_cells: Vec::with_capacity(n),
+            sc_table: Vec::new(),
+            sc_mask: 0,
+            last_self_contact_pe_j: 0.0,
             sc_step_counter: 0,
         };
         sim.initialize_nodal_masses_if_zero();
@@ -509,7 +546,8 @@ impl ThinShellSim {
     pub fn record_initial_energy(&mut self) {
         self.compute_forces(false);
         self.initial_ke_j = self.kinetic_energy_j();
-        self.initial_total_e_j = self.initial_ke_j + self.potential_energy_j();
+        self.initial_total_e_j =
+            self.initial_ke_j + self.potential_energy_with_sc(self.last_self_contact_pe_j);
     }
 
     pub fn kinetic_energy_j(&self) -> f64 {
@@ -530,6 +568,15 @@ impl ThinShellSim {
     }
 
     pub fn potential_energy_j(&self) -> f64 {
+        let sc_pe = if self.cfg.self_contact_enabled {
+            self.self_contact_potential_j()
+        } else {
+            0.0
+        };
+        self.potential_energy_with_sc(sc_pe)
+    }
+
+    fn potential_energy_with_sc(&self, self_contact_pe: f64) -> f64 {
         let mut pe = 0.0_f64;
         for n in &self.nodes {
             if !n.fixed_trans[1] {
@@ -558,7 +605,7 @@ impl ThinShellSim {
             }
         }
         if self.cfg.self_contact_enabled {
-            pe += self.self_contact_potential_j();
+            pe += self_contact_pe;
         }
         pe
     }
@@ -591,6 +638,25 @@ impl ThinShellSim {
         &self.torques
     }
 
+    #[inline(always)]
+    fn lookup_sc_cell(&self, key: u64) -> &[(u64, usize)] {
+        if self.sc_table.is_empty() {
+            return &[];
+        }
+        let mask = self.sc_mask;
+        let mut idx = sc_slot(key, mask);
+        loop {
+            let (k, start, end) = self.sc_table[idx];
+            if k == key {
+                return &self.sc_cells[start as usize..end as usize];
+            }
+            if k == SC_EMPTY {
+                return &[];
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
     fn self_contact_potential_j(&self) -> f64 {
         let r = self.cfg.self_contact_thickness_m;
         if r <= 0.0 || self.nodes.len() < 4 || self.sc_cells.is_empty() {
@@ -609,17 +675,16 @@ impl ThinShellSim {
                 for dy in -1..=1 {
                     for dz in -1..=1 {
                         let key = hash_cell(gx + dx, gy + dy, gz + dz);
-                        let start = self.sc_cells.partition_point(|&(k, _)| k < key);
-                        for &(k, j) in &self.sc_cells[start..] {
-                            if k != key {
-                                break;
-                            }
-                            if j <= i || self.excluded_pairs.contains(&pair_key(i, j)) {
+                        for &(_, j) in self.lookup_sc_cell(key) {
+                            if j <= i {
                                 continue;
                             }
                             let d = self.nodes[j].pos - pi;
                             let d2 = d.length_sq();
                             if d2 < r2 && d2 > 1.0e-18 {
+                                if self.excluded_pairs.contains(&pair_key(i, j)) {
+                                    continue;
+                                }
                                 let pen = r - d2.sqrt();
                                 pe += 0.5 * k_sc * pen * pen;
                             }
@@ -641,6 +706,31 @@ impl ThinShellSim {
             }
         }
         self.sc_cells.sort_unstable_by_key(|&(k, _)| k);
+        let n = self.sc_cells.len();
+        if n == 0 {
+            self.sc_table.clear();
+            self.sc_mask = 0;
+            return;
+        }
+        let cap = (n * 4).next_power_of_two().max(64);
+        self.sc_table.clear();
+        self.sc_table.resize(cap, (SC_EMPTY, 0, 0));
+        let mask = cap - 1;
+        self.sc_mask = mask;
+        let mut start = 0usize;
+        while start < n {
+            let key = self.sc_cells[start].0;
+            let mut end = start + 1;
+            while end < n && self.sc_cells[end].0 == key {
+                end += 1;
+            }
+            let mut slot = sc_slot(key, mask);
+            while self.sc_table[slot].0 != SC_EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            self.sc_table[slot] = (key, start as u32, end as u32);
+            start = end;
+        }
     }
 
     /// Evaluates internal BT shell forces, hourglass control, spot-welds, barrier, and self-contact.
@@ -686,6 +776,7 @@ impl ThinShellSim {
         self.last_wall_force_n = wall_f_sum;
 
         // Self-contact via sorted spatial hash (rebuild sorted buckets every ~10 us physical interval)
+        let mut sc_pe = 0.0_f64;
         if self.cfg.self_contact_enabled && self.cfg.self_contact_thickness_m > 0.0 {
             let sc_stride = (1.0e-5 / h.max(1.0e-9)).round().clamp(1.0, 16.0) as usize;
             if !advance_state || self.sc_step_counter.is_multiple_of(sc_stride) || self.sc_cells.is_empty() {
@@ -698,32 +789,51 @@ impl ThinShellSim {
             let inv_r = 1.0 / r.max(1.0e-4);
             let r2 = r * r;
             let k_sc = self.cfg.self_contact_stiffness_n_m;
-            for i in 0..self.nodes.len() {
-                let pi = self.nodes[i].pos;
-                let Some((gx, gy, gz)) = hash_cell_opt(pi, inv_r) else {
-                    continue;
-                };
-                for dx in -1..=1 {
-                    for dy in -1..=1 {
-                        for dz in -1..=1 {
-                            let key = hash_cell(gx + dx, gy + dy, gz + dz);
-                            let start = self.sc_cells.partition_point(|&(k, _)| k < key);
-                            for &(k, j) in &self.sc_cells[start..] {
-                                if k != key {
-                                    break;
-                                }
-                                if j <= i || self.excluded_pairs.contains(&pair_key(i, j)) {
-                                    continue;
-                                }
-                                let d = self.nodes[j].pos - pi;
-                                let d2 = d.length_sq();
-                                if d2 < r2 && d2 > 1.0e-18 {
-                                    let dist = d2.sqrt();
-                                    let pen = r - dist;
-                                    let dir = d * (1.0 / dist);
-                                    let f = dir * (k_sc * pen);
-                                    self.forces[i] -= f;
-                                    self.forces[j] += f;
+            let track_sc_pe = self.nodes.len() >= 4 && !self.sc_cells.is_empty();
+            let sc_table = &self.sc_table;
+            let sc_mask = self.sc_mask;
+            let sc_cells = &self.sc_cells;
+            if !sc_table.is_empty() {
+                for i in 0..self.nodes.len() {
+                    let pi = self.nodes[i].pos;
+                    let Some((gx, gy, gz)) = hash_cell_opt(pi, inv_r) else {
+                        continue;
+                    };
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            for dz in -1..=1 {
+                                let key = hash_cell(gx + dx, gy + dy, gz + dz);
+                                let mut slot = sc_slot(key, sc_mask);
+                                let slice = loop {
+                                    let (k, start, end) = sc_table[slot];
+                                    if k == key {
+                                        break &sc_cells[start as usize..end as usize];
+                                    }
+                                    if k == SC_EMPTY {
+                                        break &[][..];
+                                    }
+                                    slot = (slot + 1) & sc_mask;
+                                };
+                                for &(_, j) in slice {
+                                    if j <= i {
+                                        continue;
+                                    }
+                                    let d = self.nodes[j].pos - pi;
+                                    let d2 = d.length_sq();
+                                    if d2 < r2 && d2 > 1.0e-18 {
+                                        if self.excluded_pairs.contains(&pair_key(i, j)) {
+                                            continue;
+                                        }
+                                        let dist = d2.sqrt();
+                                        let pen = r - dist;
+                                        if track_sc_pe {
+                                            sc_pe += 0.5 * k_sc * pen * pen;
+                                        }
+                                        let dir = d * (1.0 / dist);
+                                        let f = dir * (k_sc * pen);
+                                        self.forces[i] -= f;
+                                        self.forces[j] += f;
+                                    }
                                 }
                             }
                         }
@@ -731,6 +841,7 @@ impl ThinShellSim {
                 }
             }
         }
+        self.last_self_contact_pe_j = sc_pe;
 
         // Spot-weld constraints
         let sw_fail_on = self.cfg.spotweld_failure_enabled;
@@ -956,10 +1067,17 @@ impl ThinShellSim {
             let nu = el.mat.poissons_ratio;
             let g_mod = young / (2.0 * (1.0 + nu));
             let c_plane = young / (1.0 - nu * nu);
+            let half_over_young = 0.5 / young;
+            let two_nu = 2.0 * nu;
+            let two_one_plus_nu = 2.0 * (1.0 + nu);
             let k_shear = 5.0 / 6.0;
             let thick = el.thickness;
+            let half_thick = 0.5 * thick;
             let nip = el.ip.len();
             let (zetas, weights) = gauss_lobatto_rule(nip);
+            let mem_rate2 = eps_dot_xx_m * eps_dot_xx_m
+                + eps_dot_yy_m * eps_dot_yy_m
+                + 0.5 * gam_dot_xy_m * gam_dot_xy_m;
 
             let mut n_xx = 0.0;
             let mut n_yy = 0.0;
@@ -971,8 +1089,8 @@ impl ThinShellSim {
             let mut max_ep = 0.0_f64;
 
             for k in 0..nip {
-                let zk = 0.5 * thick * zetas[k];
-                let dzk = 0.5 * thick * weights[k];
+                let zk = half_thick * zetas[k];
+                let dzk = half_thick * weights[k];
                 let deps_xx = (eps_dot_xx_m + zk * kap_dot_xx) * h;
                 let deps_yy = (eps_dot_yy_m + zk * kap_dot_yy) * h;
                 let dgam_xy = (gam_dot_xy_m + zk * kap_dot_xy) * h;
@@ -993,79 +1111,85 @@ impl ThinShellSim {
                 let mut d_wp = 0.0;
 
                 if advance_state && plasticity_on {
-                    let vm_tr = (s_tr_xx * s_tr_xx - s_tr_xx * s_tr_yy + s_tr_yy * s_tr_yy
+                    let vm_tr2 = (s_tr_xx * s_tr_xx - s_tr_xx * s_tr_yy + s_tr_yy * s_tr_yy
                         + 3.0 * s_tr_xy * s_tr_xy)
-                        .max(0.0)
-                        .sqrt();
-                    let eff_rate = (eps_dot_xx_m * eps_dot_xx_m
-                        + eps_dot_yy_m * eps_dot_yy_m
-                        + 0.5 * gam_dot_xy_m * gam_dot_xy_m
-                        + (zk * kap_dot_xx).powi(2)
-                        + (zk * kap_dot_yy).powi(2))
-                    .sqrt();
-                    let rate_mult = if rate_on && el.mat.cowper_symonds_d > 0.0 && eff_rate > 0.0 {
-                        1.0 + libm::pow(
-                            eff_rate / el.mat.cowper_symonds_d,
-                            1.0 / el.mat.cowper_symonds_p.max(0.5),
-                        )
-                    } else {
-                        1.0
-                    };
-                    let (sig_stat0, _) = el.mat.flow_stress_and_tangent(st_prev.eps_p);
-                    if vm_tr > sig_stat0 * rate_mult {
-                        // Simo-Taylor plane-stress J2 radial return in (p1, p2, p3) coordinates
-                        let p1_tr = s_tr_xx + s_tr_yy;
-                        let p2_tr = s_tr_xx - s_tr_yy;
-                        let p3_tr = s_tr_xy;
-                        let k1 = young / (3.0 * (1.0 - nu));
-                        let k2 = 2.0 * g_mod;
-
-                        let mut dgam = 0.0_f64;
-                        for _iter in 0..8 {
-                            let d1 = 1.0 + k1 * dgam;
-                            let d2 = 1.0 + k2 * dgam;
-                            let p1 = p1_tr / d1;
-                            let p2 = p2_tr / d2;
-                            let p3 = p3_tr / d2;
-                            let vm2 = (0.25 * p1 * p1 + 0.75 * p2 * p2 + 3.0 * p3 * p3).max(0.0);
-                            let vm = vm2.sqrt();
-                            let dep = (2.0 / 3.0) * dgam * vm;
-                            let (sig_stat, h_mod) = el.mat.flow_stress_and_tangent(st_prev.eps_p + dep);
-                            let sig_y = sig_stat * rate_mult;
-                            let res = vm - sig_y;
-                            if res.abs() <= 1.0e-5 * sig_y.max(1.0) {
-                                break;
-                            }
-                            let d_vm2_dg = -0.5 * p1 * p1 * k1 / d1
-                                - (1.5 * p2 * p2 + 6.0 * p3 * p3) * k2 / d2;
-                            let d_vm_dg = if vm > 1.0e-12 {
-                                0.5 * d_vm2_dg / vm
+                        .max(0.0);
+                    let sig_stat0 = el.mat.flow_stress(st_prev.eps_p);
+                    // Cowper-Symonds rate_mult >= 1.0 always, so elastic layers strictly
+                    // below static yield cannot yield; skip sqrt, eff_rate, and libm::pow.
+                    let needs_check = sig_stat0 <= 0.0
+                        || vm_tr2 >= sig_stat0 * sig_stat0 * (1.0 - 1.0e-12);
+                    if needs_check {
+                        let vm_tr = vm_tr2.sqrt();
+                        if vm_tr > sig_stat0 || sig_stat0 < 0.0 {
+                            let eff_rate = (mem_rate2
+                                + (zk * kap_dot_xx).powi(2)
+                                + (zk * kap_dot_yy).powi(2))
+                            .sqrt();
+                            let rate_mult = if rate_on && el.mat.cowper_symonds_d > 0.0 && eff_rate > 0.0 {
+                                1.0 + libm::pow(
+                                    eff_rate / el.mat.cowper_symonds_d,
+                                    1.0 / el.mat.cowper_symonds_p.max(0.5),
+                                )
                             } else {
-                                -k2
+                                1.0
                             };
-                            let d_sig_dg = (2.0 / 3.0) * h_mod * rate_mult * (vm + dgam * d_vm_dg);
-                            let df = d_vm_dg - d_sig_dg;
-                            if df.abs() > 1.0e-12 {
-                                dgam = (dgam - res / df).max(0.0);
-                            } else {
-                                break;
+                            if vm_tr > sig_stat0 * rate_mult {
+                                // Simo-Taylor plane-stress J2 radial return in (p1, p2, p3) coordinates
+                                let p1_tr = s_tr_xx + s_tr_yy;
+                                let p2_tr = s_tr_xx - s_tr_yy;
+                                let p3_tr = s_tr_xy;
+                                let k1 = young / (3.0 * (1.0 - nu));
+                                let k2 = 2.0 * g_mod;
+
+                                let mut dgam = 0.0_f64;
+                                for _iter in 0..8 {
+                                    let d1 = 1.0 + k1 * dgam;
+                                    let d2 = 1.0 + k2 * dgam;
+                                    let p1 = p1_tr / d1;
+                                    let p2 = p2_tr / d2;
+                                    let p3 = p3_tr / d2;
+                                    let vm2 = (0.25 * p1 * p1 + 0.75 * p2 * p2 + 3.0 * p3 * p3).max(0.0);
+                                    let vm = vm2.sqrt();
+                                    let dep = (2.0 / 3.0) * dgam * vm;
+                                    let (sig_stat, h_mod) = el.mat.flow_stress_and_tangent(st_prev.eps_p + dep);
+                                    let sig_y = sig_stat * rate_mult;
+                                    let res = vm - sig_y;
+                                    if res.abs() <= 1.0e-5 * sig_y.max(1.0) {
+                                        break;
+                                    }
+                                    let d_vm2_dg = -0.5 * p1 * p1 * k1 / d1
+                                        - (1.5 * p2 * p2 + 6.0 * p3 * p3) * k2 / d2;
+                                    let d_vm_dg = if vm > 1.0e-12 {
+                                        0.5 * d_vm2_dg / vm
+                                    } else {
+                                        -k2
+                                    };
+                                    let d_sig_dg = (2.0 / 3.0) * h_mod * rate_mult * (vm + dgam * d_vm_dg);
+                                    let df = d_vm_dg - d_sig_dg;
+                                    if df.abs() > 1.0e-12 {
+                                        dgam = (dgam - res / df).max(0.0);
+                                    } else {
+                                        break;
+                                    }
+                                }
+
+                                let d1 = 1.0 + k1 * dgam;
+                                let d2 = 1.0 + k2 * dgam;
+                                let p1 = p1_tr / d1;
+                                let p2 = p2_tr / d2;
+                                let p3 = p3_tr / d2;
+                                s_xx = 0.5 * (p1 + p2);
+                                s_yy = 0.5 * (p1 - p2);
+                                s_xy = p3;
+                                let vm = (s_xx * s_xx - s_xx * s_yy + s_yy * s_yy + 3.0 * s_xy * s_xy)
+                                    .max(0.0)
+                                    .sqrt();
+                                let dep = (2.0 / 3.0) * dgam * vm;
+                                ep_new = st_prev.eps_p + dep;
+                                d_wp = vm * dep;
                             }
                         }
-
-                        let d1 = 1.0 + k1 * dgam;
-                        let d2 = 1.0 + k2 * dgam;
-                        let p1 = p1_tr / d1;
-                        let p2 = p2_tr / d2;
-                        let p3 = p3_tr / d2;
-                        s_xx = 0.5 * (p1 + p2);
-                        s_yy = 0.5 * (p1 - p2);
-                        s_xy = p3;
-                        let vm = (s_xx * s_xx - s_xx * s_yy + s_yy * s_yy + 3.0 * s_xy * s_xy)
-                            .max(0.0)
-                            .sqrt();
-                        let dep = (2.0 / 3.0) * dgam * vm;
-                        ep_new = st_prev.eps_p + dep;
-                        d_wp = vm * dep;
                     }
                 }
 
@@ -1091,10 +1215,10 @@ impl ThinShellSim {
                 m_xy += dzk * zk * s_eval_xy;
 
                 // Elastic strain energy density: 0.5/E * (sxx^2 - 2 nu sxx syy + syy^2 + 2(1+nu) sxy^2)
-                let w_el = (0.5 / young)
-                    * (s_eval_xx * s_eval_xx - 2.0 * nu * s_eval_xx * s_eval_yy
+                let w_el = half_over_young
+                    * (s_eval_xx * s_eval_xx - two_nu * s_eval_xx * s_eval_yy
                         + s_eval_yy * s_eval_yy
-                        + 2.0 * (1.0 + nu) * s_eval_xy * s_eval_xy);
+                        + two_one_plus_nu * s_eval_xy * s_eval_xy);
                 int_e_el += area * dzk * w_el;
             }
             el.last_max_eps_p = max_ep;
@@ -1130,6 +1254,7 @@ impl ThinShellSim {
             let mut lty = [0.0_f64; 4];
             let ltz = [0.0_f64; 4];
 
+            let area_sqrt = area.sqrt();
             if !el.is_tri {
                 let h_vec = [1.0, -1.0, 1.0, -1.0];
                 let hx: f64 = h_vec.iter().zip(&lx).map(|(a, b)| a * b).sum();
@@ -1173,13 +1298,13 @@ impl ThinShellSim {
                     * c_wave
                     * thick
                     * (bb_cc * area).sqrt()
-                    * area.sqrt()
+                    * area_sqrt
                     / gamma_sq;
                 let cb_visc = hg_v_alpha
                     * el.mat.density_kg_m3
                     * c_wave
                     * (thick * thick * thick / 12.0)
-                    * area.sqrt()
+                    * area_sqrt
                     / gamma_sq;
 
                 let fx_hg = km_hg * qx_hg + cm_visc * qdot_x;
@@ -1210,7 +1335,7 @@ impl ThinShellSim {
 
             // Rayleigh-like membrane/shear viscous damping (0 when damping_ratio == 0)
             let c_damp_m = if damp_ratio > 0.0 {
-                let k_eq = young * thick * area.sqrt();
+                let k_eq = young * thick * area_sqrt;
                 let m_el = area * thick * el.mat.density_kg_m3;
                 2.0 * damp_ratio * (k_eq * m_el).sqrt()
             } else {
@@ -1378,7 +1503,8 @@ impl ThinShellSim {
         }
 
         self.time_s += h;
-        let e_now = self.kinetic_energy_j() + self.potential_energy_j();
+        let e_now =
+            self.kinetic_energy_j() + self.potential_energy_with_sc(self.last_self_contact_pe_j);
         let accounted = e_now
             + self.plastic_loss_j
             + self.damping_loss_j
