@@ -460,6 +460,8 @@ pub struct LevelEditor {
     /// The step before the oldest one kept.
     base: u64,
     saved: Option<u64>,
+    /// The step that is on its way to the disk.
+    saving: Option<u64>,
     drag: Option<Vec<Dragged>>,
     /// What the drag is for things that a cutscene leads.
     gesture: u64,
@@ -502,6 +504,7 @@ impl LevelEditor {
             next_step: 1,
             base: 0,
             saved: Some(0),
+            saving: None,
             drag: None,
             gesture: 0,
             stroke: None,
@@ -961,8 +964,10 @@ impl LevelEditor {
             selection: before,
             token,
         };
-        let joins =
-            |last: &mut Step| token.is_some() && last.token == token && self.saved != Some(last.id);
+        let kept = [self.saved, self.saving];
+        let joins = |last: &mut Step| {
+            token.is_some() && last.token == token && !kept.contains(&Some(last.id))
+        };
         if let Some(last) = self.undo.pop_if(joins) {
             step.parts.merge(last.parts);
             step.selection = last.selection;
@@ -1253,6 +1258,19 @@ impl LevelEditor {
             return;
         }
         self.saved = Some(self.current_step());
+    }
+
+    /// The step that the level now has last, for [`Self::end_saving`]. Later edits do not join it.
+    pub(crate) fn begin_saving(&mut self) -> u64 {
+        let step = self.current_step();
+        self.saving = Some(step);
+        step
+    }
+
+    /// The level as it was after that step is saved, or none.
+    pub(crate) fn end_saving(&mut self, saved: Option<u64>) {
+        self.saving = None;
+        self.saved = saved.or(self.saved);
     }
 }
 

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 
 use animation_core::graph_def::GraphDef;
 use asset_db::catalog::{gltf_json, resolve_uri};
@@ -16,8 +17,10 @@ use foundation::vec::{DVec3, Vec3};
 use game_runtime::world::{Game, GameOptions, Model, PathScene, Project, SoundBank};
 use game_ui::{FileUse, ScreenDef};
 use live_link::land::{Land, TILE};
+use live_link::level::LevelError;
 use live_link::level_document::{
     Asset, AssetKind, Components, Decal, Effect, Entity, LevelDocument, Sequence, Sound, Terrain,
+    write_level,
 };
 use materials::MaterialFile;
 use minds::MindDef;
@@ -68,6 +71,28 @@ pub struct Session {
     pub(crate) recorder: Option<Recorder>,
     /// Whether a command runs that is written down as a whole.
     pub(crate) noting: bool,
+    /// Whether saving goes on beside the window.
+    pub(crate) beside: bool,
+    writing: Option<Writing>,
+    /// What became of the last one, until somebody asks.
+    written: Option<Result<(), EditError>>,
+}
+
+/// The level on its way to the disk. Dropping it waits until it is there.
+struct Writing {
+    path: PathBuf,
+    /// The step that the text has last.
+    step: u64,
+    thread: Option<JoinHandle<Result<Option<Stamp>, LevelError>>>,
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            // Nobody is left who could be told.
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Opens the file of large ground. Tiles are read from it when they are needed.
@@ -212,6 +237,9 @@ impl Session {
             scripting: false,
             recorder: None,
             noting: false,
+            beside: false,
+            writing: None,
+            written: None,
         })
     }
 
@@ -403,9 +431,10 @@ impl Session {
             .collect()
     }
 
-    /// Whether another program changed or removed the level file.
+    /// Whether another program changed or removed the level file. Nobody can tell while it is
+    /// written here.
     pub fn changed_outside(&self) -> bool {
-        Stamp::of(&self.path) != self.file
+        self.writing.is_none() && Stamp::of(&self.path) != self.file
     }
 
     // --- Adding files ------------------------------------------------------
@@ -1100,6 +1129,7 @@ impl Session {
     /// If another program changed the level file, this is refused unless
     /// `replace` says that its changes may go.
     pub fn save(&mut self, replace: bool) -> Result<(), EditError> {
+        self.finish_saving();
         if !replace && self.changed_outside() {
             return refuse(format!(
                 "{} was changed by another program since it was opened",
@@ -1107,12 +1137,52 @@ impl Session {
             ));
         }
         let path = self.path.clone();
-        self.write(&path)
+        // What a script does counts as saved in another way.
+        match self.beside && !self.editor.grouping() {
+            true => self.write_beside(&path),
+            false => self.write(&path),
+        }
+    }
+
+    /// Whether [`Self::save`] only begins, and a thread waits for the disk, which can take a
+    /// second. [`Self::take_saved`] tells the rest, and the level counts as changed until then.
+    /// Whatever needs the file waits for the thread.
+    pub fn save_beside(&mut self, beside: bool) {
+        self.beside = beside;
+    }
+
+    /// Whether the level is on its way to the disk.
+    pub fn is_saving(&self) -> bool {
+        self.writing.is_some()
+    }
+
+    /// Waits until the level is on the disk, if it is on its way there.
+    pub fn finish_saving(&mut self) {
+        let Some(mut writing) = self.writing.take() else {
+            return;
+        };
+        let done = writing.thread.take().map(JoinHandle::join);
+        let done = match done {
+            Some(Ok(done)) => done.map_err(EditError::from),
+            _ => refuse(format!("{}: writing it broke off", writing.path.display())),
+        };
+        self.editor.end_saving(done.is_ok().then_some(writing.step));
+        self.written = Some(done.map(|file| self.file = file));
+    }
+
+    /// What became of a level that was saved beside the window, once.
+    pub fn take_saved(&mut self) -> Option<Result<(), EditError>> {
+        let thread = self.writing.as_ref().and_then(|w| w.thread.as_ref());
+        if thread.is_some_and(JoinHandle::is_finished) {
+            self.finish_saving();
+        }
+        self.written.take()
     }
 
     /// Save the level as another file and go on with that one. It has to stay
     /// in the project, because asset paths start there.
     pub fn save_as(&mut self, path: &Path, replace: bool) -> Result<(), EditError> {
+        self.finish_saving();
         let there = path.symlink_metadata().is_ok();
         if there && !replace {
             return refuse(format!("{} is already there", path.display()));
@@ -1145,12 +1215,34 @@ impl Session {
         Ok(())
     }
 
+    fn write_beside(&mut self, path: &Path) -> Result<(), EditError> {
+        let (mut level, _) = self.current();
+        self.save_land(&mut level, path)?;
+        let text = level.to_text()?;
+        let file = path.to_path_buf();
+        let thread = threads::spawn_beside("save level", move || {
+            write_level(&file, &text)?;
+            Ok(Stamp::of(&file))
+        });
+        let Ok(thread) = thread else {
+            return self.write(path);
+        };
+        self.editor.refresh_assets(level.assets);
+        self.writing = Some(Writing {
+            path: path.to_path_buf(),
+            step: self.editor.begin_saving(),
+            thread: Some(thread),
+        });
+        Ok(())
+    }
+
     /// Goes on after files of the project were moved, and maybe the level with them. `new_path`
     /// says where a file is now. The steps to undo stay.
     ///
     /// `false` if that cannot be done, because the level has unsaved changes or its file has
     /// changed in other ways as well. Nothing has happened then, and the level can be read again.
     pub fn follow(&mut self, new_path: &dyn Fn(&str) -> Option<String>) -> Result<bool, EditError> {
+        self.finish_saving();
         if self.editor.is_dirty() {
             return Ok(false);
         }
@@ -1183,6 +1275,7 @@ impl Session {
 
     /// Read the level file again and forget all changes and steps.
     pub fn reload(&mut self) -> Result<(), EditError> {
+        self.finish_saving();
         let file = Stamp::of(&self.path);
         self.go_on_with(LevelDocument::load_from_path(&self.path)?, None)?;
         self.file = file;
@@ -1196,6 +1289,7 @@ impl Session {
         mut level: LevelDocument,
         ground: Option<&[u8]>,
     ) -> Result<(), EditError> {
+        self.finish_saving();
         let land = match ground {
             None => open_land(&self.root, &mut level),
             Some(told) => {
@@ -1239,6 +1333,7 @@ impl Session {
 
     /// What [`Self::play`] plays, for somebody who starts the game themselves.
     pub fn to_play(&mut self) -> Result<Project, String> {
+        self.finish_saving();
         let (level, problems) = self.current();
         if !problems.is_empty() {
             return Err(problems.join("\n"));

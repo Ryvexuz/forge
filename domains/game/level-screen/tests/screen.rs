@@ -1,6 +1,8 @@
 //! The level editor, used through mouse and keyboard only.
 
 use std::fs;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use foundation::vec::DVec3;
@@ -14,6 +16,7 @@ use live_link::level_document::{
 };
 use reflect::command::Loose;
 use studio_ui::accesskit::Role;
+use studio_ui::egui::{RawInput, ViewportId, ViewportInfo};
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use viewport_tools::Mode;
@@ -830,6 +833,52 @@ fn changes_by_another_program_are_noticed_and_never_lost_silently() {
     let disk = || LevelDocument::load_from_path(&folder.level()).unwrap();
     assert_eq!(disk().name, "An even longer name from outside");
     h.click(Role::Button, "Replace");
+    until(&mut h, "the disk", is_saved);
+    assert_eq!(disk(), *level(&h));
+}
+
+fn is_saved(h: &Screen) -> bool {
+    !h.state.screen.session().editor.is_dirty()
+}
+
+#[test]
+fn the_window_goes_on_while_the_level_is_saved() {
+    let folder = Folder::new("saving");
+    let mut h = open(&folder);
+    let disk = || LevelDocument::load_from_path(&folder.level()).unwrap();
+    // Twice at once: what was done in between is there as well.
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    until(&mut h, "the disk", is_saved);
+    assert_eq!(disk(), *level(&h));
+    assert!(text(&h).contains("Saved"), "{}", text(&h));
+    assert!(!text(&h).contains("changed by another program"));
+
+    // It cannot be written beside its place.
+    let mut staged = folder.level().into_os_string();
+    staged.push(format!(".{}.tmp", std::process::id()));
+    fs::create_dir(&staged).unwrap();
+    let before = disk();
+    pick_menu(&mut h, "Create", "Camera");
+    h.key_with(ctrl(), Key::S);
+    until(&mut h, "the problem", |h| text(h).contains("gate.bslevel:"));
+    assert!(!is_saved(&h));
+    // Closing asks, for nothing is saved, and goes on only when it is. The tool bar has a button
+    // with the name of the answer, so by the keyboard.
+    h.state.screen.leave(Request::Close);
+    h.settle();
+    h.key(Key::Enter);
+    h.settle();
+    assert!(h.state.requests.is_empty(), "{:?}", h.state.requests);
+    assert_eq!(disk(), before);
+    fs::remove_dir(&staged).unwrap();
+    h.state.screen.leave(Request::Close);
+    h.settle();
+    h.key(Key::Enter);
+    h.settle();
+    assert_eq!(h.state.requests.len(), 1);
     assert_eq!(disk(), *level(&h));
 }
 
@@ -1390,6 +1439,66 @@ fn effects_go_on_in_the_level_and_hit_what_is_there() {
     editor.delete_selected().unwrap();
     h.settle();
     assert!(h.state.screen.burning().shown().is_empty());
+}
+
+/// Nothing is drawn for a person who works in another window.
+#[test]
+fn effects_stand_still_while_no_window_of_studio_is_used() {
+    let folder = Folder::new("effect-rest");
+    let sparks = r#"{"format":"particle-effect","version":1,"emitters":[{"name":"sparks",
+        "rate":100,"life":1,"speed":1,"size":0.1}]}"#;
+    std::fs::write(folder.0.join("sparks.bsfx"), sparks).unwrap();
+    let mut h = new(&folder, LevelDocument::new("Sparks"));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    h.ctx.set_request_repaint_callback(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+    });
+    // Frames without the focus, and whether what burns changed in them and asked for more.
+    let mut time = 1000.0;
+    let mut away = |h: &mut Screen, other: bool| {
+        let before = h.state.screen.burning().changes();
+        for frame in 0..60 {
+            if frame == 30 {
+                asked.store(0, Ordering::Relaxed);
+            }
+            time += 0.1;
+            let mut raw = RawInput {
+                time: Some(time),
+                focused: false,
+                ..RawInput::default()
+            };
+            let window = ViewportInfo {
+                focused: Some(other),
+                ..ViewportInfo::default()
+            };
+            raw.viewports
+                .insert(ViewportId::from_hash_of("other"), window);
+            h.frame_with(raw);
+        }
+        let moved = h.state.screen.burning().changes() != before;
+        (moved, asked.load(Ordering::Relaxed) > 0)
+    };
+    // It begins without anybody there, and the picture shows it.
+    let session = h.state.screen.session_mut();
+    session.place("sparks.bsfx", DVec3::ZERO).unwrap();
+    let end = Instant::now() + Duration::from_secs(60);
+    while h.state.screen.burning().count() == 0 {
+        assert!(Instant::now() < end, "there are never sparks");
+        std::thread::sleep(Duration::from_millis(5));
+        away(&mut h, false);
+    }
+    let there = h.state.screen.burning().count();
+    assert!(there > 50, "{there}");
+    assert_eq!(away(&mut h, false), (false, false));
+    assert_eq!(h.state.screen.burning().count(), there);
+    // Another window of Studio is as good as this one.
+    assert_eq!(away(&mut h, true), (true, true));
+    assert!(!away(&mut h, false).1);
+    let before = h.state.screen.burning().changes();
+    until(&mut h, "more sparks", |h| {
+        h.state.screen.burning().changes() > before + 10
+    });
 }
 
 /// Large ground is read around the effect, and particles lie on it as they do in a game.
