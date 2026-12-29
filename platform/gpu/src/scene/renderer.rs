@@ -1562,8 +1562,11 @@ impl SceneRenderer {
         let changed = if bounces {
             let outlooks = mirrored && self.quality.outlooks > 0;
             let units = self.quality.ray_units;
-            self.bounce
-                .begin(&self.ctx, &self.layouts.frame, outlooks, units)
+            self.bounce.begin(
+                &self.ctx,
+                &self.layouts.frame,
+                [outlooks, units, adds, self.waits],
+            )
         } else {
             self.bounce.end(&self.ctx.device)
         };
@@ -2953,7 +2956,8 @@ impl SceneRenderer {
             full(enc, "occlusion blur", &p.blur, from, smooth, part, clear);
         }
         if let Some(nearby) = gathers {
-            self.bounce.gather(enc, &targets.before, nearby, stamps);
+            self.bounce
+                .gather(&ctx, enc, &targets.before, nearby, stamps);
         } else if let Some(nearby) = targets.nearby.as_ref().filter(|_| shades) {
             // The scene pass reads it there even as long as shaders for bounced light are not ready.
             let [.., open] = &nearby.views[targets.now];

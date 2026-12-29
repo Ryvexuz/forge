@@ -86,6 +86,17 @@ fn pictured(pos: vec3<f32>, face: vec3<f32>, wide: f32) -> vec4<f32> {
     return vec4<f32>(seen_at(uv, log2(max(wide / texel, 1.0))), sure);
 }
 
+// Whether the sun reaches a place. The finer ones of its shadow maps know that at once, and beyond them it takes a ray.
+fn in_the_sun(pos: vec3<f32>) -> bool {
+    for (var i = 0; i < 2; i = i + 1) {
+        let at = (g.shadow[i] * vec4<f32>(pos + g.sun_dir.xyz * (g.texels[i] * 1.5), 1.0)).xyz;
+        if (min(min(at.x, 1.0 - at.x), min(at.y, 1.0 - at.y)) > 0.01 && at.z < 1.0) {
+            return textureSampleCompareLevel(shadows, shadow_cmp, at.xy * g.air.w, i, at.z) > 0.5;
+        }
+    }
+    return is_open(pos, g.sun_dir.xyz, FAR);
+}
+
 // What a smooth surface shows along a ray. A pixel covers `wide` at its start and `spread` more for each metre.
 fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughness: f32) -> vec3<f32> {
     var begin = start;
@@ -148,7 +159,7 @@ fn seen_along(start: vec3<f32>, dir: vec3<f32>, wide: f32, spread: f32, roughnes
     }
     let sunny = dot(normal, g.sun_dir.xyz);
     if ((sunny > 0.0 || is_leaf) && max(g.sun_color.r, max(g.sun_color.g, g.sun_color.b)) > 0.0
-        && is_open(select(beyond, pos, dot(flat, g.sun_dir.xyz) > 0.0), g.sun_dir.xyz, FAR)) {
+        && in_the_sun(select(beyond, pos, dot(flat, g.sun_dir.xyz) > 0.0))) {
         light = light + select(leaf, base, sunny > 0.0) * g.sun_color.rgb * (abs(sunny) * under_clouds(pos) / PI);
     }
     light = light + lamps_on(pos, normal, beyond, base, leaf);

@@ -131,8 +131,17 @@ fn light_in(pos: vec3<f32>, dice: vec3<f32>, way: Within) -> vec3<f32> {
     return light;
 }
 
+// Half of the cells go without a look in each frame. Two next to each other go one after the other, first the one with
+// a look, so that nobody waits for others that have one.
 @compute @workgroup_size(4, 4, 4)
-fn cs_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
+fn cs_scatter(@builtin(global_invocation_id) at: vec3<u32>) {
+    let first = (at.y + at.z + u32(m.shift.w)) & 1u;
+    for (var odd = 0u; odd < 2u; odd = odd + 1u) {
+        scatter(vec3<u32>(at.x * 2u + (first ^ odd), at.yz), odd == 1u);
+    }
+}
+
+fn scatter(id: vec3<u32>, rests: bool) {
     let count = textureDimensions(into);
     if (any(id >= count)) {
         return;
@@ -156,9 +165,7 @@ fn cs_scatter(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
     }
-    // Half of the cells go without a look in each frame.
-    let odd = (id.x + id.y + id.z + u32(m.shift.w)) & 1u;
-    if (known.a >= 0.0 && odd == 1u) {
+    if (known.a >= 0.0 && rests) {
         textureStore(into, id, known);
         return;
     }
