@@ -119,15 +119,15 @@ struct Names {
 }
 
 impl Names {
-    fn id(&mut self, name: Cow<'static, str>) -> Option<u16> {
-        if let Some(&id) = self.ids.get(&name) {
+    fn id(&mut self, name: &str) -> Option<u16> {
+        if let Some(&id) = self.ids.get(name) {
             return Some(id);
         }
         let id = u16::try_from(self.list.len())
             .ok()
             .filter(|&id| id < u16::MAX)?;
-        self.list.push(name.clone());
-        self.ids.insert(name, id);
+        self.list.push(Cow::Owned(name.to_owned()));
+        self.ids.insert(Cow::Owned(name.to_owned()), id);
         Some(id)
     }
 }
@@ -226,6 +226,16 @@ impl SyntaxTreeBuilder {
     /// Opens a node as the next child of the current top of stack (or as root).
     /// Must be paired with [`finish_node`](Self::finish_node).
     pub fn start_node(&mut self, spec: SyntaxNodeSpec) -> usize {
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        let flags = flag(spec.is_named, NAMED)
+            | flag(spec.is_extra, EXTRA)
+            | flag(spec.is_error, ERROR)
+            | flag(spec.is_missing, MISSING);
+        self.start(&spec.kind, spec.field_name.as_deref(), spec.span, flags)
+    }
+
+    /// The same without names of its own: most trees have few of them, but very many nodes.
+    fn start(&mut self, kind: &str, field: Option<&str>, span: SyntaxSpan, flags: u8) -> usize {
         let idx = self.nodes.len();
         let id = self.narrow(idx);
         let parent = self.stack.last().copied();
@@ -239,18 +249,13 @@ impl SyntaxTreeBuilder {
             }
             self.nodes[p].last_child = id;
         }
-        let kind = self.names.id(spec.kind);
-        let field = spec.field_name.map(|name| self.names.id(name));
+        let kind = self.names.id(kind);
+        let field = field.map(|name| self.names.id(name));
         self.too_large |= kind.is_none() || field == Some(None);
-        let span = spec.span;
-        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
         let node = SyntaxNodeData {
             kind: kind.unwrap_or(0),
             field: field.flatten().map_or(0, |id| id + 1),
-            flags: flag(spec.is_named, NAMED)
-                | flag(spec.is_extra, EXTRA)
-                | flag(spec.is_error, ERROR)
-                | flag(spec.is_missing, MISSING),
+            flags,
             start_byte: self.narrow(span.start_byte),
             end_byte: self.narrow(span.end_byte),
             start_row: self.narrow(span.start_row),
@@ -640,23 +645,20 @@ fn lower_tree_sitter(tree: &tree_sitter::Tree) -> Result<SyntaxTree, String> {
         let node = cursor.node();
         let start = node.start_position();
         let end = node.end_position();
-        let field_name = cursor.field_name().map(|s| Cow::Owned(s.to_string()));
-        builder.start_node(SyntaxNodeSpec {
-            kind: Cow::Owned(node.kind().to_string()),
-            field_name,
-            span: SyntaxSpan {
-                start_byte: node.start_byte(),
-                end_byte: node.end_byte(),
-                start_row: start.row,
-                start_column: start.column,
-                end_row: end.row,
-                end_column: end.column,
-            },
-            is_named: node.is_named(),
-            is_extra: node.is_extra(),
-            is_error: node.is_error(),
-            is_missing: node.is_missing(),
-        });
+        let flag = |on: bool, bit: u8| if on { bit } else { 0 };
+        let flags = flag(node.is_named(), NAMED)
+            | flag(node.is_extra(), EXTRA)
+            | flag(node.is_error(), ERROR)
+            | flag(node.is_missing(), MISSING);
+        let span = SyntaxSpan {
+            start_byte: node.start_byte(),
+            end_byte: node.end_byte(),
+            start_row: start.row,
+            start_column: start.column,
+            end_row: end.row,
+            end_column: end.column,
+        };
+        builder.start(node.kind(), cursor.field_name(), span, flags);
         if cursor.goto_first_child() {
             continue;
         }
