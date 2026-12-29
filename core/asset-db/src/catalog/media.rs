@@ -11,10 +11,17 @@ fn problem(e: std::io::Error) -> String {
 
 /// Up to `len` bytes from `at`. Shorter only at the end of the file.
 fn bytes_at(file: &mut File, at: u64, len: u64) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(len.min(64 * 1024) as usize);
     file.seek(SeekFrom::Start(at)).map_err(problem)?;
     file.take(len).read_to_end(&mut out).map_err(problem)?;
     Ok(out)
+}
+
+/// Reads up to `buf.len()` bytes from the current position (offset 0 on freshly opened files)
+/// without allocating on the heap.
+fn read_head_stack(file: &mut File, buf: &mut [u8]) -> Result<usize, String> {
+    let n = file.read(buf).map_err(problem)?;
+    Ok(n)
 }
 
 fn array<const N: usize>(data: &[u8], at: usize) -> Option<[u8; N]> {
@@ -76,27 +83,37 @@ impl Format for Image {
     }
 
     fn read(&self, path: &str, file: &mut File) -> Result<Details, String> {
-        let head = bytes_at(file, 0, 64 * 1024)?;
+        let mut stack = [0_u8; 4096];
+        let n = read_head_stack(file, &mut stack)?;
+        let head = &stack[..n];
         // By content, because files with the wrong extension are common and open fine.
         let size = if head.starts_with(b"\x89PNG\r\n\x1a\n") {
-            png(&head)
+            png(head)
         } else if head.starts_with(&[0xff, 0xd8]) {
-            jpeg(file)?
+            jpeg(file, head)?
         } else if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WEBP") {
-            webp(&head)
+            webp(head)
         } else if head.starts_with(b"BM") {
-            bmp(&head)
+            bmp(head)
         } else if head.starts_with(b"#?") {
-            radiance(&head)
+            match radiance(head) {
+                Some(s) => Some(s),
+                None if n == stack.len() => radiance(&bytes_at(file, 0, 64 * 1024)?),
+                None => None,
+            }
         } else if head.starts_with(&[0x76, 0x2f, 0x31, 0x01]) {
-            exr(&head)
+            match exr(head) {
+                Some(s) => Some(s),
+                None if n == stack.len() => exr(&bytes_at(file, 0, 64 * 1024)?),
+                None => None,
+            }
         } else if head.starts_with(b"\xabKTX 20\xbb\r\n\x1a\n") {
             // The height is 0 for a one-dimensional image.
-            (|| Some(Size::new(le32(&head, 20)?, le32(&head, 24)?.max(1))))()
+            (|| Some(Size::new(le32(head, 20)?, le32(head, 24)?.max(1))))()
         } else if head.starts_with(b"DDS ") {
-            (|| Some(Size::new(le32(&head, 16)?, le32(&head, 12)?)))()
-        } else if super::extension_of(&path.to_lowercase()) == "tga" {
-            tga(&head)
+            (|| Some(Size::new(le32(head, 16)?, le32(head, 12)?)))()
+        } else if super::extension_of(path).eq_ignore_ascii_case("tga") {
+            tga(head)
         } else {
             None
         };
@@ -130,10 +147,16 @@ fn png(head: &[u8]) -> Option<Size> {
 }
 
 /// The size sits behind the metadata, which can be megabytes long. So this hops over it.
-fn jpeg(file: &mut File) -> Result<Option<Size>, String> {
-    let mut at = 2;
+fn jpeg(file: &mut File, head: &[u8]) -> Result<Option<Size>, String> {
+    let mut at: u64 = 2;
+    let mut scratch;
     loop {
-        let part = bytes_at(file, at, 16)?;
+        let part: &[u8] = if at as usize + 16 <= head.len() {
+            &head[at as usize..at as usize + 16]
+        } else {
+            scratch = bytes_at(file, at, 16)?;
+            &scratch
+        };
         let (Some(0xff), Some(&marker)) = (part.first(), part.get(1)) else {
             return Ok(None);
         };
@@ -144,11 +167,11 @@ fn jpeg(file: &mut File) -> Result<Option<Size>, String> {
         // Every start-of-frame marker, leaving out the tables that share its range.
         if (0xc0..=0xcf).contains(&marker) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
             return Ok((|| {
-                let size = Size::new(be16(&part, 7)?, be16(&part, 5)?);
+                let size = Size::new(be16(part, 7)?, be16(part, 5)?);
                 Some(size.with((*part.get(4)?).into(), (*part.get(9)?).into()))
             })());
         }
-        let len = be16(&part, 2).unwrap_or(0);
+        let len = be16(part, 2).unwrap_or(0);
         if len < 2 || marker == 0xda || marker == 0xd9 {
             return Ok(None);
         }
@@ -243,13 +266,15 @@ impl Format for Sound {
     }
 
     fn read(&self, _path: &str, file: &mut File) -> Result<Details, String> {
-        let head = bytes_at(file, 0, 4096)?;
+        let mut stack = [0_u8; 4096];
+        let n = read_head_stack(file, &mut stack)?;
+        let head = &stack[..n];
         let found = if head.starts_with(b"RIFF") && head.get(8..12) == Some(b"WAVE") {
-            wav(file)?
+            wav(file, head)?
         } else if head.starts_with(b"fLaC") {
-            flac(&head)
+            flac(head)
         } else if head.starts_with(b"OggS") {
-            ogg(file, &head)?
+            ogg(file, head)?
         } else {
             None
         };
@@ -267,17 +292,23 @@ impl Format for Sound {
 /// Samples a second, channels, and samples for each channel.
 type Length = Option<(u32, u32, u64)>;
 
-fn wav(file: &mut File) -> Result<Length, String> {
+fn wav(file: &mut File, head: &[u8]) -> Result<Length, String> {
     let end = file.metadata().map_err(problem)?.len();
-    let mut at = 12;
+    let mut at: u64 = 12;
     let mut format = None;
+    let mut scratch;
     loop {
-        let part = bytes_at(file, at, 24)?;
-        let (Some(name), Some(len)) = (part.get(..4), le32(&part, 4)) else {
+        let part: &[u8] = if at as usize + 24 <= head.len() {
+            &head[at as usize..at as usize + 24]
+        } else {
+            scratch = bytes_at(file, at, 24)?;
+            &scratch
+        };
+        let (Some(name), Some(len)) = (part.get(..4), le32(part, 4)) else {
             return Ok(None);
         };
         if name == b"fmt " {
-            format = (|| Some((le32(&part, 12)?, le16(&part, 10)?, le16(&part, 20)?)))();
+            format = (|| Some((le32(part, 12)?, le16(part, 10)?, le16(part, 20)?)))();
         } else if name == b"data" {
             return Ok(format.and_then(|(rate, channels, frame)| {
                 // A recorder that crashed leaves a length of 0 or 4 GB. The file knows better.

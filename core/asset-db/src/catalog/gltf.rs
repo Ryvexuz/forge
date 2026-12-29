@@ -34,16 +34,31 @@ impl Format for Gltf {
         if text.len() > MAX_JSON_BYTES {
             return Err("the glTF JSON is too large".to_owned());
         }
-        let mut data = Vec::new();
-        file.seek(SeekFrom::Start(text.start as u64)).map_err(io)?;
-        file.take(text.len() as u64)
-            .read_to_end(&mut data)
-            .map_err(io)?;
-        let json = parse(&data)?;
+        let mut stack_buf = [0_u8; 4096];
+        let mut heap_buf = Vec::new();
+        let data: &[u8] = if text.len() <= stack_buf.len() {
+            if text.start != 0 && text.start != 20 {
+                file.seek(SeekFrom::Start(text.start as u64)).map_err(io)?;
+            }
+            let slice = &mut stack_buf[..text.len()];
+            file.read_exact(slice).map_err(io)?;
+            slice
+        } else {
+            heap_buf.reserve(text.len());
+            if text.start != 0 && text.start != 20 {
+                file.seek(SeekFrom::Start(text.start as u64)).map_err(io)?;
+            }
+            file.take(text.len() as u64)
+                .read_to_end(&mut heap_buf)
+                .map_err(io)?;
+            &heap_buf
+        };
+        let json = parse(data)?;
         let mut details = describe(&json);
+        let folder = folder_of(path);
         for uri in uris(&json) {
             details.uses.push(
-                resolve_uri(folder_of(path), uri)
+                resolve_uri(folder, uri)
                     .ok_or_else(|| format!("the model points outside the project: `{uri}`"))?,
             );
         }
@@ -112,7 +127,7 @@ impl Format for Gltf {
 }
 
 fn is_binary(path: &str) -> bool {
-    path.to_ascii_lowercase().ends_with(".glb")
+    path.len() >= 4 && path.as_bytes()[path.len() - 4..].eq_ignore_ascii_case(b".glb")
 }
 
 /// Where the JSON of a `.glb` is, from its first 20 bytes and the length of the file.
@@ -200,19 +215,25 @@ fn describe(json: &JsonValue) -> Details {
 
 /// The project path a glTF `uri` means, or `None` if it leaves the project.
 pub fn resolve_uri(folder: &str, uri: &str) -> Option<String> {
-    let mut bytes = Vec::with_capacity(uri.len());
-    let mut rest = uri.as_bytes();
-    while let [first, tail @ ..] = rest {
-        rest = tail;
-        if *first == b'%' {
-            let digits = std::str::from_utf8(tail.get(..2)?).ok()?;
-            bytes.push(u8::from_str_radix(digits, 16).ok()?);
-            rest = &tail[2..];
-        } else {
-            bytes.push(*first);
+    let owned_decoded;
+    let decoded: &str = if uri.as_bytes().contains(&b'%') {
+        let mut bytes = Vec::with_capacity(uri.len());
+        let mut rest = uri.as_bytes();
+        while let [first, tail @ ..] = rest {
+            rest = tail;
+            if *first == b'%' {
+                let digits = std::str::from_utf8(tail.get(..2)?).ok()?;
+                bytes.push(u8::from_str_radix(digits, 16).ok()?);
+                rest = &tail[2..];
+            } else {
+                bytes.push(*first);
+            }
         }
-    }
-    let decoded = String::from_utf8(bytes).ok()?;
+        owned_decoded = String::from_utf8(bytes).ok()?;
+        &owned_decoded
+    } else {
+        uri
+    };
     if decoded.starts_with('/') || decoded.contains([':', '\\']) {
         return None;
     }
