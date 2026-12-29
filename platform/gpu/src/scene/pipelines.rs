@@ -521,7 +521,7 @@ macro_rules! wgsl {
 
 /// The same shaders, from the folder in `FORGE_SHADERS` if that is set, so that a change to them needs no build. What
 /// is not there stays as it was built.
-fn fresh(text: &'static str) -> Cow<'static, str> {
+pub(super) fn fresh(text: &'static str) -> Cow<'static, str> {
     static FOLDER: OnceLock<Option<PathBuf>> = OnceLock::new();
     let folder = FOLDER.get_or_init(|| std::env::var_os("FORGE_SHADERS").map(PathBuf::from));
     folder.as_ref().map_or(Cow::Borrowed(text), |folder| {
