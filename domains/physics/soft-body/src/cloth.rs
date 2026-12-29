@@ -48,6 +48,10 @@ pub struct ClothMesh {
     before_col_scratch: Vec<Vec3>,
     col_disp_scratch: Vec<Vec3>,
     prev_vels_scratch: Vec<Vec3>,
+    pinned_verts: Vec<usize>,
+    kv_edge_dirs_scratch: Vec<Vec3>,
+    moved_verts_scratch: Vec<bool>,
+    next_moved_verts_scratch: Vec<bool>,
 }
 
 #[inline]
@@ -142,6 +146,11 @@ impl ClothMesh {
             }
         }
 
+        let pinned_verts: Vec<usize> = (0..n)
+            .filter(|&i| inv_masses[i] > 0.0 && f64::from(sub.pin_weights[i]) > 1e-6)
+            .collect();
+        let num_edges = edges.len();
+
         Self {
             submesh_index,
             layer_id: sub.layer_id,
@@ -162,6 +171,10 @@ impl ClothMesh {
             before_col_scratch: vec![Vec3::ZERO; n],
             col_disp_scratch: vec![Vec3::ZERO; n],
             prev_vels_scratch: vec![Vec3::ZERO; n],
+            pinned_verts,
+            kv_edge_dirs_scratch: vec![Vec3::ZERO; num_edges],
+            moved_verts_scratch: vec![false; n],
+            next_moved_verts_scratch: vec![false; n],
         }
     }
 
@@ -253,21 +266,19 @@ impl ClothMesh {
         let n_iters = cfg.xpbd_constraint_iters.max(1);
         for iter in 0..n_iters {
             // Pin tethers for partially pinned vertices
-            for i in 0..n {
+            for &i in &self.pinned_verts {
                 let w_i = self.inv_masses[i];
                 if w_i == 0.0 {
                     continue;
                 }
                 let pin = f64::from(self.pin_weights[i]);
-                if pin > 1e-6 {
-                    let k = cfg.cloth_pin_stiffness * (pin / (1.0 - pin).max(1e-3));
-                    let alpha_pin = 1.0 / (k.max(1e-6) * dt_sub * dt_sub);
-                    let diff = self.positions[i] - self.skinned_targets[i];
-                    let dist = diff.norm();
-                    if dist > 1e-12 {
-                        let dl = -dist / (w_i + alpha_pin);
-                        self.positions[i] += diff * (dl * w_i / dist);
-                    }
+                let k = cfg.cloth_pin_stiffness * (pin / (1.0 - pin).max(1e-3));
+                let alpha_pin = inv_dt2 / k.max(1e-6);
+                let diff = self.positions[i] - self.skinned_targets[i];
+                let dist2 = diff.norm_sq();
+                if dist2 > 1e-24 {
+                    let dl_over_dist = -1.0 / (w_i + alpha_pin);
+                    self.positions[i] += diff * (dl_over_dist * w_i);
                 }
             }
 
@@ -381,14 +392,14 @@ impl ClothMesh {
                 let mv1 = g1 * (dl * w1);
                 let mv2 = g2 * (dl * w2);
                 let mv3 = g3 * (dl * w3);
-                let max_mv = mv0
-                    .norm()
-                    .max(mv1.norm())
-                    .max(mv2.norm())
-                    .max(mv3.norm());
+                let max_mv2 = mv0
+                    .norm_sq()
+                    .max(mv1.norm_sq())
+                    .max(mv2.norm_sq())
+                    .max(mv3.norm_sq());
                 let max_step = 0.20 * e_len.min(h1).min(h2);
-                let scale = if max_mv > max_step && max_mv > 1e-12 {
-                    max_step / max_mv
+                let scale = if max_mv2 > max_step * max_step && max_mv2 > 1e-24 {
+                    max_step / max_mv2.sqrt()
                 } else {
                     1.0
                 };
@@ -407,12 +418,14 @@ impl ClothMesh {
             }
 
             // Guard against extreme XPBD stretch/bend single-substep jumps before collision
+            const MAX_JUMP: f64 = 0.015;
+            const MAX_JUMP2: f64 = MAX_JUMP * MAX_JUMP;
             for i in 0..n {
                 if self.inv_masses[i] > 0.0 {
                     let d = self.positions[i] - self.prev_positions[i];
-                    let dn = d.norm();
-                    if dn > 0.015 {
-                        self.positions[i] = self.prev_positions[i] + d * (0.015 / dn);
+                    let dn2 = d.norm_sq();
+                    if dn2 > MAX_JUMP2 {
+                        self.positions[i] = self.prev_positions[i] + d * (MAX_JUMP / dn2.sqrt());
                     }
                 }
             }
@@ -494,12 +507,11 @@ impl ClothMesh {
                 if v.z * prev_vels[i].z < -1e-12 || v.z * prev_r.z < -1e-12 {
                     v.z *= 0.05;
                 }
-                if v.norm_sq() < 1e-12 {
+                let spd2 = v.norm_sq();
+                if spd2 < 1e-12 {
                     v = Vec3::ZERO;
-                }
-                let spd = v.norm();
-                if spd > 4.0 {
-                    v *= 4.0 / spd;
+                } else if spd2 > 16.0 {
+                    v *= 4.0 / spd2.sqrt();
                 }
                 self.velocities[i] = v;
                 self.prev_in_contact[i] = in_contact_now;
@@ -508,6 +520,12 @@ impl ClothMesh {
         }
         // Kelvin-Voigt internal edge velocity damping kills high-frequency Nyquist mesh modes
         // while preserving rigid-body motion, gravity sag, and static-friction contact vertices.
+        // Precompute unit edge directions once across all 6 passes (positions do not change).
+        let mut edge_dirs = std::mem::take(&mut self.kv_edge_dirs_scratch);
+        edge_dirs.resize(self.edges.len(), Vec3::ZERO);
+        for (dir, edge) in edge_dirs.iter_mut().zip(&self.edges) {
+            *dir = (self.positions[edge.b] - self.positions[edge.a]).normalized_or_zero();
+        }
         let kv_w = |idx: usize, vels: &[Vec3]| -> f64 {
             if col_disp[idx].norm_sq() > 1e-18 && vels[idx].norm_sq() <= 1e-12 {
                 0.0
@@ -516,25 +534,26 @@ impl ClothMesh {
             }
         };
         for _ in 0..6 {
-            for edge in &self.edges {
+            for (edge, &e_dir) in self.edges.iter().zip(&edge_dirs) {
                 let wa = kv_w(edge.a, &self.velocities);
                 let wb = kv_w(edge.b, &self.velocities);
                 let w_sum = wa + wb;
                 if w_sum <= 0.0 {
                     continue;
                 }
-                let e_dir = (self.positions[edge.b] - self.positions[edge.a]).normalized_or_zero();
                 let dv = self.velocities[edge.b] - self.velocities[edge.a];
                 let dv_axial = e_dir * dv.dot(e_dir);
                 let damp_imp = dv_axial * 0.45 + (dv - dv_axial) * 0.25;
+                let inv_w = 1.0 / w_sum;
                 if wa > 0.0 {
-                    self.velocities[edge.a] += damp_imp * (wa / w_sum);
+                    self.velocities[edge.a] += damp_imp * (wa * inv_w);
                 }
                 if wb > 0.0 {
-                    self.velocities[edge.b] -= damp_imp * (wb / w_sum);
+                    self.velocities[edge.b] -= damp_imp * (wb * inv_w);
                 }
             }
         }
+        self.kv_edge_dirs_scratch = edge_dirs;
         self.col_disp_scratch = col_disp;
         self.prev_vels_scratch = prev_vels;
     }
@@ -878,8 +897,10 @@ impl ClothMesh {
         let n = self.positions.len();
         let max_scale = if sub_samples.len() > 1 { 1.5 } else { 1.0 };
         let passes = if sub_samples.len() > 1 { 16 } else { 1 };
-        let mut moved_verts = vec![false; n];
-        let mut next_moved_verts = vec![false; n];
+        let mut moved_verts = std::mem::take(&mut self.moved_verts_scratch);
+        moved_verts.resize(n, false);
+        let mut next_moved_verts = std::mem::take(&mut self.next_moved_verts_scratch);
+        next_moved_verts.resize(n, false);
 
         let run_skin_pass = |positions: &mut [Vec3],
                              moved_verts: &mut Vec<bool>,
@@ -1185,6 +1206,8 @@ impl ClothMesh {
                 );
             }
         }
+        self.moved_verts_scratch = moved_verts;
+        self.next_moved_verts_scratch = next_moved_verts;
         if let Some(b) = before {
             self.damp_prev_positions_on_contact(&b);
         }
