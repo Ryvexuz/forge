@@ -1040,34 +1040,29 @@ fn local_light(light: Light, pos: vec3<f32>, mirror: vec3<f32>, alpha: f32) -> R
 }
 
 // What a surface sends to the eye of lamp `i`, which is neither a panel nor has shadow maps. The
-// same as `local_light` and `reflect_light` give, in fewer steps.
+// same as `local_light` and `reflect_light` give, in fewer steps. There is no way out for lamps that do not reach it: most of
+// those that are asked do, and to find that out took longer than it saved.
 fn plain_lamp(i: i32, s: Lit, pos: vec3<f32>, mirror: vec3<f32>) -> vec3<f32> {
     let place = lights[i].position;
     let radius = lights[i].size.x;
     let d = place.xyz - pos;
     let dist2 = max(dot(d, d), 1e-6);
     let x = dist2 / (place.w * place.w);
-    // Out of reach, or all of the lamp is behind the surface.
-    if (x >= 1.0 || dot(d, s.normal) <= -radius) {
-        return vec3<f32>(0.0);
-    }
     let near = inverseSqrt(dist2);
     let l = d * near;
-    let window = 1.0 - x * x;
+    let window = max(1.0 - x * x, 0.0);
     let cone = clamp((dot(-l, lights[i].axis.xyz) - lights[i].color.w) * lights[i].axis.w, 0.0, 1.0);
     let power = cone * cone * window * window / max(dist2, radius * radius);
     let off = mirror * dot(d, mirror) - d;
     let shine = normalize(d + off * min(radius * inverseSqrt(max(dot(off, off), 1e-9)), 1.0));
     let h = normalize(shine + s.view);
     let f = schlick_to(s.f0, s.f90, abs(dot(s.view, h)));
-    var out = (1.0 - f) * s.albedo * (max(dot(s.normal, l), 0.0) / PI);
-    let n_dot_l = dot(s.normal, shine);
-    if (n_dot_l > 0.0) {
-        let wide = s.alpha / min(s.alpha + radius * 0.5 * near, 1.0);
-        out = out + f * gain(s) * (ggx_d(s.normal, h, s.alpha) * smith_v(n_dot_l, s.n_dot_v, s.alpha)
-            * n_dot_l * wide * wide * unseen(lights[i].along.w, s.alpha));
-    }
-    return lights[i].color.rgb * power * out;
+    let matte = (1.0 - f) * s.albedo * (max(dot(s.normal, l), 0.0) / PI);
+    let n_dot_l = max(dot(s.normal, shine), 0.0);
+    let wide = s.alpha / min(s.alpha + radius * 0.5 * near, 1.0);
+    let gloss = f * gain(s) * (ggx_d(s.normal, h, s.alpha) * smith_v(n_dot_l, s.n_dot_v, s.alpha)
+        * n_dot_l * wide * wide * unseen(lights[i].along.w, s.alpha));
+    return lights[i].color.rgb * power * (matte + gloss);
 }
 
 // The next of the strongest things that glow, or -1.
