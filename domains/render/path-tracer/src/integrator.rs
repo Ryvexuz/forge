@@ -2,8 +2,11 @@
 
 use crate::bvh::{Hit, Triangle, intersect_bruteforce};
 use crate::math::{Ray, Rng, RngExt, Vec3, Vec3Ext, seed_for_pixel};
-use crate::sampling::{eval_bsdf_world, pdf_bsdf_world, power_heuristic, sample_bsdf};
+use crate::sampling::{
+    eval_and_pdf_bsdf_world, eval_bsdf_world, pdf_bsdf_world, power_heuristic, sample_bsdf,
+};
 use crate::scene::{AreaLight, Camera, Scene};
+use threads::prelude::*;
 
 #[derive(Debug, Clone)]
 pub struct RenderOutput {
@@ -24,24 +27,94 @@ pub struct RenderParams {
     pub allow_indirect: bool,
 }
 
-fn generate_camera_ray(cam: &Camera, x: u32, y: u32, w: u32, h: u32, jx: f64, jy: f64) -> Ray {
-    let forward = (cam.look_at - cam.eye).normalize_checked().unwrap_or(Vec3::new(0.0, 0.0, -1.0));
-    let right = forward.cross(cam.up).normalize_checked().unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-    let up = right.cross(forward);
-    let aspect = f64::from(w) / f64::from(h);
-    let half_h = (cam.fov_y_deg.to_radians() * 0.5).tan();
-    let half_w = aspect * half_h;
-    let ndc_x = ((f64::from(x) + jx) / f64::from(w)) * 2.0 - 1.0;
-    let ndc_y = 1.0 - ((f64::from(y) + jy) / f64::from(h)) * 2.0;
-    let dir = (forward + right * (ndc_x * half_w) + up * (ndc_y * half_h))
-        .normalize_checked()
-        .unwrap_or(forward);
-    Ray {
-        origin: cam.eye,
-        dir,
-        t_min: 1e-5,
-        t_max: 1e9,
+#[derive(Clone, Copy)]
+struct CameraBasis {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    half_w: f64,
+    half_h: f64,
+    w: f64,
+    h: f64,
+}
+
+impl CameraBasis {
+    fn new(cam: &Camera, w: u32, h: u32) -> Self {
+        let forward = (cam.look_at - cam.eye)
+            .normalize_checked()
+            .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+        let right = forward
+            .cross(cam.up)
+            .normalize_checked()
+            .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+        let up = right.cross(forward);
+        let aspect = f64::from(w) / f64::from(h);
+        let half_h = (cam.fov_y_deg.to_radians() * 0.5).tan();
+        let half_w = aspect * half_h;
+        Self {
+            eye: cam.eye,
+            forward,
+            right,
+            up,
+            half_w,
+            half_h,
+            w: f64::from(w),
+            h: f64::from(h),
+        }
     }
+
+    #[inline(always)]
+    fn ray(&self, x: u32, y: u32, jx: f64, jy: f64) -> Ray {
+        let ndc_x = ((f64::from(x) + jx) / self.w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - ((f64::from(y) + jy) / self.h) * 2.0;
+        let dir = (self.forward + self.right * (ndc_x * self.half_w) + self.up * (ndc_y * self.half_h))
+            .normalize_checked()
+            .unwrap_or(self.forward);
+        Ray {
+            origin: self.eye,
+            dir,
+            t_min: 1e-5,
+            t_max: 1e9,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreparedLight {
+    tri_indices: [usize; 2],
+    p0: f64,
+    l_geom: Vec3,
+    total_area: f64,
+    emission: Vec3,
+}
+
+fn prepare_lights(scene: &Scene) -> Vec<PreparedLight> {
+    let tris = scene.bvh.triangles();
+    scene
+        .lights
+        .iter()
+        .map(|light| {
+            let tri0 = &tris[light.tri_indices[0]];
+            let a0 = tri0.area();
+            let p0 = a0 / light.total_area.max(1e-12);
+            let l_geom = (tri0.v[1] - tri0.v[0])
+                .cross(tri0.v[2] - tri0.v[0])
+                .normalize_checked()
+                .unwrap_or(Vec3::ZERO);
+            PreparedLight {
+                tri_indices: light.tri_indices,
+                p0,
+                l_geom,
+                total_area: light.total_area,
+                emission: light.emission,
+            }
+        })
+        .collect()
+}
+
+fn generate_camera_ray(cam: &Camera, x: u32, y: u32, w: u32, h: u32, jx: f64, jy: f64) -> Ray {
+    CameraBasis::new(cam, w, h).ray(x, y, jx, jy)
 }
 
 fn sample_light_point(tris: &[Triangle], light: &AreaLight, u_tri: f64, u1: f64, u2: f64) -> (Vec3, Vec3, usize) {
@@ -65,12 +138,36 @@ fn sample_light_point(tris: &[Triangle], light: &AreaLight, u_tri: f64, u1: f64,
     (pos, gn, tri_idx)
 }
 
-fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u32, allow_indirect: bool) -> (Vec3, Vec3, Vec3) {
+#[inline]
+fn sample_prepared_light_pos(tris: &[Triangle], light: &PreparedLight, u_tri: f64, u1: f64, u2: f64) -> Vec3 {
+    let tri_idx = if u_tri < light.p0 {
+        light.tri_indices[0]
+    } else {
+        light.tri_indices[1]
+    };
+    let tri = &tris[tri_idx];
+    let su = u1.sqrt();
+    let b0 = 1.0 - su;
+    let b1 = su * (1.0 - u2);
+    let b2 = su * u2;
+    tri.v[0] * b0 + tri.v[1] * b1 + tri.v[2] * b2
+}
+
+fn trace_path_candidate(
+    scene: &Scene,
+    lights: &[PreparedLight],
+    sun_wi: Option<(Vec3, Vec3)>,
+    mut ray: Ray,
+    rng: &mut Rng,
+    max_depth: u32,
+    allow_indirect: bool,
+) -> (Vec3, Vec3, Vec3) {
     let mut accum = Vec3::ZERO;
     let mut throughput = Vec3::ONE;
     let mut primary_albedo = Vec3::ZERO;
     let mut primary_normal = Vec3::ZERO;
     let mut prev_bsdf_pdf = 0.0_f64;
+    let tris = scene.bvh.triangles();
 
     for depth in 0..max_depth {
         let Some(hit) = scene.bvh.intersect(&ray) else {
@@ -86,11 +183,11 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
 
         // Emission contribution (MIS weighted when hit via BSDF bounce from depth > 0).
         if mat.emission.max_component() > 0.0 {
-            if depth == 0 || scene.lights.is_empty() {
+            if depth == 0 || lights.is_empty() {
                 accum += throughput.hadamard(mat.emission);
             } else {
                 let mut light_area = 0.0;
-                for l in &scene.lights {
+                for l in lights {
                     if l.tri_indices[0] == hit.tri_idx || l.tri_indices[1] == hit.tri_idx {
                         light_area = l.total_area;
                         break;
@@ -100,7 +197,7 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
                     let dist2 = (hit.pos - ray.origin).length_sq();
                     let cos_l = hit.geom_normal.dot(wo).abs().max(1e-9);
                     let pdf_light = dist2 / (cos_l * light_area);
-                    let w_mis = power_heuristic(prev_bsdf_pdf, pdf_light / (scene.lights.len() as f64));
+                    let w_mis = power_heuristic(prev_bsdf_pdf, pdf_light / (lights.len() as f64));
                     accum += throughput.hadamard(mat.emission) * w_mis;
                 } else {
                     accum += throughput.hadamard(mat.emission);
@@ -110,12 +207,12 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
         }
 
         // Next Event Estimation (direct illumination on area emitters with MIS)
-        if !scene.lights.is_empty() {
-            let n_lights = scene.lights.len();
+        if !lights.is_empty() {
+            let n_lights = lights.len();
             let l_idx = (rng.next_u64() as usize) % n_lights;
-            let light = &scene.lights[l_idx];
-            let (l_pos, _l_norm, _) = sample_light_point(
-                scene.bvh.triangles(),
+            let light = &lights[l_idx];
+            let l_pos = sample_prepared_light_pos(
+                tris,
                 light,
                 rng.next_f64(),
                 rng.next_f64(),
@@ -126,11 +223,7 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
             if dist > 1e-6 {
                 let wi = to_light / dist;
                 let cos_surf = hit.shading_normal.dot(wi);
-                let l_geom = {
-                    let tri = &scene.bvh.triangles()[light.tri_indices[0]];
-                    (tri.v[1] - tri.v[0]).cross(tri.v[2] - tri.v[0]).normalize_checked().unwrap_or(Vec3::ZERO)
-                };
-                let cos_light = l_geom.dot(-wi).abs();
+                let cos_light = light.l_geom.dot(-wi).abs();
                 if cos_surf > 0.0 && cos_light > 1e-9 {
                     let shadow_ray = Ray {
                         origin: hit.pos + hit.geom_normal * 1e-5,
@@ -138,11 +231,10 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
                         t_min: 1e-5,
                         t_max: dist - 2e-5,
                     };
-                    if scene.bvh.intersect(&shadow_ray).is_none() {
+                    if !scene.bvh.any_hit(&shadow_ray) {
                         let pdf_light = (dist * dist) / (cos_light * light.total_area * (n_lights as f64));
-                        let pdf_bsdf = pdf_bsdf_world(mat, hit.shading_normal, wo, wi);
+                        let (f, pdf_bsdf) = eval_and_pdf_bsdf_world(mat, hit.shading_normal, wo, wi);
                         let w_mis = power_heuristic(pdf_light, pdf_bsdf);
-                        let f = eval_bsdf_world(mat, hit.shading_normal, wo, wi);
                         let contrib = throughput
                             .hadamard(f)
                             .hadamard(light.emission)
@@ -156,9 +248,7 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
         }
 
         // Next Event Estimation on optional directional sun light
-        if let Some(sun) = scene.sun
-            && let Some(wi) = sun.to_light.normalize_checked()
-        {
+        if let Some((wi, sun_rad)) = sun_wi {
             let cos_surf = hit.shading_normal.dot(wi);
             if cos_surf > 0.0 {
                 let shadow_ray = Ray {
@@ -167,9 +257,9 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
                     t_min: 1e-5,
                     t_max: 1e9,
                 };
-                if scene.bvh.intersect(&shadow_ray).is_none() {
+                if !scene.bvh.any_hit(&shadow_ray) {
                     let f = eval_bsdf_world(mat, hit.shading_normal, wo, wi);
-                    let contrib = throughput.hadamard(f).hadamard(sun.radiance) * cos_surf;
+                    let contrib = throughput.hadamard(f).hadamard(sun_rad) * cos_surf;
                     if contrib.is_finite() {
                         accum += contrib;
                     }
@@ -178,7 +268,7 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
         }
 
         // Indirect / sky continuation
-        if !allow_indirect && (!scene.lights.is_empty() || scene.sun.is_some()) {
+        if !allow_indirect && (!lights.is_empty() || scene.sun.is_some()) {
             break;
         }
         let Some(sample) = sample_bsdf(mat, hit.shading_normal, wo, rng.next_f64(), rng.next_f64(), rng.next_f64()) else {
@@ -215,31 +305,65 @@ fn trace_path_candidate(scene: &Scene, mut ray: Ray, rng: &mut Rng, max_depth: u
 /// Candidate CPU path tracer render (BVH + NEE + MIS + AOVs).
 #[must_use]
 pub fn render_candidate(scene: &Scene, params: RenderParams) -> RenderOutput {
-    let total = (params.width as usize) * (params.height as usize);
+    let w = params.width as usize;
+    let h = params.height as usize;
+    let total = w * h;
     let mut radiance = vec![Vec3::ZERO; total];
     let mut albedo = vec![Vec3::ZERO; total];
     let mut normal = vec![Vec3::ZERO; total];
-    let inv_spp = 1.0 / f64::from(params.spp.max(1));
-
-    for y in 0..params.height {
-        for x in 0..params.width {
-            let idx = (y as usize) * (params.width as usize) + (x as usize);
-            let mut sum_rad = Vec3::ZERO;
-            let mut sum_alb = Vec3::ZERO;
-            let mut sum_nrm = Vec3::ZERO;
-            for s in 0..params.spp {
-                let mut rng = Rng::from_seed(seed_for_pixel(params.seed, x, y, s));
-                let ray = generate_camera_ray(&scene.camera, x, y, params.width, params.height, rng.next_f64(), rng.next_f64());
-                let (r, a, n) = trace_path_candidate(scene, ray, &mut rng, params.max_depth, params.allow_indirect);
-                sum_rad += r;
-                sum_alb += a;
-                sum_nrm += n;
-            }
-            radiance[idx] = sum_rad * inv_spp;
-            albedo[idx] = sum_alb * inv_spp;
-            normal[idx] = sum_nrm.normalize_checked().unwrap_or(Vec3::ZERO);
-        }
+    if w == 0 || h == 0 {
+        return RenderOutput {
+            width: params.width,
+            height: params.height,
+            radiance,
+            albedo,
+            normal,
+        };
     }
+    let inv_spp = 1.0 / f64::from(params.spp.max(1));
+    let cam = CameraBasis::new(&scene.camera, params.width, params.height);
+    let lights = prepare_lights(scene);
+    let sun_wi = scene
+        .sun
+        .and_then(|s| s.to_light.normalize_checked().map(|wi| (wi, s.radiance)));
+
+    threads::Pool::shared().run(|| {
+        radiance
+            .par_chunks_mut(w)
+            .zip(albedo.par_chunks_mut(w))
+            .zip(normal.par_chunks_mut(w))
+            .enumerate()
+            .for_each(|(y_usize, ((rad_row, alb_row), nrm_row))| {
+                let y = y_usize as u32;
+                for x_usize in 0..w {
+                    let x = x_usize as u32;
+                    let mut sum_rad = Vec3::ZERO;
+                    let mut sum_alb = Vec3::ZERO;
+                    let mut sum_nrm = Vec3::ZERO;
+                    for s in 0..params.spp {
+                        let mut rng = Rng::from_seed(seed_for_pixel(params.seed, x, y, s));
+                        let jx = rng.next_f64();
+                        let jy = rng.next_f64();
+                        let ray = cam.ray(x, y, jx, jy);
+                        let (r, a, n) = trace_path_candidate(
+                            scene,
+                            &lights,
+                            sun_wi,
+                            ray,
+                            &mut rng,
+                            params.max_depth,
+                            params.allow_indirect,
+                        );
+                        sum_rad += r;
+                        sum_alb += a;
+                        sum_nrm += n;
+                    }
+                    rad_row[x_usize] = sum_rad * inv_spp;
+                    alb_row[x_usize] = sum_alb * inv_spp;
+                    nrm_row[x_usize] = sum_nrm.normalize_checked().unwrap_or(Vec3::ZERO);
+                }
+            });
+    });
 
     RenderOutput {
         width: params.width,
