@@ -214,7 +214,7 @@ impl Air {
         pass.set_bind_group(0, frame, &[]);
         pass.set_pipeline(&works.scatter);
         pass.set_bind_group(1, &cells.scatter[odd], &[]);
-        pass.dispatch_workgroups(across.div_ceil(4), down.div_ceil(4), deep.div_ceil(4));
+        pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(4), deep.div_ceil(4));
         pass.set_pipeline(&works.add);
         pass.set_bind_group(1, &cells.add[odd], &[]);
         pass.dispatch_workgroups(across.div_ceil(8), down.div_ceil(8), 1);

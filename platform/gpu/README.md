@@ -546,7 +546,8 @@ distance. The view is cut into 128 × 72 columns and 64 slices, thin near the ey
 compute pass finds for each cell what it scatters, of the sun, of all lamps and what glows, and of the light
 around that probes know. A second one adds that up along the view, and everything that is drawn looks up
 one place in the result (Wronski 2014, "Volumetric fog and lighting"). Half of the cells get a look in each frame, at
-another place within them each time, and go on with what the frames before have found.
+another place within them each time, and go on with what the frames before have found. One with a look and its neighbour
+without are done one after the other, so that no cell waits for others.
 
 - Even light, a lamp and the sun are within 1.5 % of adding the light up along the ray.
 - What an eye that walks by at 1.8 m/s sees is within 4 % of what it sees when it stands.
