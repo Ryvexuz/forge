@@ -816,13 +816,8 @@ impl VoiceSlot {
             init_pans = res.channel_gains;
             if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6
             {
-                let entry = hrtf_dataset.lookup(
-                    res.listener_dir[0],
-                    res.listener_dir[1],
-                    res.listener_dir[2],
-                );
                 self.hrtf
-                    .set_target(Some(&entry), src3d.spatial_blend, true);
+                    .set_target_dir(hrtf_dataset, res.listener_dir, src3d.spatial_blend, true);
             } else {
                 self.hrtf.set_target(None, 0.0, true);
             }
@@ -903,13 +898,8 @@ impl VoiceSlot {
             self.pan_smoothers[c].set_target(res.channel_gains[c], self.smooth_frames);
         }
         if listener.output_mode == ListenerOutputMode::Headphones && src3d.spatial_blend > 1e-6 {
-            let entry = hrtf_dataset.lookup(
-                res.listener_dir[0],
-                res.listener_dir[1],
-                res.listener_dir[2],
-            );
             self.hrtf
-                .set_target(Some(&entry), src3d.spatial_blend, false);
+                .set_target_dir(hrtf_dataset, res.listener_dir, src3d.spatial_blend, false);
         } else {
             self.hrtf.set_target(None, 0.0, false);
         }
