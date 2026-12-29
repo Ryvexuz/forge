@@ -27,27 +27,41 @@ pub struct SolveOptions {
     pub rank_tolerance: f64,
 }
 
+#[inline]
+fn col_norm(slice: &[f64]) -> f64 {
+    let mut sq = 0.0_f64;
+    for &x in slice {
+        sq += x * x;
+    }
+    if sq > 1e-200 && sq < 1e200 {
+        sq.sqrt()
+    } else {
+        slice.iter().fold(0.0_f64, |s, &x| s.hypot(x))
+    }
+}
+
 /// Solve `min ||a*x-b||` with full-column-rank Householder QR.
 ///
 /// All entries are scaled by a common matrix magnitude before reflection.
 /// A diagonal at most `rank_tolerance * largest_column_norm` is rejected.
 /// This is a numerical rank policy, not a symbolic degrees-of-freedom test.
 pub fn householder_qr(
-    mut a: Vec<Vec<f64>>,
+    a: Vec<Vec<f64>>,
     mut b: Vec<f64>,
     rank_tolerance: f64,
 ) -> Result<Vec<f64>, SolveError> {
     if !rank_tolerance.is_finite() || rank_tolerance <= 0.0 || rank_tolerance >= 1.0 {
         return Err(SolveError::InvalidInput);
     }
+    let m = a.len();
     let n = a.first().map_or(0, Vec::len);
-    if a.len() != b.len()
+    if m != b.len()
         || a.iter().any(|row| row.len() != n)
         || a.iter().flatten().chain(b.iter()).any(|v| !v.is_finite())
     {
         return Err(SolveError::InvalidInput);
     }
-    if a.len() < n {
+    if m < n {
         return Err(SolveError::RankDeficient);
     }
     if n == 0 {
@@ -57,9 +71,11 @@ pub fn householder_qr(
     if scale == 0.0 {
         return Err(SolveError::RankDeficient);
     }
-    for row in &mut a {
-        for v in row {
-            *v /= scale;
+    // Transpose into flat column-major storage for contiguous column norms and Householder updates.
+    let mut cols = vec![0.0_f64; m * n];
+    for (i, row) in a.iter().enumerate() {
+        for (j, &v) in row.iter().enumerate() {
+            cols[j * m + i] = v / scale;
         }
     }
     for v in &mut b {
@@ -69,39 +85,54 @@ pub fn householder_qr(
         return Err(SolveError::NonFinite);
     }
     let largest = (0..n)
-        .map(|j| a.iter().fold(0.0_f64, |s, row| s.hypot(row[j])))
+        .map(|j| col_norm(&cols[j * m..(j + 1) * m]))
         .fold(0.0_f64, f64::max);
+    let mut v = Vec::with_capacity(m);
     for k in 0..n {
-        let norm = a[k..].iter().fold(0.0_f64, |s, row| s.hypot(row[k]));
+        let col_k = &cols[k * m + k..(k + 1) * m];
+        let norm = col_norm(col_k);
         if norm <= rank_tolerance * largest {
             return Err(SolveError::RankDeficient);
         }
-        let alpha = -norm.copysign(a[k][k]);
-        let mut v: Vec<f64> = a[k..].iter().map(|row| row[k] / norm).collect();
+        let alpha = -norm.copysign(col_k[0]);
+        v.clear();
+        for &val in col_k {
+            v.push(val / norm);
+        }
         v[0] -= alpha / norm;
-        let vnorm = v.iter().fold(0.0_f64, |s, x| s.hypot(*x));
+        let vnorm = col_norm(&v);
         for x in &mut v {
             *x /= vnorm;
         }
+        let len = m - k;
         for j in k..n {
-            let dot: f64 = v.iter().enumerate().map(|(i, v)| v * a[k + i][j]).sum();
-            for (i, v) in v.iter().enumerate() {
-                a[k + i][j] -= 2.0 * v * dot;
+            let col_j = &mut cols[j * m + k..j * m + k + len];
+            let mut dot = 0.0_f64;
+            for (&vi, &ai) in v.iter().zip(col_j.iter()) {
+                dot += vi * ai;
+            }
+            let two_dot = 2.0 * dot;
+            for (&vi, ai) in v.iter().zip(col_j.iter_mut()) {
+                *ai -= two_dot * vi;
             }
         }
-        let dot: f64 = v.iter().enumerate().map(|(i, v)| v * b[k + i]).sum();
-        for (i, v) in v.iter().enumerate() {
-            b[k + i] -= 2.0 * v * dot;
+        let b_tail = &mut b[k..m];
+        let mut dot = 0.0_f64;
+        for (&vi, &bi) in v.iter().zip(b_tail.iter()) {
+            dot += vi * bi;
+        }
+        let two_dot = 2.0 * dot;
+        for (&vi, bi) in v.iter().zip(b_tail.iter_mut()) {
+            *bi -= two_dot * vi;
         }
     }
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
-        let tail: f64 = x[i + 1..]
-            .iter()
-            .enumerate()
-            .map(|(j, x)| a[i][i + 1 + j] * x)
-            .sum();
-        x[i] = (b[i] - tail) / a[i][i];
+        let mut tail = 0.0_f64;
+        for j in (i + 1)..n {
+            tail += cols[j * m + i] * x[j];
+        }
+        x[i] = (b[i] - tail) / cols[i * m + i];
     }
     if x.iter().any(|v| !v.is_finite()) {
         return Err(SolveError::NonFinite);

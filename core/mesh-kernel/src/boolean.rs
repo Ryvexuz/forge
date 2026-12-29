@@ -2,11 +2,10 @@
 
 use crate::broadphase::candidate_pairs;
 use crate::classify::{classify_regions, Side};
-use crate::halfedge::{Mesh, MeshError};
+use crate::halfedge::{FxHashMap, Mesh, MeshError};
 use crate::intersect::{intersect_triangles_tagged, IntersectionError, TaggedIntersection};
 use crate::split::{split_faces_tagged, SplitError};
 use crate::vec3::Vec3;
-use std::collections::BTreeMap;
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -141,9 +140,11 @@ fn compose(a: &Mesh, b: &Mesh, operation: Operation) -> Result<Mesh, BooleanErro
     })?;
     let sides_a = classify_regions(&split_a, &seams_a, b);
     let sides_b = classify_regions(&split_b, &seams_b, a);
-    let mut vertices = Vec::new();
-    let mut triangles = Vec::new();
-    let mut indices = BTreeMap::new();
+    let est_faces = split_a.faces.len() + split_b.faces.len();
+    let mut vertices = Vec::with_capacity(split_a.vertices.len() + split_b.vertices.len());
+    let mut triangles = Vec::with_capacity(est_faces);
+    let mut indices: FxHashMap<[u64; 3], usize> =
+        FxHashMap::with_capacity_and_hasher(vertices.capacity(), Default::default());
     for (mesh, sides, operand) in [
         (&split_a, sides_a, Operand::A),
         (&split_b, sides_b, Operand::B),

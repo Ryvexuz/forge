@@ -3,6 +3,7 @@
 use crate::integrator::RenderOutput;
 use crate::math::Vec3;
 use mediaio::denoise::DenoiseError;
+use threads::prelude::*;
 
 const KERNEL: [f64; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.0];
 
@@ -11,49 +12,66 @@ const KERNEL: [f64; 5] = [1.0 / 16.0, 1.0 / 4.0, 3.0 / 8.0, 1.0 / 4.0, 1.0 / 16.
 pub fn denoise_atrous(output: &RenderOutput, sigma_color: f64, sigma_normal: f64, sigma_albedo: f64) -> Vec<Vec3> {
     let w = output.width as usize;
     let h = output.height as usize;
+    if w == 0 || h == 0 {
+        return output.radiance.clone();
+    }
     let mut cur = output.radiance.clone();
     let mut next = vec![Vec3::ZERO; cur.len()];
     let inv_sc2 = 1.0 / (sigma_color * sigma_color).max(1e-8);
     let inv_sn2 = 1.0 / (sigma_normal * sigma_normal).max(1e-8);
     let inv_sa2 = 1.0 / (sigma_albedo * sigma_albedo).max(1e-8);
+    let normal = &output.normal;
+    let albedo = &output.albedo;
 
-    for pass in 0..3 {
-        let step = 1_isize << pass;
-        let phi_c = inv_sc2 * (1.0 / f64::from(1_u32 << pass));
-        for y in 0..h {
-            for x in 0..w {
-                let idx = y * w + x;
-                let c0 = cur[idx];
-                let n0 = output.normal[idx];
-                let a0 = output.albedo[idx];
-                let mut sum = Vec3::ZERO;
-                let mut wsum = 0.0_f64;
-
-                for (ky, &wy) in KERNEL.iter().enumerate() {
+    threads::Pool::shared().run(|| {
+        for pass in 0..3 {
+            let step = 1_isize << pass;
+            let phi_c = inv_sc2 * (1.0 / f64::from(1_u32 << pass));
+            let cur_ref: &[Vec3] = &cur;
+            next.par_chunks_mut(w).enumerate().for_each(|(y, out_row)| {
+                let mut sy_idx = [0_usize; 5];
+                for (ky, slot) in sy_idx.iter_mut().enumerate() {
                     let dy = (ky as isize - 2) * step;
-                    let sy = ((y as isize) + dy).clamp(0, (h as isize) - 1) as usize;
-                    for (kx, &wx) in KERNEL.iter().enumerate() {
-                        let dx = (kx as isize - 2) * step;
-                        let sx = ((x as isize) + dx).clamp(0, (w as isize) - 1) as usize;
-                        let sidx = sy * w + sx;
-
-                        let dc = cur[sidx] - c0;
-                        let dn = output.normal[sidx] - n0;
-                        let da = output.albedo[sidx] - a0;
-
-                        let wc = (-dc.length_sq() * phi_c).exp();
-                        let wn = (-dn.length_sq() * inv_sn2).exp();
-                        let wa = (-da.length_sq() * inv_sa2).exp();
-                        let weight = wx * wy * wc * wn * wa;
-                        sum += cur[sidx] * weight;
-                        wsum += weight;
-                    }
+                    *slot = ((y as isize) + dy).clamp(0, (h as isize) - 1) as usize * w;
                 }
-                next[idx] = if wsum > 1e-12 { sum / wsum } else { c0 };
-            }
+                let row_off = y * w;
+                for (x, out_px) in out_row.iter_mut().enumerate() {
+                    let idx = row_off + x;
+                    let c0 = cur_ref[idx];
+                    let n0 = normal[idx];
+                    let a0 = albedo[idx];
+                    let mut sum = Vec3::ZERO;
+                    let mut wsum = 0.0_f64;
+
+                    let mut sx_idx = [0_usize; 5];
+                    for (kx, slot) in sx_idx.iter_mut().enumerate() {
+                        let dx = (kx as isize - 2) * step;
+                        *slot = ((x as isize) + dx).clamp(0, (w as isize) - 1) as usize;
+                    }
+
+                    for (ky, &wy) in KERNEL.iter().enumerate() {
+                        let sy_off = sy_idx[ky];
+                        for (kx, &wx) in KERNEL.iter().enumerate() {
+                            let sidx = sy_off + sx_idx[kx];
+                            let cs = cur_ref[sidx];
+                            let dc = cs - c0;
+                            let dn = normal[sidx] - n0;
+                            let da = albedo[sidx] - a0;
+
+                            let wc = (-dc.length_sq() * phi_c).exp();
+                            let wn = (-dn.length_sq() * inv_sn2).exp();
+                            let wa = (-da.length_sq() * inv_sa2).exp();
+                            let weight = wx * wy * wc * wn * wa;
+                            sum += cs * weight;
+                            wsum += weight;
+                        }
+                    }
+                    *out_px = if wsum > 1e-12 { sum / wsum } else { c0 };
+                }
+            });
+            std::mem::swap(&mut cur, &mut next);
         }
-        cur.copy_from_slice(&next);
-    }
+    });
     cur
 }
 

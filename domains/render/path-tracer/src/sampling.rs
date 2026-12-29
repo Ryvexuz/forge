@@ -3,7 +3,7 @@
 use std::f64::consts::PI;
 
 use crate::material::{PbrMaterial, d_ggx, eval_bsdf_local};
-use crate::math::{Vec3, Vec3Ext, local_to_world, world_to_local};
+use crate::math::{Vec3, Vec3Ext, onb_frisvad};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BsdfSample {
@@ -74,7 +74,8 @@ pub fn sample_ggx_half(alpha: f64, u1: f64, u2: f64) -> Vec3 {
 /// Samples a new outgoing ray direction weighted by `f_r * cos(theta_i) / pdf`.
 #[must_use]
 pub fn sample_bsdf(mat: &PbrMaterial, n_world: Vec3, wo_world: Vec3, u0: f64, u1: f64, u2: f64) -> Option<BsdfSample> {
-    let wo_local = world_to_local(wo_world, n_world);
+    let (t, b) = onb_frisvad(n_world);
+    let wo_local = Vec3::new(wo_world.dot(t), wo_world.dot(b), wo_world.dot(n_world));
     if wo_local.z <= 1e-9 {
         return None;
     }
@@ -99,7 +100,7 @@ pub fn sample_bsdf(mat: &PbrMaterial, n_world: Vec3, wo_world: Vec3, u0: f64, u1
         return None;
     }
     Some(BsdfSample {
-        wi_world: local_to_world(wi_local, n_world),
+        wi_world: t * wi_local.x + b * wi_local.y + n_world * wi_local.z,
         weight,
         pdf,
     })
@@ -107,14 +108,34 @@ pub fn sample_bsdf(mat: &PbrMaterial, n_world: Vec3, wo_world: Vec3, u0: f64, u1
 
 #[must_use]
 pub fn eval_bsdf_world(mat: &PbrMaterial, n_world: Vec3, wo_world: Vec3, wi_world: Vec3) -> Vec3 {
-    let wo_local = world_to_local(wo_world, n_world);
-    let wi_local = world_to_local(wi_world, n_world);
+    let (t, b) = onb_frisvad(n_world);
+    let wo_local = Vec3::new(wo_world.dot(t), wo_world.dot(b), wo_world.dot(n_world));
+    let wi_local = Vec3::new(wi_world.dot(t), wi_world.dot(b), wi_world.dot(n_world));
     eval_bsdf_local(mat, wo_local, wi_local)
 }
 
 #[must_use]
 pub fn pdf_bsdf_world(mat: &PbrMaterial, n_world: Vec3, wo_world: Vec3, wi_world: Vec3) -> f64 {
-    let wo_local = world_to_local(wo_world, n_world);
-    let wi_local = world_to_local(wi_world, n_world);
+    let (t, b) = onb_frisvad(n_world);
+    let wo_local = Vec3::new(wo_world.dot(t), wo_world.dot(b), wo_world.dot(n_world));
+    let wi_local = Vec3::new(wi_world.dot(t), wi_world.dot(b), wi_world.dot(n_world));
     pdf_bsdf_local(mat, wo_local, wi_local)
+}
+
+/// Evaluates `(f_r, pdf)` sharing a single orthonormal basis build (bit-identical to separate calls).
+#[inline]
+#[must_use]
+pub(crate) fn eval_and_pdf_bsdf_world(
+    mat: &PbrMaterial,
+    n_world: Vec3,
+    wo_world: Vec3,
+    wi_world: Vec3,
+) -> (Vec3, f64) {
+    let (t, b) = onb_frisvad(n_world);
+    let wo_local = Vec3::new(wo_world.dot(t), wo_world.dot(b), wo_world.dot(n_world));
+    let wi_local = Vec3::new(wi_world.dot(t), wi_world.dot(b), wi_world.dot(n_world));
+    (
+        eval_bsdf_local(mat, wo_local, wi_local),
+        pdf_bsdf_local(mat, wo_local, wi_local),
+    )
 }

@@ -14,11 +14,12 @@ use crate::hair::{
 };
 use crate::material::{PbrMaterial, d_ggx, eval_bsdf_local, f_schlick, v_smith_ggx_correlated};
 use crate::math::{
-    Aabb, Ray, Rng, RngExt, Vec3, Vec3Ext, local_to_world, seed_for_pixel, world_to_local,
+    Aabb, Ray, Rng, RngExt, Vec3, Vec3Ext, local_to_world, onb_frisvad, seed_for_pixel,
 };
 use crate::sampling::{
-    pdf_bsdf_world, power_heuristic, sample_bsdf, sample_cosine_hemisphere, sample_ggx_half,
+    pdf_bsdf_local, power_heuristic, sample_bsdf, sample_cosine_hemisphere, sample_ggx_half,
 };
+use threads::prelude::*;
 use crate::scene::Camera;
 use crate::sss::{SssParams, random_walk_sss};
 use crate::studio_bvh::{RichHit, RichHitKind, StudioBvh};
@@ -724,16 +725,28 @@ fn resolve_surface(scene: &StudioScene, mat: &RichMaterial, hit: &RichHit) -> Ev
 /// Evaluates `RichMaterial` BRDF (PBR + Charlie sheen + dielectric clearcoat) in world space.
 #[must_use]
 pub fn eval_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> Vec3 {
-    let wo_l = world_to_local(wo, surf.shading_normal);
-    let wi_l = world_to_local(wi, surf.shading_normal);
+    let (t, b) = onb_frisvad(surf.shading_normal);
+    let wo_l = Vec3::new(wo.dot(t), wo.dot(b), wo.dot(surf.shading_normal));
+    let wi_l = Vec3::new(wi.dot(t), wi.dot(b), wi.dot(surf.shading_normal));
+    eval_rich_brdf_local(surf, wo_l, wi_l)
+}
+
+#[inline]
+fn eval_rich_brdf_local(surf: &EvalSurfaceParams, wo_l: Vec3, wi_l: Vec3) -> Vec3 {
     if wo_l.z <= 1e-9 || wi_l.z <= 1e-9 {
         return Vec3::ZERO;
     }
 
     let mut base = eval_bsdf_local(&surf.pbr, wo_l, wi_l);
+    let need_h = surf.sheen > 0.0 || surf.coat_weight > 0.0;
+    let h_opt = if need_h {
+        (wo_l + wi_l).normalize_checked()
+    } else {
+        None
+    };
 
     if surf.sheen > 0.0
-        && let Some(h) = (wo_l + wi_l).normalize_checked()
+        && let Some(h) = h_opt
     {
         let n_dot_h = h.z.max(0.0);
         let d = charlie_d(surf.sheen_roughness, n_dot_h);
@@ -745,7 +758,7 @@ pub fn eval_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> Vec3 {
     }
 
     if surf.coat_weight > 0.0
-        && let Some(h) = (wo_l + wi_l).normalize_checked()
+        && let Some(h) = h_opt
     {
         let n_dot_h = h.z.max(0.0);
         let v_dot_h = wo_l.dot(h).max(0.0);
@@ -761,15 +774,14 @@ pub fn eval_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> Vec3 {
     base
 }
 
+#[inline]
 #[must_use]
-fn pdf_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> f64 {
-    let p_base = pdf_bsdf_world(&surf.pbr, surf.shading_normal, wo, wi);
+fn pdf_rich_brdf_local(surf: &EvalSurfaceParams, wo_l: Vec3, wi_l: Vec3) -> f64 {
+    let p_base = pdf_bsdf_local(&surf.pbr, wo_l, wi_l);
     if surf.coat_weight <= 0.0 {
         return p_base;
     }
     let p_coat_mix = (0.5 * surf.coat_weight).clamp(0.0, 0.5);
-    let wo_l = world_to_local(wo, surf.shading_normal);
-    let wi_l = world_to_local(wi, surf.shading_normal);
     if wo_l.z <= 1e-9 || wi_l.z <= 1e-9 {
         return 0.0;
     }
@@ -787,15 +799,46 @@ fn pdf_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> f64 {
     (1.0 - p_coat_mix) * p_base + p_coat_mix * pdf_coat
 }
 
+#[must_use]
+fn pdf_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> f64 {
+    let (t, b) = onb_frisvad(surf.shading_normal);
+    let wo_l = Vec3::new(wo.dot(t), wo.dot(b), wo.dot(surf.shading_normal));
+    let wi_l = Vec3::new(wi.dot(t), wi.dot(b), wi.dot(surf.shading_normal));
+    pdf_rich_brdf_local(surf, wo_l, wi_l)
+}
+
+#[inline]
+#[must_use]
+fn eval_and_pdf_rich_brdf(surf: &EvalSurfaceParams, wo: Vec3, wi: Vec3) -> (Vec3, f64) {
+    let (t, b) = onb_frisvad(surf.shading_normal);
+    let wo_l = Vec3::new(wo.dot(t), wo.dot(b), wo.dot(surf.shading_normal));
+    let wi_l = Vec3::new(wi.dot(t), wi.dot(b), wi.dot(surf.shading_normal));
+    (
+        eval_rich_brdf_local(surf, wo_l, wi_l),
+        pdf_rich_brdf_local(surf, wo_l, wi_l),
+    )
+}
+
 /// Evaluates shadow transmittance along a ray toward a light, allowing dielectric
 /// transmissive surfaces (e.g. `EyeCornea`) and cutout alpha to pass light cleanly.
 fn trace_shadow_transmittance(
     scene: &StudioScene,
+    all_opaque: bool,
     mut origin: Vec3,
     dir: Vec3,
     mut remaining_dist: f64,
     mut exclude_hair_seg: Option<u32>,
 ) -> Vec3 {
+    if all_opaque {
+        let Some(ray) = Ray::new(origin, dir, 1e-5, remaining_dist) else {
+            return Vec3::ZERO;
+        };
+        return if scene.bvh.any_hit_opaque(&ray) {
+            Vec3::ZERO
+        } else {
+            Vec3::ONE
+        };
+    }
     let mut trans = Vec3::ONE;
     let mut med_stack = MediumStack::new();
     for _ in 0..8 {
@@ -888,33 +931,85 @@ fn trace_shadow_transmittance(
     Vec3::ZERO
 }
 
-fn generate_studio_camera_ray(cam: &Camera, x: u32, y: u32, w: u32, h: u32, jx: f64, jy: f64) -> (Ray, f64) {
-    let forward = (cam.look_at - cam.eye)
-        .normalize_checked()
-        .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
-    let right = forward
-        .cross(cam.up)
-        .normalize_checked()
-        .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
-    let up = right.cross(forward);
-    let aspect = f64::from(w) / f64::from(h);
-    let half_h = (cam.fov_y_deg.to_radians() * 0.5).tan();
-    let half_w = aspect * half_h;
-    let screen_y_norm = (f64::from(y) + jy) / f64::from(h);
-    let ndc_x = ((f64::from(x) + jx) / f64::from(w)) * 2.0 - 1.0;
-    let ndc_y = 1.0 - screen_y_norm * 2.0;
-    let dir = (forward + right * (ndc_x * half_w) + up * (ndc_y * half_h))
-        .normalize_checked()
-        .unwrap_or(forward);
-    (
-        Ray {
-            origin: cam.eye,
-            dir,
-            t_min: 1e-5,
-            t_max: 1e9,
-        },
-        screen_y_norm,
-    )
+#[derive(Clone, Copy)]
+struct StudioCameraBasis {
+    eye: Vec3,
+    forward: Vec3,
+    right: Vec3,
+    up: Vec3,
+    half_w: f64,
+    half_h: f64,
+    w: f64,
+    h: f64,
+}
+
+impl StudioCameraBasis {
+    fn new(cam: &Camera, w: u32, h: u32) -> Self {
+        let forward = (cam.look_at - cam.eye)
+            .normalize_checked()
+            .unwrap_or(Vec3::new(0.0, 0.0, -1.0));
+        let right = forward
+            .cross(cam.up)
+            .normalize_checked()
+            .unwrap_or(Vec3::new(1.0, 0.0, 0.0));
+        let up = right.cross(forward);
+        let aspect = f64::from(w) / f64::from(h);
+        let half_h = (cam.fov_y_deg.to_radians() * 0.5).tan();
+        let half_w = aspect * half_h;
+        Self {
+            eye: cam.eye,
+            forward,
+            right,
+            up,
+            half_w,
+            half_h,
+            w: f64::from(w),
+            h: f64::from(h),
+        }
+    }
+
+    #[inline(always)]
+    fn ray(&self, x: u32, y: u32, jx: f64, jy: f64) -> (Ray, f64) {
+        let screen_y_norm = (f64::from(y) + jy) / self.h;
+        let ndc_x = ((f64::from(x) + jx) / self.w) * 2.0 - 1.0;
+        let ndc_y = 1.0 - screen_y_norm * 2.0;
+        let dir = (self.forward
+            + self.right * (ndc_x * self.half_w)
+            + self.up * (ndc_y * self.half_h))
+            .normalize_checked()
+            .unwrap_or(self.forward);
+        (
+            Ray {
+                origin: self.eye,
+                dir,
+                t_min: 1e-5,
+                t_max: 1e9,
+            },
+            screen_y_norm,
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct StudioRenderCtx {
+    cam: StudioCameraBasis,
+    char_aabb: Aabb,
+    all_opaque: bool,
+}
+
+impl StudioRenderCtx {
+    fn new(scene: &StudioScene, full_width: u32, full_height: u32) -> Self {
+        let all_opaque = scene.bvh.hair_segments().is_empty()
+            && scene
+                .materials
+                .iter()
+                .all(|m| m.alpha_tex.is_none() && clamp_transmission_prob(m.transmission) == 0.0);
+        Self {
+            cam: StudioCameraBasis::new(&scene.camera, full_width, full_height),
+            char_aabb: scene.effective_character_aabb(),
+            all_opaque,
+        }
+    }
 }
 
 fn intersect_lights(lights: &[AreaLightQuad], ray: &Ray, t_max: f64) -> Option<(usize, f64, Vec3, Vec3)> {
@@ -931,13 +1026,14 @@ fn intersect_lights(lights: &[AreaLightQuad], ray: &Ray, t_max: f64) -> Option<(
 
 fn trace_studio_path(
     scene: &StudioScene,
+    ctx: &StudioRenderCtx,
     mut ray: Ray,
     screen_y_norm: f64,
     params: &TileRenderParams,
     rng: &mut Rng,
     env_map: Option<&EnvironmentMap>,
 ) -> (Vec3, Vec3, Vec3) {
-    let char_aabb = scene.effective_character_aabb();
+    let char_aabb = ctx.char_aabb;
     let inv_dir0 = Vec3::new(1.0 / ray.dir.x, 1.0 / ray.dir.y, 1.0 / ray.dir.z);
     let hits_char_aabb = char_aabb.hit(ray.origin, inv_dir0, ray.t_min, ray.t_max).is_some();
 
@@ -1056,6 +1152,7 @@ fn trace_studio_path(
                     if cos_l > 1e-9 || (light.two_sided && cos_l.abs() > 1e-9) {
                         let shadow_trans = trace_shadow_transmittance(
                             scene,
+                            ctx.all_opaque,
                             hit.pos + wi * 2e-5,
                             wi,
                             dist - 4e-5,
@@ -1258,6 +1355,7 @@ fn trace_studio_path(
                     if cos_s > 0.0 && (cos_l > 1e-9 || (light.two_sided && cos_l.abs() > 1e-9)) {
                         let shadow_trans = trace_shadow_transmittance(
                             scene,
+                            ctx.all_opaque,
                             hit.pos + hit.geom_normal * 2e-5,
                             wi,
                             dist - 4e-5,
@@ -1351,6 +1449,7 @@ fn trace_studio_path(
                         if cos_s > 0.0 && (cos_l > 1e-9 || (light.two_sided && cos_l.abs() > 1e-9)) {
                             let shadow_trans = trace_shadow_transmittance(
                                 scene,
+                                ctx.all_opaque,
                                 sss_exit.pos + sss_exit.geom_normal * 2e-5,
                                 wi,
                                 dist - 4e-5,
@@ -1427,6 +1526,7 @@ fn trace_studio_path(
                 if cos_s > 0.0 && (cos_l > 1e-9 || (light.two_sided && cos_l.abs() > 1e-9)) {
                     let shadow_trans = trace_shadow_transmittance(
                         scene,
+                        ctx.all_opaque,
                         hit.pos + hit.geom_normal * 2e-5,
                         wi,
                         dist - 4e-5,
@@ -1435,9 +1535,8 @@ fn trace_studio_path(
                     if shadow_trans.max_component() > 0.0 {
                         let pdf_light = (dist * dist)
                             / (cos_l.abs() * light.area * (n_lights as f64));
-                        let pdf_bsdf = pdf_rich_brdf(&surf, wo, wi);
+                        let (f, pdf_bsdf) = eval_and_pdf_rich_brdf(&surf, wo, wi);
                         let w_mis = power_heuristic(pdf_light, pdf_bsdf);
-                        let f = eval_rich_brdf(&surf, wo, wi);
                         let contrib = throughput
                             .hadamard(f)
                             .hadamard(shadow_trans)
@@ -1458,15 +1557,15 @@ fn trace_studio_path(
             if es.pdf > 1e-12 && cos_s > 0.0 && es.dir.dot(hit.geom_normal) > 0.0 {
                 let shadow_trans = trace_shadow_transmittance(
                     scene,
+                    ctx.all_opaque,
                     hit.pos + hit.geom_normal * 2e-5,
                     es.dir,
                     1e9,
                     None,
                 );
                 if shadow_trans.max_component() > 0.0 {
-                    let pdf_bsdf = pdf_rich_brdf(&surf, wo, es.dir);
+                    let (f, pdf_bsdf) = eval_and_pdf_rich_brdf(&surf, wo, es.dir);
                     let w_mis = power_heuristic(es.pdf, pdf_bsdf);
-                    let f = eval_rich_brdf(&surf, wo, es.dir);
                     let contrib = throughput
                         .hadamard(f)
                         .hadamard(shadow_trans)
@@ -1507,11 +1606,10 @@ fn trace_studio_path(
         if cos_i <= 1e-9 || wi.dot(hit.geom_normal) <= 0.0 {
             break;
         }
-        let pdf = pdf_rich_brdf(&surf, wo, wi);
+        let (f, pdf) = eval_and_pdf_rich_brdf(&surf, wo, wi);
         if pdf <= 1e-12 || !pdf.is_finite() {
             break;
         }
-        let f = eval_rich_brdf(&surf, wo, wi);
         let weight = f * (cos_i / pdf);
         throughput = throughput.hadamard(weight);
         prev_bsdf_pdf = pdf;
@@ -1563,64 +1661,85 @@ pub fn denoise_atrous_f32(
     sigma_normal: f32,
     sigma_albedo: f32,
 ) -> Vec<[f32; 3]> {
+    if width == 0 || height == 0 {
+        return radiance.to_vec();
+    }
     let mut cur = radiance.to_vec();
     let mut next = vec![[0.0_f32; 3]; cur.len()];
     let inv_sc2 = 1.0_f32 / (sigma_color * sigma_color).max(1e-8);
     let inv_sn2 = 1.0_f32 / (sigma_normal * sigma_normal).max(1e-8);
     let inv_sa2 = 1.0_f32 / (sigma_albedo * sigma_albedo).max(1e-8);
 
-    for pass in 0..3 {
-        let step = 1_isize << pass;
-        let phi_c = inv_sc2 / ((1_u32 << pass) as f32);
-        for y in 0..height {
-            for x in 0..width {
-                let idx = y * width + x;
-                let c0 = cur[idx];
-                let n0 = normal[idx];
-                let a0 = albedo[idx];
-                let mut sum = [0.0_f32; 3];
-                let mut wsum = 0.0_f32;
-
-                for (ky, &wy) in KERNEL_F32.iter().enumerate() {
+    threads::Pool::shared().run(|| {
+        for pass in 0..3 {
+            let step = 1_isize << pass;
+            let phi_c = inv_sc2 / ((1_u32 << pass) as f32);
+            let cur_ref: &[[f32; 3]] = &cur;
+            next.par_chunks_mut(width).enumerate().for_each(|(y, out_row)| {
+                let mut sy_idx = [0_usize; 5];
+                for (ky, slot) in sy_idx.iter_mut().enumerate() {
                     let dy = (ky as isize - 2) * step;
-                    let sy = ((y as isize) + dy).clamp(0, (height as isize) - 1) as usize;
-                    for (kx, &wx) in KERNEL_F32.iter().enumerate() {
-                        let dx = (kx as isize - 2) * step;
-                        let sx = ((x as isize) + dx).clamp(0, (width as isize) - 1) as usize;
-                        let sidx = sy * width + sx;
-
-                        let cs = cur[sidx];
-                        let ns = normal[sidx];
-                        let as_ = albedo[sidx];
-                        let dc2 = (cs[0] - c0[0]).powi(2) + (cs[1] - c0[1]).powi(2) + (cs[2] - c0[2]).powi(2);
-                        let dn2 = (ns[0] - n0[0]).powi(2) + (ns[1] - n0[1]).powi(2) + (ns[2] - n0[2]).powi(2);
-                        let da2 = (as_[0] - a0[0]).powi(2) + (as_[1] - a0[1]).powi(2) + (as_[2] - a0[2]).powi(2);
-
-                        let wc = (-dc2 * phi_c).exp();
-                        let wn = (-dn2 * inv_sn2).exp();
-                        let wa = (-da2 * inv_sa2).exp();
-                        let weight = wx * wy * wc * wn * wa;
-                        sum[0] += cs[0] * weight;
-                        sum[1] += cs[1] * weight;
-                        sum[2] += cs[2] * weight;
-                        wsum += weight;
-                    }
+                    *slot = ((y as isize) + dy).clamp(0, (height as isize) - 1) as usize * width;
                 }
-                next[idx] = if wsum > 1e-12 {
-                    let inv = 1.0 / wsum;
-                    [sum[0] * inv, sum[1] * inv, sum[2] * inv]
-                } else {
-                    c0
-                };
-            }
+                let row_off = y * width;
+                for (x, out_px) in out_row.iter_mut().enumerate() {
+                    let idx = row_off + x;
+                    let c0 = cur_ref[idx];
+                    let n0 = normal[idx];
+                    let a0 = albedo[idx];
+                    let mut sum = [0.0_f32; 3];
+                    let mut wsum = 0.0_f32;
+
+                    let mut sx_idx = [0_usize; 5];
+                    for (kx, slot) in sx_idx.iter_mut().enumerate() {
+                        let dx = (kx as isize - 2) * step;
+                        *slot = ((x as isize) + dx).clamp(0, (width as isize) - 1) as usize;
+                    }
+
+                    for (ky, &wy) in KERNEL_F32.iter().enumerate() {
+                        let sy_off = sy_idx[ky];
+                        for (kx, &wx) in KERNEL_F32.iter().enumerate() {
+                            let sidx = sy_off + sx_idx[kx];
+                            let cs = cur_ref[sidx];
+                            let ns = normal[sidx];
+                            let as_ = albedo[sidx];
+                            let dc2 = (cs[0] - c0[0]).powi(2)
+                                + (cs[1] - c0[1]).powi(2)
+                                + (cs[2] - c0[2]).powi(2);
+                            let dn2 = (ns[0] - n0[0]).powi(2)
+                                + (ns[1] - n0[1]).powi(2)
+                                + (ns[2] - n0[2]).powi(2);
+                            let da2 = (as_[0] - a0[0]).powi(2)
+                                + (as_[1] - a0[1]).powi(2)
+                                + (as_[2] - a0[2]).powi(2);
+
+                            let wc = (-dc2 * phi_c).exp();
+                            let wn = (-dn2 * inv_sn2).exp();
+                            let wa = (-da2 * inv_sa2).exp();
+                            let weight = wx * wy * wc * wn * wa;
+                            sum[0] += cs[0] * weight;
+                            sum[1] += cs[1] * weight;
+                            sum[2] += cs[2] * weight;
+                            wsum += weight;
+                        }
+                    }
+                    *out_px = if wsum > 1e-12 {
+                        let inv = 1.0 / wsum;
+                        [sum[0] * inv, sum[1] * inv, sum[2] * inv]
+                    } else {
+                        c0
+                    };
+                }
+            });
+            std::mem::swap(&mut cur, &mut next);
         }
-        cur.copy_from_slice(&next);
-    }
+    });
     cur
 }
 
 fn render_pixel_global(
     scene: &StudioScene,
+    ctx: &StudioRenderCtx,
     params: &TileRenderParams,
     gx: u32,
     gy: u32,
@@ -1649,17 +1768,11 @@ fn render_pixel_global(
                 sy,
             )
         } else {
-            generate_studio_camera_ray(
-                &scene.camera,
-                gx,
-                gy,
-                params.full_width,
-                params.full_height,
-                rng.next_f64(),
-                rng.next_f64(),
-            )
+            let jx = rng.next_f64();
+            let jy = rng.next_f64();
+            ctx.cam.ray(gx, gy, jx, jy)
         };
-        let (r, a, n) = trace_studio_path(scene, ray, sy_norm, params, &mut rng, env_map);
+        let (r, a, n) = trace_studio_path(scene, ctx, ray, sy_norm, params, &mut rng, env_map);
         sum_rad += r;
         sum_alb += a;
         sum_nrm += n;
@@ -1714,6 +1827,7 @@ fn render_tile_impl(
     let mut pad_alb = vec![[0.0_f32; 3]; plen];
     let mut pad_nrm = vec![[0.0_f32; 3]; plen];
     let mut pad_cnt = vec![0_u32; plen];
+    let ctx = StudioRenderCtx::new(scene, params.full_width, params.full_height);
 
     if single_threaded || params.num_threads == 1 || ph <= 1 {
         for ly in 0..ph {
@@ -1721,20 +1835,36 @@ fn render_tile_impl(
             let row_off = ly * pw;
             for lx in 0..pw {
                 let gx = px0 + (lx as u32);
-                let (r, a, n, c) = render_pixel_global(scene, &params, gx, gy, lens, env_map);
+                let (r, a, n, c) = render_pixel_global(scene, &ctx, &params, gx, gy, lens, env_map);
                 pad_rad[row_off + lx] = r;
                 pad_alb[row_off + lx] = a;
                 pad_nrm[row_off + lx] = n;
                 pad_cnt[row_off + lx] = c;
             }
         }
+    } else if params.num_threads == 0 {
+        threads::Pool::shared().run(|| {
+            pad_rad
+                .par_chunks_mut(pw)
+                .zip(pad_alb.par_chunks_mut(pw))
+                .zip(pad_nrm.par_chunks_mut(pw))
+                .zip(pad_cnt.par_chunks_mut(pw))
+                .enumerate()
+                .for_each(|(ly, (((rc, ac), nc), cc))| {
+                    let gy = py0 + (ly as u32);
+                    for lx in 0..pw {
+                        let gx = px0 + (lx as u32);
+                        let (r, a, n, c) =
+                            render_pixel_global(scene, &ctx, &params, gx, gy, lens, env_map);
+                        rc[lx] = r;
+                        ac[lx] = a;
+                        nc[lx] = n;
+                        cc[lx] = c;
+                    }
+                });
+        });
     } else {
-        let threads = if params.num_threads == 0 {
-            std::thread::available_parallelism().map_or(4, |n| n.get())
-        } else {
-            params.num_threads
-        }
-        .clamp(1, ph);
+        let threads = params.num_threads.clamp(1, ph);
         let rows_per_chunk = ph.div_ceil(threads);
 
         threads::scope(|scope| {
@@ -1758,7 +1888,7 @@ fn render_tile_impl(
                         for lx in 0..pw {
                             let gx = px0 + (lx as u32);
                             let (r, a, n, c) =
-                                render_pixel_global(scene, &p_copy, gx, gy, lens, env_map);
+                                render_pixel_global(scene, &ctx, &p_copy, gx, gy, lens, env_map);
                             rc[off + lx] = r;
                             ac[off + lx] = a;
                             nc[off + lx] = n;

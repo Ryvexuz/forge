@@ -2,8 +2,59 @@
 //! `is_watertight` is the separate, fail-closed topology predicate.
 
 use crate::vec3::Vec3;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::hash::{BuildHasherDefault, Hasher};
+
+/// Fast deterministic non-cryptographic hasher for internal topology/welding maps.
+#[derive(Default)]
+pub(crate) struct FxHasher {
+    hash: u64,
+}
+
+impl FxHasher {
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.hash = (self.hash.rotate_left(5) ^ word).wrapping_mul(Self::K);
+    }
+}
+
+impl Hasher for FxHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.hash
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
+            self.add_word(u64::from_ne_bytes(*c));
+        }
+        if !rest.is_empty() {
+            let mut tail = 0_u64;
+            for (i, &b) in rest.iter().enumerate() {
+                tail |= u64::from(b) << (i * 8);
+            }
+            self.add_word(tail);
+        }
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.add_word(i);
+    }
+}
+
+pub(crate) type FxHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FxHasher>>;
+pub(crate) type FxHashSet<K> = std::collections::HashSet<K, BuildHasherDefault<FxHasher>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HalfEdge {
@@ -62,19 +113,31 @@ impl Mesh {
         }
         let mut mesh = Self {
             vertices,
-            ..Self::default()
+            halfedges: Vec::with_capacity(triangles.len() * 3),
+            faces: Vec::with_capacity(triangles.len()),
         };
-        let mut edges: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+        // Track up to two halfedges per undirected edge: (first, second) with usize::MAX sentinel.
+        // A third incident halfedge marks first = usize::MAX (non-manifold -> no twins linked).
+        let mut edges: FxHashMap<(usize, usize), (usize, usize)> =
+            FxHashMap::with_capacity_and_hasher(triangles.len() * 2, Default::default());
         for (face, triangle) in triangles.iter().enumerate() {
             let base = mesh.halfedges.len();
             mesh.faces.push(base);
             for offset in 0..3 {
                 let a = triangle[offset];
                 let b = triangle[(offset + 1) % 3];
+                let key = (a.min(b), a.max(b));
+                let he = base + offset;
                 edges
-                    .entry((a.min(b), a.max(b)))
-                    .or_default()
-                    .push(base + offset);
+                    .entry(key)
+                    .and_modify(|pair| {
+                        if pair.1 == usize::MAX {
+                            pair.1 = he;
+                        } else {
+                            pair.0 = usize::MAX;
+                        }
+                    })
+                    .or_insert((he, usize::MAX));
                 mesh.halfedges.push(HalfEdge {
                     origin: a,
                     next: base + (offset + 1) % 3,
@@ -83,12 +146,14 @@ impl Mesh {
                 });
             }
         }
-        for group in edges.values() {
-            if let &[a, b] = group.as_slice()
-                && mesh.halfedges[a].origin != mesh.halfedges[b].origin {
-                    mesh.halfedges[a].twin = Some(b);
-                    mesh.halfedges[b].twin = Some(a);
-                }
+        for &(a, b) in edges.values() {
+            if a != usize::MAX
+                && b != usize::MAX
+                && mesh.halfedges[a].origin != mesh.halfedges[b].origin
+            {
+                mesh.halfedges[a].twin = Some(b);
+                mesh.halfedges[b].twin = Some(a);
+            }
         }
         Ok(mesh)
     }
@@ -112,22 +177,28 @@ impl Mesh {
         if self.faces.is_empty() || self.faces.len().checked_mul(3) != Some(self.halfedges.len()) {
             return false;
         }
+        let vcount = self.vertices.len();
         let mut visited = vec![false; self.halfedges.len()];
-        let mut outgoing = vec![Vec::new(); self.vertices.len()];
-        let mut edges: BTreeMap<(usize, usize), usize> = BTreeMap::new();
+        let mut outgoing_first = vec![usize::MAX; vcount];
+        let mut outgoing_count = vec![0_u32; vcount];
+        let mut edges: FxHashMap<(usize, usize), u8> =
+            FxHashMap::with_capacity_and_hasher(self.faces.len() * 2, Default::default());
         for (face, &start) in self.faces.iter().enumerate() {
             let mut current = start;
-            let mut corners = BTreeSet::new();
-            for _ in 0..3 {
+            let mut corners = [0_usize; 3];
+            for corner in &mut corners {
                 let Some(h) = self.halfedges.get(current) else {
                     return false;
                 };
-                if visited[current] || h.face != face || h.origin >= outgoing.len() {
+                if visited[current] || h.face != face || h.origin >= vcount {
                     return false;
                 }
                 visited[current] = true;
-                corners.insert(h.origin);
-                outgoing[h.origin].push(current);
+                *corner = h.origin;
+                if outgoing_first[h.origin] == usize::MAX {
+                    outgoing_first[h.origin] = current;
+                }
+                outgoing_count[h.origin] += 1;
                 let Some(next) = self.halfedges.get(h.next) else {
                     return false;
                 };
@@ -140,30 +211,37 @@ impl Mesh {
                 {
                     return false;
                 }
-                *edges
+                let entry = edges
                     .entry((h.origin.min(next.origin), h.origin.max(next.origin)))
-                    .or_default() += 1;
+                    .or_insert(0);
+                *entry = entry.saturating_add(1);
                 current = h.next;
             }
-            if current != start || corners.len() != 3 {
+            if current != start
+                || corners[0] == corners[1]
+                || corners[1] == corners[2]
+                || corners[2] == corners[0]
+            {
                 return false;
             }
         }
         if edges.values().any(|&count| count != 2) {
             return false;
         }
-        for fan in outgoing {
-            let Some(&start) = fan.first() else {
+        for v in 0..vcount {
+            let start = outgoing_first[v];
+            if start == usize::MAX {
                 return false;
-            };
+            }
+            let count = outgoing_count[v] as usize;
             let mut current = start;
-            for step in 0..fan.len() {
+            for step in 0..count {
                 // All half-edges and twin links have been validated above.
                 let Some(twin) = self.halfedges[current].twin else {
                     return false;
                 };
                 current = self.halfedges[twin].next;
-                if current == start && step + 1 != fan.len() {
+                if current == start && step + 1 != count {
                     return false;
                 }
             }

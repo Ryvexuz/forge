@@ -109,6 +109,19 @@ pub fn analyse_at(points: &[Point], constraints: &[Constraint]) -> Result<Analys
     })
 }
 
+#[inline]
+fn vec_norm(slice: &[f64]) -> f64 {
+    let mut sq = 0.0_f64;
+    for &x in slice {
+        sq += x * x;
+    }
+    if sq > 1e-200 && sq < 1e200 {
+        sq.sqrt()
+    } else {
+        slice.iter().fold(0.0_f64, |s, &x| s.hypot(x))
+    }
+}
+
 // Each stored row is a column of J^T. Skipping a dependent column does not
 // consume a reflector, so later independent equations still contribute rank.
 fn rank_rows(mut columns: Vec<Vec<f64>>, owners: &[usize], unknowns: usize) -> (usize, Vec<usize>) {
@@ -122,14 +135,13 @@ fn rank_rows(mut columns: Vec<Vec<f64>>, owners: &[usize], unknowns: usize) -> (
     }
     let largest = columns
         .iter()
-        .map(|column| column.iter().fold(0.0_f64, |s, v| s.hypot(*v)))
+        .map(|column| vec_norm(column))
         .fold(0.0_f64, f64::max);
     let mut rank = 0;
     let mut redundant = Vec::new();
+    let mut reflector = Vec::with_capacity(unknowns);
     for j in 0..columns.len() {
-        let norm = columns[j][rank..]
-            .iter()
-            .fold(0.0_f64, |s, v| s.hypot(*v));
+        let norm = vec_norm(&columns[j][rank..]);
         if rank == unknowns || norm <= RANK_TOLERANCE * largest {
             if redundant.last() != Some(&owners[j]) {
                 redundant.push(owners[j]);
@@ -137,9 +149,12 @@ fn rank_rows(mut columns: Vec<Vec<f64>>, owners: &[usize], unknowns: usize) -> (
             continue;
         }
         let alpha = -norm.copysign(columns[j][rank]);
-        let mut reflector: Vec<f64> = columns[j][rank..].iter().map(|v| v / norm).collect();
+        reflector.clear();
+        for &v in &columns[j][rank..] {
+            reflector.push(v / norm);
+        }
         reflector[0] -= alpha / norm;
-        let length = reflector.iter().fold(0.0_f64, |s, v| s.hypot(*v));
+        let length = vec_norm(&reflector);
         for value in &mut reflector {
             *value /= length;
         }
@@ -149,8 +164,9 @@ fn rank_rows(mut columns: Vec<Vec<f64>>, owners: &[usize], unknowns: usize) -> (
                 .zip(&column[rank..])
                 .map(|(v, x)| v * x)
                 .sum();
+            let two_dot = 2.0 * dot;
             for (x, v) in column[rank..].iter_mut().zip(&reflector) {
-                *x -= 2.0 * v * dot;
+                *x -= two_dot * v;
             }
         }
         rank += 1;
