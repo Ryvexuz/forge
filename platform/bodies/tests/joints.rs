@@ -1481,3 +1481,478 @@ fn joint_simulation_is_bit_deterministic() {
     };
     assert_eq!(run(), run());
 }
+
+// ============================================================================
+// 11. Whole-engine (World + Graph + multi-threaded Solver) joint tests
+// ============================================================================
+
+#[test]
+fn whole_engine_runs_pendulum_chain_hinge_slider_ragdoll_tower_and_breaking() {
+    use bodies::events::Event;
+    use bodies::hull::Hull;
+    use bodies::shape::{Capsule, Shape, Sphere};
+    use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
+
+    let add_sphere = |w: &mut World, mass: f32, r: f32, pos: Vec3| {
+        let b = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, Quat::IDENTITY),
+                may_sleep: false,
+                ..NewBody::default()
+            })
+            .unwrap();
+        let mut c = NewCollider::new(Shape::Sphere(Sphere {
+            centre: Vec3::ZERO,
+            radius: r,
+        }));
+        c.weight = Weight::Mass(mass);
+        w.add_collider(b, &c).unwrap();
+        b
+    };
+
+    let add_box = |w: &mut World, mass: f32, size: Vec3, pos: Vec3| {
+        let b = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, Quat::IDENTITY),
+                may_sleep: false,
+                ..NewBody::default()
+            })
+            .unwrap();
+        let mut c = NewCollider::new(Shape::Hull(Hull::cube(size * 0.5).unwrap().into()));
+        c.weight = Weight::Mass(mass);
+        w.add_collider(b, &c).unwrap();
+        b
+    };
+
+    let add_capsule = |w: &mut World, mass: f32, r: f32, h: f32, pos: Vec3| {
+        let b = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, Quat::IDENTITY),
+                may_sleep: false,
+                angular_damping: 0.5,
+                ..NewBody::default()
+            })
+            .unwrap();
+        let half = (0.5 * h - r).max(0.01);
+        let mut c = NewCollider::new(Shape::Capsule(Capsule {
+            a: Vec3::new(0.0, -half, 0.0),
+            b: Vec3::new(0.0, half, 0.0),
+            radius: r,
+        }));
+        c.weight = Weight::Mass(mass);
+        w.add_collider(b, &c).unwrap();
+        b
+    };
+
+    let world_frame = |w: &World,
+                       a: Option<bodies::body::BodyId>,
+                       b: bodies::body::BodyId,
+                       anchor: Vec3,
+                       axis: Vec3| {
+        let wp = Pose::new(anchor, quat_between(Vec3::X, axis.normalize()));
+        let fa = a.map_or(wp, |id| w.body(id).unwrap().pose.seen(&wp));
+        let fb = w.body(b).unwrap().pose.seen(&wp);
+        [fa, fb]
+    };
+
+    // A. Pendulum + breaking joint load in World.
+    {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            substeps: 4,
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let pivot = Vec3::new(0.0, 5.0, 0.0);
+        let len = 2.0;
+        let theta0 = 0.25 * PI;
+        let bob = add_sphere(
+            &mut w,
+            2.0,
+            0.05,
+            pivot + Vec3::new(len * sin(theta0), -len * bodies::math::cos(theta0), 0.0),
+        );
+        let frames = world_frame(&w, None, bob, pivot, Vec3::Z);
+        w.add_joint(&NewJoint::new(
+            None,
+            bob,
+            frames,
+            JointKind::Ball(Ball::new()),
+        ))
+        .unwrap();
+
+        // Hanging 10 kg mass on a breakable joint (threshold 80 N < 98.1 N weight).
+        let heavy = add_sphere(&mut w, 10.0, 0.2, Vec3::new(5.0, 3.0, 0.0));
+        let hframes = world_frame(&w, None, heavy, Vec3::new(5.0, 3.5, 0.0), Vec3::Y);
+        let mut nj = NewJoint::new(None, heavy, hframes, JointKind::Ball(Ball::new()));
+        nj.break_force = 80.0;
+        let brk_id = w.add_joint(&nj).unwrap();
+
+        let mut broke = false;
+        let mut max_len_err = 0.0_f32;
+        for _ in 0..180 {
+            w.step(DT).unwrap();
+            let err = ((w.body(bob).unwrap().centre - pivot).length() - len).abs();
+            max_len_err = max_len_err.max(err);
+            for ev in w.events() {
+                if let Event::Broke { joint, force, .. } = *ev {
+                    assert_eq!(joint, brk_id);
+                    assert!(force > 80.0);
+                    broke = true;
+                }
+            }
+        }
+        assert!(
+            max_len_err < 0.005,
+            "World pendulum drift {max_len_err:.5} m"
+        );
+        assert!(broke, "breakable joint should have broken");
+        assert!(w.joint(brk_id).is_none());
+        w.check();
+    }
+
+    // B. 50-link chain holding a 20 kg ball in World.
+    {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            substeps: 8,
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let links = 50usize;
+        let link_len = 0.2_f32;
+        let top = Vec3::new(0.0, 20.0, 0.0);
+        let mut ids = Vec::with_capacity(links + 1);
+        for i in 0..links {
+            let y = top.y - (i as f32 + 0.5) * link_len;
+            ids.push(add_box(
+                &mut w,
+                0.5,
+                Vec3::new(0.08, link_len, 0.08),
+                Vec3::new(0.0, y, 0.0),
+            ));
+        }
+        ids.push(add_sphere(
+            &mut w,
+            20.0,
+            0.3,
+            Vec3::new(0.0, top.y - links as f32 * link_len - 0.3, 0.0),
+        ));
+        let mut jids = Vec::with_capacity(links + 1);
+        for i in 0..links {
+            let a = (i > 0).then(|| ids[i - 1]);
+            let b = ids[i];
+            let p = Vec3::new(0.0, top.y - i as f32 * link_len, 0.0);
+            let f = world_frame(&w, a, b, p, Vec3::Z);
+            jids.push(
+                w.add_joint(&NewJoint::new(a, b, f, JointKind::Ball(Ball::new())))
+                    .unwrap(),
+            );
+        }
+        let bp = Vec3::new(0.0, top.y - links as f32 * link_len, 0.0);
+        let bf = world_frame(&w, Some(ids[links - 1]), ids[links], bp, Vec3::Z);
+        w.add_joint(&NewJoint::new(
+            Some(ids[links - 1]),
+            ids[links],
+            bf,
+            JointKind::Ball(Ball::new()),
+        ))
+        .unwrap();
+
+        for _ in 0..180 {
+            w.step(DT).unwrap();
+        }
+        let drop = top.y - w.body(ids[links]).unwrap().centre.y;
+        let expected_len = links as f32 * link_len + 0.3;
+        assert!(
+            (drop - expected_len).abs() < 0.25,
+            "World 50-link stretch {:.4} m",
+            (drop - expected_len).abs()
+        );
+        let step = Step::new(DT, 8, Vec3::new(0.0, -G, 0.0));
+        let load = w.joint(jids[0]).unwrap().load(&step).0.length();
+        let weight = (links as f32 * 0.5 + 20.0) * G;
+        assert!(
+            (load - weight).abs() / weight < 0.08,
+            "World chain top load {load:.1} vs {weight:.1}"
+        );
+        w.check();
+    }
+
+    // C. 11-capsule ragdoll hanging then falling onto a static floor in World, plus fixed tower.
+    {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            substeps: 6,
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        // Static floor at y = 0.
+        let floor = w
+            .add_body(&NewBody {
+                kind: Kind::Static,
+                pose: Pose::new(Vec3::new(0.0, -0.5, 0.0), Quat::IDENTITY),
+                ..NewBody::default()
+            })
+            .unwrap();
+        w.add_collider(
+            floor,
+            &NewCollider::new(Shape::Hull(
+                Hull::cube(Vec3::new(20.0, 0.5, 20.0)).unwrap().into(),
+            )),
+        )
+        .unwrap();
+
+        // 11-capsule ragdoll.
+        let bones = [
+            add_capsule(&mut w, 12.0, 0.12, 0.30, Vec3::new(0.0, 2.00, 0.0)),
+            add_capsule(&mut w, 18.0, 0.14, 0.45, Vec3::new(0.0, 2.40, 0.0)),
+            add_capsule(&mut w, 5.0, 0.10, 0.24, Vec3::new(0.0, 2.78, 0.0)),
+            add_capsule(&mut w, 3.0, 0.05, 0.30, Vec3::new(-0.22, 2.42, 0.0)),
+            add_capsule(&mut w, 2.0, 0.04, 0.28, Vec3::new(-0.22, 2.12, 0.0)),
+            add_capsule(&mut w, 3.0, 0.05, 0.30, Vec3::new(0.22, 2.42, 0.0)),
+            add_capsule(&mut w, 2.0, 0.04, 0.28, Vec3::new(0.22, 2.12, 0.0)),
+            add_capsule(&mut w, 7.0, 0.07, 0.42, Vec3::new(-0.10, 1.64, 0.0)),
+            add_capsule(&mut w, 4.5, 0.06, 0.40, Vec3::new(-0.10, 1.22, 0.0)),
+            add_capsule(&mut w, 7.0, 0.07, 0.42, Vec3::new(0.10, 1.64, 0.0)),
+            add_capsule(&mut w, 4.5, 0.06, 0.40, Vec3::new(0.10, 1.22, 0.0)),
+        ];
+        let hang_f = world_frame(&w, None, bones[2], Vec3::new(0.0, 2.92, 0.0), Vec3::Y);
+        let hang_j = w
+            .add_joint(&NewJoint::new(
+                None,
+                bones[2],
+                hang_f,
+                JointKind::Ball(Ball::new()),
+            ))
+            .unwrap();
+
+        let mut rag_joints = Vec::new();
+        for (a, b, anc, ax, sy, sz, tw) in [
+            (
+                0,
+                1,
+                Vec3::new(0.0, 2.16, 0.0),
+                Vec3::Y,
+                0.4,
+                0.5,
+                [-0.3, 0.3],
+            ),
+            (
+                1,
+                2,
+                Vec3::new(0.0, 2.64, 0.0),
+                Vec3::Y,
+                0.5,
+                0.6,
+                [-0.6, 0.6],
+            ),
+            (
+                1,
+                3,
+                Vec3::new(-0.22, 2.56, 0.0),
+                -Vec3::Y,
+                1.2,
+                0.9,
+                [-0.8, 0.8],
+            ),
+            (
+                1,
+                5,
+                Vec3::new(0.22, 2.56, 0.0),
+                -Vec3::Y,
+                1.2,
+                0.9,
+                [-0.8, 0.8],
+            ),
+            (
+                0,
+                7,
+                Vec3::new(-0.10, 1.85, 0.0),
+                -Vec3::Y,
+                0.9,
+                0.6,
+                [-0.4, 0.4],
+            ),
+            (
+                0,
+                9,
+                Vec3::new(0.10, 1.85, 0.0),
+                -Vec3::Y,
+                0.9,
+                0.6,
+                [-0.4, 0.4],
+            ),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], anc, ax);
+            rag_joints.push((
+                bones[a],
+                bones[b],
+                w.add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::SwingTwist(SwingTwist::elliptical(sy, sz, tw)),
+                ))
+                .unwrap(),
+            ));
+        }
+        for (a, b, anc, lim) in [
+            (3, 4, Vec3::new(-0.22, 2.26, 0.0), [-2.2, 0.0]),
+            (5, 6, Vec3::new(0.22, 2.26, 0.0), [-2.2, 0.0]),
+            (7, 8, Vec3::new(-0.10, 1.43, 0.0), [0.0, 2.2]),
+            (9, 10, Vec3::new(0.10, 1.43, 0.0), [0.0, 2.2]),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], anc, Vec3::X);
+            let mut h = Hinge::new();
+            h.limits = Some(lim);
+            rag_joints.push((
+                bones[a],
+                bones[b],
+                w.add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::Hinge(h),
+                ))
+                .unwrap(),
+            ));
+        }
+
+        // Fixed tower of 8 blocks at x = 6.
+        let mut tower = Vec::new();
+        for i in 0..8 {
+            tower.push(add_box(
+                &mut w,
+                2.0,
+                Vec3::new(0.5, 0.5, 0.5),
+                Vec3::new(6.0, (i as f32 + 0.5) * 0.5, 0.0),
+            ));
+        }
+        for i in 0..8 {
+            let a = (i > 0).then(|| tower[i - 1]);
+            let b = tower[i];
+            let f = world_frame(&w, a, b, Vec3::new(6.0, i as f32 * 0.5, 0.0), Vec3::Y);
+            w.add_joint(&NewJoint::new(a, b, f, JointKind::Fixed(Fixed::new())))
+                .unwrap();
+        }
+        let tower_top0 = w.body(tower[7]).unwrap().centre.y;
+
+        w.set_velocity(bones[0], Vec3::new(1.0, 0.0, 0.8), Vec3::ZERO)
+            .unwrap();
+        let mut max_sep_hang = 0.0_f32;
+        let mut max_sep_fall = 0.0_f32;
+        let mut max_sep_floor = 0.0_f32;
+        let mut worst = (0usize, 0usize, 0.0_f32);
+        for step_idx in 0..150 {
+            if step_idx == 60 {
+                w.remove_joint(hang_j).unwrap();
+            }
+            w.step(DT).unwrap();
+            for (ji, &(a, b, jid)) in rag_joints.iter().enumerate() {
+                let j = w.joint(jid).unwrap();
+                let pa = w.body(a).unwrap().pose.then(&j.frames[0]).at;
+                let pb = w.body(b).unwrap().pose.then(&j.frames[1]).at;
+                let sep = (pb - pa).length();
+                if step_idx < 60 {
+                    max_sep_hang = max_sep_hang.max(sep);
+                } else if w.body(bones[8]).unwrap().centre.y > 0.35
+                    && w.body(bones[10]).unwrap().centre.y > 0.35
+                {
+                    max_sep_fall = max_sep_fall.max(sep);
+                } else {
+                    max_sep_floor = max_sep_floor.max(sep);
+                }
+                if sep > worst.2 {
+                    worst = (step_idx, ji, sep);
+                }
+            }
+        }
+        assert!(
+            max_sep_hang < 0.005 && max_sep_fall < 0.005,
+            "World ragdoll sep hang={:.2}mm fall={:.2}mm floor={:.2}mm worst={worst:?}",
+            max_sep_hang * 1000.0,
+            max_sep_fall * 1000.0,
+            max_sep_floor * 1000.0
+        );
+        // Floor impact with capsules self-colliding stays compact too.
+        assert!(
+            max_sep_floor < 0.05,
+            "World ragdoll floor impact sep {:.2} mm (worst={worst:?})",
+            max_sep_floor * 1000.0
+        );
+        // Pelvis came to rest above the floor.
+        assert!(w.body(bones[0]).unwrap().centre.y > 0.05);
+        // Fixed tower did not sag visibly.
+        let tower_sag = (tower_top0 - w.body(tower[7]).unwrap().centre.y).abs();
+        assert!(
+            tower_sag < 0.002,
+            "World fixed tower sagged {tower_sag:.4} m"
+        );
+        w.check();
+    }
+
+    // D. Bit-for-bit identical joint simulation across 1 vs 4 solver threads.
+    {
+        let run = |threads: usize| {
+            let mut w = World::new(Config {
+                gravity: Vec3::new(0.0, -G, 0.0),
+                pool: threads::Pool::new(threads),
+                substeps: 4,
+                sleep: false,
+                ..Config::default()
+            })
+            .unwrap();
+            let mut ids = Vec::new();
+            for i in 0..8 {
+                ids.push(add_capsule(
+                    &mut w,
+                    3.0,
+                    0.06,
+                    0.4,
+                    Vec3::new(0.0, 5.0 - i as f32 * 0.4, 0.0),
+                ));
+            }
+            for i in 0..8 {
+                let a = (i > 0).then(|| ids[i - 1]);
+                let b = ids[i];
+                let anc = Vec3::new(0.0, 5.2 - i as f32 * 0.4, 0.0);
+                let f = world_frame(&w, a, b, anc, -Vec3::Y);
+                let kind = if i % 2 == 0 {
+                    JointKind::SwingTwist(SwingTwist::elliptical(0.8, 0.5, [-0.4, 0.4]))
+                } else {
+                    let mut h = Hinge::new();
+                    h.limits = Some([-1.2, 1.2]);
+                    JointKind::Hinge(h)
+                };
+                w.add_joint(&NewJoint::new(a, b, f, kind)).unwrap();
+            }
+            w.set_velocity(ids[7], Vec3::new(2.0, 0.0, -1.5), Vec3::ZERO)
+                .unwrap();
+            for _ in 0..60 {
+                w.step(DT).unwrap();
+            }
+            ids.iter()
+                .flat_map(|&id| {
+                    let b = w.body(id).unwrap();
+                    [
+                        b.centre.x.to_bits(),
+                        b.centre.y.to_bits(),
+                        b.centre.z.to_bits(),
+                        b.pose.turn.w.to_bits(),
+                        b.pose.turn.x.to_bits(),
+                        b.pose.turn.y.to_bits(),
+                        b.pose.turn.z.to_bits(),
+                    ]
+                })
+                .collect::<Vec<u32>>()
+        };
+        assert_eq!(run(1), run(4));
+    }
+}
