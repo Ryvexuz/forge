@@ -202,27 +202,37 @@ fn meet_wide<W: Wide>(
         // Along this direction they are apart now. Until when?
         let mut between = Between::new(a, path_a, b, path_b, &cache, place_a.way(near.normal), now);
         let mut then = most;
-        for _ in 0..=a.count() + b.count() {
+        let mut cuts = 0;
+        while cuts <= a.count() + b.count() {
             let (at_end, ends) = between.least::<W>(then);
-            if at_end > gap + slack {
-                if let Direction::Fixed(_) = between.direction {
-                    return None;
-                }
-                // A direction that turned on the way may have the two in front of each other although one
-                // went through. So ask one that stays.
-                between.direction = Direction::Fixed(between.way(&place_a, &place_b));
-                then = most;
-                continue;
-            }
             if at_end >= gap - slack {
-                now = then;
-                break;
+                if let Direction::Fixed(_) = between.direction {
+                    // Only the end of the way says that they never meet.
+                    if at_end > gap + slack && then == most {
+                        return None;
+                    }
+                    now = then;
+                    break;
+                }
+                // A direction that turned on the way may have the two in front of each other, or just
+                // touching, although one went through. So it counts only if the one from the beginning
+                // still has them on the same side; else that one, which stays, has to find it.
+                let stays = Direction::Fixed(between.way(&place_a, &place_b));
+                between.direction = stays;
+                if at_end <= gap + slack && between.least::<W>(then).0 >= 0.0 {
+                    now = then;
+                    break;
+                }
+                then = most;
+                cuts = 0;
+                continue;
             }
             let at_start = between.of(ends, now);
             if at_start <= gap + slack {
                 return impact(now);
             }
             then = between.cut(ends, [now, then], [at_start, at_end], gap, slack);
+            cuts += 1;
         }
     }
 }
@@ -1127,6 +1137,54 @@ pub(crate) mod tests {
 
     fn at(x: f32, y: f32, z: f32) -> Pose {
         Pose::new(Vec3::new(x, y, z), Quat::IDENTITY)
+    }
+
+    /// A plate and a needle that go through a wall of 1 cm and end metres behind it, turned so that the
+    /// edge that was closest seems to end exactly as far in front as things rest. Found by the rooms below.
+    #[test]
+    fn what_ends_far_behind_is_not_just_touching() {
+        let v = Vec3::new;
+        let wall = Hull::cube(v(4.01, 4.01, 0.005)).expect("a wall");
+        let plate = Hull::cube(v(1.0, 0.3, 0.002)).expect("a plate");
+        let needle = Hull::cube(v(0.005, 1.5, 0.005)).expect("a needle");
+        let sweep = |centres, turns| Sweep {
+            local_centre: Vec3::ZERO,
+            centres,
+            turns,
+        };
+        let plates = sweep(
+            [
+                v(3.9950001, -1.355513, 0.48124102),
+                v(3.2669942, 7.0678744, -13.881707),
+            ],
+            [
+                Quat::new(0.8084529, -0.288008, 0.48080245, -0.17967832),
+                Quat::new(0.6710977, -0.117458284, 0.69319147, -0.23519549),
+            ],
+        );
+        let needles = sweep(
+            [
+                v(3.9960132, 3.999179, 0.013910785),
+                v(-7.05271, 3.9305518, 12.491842),
+            ],
+            [
+                Quat::new(0.42252237, -0.6838259, -0.5219745, -0.28530613),
+                Quat::new(0.5789467, -0.6467628, -0.40937158, -0.2809513),
+            ],
+        );
+        for (hull, sweep, side) in [(&plate, plates, -4.005), (&needle, needles, 4.005)] {
+            let (wall, hull) = (Cloud::hull(&wall), Cloud::hull(hull));
+            let still = Sweep::still(&at(0.0, 0.0, side));
+            let hit = time_of_impact(&wall, &still, &hull, &sweep, 1.0).expect("it goes through");
+            let place = Place::from(&still.at(0.0)).seen(&Path::from(&sweep).at(hit.part.into()));
+            let gap = cores(&wall, &hull, &place, &mut Cache::Nothing, f64::INFINITY).gap;
+            assert!(
+                (gap - f64::from(SLOP)).abs() < 0.3 * f64::from(SLOP),
+                "{gap}"
+            );
+            // On the side it came from.
+            assert!(sweep.centre(hit.part).z.abs() < 4.0, "{hit:?}");
+        }
     }
 
     /// A closed room of 8 by 8 by 8 metres with walls of 1 cm, and everything in it at 1,000 m/s, again
