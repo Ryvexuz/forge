@@ -196,9 +196,13 @@ fn look_closer(
     }
 }
 
-/// From `normal` to the best way out nearby, in ever smaller steps.
+/// From `normal` to the best way out nearby, in smaller steps the nearer it is.
 fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3) -> Vec3 {
-    let mut most = apart(a, b, b_in_a, normal).0;
+    let (mut most, on_a, on_b) = apart(a, b, b_in_a, normal);
+    // Along no way are they farther apart than any two of their points are, so those found last rule
+    // out most ways without a look at the shapes.
+    let mut seen = [on_b - on_a; 8];
+    let mut looks = 0;
     let mut size = 0.1;
     while size > 1e-4 {
         let (x, y) = square(normal);
@@ -214,14 +218,17 @@ fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3) -> Vec3 {
             (0.7, -0.7),
         ] {
             let way = (normal + (x * i + y * j) * size).normalize();
-            let gap = apart(a, b, b_in_a, way).0;
+            if seen.iter().any(|between| between.dot(way) <= most) {
+                continue;
+            }
+            let (gap, on_a, on_b) = apart(a, b, b_in_a, way);
+            looks += 1;
+            seen[looks % seen.len()] = on_b - on_a;
             if gap > most {
                 (better, most) = (way, gap);
             }
         }
-        if better == normal {
-            size *= 0.5;
-        }
+        size *= if better == normal { 0.4 } else { 1.6 };
         normal = better;
     }
     normal
@@ -277,7 +284,8 @@ fn touch(
         let ends = [b_in_hull.point(b.a), b_in_hull.point(b.b)];
         round::hull_capsule(hull, ends, b.radius, out);
     } else if let Some((other, place)) = hull_of(b, looks[1]) {
-        hulls::hull_hull(hull, other, &b_in_hull.then(&place), cache, out);
+        let place = b_in_hull.then(&place);
+        hulls::hull_hull(hull, other, &place, hulls::Prefer::WayOut, cache, out);
     }
     out.normal = pose.way(out.normal);
     for p in &mut out.points[..out.count] {

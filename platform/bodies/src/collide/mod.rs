@@ -26,7 +26,9 @@ pub fn convex(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut 
     debug_assert!(a.rank() >= b.rank());
     out.count = 0;
     match (a, b) {
-        (Shape::Hull(a), Shape::Hull(b)) => hulls::hull_hull(a, b, b_in_a, cache, out),
+        (Shape::Hull(a), Shape::Hull(b)) => {
+            hulls::hull_hull(a, b, b_in_a, hulls::Prefer::Points, cache, out)
+        }
         (Shape::Hull(a), Shape::Capsule(b)) => {
             let ends = [b_in_a.point(b.a), b_in_a.point(b.b)];
             round::hull_capsule(a, ends, b.radius, out);

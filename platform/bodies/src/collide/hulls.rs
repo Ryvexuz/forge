@@ -12,9 +12,20 @@ use crate::tuning::{SLOP, SPECULATIVE};
 /// Overlap from which on the best axis is searched in every step.
 const DEEP: f32 = 2.0 * SPECULATIVE;
 
+/// What to do where the deepest corner lies beside the face, so that the points on it are not quite as
+/// deep as the hulls are in each other between two edges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Prefer {
+    /// The points, unless they are much less deep: what rests on four stands better than on one.
+    Points,
+    /// The edges: the hulls stand in for something round, which is turned by the way out.
+    WayOut,
+}
+
 on_widest! {
-    pub fn hull_hull(a: &Hull, b: &Hull, b_in_a: &Pose, cache: &mut Cache, out: &mut LocalManifold)
-        = hull_hull_wide;
+    pub fn hull_hull(
+        a: &Hull, b: &Hull, b_in_a: &Pose, prefer: Prefer, cache: &mut Cache, out: &mut LocalManifold,
+    ) = hull_hull_wide;
 }
 
 #[inline(always)]
@@ -22,6 +33,7 @@ pub fn hull_hull_wide<W: Wide>(
     a: &Hull,
     b: &Hull,
     b_in_a: &Pose,
+    prefer: Prefer,
     cache: &mut Cache,
     out: &mut LocalManifold,
 ) {
@@ -56,15 +68,17 @@ pub fn hull_hull_wide<W: Wide>(
     if let Some(gap) = least {
         remember(cache, &face, gap);
     }
-    // Points on a face are better than one between two edges as long as they are about as deep. If the
-    // corner that is deepest along the normal of the face lies beside it, they say too little.
-    let enough = match least {
-        Some(least) if least < face.gap + SLOP => least + SLOP,
-        Some(_) => face.gap + SLOP,
-        None => face.gap,
+    // Points on a face are better than one between two edges as long as they are about as deep.
+    let better = |edges: &Axis| match least {
+        None => edges.gap > face.gap,
+        Some(least) if edges.gap > least + SLOP => true,
+        Some(least) => {
+            let beside = least >= face.gap + SLOP && edges.gap > face.gap + SLOP;
+            beside && (prefer == Prefer::WayOut || least > edges.gap.min(0.0) + SLOP)
+        }
     };
     if let Some(edges) = edges
-        && edges.gap > enough
+        && better(&edges)
         && let Some(gap) = edge_point(a, b, &between, &edges, out)
     {
         remember(cache, &edges, gap);

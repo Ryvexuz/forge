@@ -343,6 +343,30 @@ fn a_box_on_a_box_rests_on_four_corners() {
     assert_eq!(seen, [true; 4]);
 }
 
+/// One point between two edges, where the face is about as deep, would let it tip over.
+#[test]
+fn a_tilted_box_keeps_the_four_points_of_its_face() {
+    let one = cube(0.5, 0.5, 0.5);
+    let mut dice = Dice::new(41);
+    for _ in 0..500 {
+        let to = Vec3::new(0.4 * dice.one(), 1.0, 0.4 * dice.one());
+        let turn = about(dice.way(), 20.0 * dice.one());
+        let (mut near, mut far) = (0.0, 3.0);
+        for _ in 0..30 {
+            let middle = 0.5 * (near + far);
+            let out = touch(&one, &one, &Pose::new(to * middle, turn));
+            if out.points().iter().all(|p| p.gap > -0.003) {
+                far = middle;
+            } else {
+                near = middle;
+            }
+        }
+        let pose = Pose::new(to * near, turn);
+        let out = touch(&one, &one, &pose);
+        assert_eq!(out.count, 4, "{pose:?} {out:?}");
+    }
+}
+
 #[test]
 fn equal_boxes_stacked_exactly_touch_at_four_corners() {
     for half in [0.01, 0.5, 40.0] {
@@ -560,7 +584,9 @@ fn a_wedge_lies_on_its_flat_side() {
 fn answer_with<W: Wide>(a: &Hull, b: &Shape, pose: &Pose, cache: &mut Cache) -> String {
     let mut out = LocalManifold::default();
     match b {
-        Shape::Hull(b) => hulls::hull_hull_wide::<W>(a, b, pose, cache, &mut out),
+        Shape::Hull(b) => {
+            hulls::hull_hull_wide::<W>(a, b, pose, hulls::Prefer::Points, cache, &mut out)
+        }
         Shape::Capsule(b) => {
             let ends = [pose.point(b.a), pose.point(b.b)];
             round::hull_capsule_wide::<W>(a, ends, b.radius, &mut out);
