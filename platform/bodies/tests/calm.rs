@@ -8,8 +8,8 @@ use std::sync::Arc;
 use bodies::body::BodyId;
 use bodies::collider::Material;
 use bodies::hull::Hull;
-use bodies::math::{Pose, Quat, Vec3, outside};
-use bodies::shape::Shape;
+use bodies::math::{Pose, Quat, Vec3, outside, quat_from_axis_angle};
+use bodies::shape::{Capsule, Shape};
 use bodies::world::{Config, NewBody, NewCollider, Weight, World};
 use common::*;
 
@@ -347,4 +347,53 @@ fn a_top_circles_on_its_tip() {
         assert!((came - should).abs() < 0.02 * should, "{came} of {should}");
         assert!(least > 0.29 && most < sinks_to, "{least} to {most}");
     }
+}
+
+/// Lying is two points on each side; one alone would let it rock.
+#[test]
+fn capsules_lie_still_on_boxes() {
+    let mut world = restless();
+    ground(&mut world, of(0.5, 0.0));
+    let along = Shape::Capsule(Capsule {
+        a: Vec3::X * -0.5,
+        b: Vec3::X * 0.5,
+        radius: 0.2,
+    });
+    let mut lie = Vec::new();
+    for i in 0..12 {
+        let (x, turn) = (4.0 * (i % 4) as f32, 0.4 * i as f32);
+        // In the middle of a box, with one end over its edge, and across a narrow one.
+        let (z, half, aside) = match i / 4 {
+            0 => (0.0, v(1.0, 0.4, 1.0), 0.0),
+            1 => (4.0, v(0.6, 0.4, 0.6), 0.35),
+            _ => (8.0, v(1.0, 0.4, 0.3), 0.02),
+        };
+        let below = dynamic(at(x, 0.4, z));
+        let below = put(&mut world, &below, cube(half), of(0.5, 0.0), 200.0);
+        let turn = quat_from_axis_angle(Vec3::Y, turn);
+        let pose = Pose::new(v(x + aside, 1.0, z), turn);
+        let own = put(
+            &mut world,
+            &dynamic(pose),
+            along.clone(),
+            of(0.5, 0.0),
+            80.0,
+        );
+        lie.extend([below, own]);
+    }
+    steps(&mut world, 120);
+    let at_first: Vec<Vec3> = lie.iter().map(|&id| place(&world, id)).collect();
+    let (mut fastest, mut creep) = (0f32, 0f32);
+    for _ in 0..28 * 60 {
+        steps(&mut world, 1);
+        for &id in &lie {
+            let body = world.body(id).unwrap();
+            fastest = fastest.max(body.velocity.length()).max(body.spin.length());
+        }
+    }
+    for (&id, &from) in lie.iter().zip(&at_first) {
+        creep = creep.max(place(&world, id).distance(from));
+    }
+    // In Box3D they creep by up to 0.001 mm; pushed ones roll equally far in both.
+    assert!(fastest < 5e-4 && creep < 5e-5, "{fastest} m/s, {creep} m");
 }

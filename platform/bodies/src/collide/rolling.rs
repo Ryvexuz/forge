@@ -9,7 +9,7 @@
 use super::{closest_and_cross, hulls, one, round};
 use crate::contact::SurfaceContact;
 use crate::hull::Hull;
-use crate::manifold::{Cache, LocalManifold, LocalPoint};
+use crate::manifold::{AxisKind, Cache, LocalManifold, LocalPoint};
 use crate::math::{Pose, Quat, Vec3, square};
 use crate::round::Round;
 use crate::shape::Shape;
@@ -43,6 +43,12 @@ impl Look {
     const FIRST: Self = Self {
         hulls: Hulls::Outer,
         way: [1.0, 0.0],
+    };
+
+    /// Unlike any other.
+    const NONE: Self = Self {
+        hulls: Hulls::Outer,
+        way: [9.0, 9.0],
     };
 
     fn turn(&self) -> Quat {
@@ -103,11 +109,153 @@ fn hull_of(shape: &Shape, look: Look) -> Option<(&Hull, Pose)> {
 
 /// Two of which at least one is round; neither is a sphere or a surface.
 pub fn rolling(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut LocalManifold) {
+    if let Some((way, was)) = remembered(cache) {
+        if again(a, b, b_in_a, way, was, cache, out) {
+            return;
+        }
+        *cache = Cache::Nothing;
+    }
+    let axis = search(a, b, b_in_a, cache, out);
+    if out.count > 0 {
+        *cache = Cache::Nothing;
+        remember(cache, &axis, out.normal, least_gap(out));
+    }
+}
+
+fn least_gap(out: &LocalManifold) -> f32 {
+    out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap))
+}
+
+/// `axis` is what the hulls touched with.
+fn remember(cache: &mut Cache, axis: &Cache, normal: Vec3, gap: f32) {
+    let (kind, a, b) = match *axis {
+        Cache::Axis { kind, a, b, .. } => (kind, a, b),
+        // Names nothing that there is.
+        _ => (AxisKind::Edges, u8::MAX, u8::MAX),
+    };
+    *cache = Cache::Rolling {
+        kind,
+        a,
+        b,
+        way: normal.to_array().map(|v| (v * 32767.0).round() as i16),
+        gap,
+    };
+}
+
+fn remembered(cache: &Cache) -> Option<(Vec3, f32)> {
+    match *cache {
+        Cache::Rolling { way, gap, .. } => {
+            Some((Vec3::from_array(way.map(f32::from)).normalize(), gap))
+        }
+        _ => None,
+    }
+}
+
+/// Goes on from the way out of the last step. True if that is still about as good as it was; as with
+/// hulls that is not asked when they are deep in each other.
+fn again(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    mut way: Vec3,
+    was: f32,
+    cache: &mut Cache,
+    out: &mut LocalManifold,
+) -> bool {
+    let good = |gap: f32| (gap - was).abs() < SLOP && gap > -2.0 * SPECULATIVE;
+    // Against flat sides the hulls are quicker and exact, and the far corners of a large one move too
+    // much with each turn of the way out to climb there.
+    if let (Shape::Round(_), Shape::Round(_)) = (a, b)
+        && one_point(a, b, b_in_a, way) != [false; 2]
+    {
+        way = climb(a, b, b_in_a, way, 0.02);
+        let (gap, on_a, on_b) = apart(a, b, b_in_a, way);
+        if gap > SPECULATIVE {
+            return true;
+        }
+        let at = match one_point(a, b, b_in_a, way) {
+            [true, true] => Some((on_a + on_b) * 0.5),
+            [true, false] => Some(on_a + way * (0.5 * gap)),
+            [false, true] => Some(on_b - way * (0.5 * gap)),
+            _ => None,
+        };
+        if let Some(at) = at
+            && good(gap)
+        {
+            one(out, way, at, gap, 3);
+            remember(cache, &Cache::Nothing, way, was);
+            return true;
+        }
+    }
+    let Cache::Rolling {
+        kind, a: i, b: j, ..
+    } = *cache
+    else {
+        return false;
+    };
+    let mut axis = Cache::Axis {
+        kind,
+        a: i,
+        b: j,
+        gap: was,
+    };
+    let a_in_b = b_in_a.seen(&Pose::IDENTITY);
+    let mut looks = [Look::NONE; 2];
+    for _ in 0..3 {
+        let next = [
+            look(a, b, &Pose::IDENTITY, b_in_a, way, looks[0], out),
+            look(b, a, &a_in_b, &a_in_b, -way, looks[1], out),
+        ];
+        if !next[0].differs(&looks[0]) && !next[1].differs(&looks[1]) {
+            round_off(a, b, b_in_a, looks, out);
+            let (_, off) = judge(a, b, b_in_a, out);
+            if off.abs() < 0.1 * SLOP && good(least_gap(out)) {
+                remember(cache, &axis, out.normal, was);
+                return true;
+            }
+            return false;
+        }
+        looks = next;
+        touch(a, b, b_in_a, looks, &mut axis, out);
+        if out.count == 0 {
+            // The hulls that stand in for them may only just miss each other where they are cut off.
+            return false;
+        }
+        way = out.normal;
+    }
+    false
+}
+
+/// Which of the two are round and have one point that is nearest if `way` is about the way out: they
+/// neither lie on their side nor stand on an end. Then that point is where they touch, whatever the
+/// other one has there.
+fn one_point(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> [bool; 2] {
+    [(a, way), (b, b_in_a.way_in(-way))].map(|(shape, way)| {
+        let Shape::Round(round) = shape else {
+            return false;
+        };
+        let out_of = round.pose.way_in(way);
+        let aside = (out_of.x * out_of.x + out_of.z * out_of.z).sqrt();
+        let (_, slope, lean) = round.side(0.0);
+        out_of.y.abs() < 0.99 && (aside - out_of.y * slope) * lean < 0.99
+    })
+}
+
+/// Looks for the way out from nothing, or from what the hulls touched with when they looked as in the
+/// first try. Returns what they touched with in the last one.
+fn search(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    cache: &mut Cache,
+    out: &mut LocalManifold,
+) -> Cache {
     let mut looks = [Look::FIRST; 2];
     // Only the first try can go on from the last step, because it always looks the same way.
     touch(a, b, b_in_a, looks, cache, out);
+    let mut axis = *cache;
     if out.count == 0 {
-        return;
+        return axis;
     }
     let a_in_b = b_in_a.seen(&Pose::IDENTITY);
     // Now and then two ways out are about as good, and each is the better one with the line at the
@@ -134,12 +282,14 @@ pub fn rolling(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut
             before[i] = Some((looks[i], off));
         }
         looks = next;
-        touch(a, b, b_in_a, looks, &mut Cache::Nothing, out);
+        let mut touched = Cache::Nothing;
+        touch(a, b, b_in_a, looks, &mut touched, out);
         let mut this = *out;
         round_off(a, b, b_in_a, looks, &mut this);
         let (good, _) = judge(a, b, b_in_a, &this);
         if good > best.0 {
             best = (good, this);
+            axis = touched;
         }
     }
     *out = best.1;
@@ -159,6 +309,7 @@ pub fn rolling(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut
     if !sure || rims.is_some() {
         look_closer(a, b, b_in_a, known, rims, out);
     }
+    axis
 }
 
 /// Looks for the best way out by what the shapes themselves say, around the normal and around `other`,
@@ -171,9 +322,9 @@ fn look_closer(
     other: Option<Vec3>,
     out: &mut LocalManifold,
 ) {
-    let mut normal = climb(a, b, b_in_a, out.normal);
+    let mut normal = climb(a, b, b_in_a, out.normal, 0.1);
     if let Some(other) = other.and_then(|v| v.try_normalize(1e-6)) {
-        let other = climb(a, b, b_in_a, other);
+        let other = climb(a, b, b_in_a, other, 0.1);
         if apart(a, b, b_in_a, other).0 > apart(a, b, b_in_a, normal).0 {
             normal = other;
         }
@@ -189,50 +340,70 @@ fn look_closer(
     }
     // Along a line of one of them, so these are not the points where it is. Those from before are near
     // it, only not as deep as they should be.
-    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    let least = least_gap(out);
     out.normal = normal;
     for p in &mut out.points[..out.count] {
         p.gap += gap - least;
     }
 }
 
-/// From `normal` to the best way out nearby, in smaller steps the nearer it is.
-fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3) -> Vec3 {
+/// From `normal` to the best way out nearby, in smaller steps than the first of `size` the nearer it is.
+fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3, mut size: f32) -> Vec3 {
     let (mut most, on_a, on_b) = apart(a, b, b_in_a, normal);
     // Along no way are they farther apart than any two of their points are, so those found last rule
-    // out most ways without a look at the shapes.
-    let mut seen = [on_b - on_a; 8];
+    // out most ways without a look at the shapes. What is better by a millionth of a metre is not.
+    const BETTER: f32 = 1e-6;
+    let mut own = on_b - on_a;
+    let mut seen = [own; 8];
     let mut looks = 0;
-    let mut size = 0.1;
-    while size > 1e-4 {
+    while size > 2e-4 {
         let (x, y) = square(normal);
-        let mut better = normal;
-        for (i, j) in [
-            (1.0, 0.0),
-            (0.7, 0.7),
-            (0.0, 1.0),
-            (-0.7, 0.7),
-            (-1.0, 0.0),
-            (-0.7, -0.7),
-            (0.0, -1.0),
-            (0.7, -0.7),
-        ] {
-            let way = (normal + (x * i + y * j) * size).normalize();
-            if seen.iter().any(|between| between.dot(way) <= most) {
+        // Where two pairs of points say the same the ground falls off to both sides, and the way up may
+        // lie between any of the eight: along the ridge.
+        let mut other = (f32::MAX, own);
+        for &between in &seen {
+            let gap = between.dot(normal);
+            if gap < other.0 && (between - own).length_sq() > 1e-10 {
+                other = (gap, between);
+            }
+        }
+        let ridge = normal.cross(own - other.1).try_normalize(1e-6);
+        let ridge = ridge.into_iter().flat_map(|way| [way, -way]);
+        let around = AROUND.map(|(i, j)| x * i + y * j);
+        let shorter = 1.0 / (1.0 + size * size).sqrt();
+        let mut better = (normal, own);
+        for aside in ridge.chain(around) {
+            let way = (normal + aside * size) * shorter;
+            if seen.iter().any(|between| between.dot(way) <= most + BETTER) {
                 continue;
             }
             let (gap, on_a, on_b) = apart(a, b, b_in_a, way);
             looks += 1;
             seen[looks % seen.len()] = on_b - on_a;
-            if gap > most {
-                (better, most) = (way, gap);
+            if gap > most + BETTER {
+                (better, most) = ((way, on_b - on_a), gap);
             }
         }
-        size *= if better == normal { 0.4 } else { 1.6 };
-        normal = better;
+        size *= if better.0 == normal { 0.4 } else { 1.6 };
+        (normal, own) = (better.0.normalize(), better.1);
     }
     normal
 }
+
+/// Eight ways around, each of length one.
+const AROUND: [(f32, f32); 8] = {
+    const HALF: f32 = std::f32::consts::FRAC_1_SQRT_2;
+    [
+        (1.0, 0.0),
+        (HALF, HALF),
+        (0.0, 1.0),
+        (-HALF, HALF),
+        (-1.0, 0.0),
+        (-HALF, -HALF),
+        (0.0, -1.0),
+        (HALF, -HALF),
+    ]
+};
 
 /// How good a way out is, by what the shapes themselves say, and how much farther they are apart along
 /// it than the points say.
@@ -240,7 +411,7 @@ fn judge(a: &Shape, b: &Shape, b_in_a: &Pose, out: &LocalManifold) -> (f32, f32)
     if out.count == 0 {
         return (f32::NEG_INFINITY, f32::INFINITY);
     }
-    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    let least = least_gap(out);
     let (gap, ..) = apart(a, b, b_in_a, out.normal);
     (gap - (gap - least).abs(), gap - least)
 }
@@ -282,7 +453,7 @@ fn touch(
     let b_in_hull = pose.seen(b_in_a);
     if let Shape::Capsule(b) = b {
         let ends = [b_in_hull.point(b.a), b_in_hull.point(b.b)];
-        round::hull_capsule(hull, ends, b.radius, out);
+        round::hull_capsule(hull, ends, b.radius, cache, out);
     } else if let Some((other, place)) = hull_of(b, looks[1]) {
         let place = b_in_hull.then(&place);
         hulls::hull_hull(hull, other, &place, hulls::Prefer::WayOut, cache, out);
@@ -346,7 +517,7 @@ fn look(
             return look;
         }
     }
-    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    let least = least_gap(out);
     let (mut middle, mut count) = (Vec3::ZERO, 0.0);
     for p in out.points().iter().filter(|p| p.gap < least + 0.1 * SLOP) {
         middle += p.at;
