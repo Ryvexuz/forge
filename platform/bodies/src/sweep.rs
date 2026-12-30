@@ -212,7 +212,7 @@ impl From<&Sweep> for Path {
 }
 
 impl Path {
-    #[inline]
+    #[inline(always)]
     pub fn at(&self, part: f64) -> Place {
         let mut place = self.first;
         if !self.still {
@@ -362,7 +362,15 @@ struct Between<'a> {
     face: DVec3,
 }
 
+/// Which way it goes from the first of these points to the second.
+#[inline(always)]
+fn edge(of: &Cloud, i: [u8; 3]) -> DVec3 {
+    let edge = of.point(i[1]) - of.point(i[0]);
+    edge * (1.0 / edge.length())
+}
+
 /// All that are different, in front; the rest are repetitions.
+#[inline(always)]
 fn different(all: [u8; 3], count: usize) -> ([u8; 3], usize) {
     let (mut found, mut n) = ([all[0]; 3], 1);
     for &i in &all[1..count] {
@@ -413,7 +421,7 @@ impl<'a> Between<'a> {
             } else {
                 (b, ib, place_b)
             };
-            let [p, q, r] = i.map(|i| of.point(i));
+            let [p, q, r] = [of.point(i[0]), of.point(i[1]), of.point(i[2])];
             let up = (q - p).cross(r - p);
             let length = up.length();
             if length <= 1e-10 * (q - p).length() * (r - p).length() {
@@ -429,11 +437,8 @@ impl<'a> Between<'a> {
                 Direction::OfB(up)
             };
         } else if of_a == 2 && of_b == 2 {
-            let edge = |of: &Cloud, i: [u8; 3]| {
-                let edge = of.point(i[1]) - of.point(i[0]);
-                edge * (1.0 / edge.length())
-            };
-            let (edge_a, mut edge_b) = (edge(a, ia), edge(b, ib));
+            let edge_a = edge(a, ia);
+            let mut edge_b = edge(b, ib);
             let cross = |a: &Place, b: &Place, eb| a.way(edge_a).cross(b.way(eb));
             let across = cross(&place_a, &place_b, edge_b);
             // Edges side by side have no direction of their own.
