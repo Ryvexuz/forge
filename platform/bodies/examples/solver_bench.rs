@@ -87,6 +87,8 @@ fn main() -> Any<()> {
         for _ in 0..skip {
             settled.step(scene.dt)?;
         }
+        let short = name.rsplit('/').next().unwrap_or(name);
+        println!("{short} pairs that touch: {}", settled.touching().count());
         for threads in threads.split(',') {
             settled.set_pool(match threads.parse()? {
                 0 | 1 => Pool::one(),
@@ -109,12 +111,11 @@ fn main() -> Any<()> {
                 parts.iter_mut().zip(times).for_each(|(p, ms)| p.1.push(ms));
             }
             parts.iter_mut().for_each(|p| p.1.sort_by(f32::total_cmp));
-            let name = name.rsplit('/').next().unwrap_or(name);
             for (which, at) in [("middle", measure / 2), ("best", 0)] {
                 let line: Vec<String> = (parts.iter())
                     .map(|(name, times)| format!("{name} {:.3}", times[at]))
                     .collect();
-                println!("{name} threads {threads} {which}: {}", line.join(" "));
+                println!("{short} threads {threads} {which}: {}", line.join(" "));
             }
         }
     }
