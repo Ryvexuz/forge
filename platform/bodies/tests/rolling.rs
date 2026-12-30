@@ -202,10 +202,11 @@ fn whatever_round_is_thrown_together_comes_to_rest() {
     floor(&mut world);
     for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
         let wall = NewBody {
-            pose: at(4.0 * x, 1.0, 4.0 * z),
+            pose: at(4.0 * x, 3.0, 4.0 * z),
             ..NewBody::default()
         };
-        let half = v(0.5 + 3.5 * f32::abs(z), 1.0, 0.5 + 3.5 * f32::abs(x));
+        // What lands on a lever can throw a coin over two metres.
+        let half = v(0.5 + 3.5 * f32::abs(z), 3.0, 0.5 + 3.5 * f32::abs(x));
         add(&mut world, &wall, cube(half));
     }
     let mut all = Vec::new();

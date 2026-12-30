@@ -107,6 +107,8 @@ struct Found {
     front: Vec3,
     /// See [`Touch::flat`].
     flat: bool,
+    /// Whether it touches at an edge or a corner, which others also have.
+    shared: bool,
     triangle: u32,
     /// Its corner that is highest along any direction is needed later.
     corners: [Vec3; 3],
@@ -123,8 +125,12 @@ struct OnePlane {
     normal: Vec3,
     front: Vec3,
     triangle: u32,
+    /// The gap of its deepest point, and where that is.
     least: f32,
+    at: Vec3,
     keep: bool,
+    /// How far that is from what is kept, squared.
+    away: f32,
 }
 
 /// Keeps `caches` up to date with the triangles around the shape.
@@ -141,14 +147,11 @@ fn look_around(
     {
         return;
     }
-    let more = Vec3::splat(BOX_MARGIN + SPECULATIVE);
-    let area = Aabb {
-        min: bounds.min - more,
-        max: bounds.max + more,
-    };
-    seen.around = Some(area);
+    // As far as it may go until this is done again, and what it can feel from there.
+    let around = bounds.expand(BOX_MARGIN);
+    seen.around = Some(around);
     memory.near.clear();
-    surface.near(&area, &mut memory.near);
+    surface.near(&around.expand(SPECULATIVE), &mut memory.near);
     // Both lists rise.
     memory.caches.clear();
     let mut old = seen.caches.iter().peekable();
@@ -273,6 +276,7 @@ fn touches_wide<W: Wide>(
             normal: touch.normal,
             front: t.plane.normal,
             flat: touch.flat,
+            shared: matches!(touch.part, Part::Edge(_) | Part::Corner(_)),
             triangle: t.number,
             corners: t.corners,
             first,
@@ -280,6 +284,7 @@ fn touches_wide<W: Wide>(
             plane: 0,
         });
     }
+    drop_doubles(&memory.spots, &mut memory.touches);
     if let Shape::Hull(hull) = convex {
         drop_what_lies_lower(hull, &memory.spots, &mut memory.touches);
     }
@@ -368,6 +373,28 @@ fn in_reach<W: Wide>(
     }
 }
 
+/// All triangles around a corner, and both at an edge, say the same if something touches it from the
+/// front of all. One of them is enough.
+fn drop_doubles(spots: &[Spot], touches: &mut Vec<Found>) {
+    let mut kept = 0;
+    for i in 0..touches.len() {
+        let one = touches[i];
+        let of = |f: &Found| &spots[f.first..][..f.count];
+        let double = one.shared
+            && touches[..kept].iter().any(|other| {
+                let near = |a: &Spot, b: &Spot| (a.at - b.at).length_sq() < SAME * SAME;
+                other.shared
+                    && other.normal.dot(one.normal) > ONE_PLANE
+                    && (of(&one).iter()).all(|a| of(other).iter().any(|b| near(a, b)))
+            });
+        if !double {
+            touches[kept] = one;
+            kept += 1;
+        }
+    }
+    touches.truncate(kept);
+}
+
 /// If the hull stands flat on a triangle, then others that lie lower than that and want to push it
 /// in another direction are ones that it only seems to reach.
 fn drop_what_lies_lower(hull: &Hull, spots: &[Spot], touches: &mut Vec<Found>) {
@@ -447,13 +474,15 @@ fn join(
 fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, cos: f32) {
     planes.clear();
     for found in touches {
-        let least = least(&spots[found.first..][..found.count]);
+        let own = &spots[found.first..][..found.count];
+        let deepest = own.iter().reduce(|a, b| if b.gap < a.gap { b } else { a });
+        let (least, at) = deepest.map_or((f32::MAX, Vec3::ZERO), |s| (s.gap, s.at));
         let same =
             |p: &OnePlane| p.normal.dot(found.normal) > cos && p.front.dot(found.front) > cos;
         found.plane = planes.iter().position(same).unwrap_or(planes.len());
         if let Some(plane) = planes.get_mut(found.plane) {
             if least < plane.least {
-                (plane.least, plane.triangle) = (least, found.triangle);
+                (plane.least, plane.at, plane.triangle) = (least, at, found.triangle);
             }
         } else {
             planes.push(OnePlane {
@@ -461,14 +490,17 @@ fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, c
                 front: found.front,
                 triangle: found.triangle,
                 least,
+                at,
                 keep: true,
+                away: 0.0,
             });
         }
     }
 }
 
-/// Of too many planes keeps the deepest in each of the eight directions of the surface, and then the
-/// deepest of the others.
+/// Of too many planes keeps the deepest in each of the eight directions of the surface, and then again
+/// and again the one that is farthest from all of these: a long shape that falls over needs to be held
+/// where it comes down, not only where it is in deepest.
 fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
     let mut best = [None; 8];
     for (i, plane) in planes.iter_mut().enumerate() {
@@ -480,24 +512,32 @@ fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
             best => *best = Some((i, plane.least)),
         }
     }
+    for plane in planes.iter_mut() {
+        plane.away = f32::MAX;
+    }
+    let keep = |planes: &mut [OnePlane], i: usize| {
+        planes[i].keep = true;
+        let at = planes[i].at;
+        for plane in planes {
+            plane.away = plane.away.min((plane.at - at).length_sq());
+        }
+    };
     let mut kept = 0;
     for (i, _) in best.into_iter().flatten() {
-        planes[i].keep = true;
+        keep(planes, i);
         kept += 1;
     }
     while kept < MOST_MANIFOLDS {
         let left = (0..planes.len()).filter(|&i| !planes[i].keep);
-        let deepest = left.reduce(|a, b| {
-            if planes[b].least < planes[a].least {
-                b
-            } else {
-                a
-            }
+        let farthest = left.reduce(|a, b| {
+            let (one, two) = (&planes[a], &planes[b]);
+            let farther = better(two.away, two.least, (one.away, one.least), SAME * SAME);
+            if farther { b } else { a }
         });
-        let Some(deepest) = deepest else {
+        let Some(farthest) = farthest else {
             break;
         };
-        planes[deepest].keep = true;
+        keep(planes, farthest);
         kept += 1;
     }
 }

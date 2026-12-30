@@ -2,9 +2,12 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use bodies::body::{BodyId, Kind, flag};
 use bodies::collider::Filter;
 use bodies::events::Event;
+use bodies::hull::Hull;
 use bodies::math::{Pose, Vec3, quat_from_axis_angle};
 use bodies::shape::Shape;
 use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
@@ -535,4 +538,30 @@ fn a_ray_finds_what_was_moved_a_moment_ago() {
     );
     world.remove_body(box_).expect("it is there");
     assert_eq!(down(&world, 3.0), None);
+}
+
+/// Contacts that hardly move are not worked out anew, but one with another shape is another contact.
+#[test]
+fn what_gets_another_shape_rests_on_that() {
+    let mut world = world();
+    floor(&mut world);
+    let (body, wide) = add(&mut world, &dynamic(at(0.0, 0.5, 0.0)), ball(0.5));
+    steps(&mut world, 60);
+    assert!((height(&world, body) - 0.5).abs() < 0.006);
+    // The new one takes the place of the old one in all lists, and its centre is where that one was.
+    world.remove_collider(wide).unwrap();
+    let narrow = NewCollider::new(cube(v(0.4, 0.3, 0.4)));
+    let narrow = world.add_collider(body, &narrow).unwrap();
+    assert_eq!(narrow.index(), wide.index());
+    steps(&mut world, 60);
+    assert!((height(&world, body) - 0.3).abs() < 0.006);
+    // One more below it moves its centre, and it rests on that.
+    let foot = Hull::cube(v(0.4, 0.1, 0.4)).unwrap();
+    let foot = foot.scaled(Vec3::ONE, &at(0.0, -0.4, 0.0)).unwrap();
+    let foot = NewCollider::new(Shape::Hull(Arc::new(foot)));
+    world.add_collider(body, &foot).unwrap();
+    world.set_pose(body, at(0.0, 0.51, 0.0)).unwrap();
+    steps(&mut world, 60);
+    assert!((height(&world, body) - 0.5).abs() < 0.006);
+    world.check();
 }

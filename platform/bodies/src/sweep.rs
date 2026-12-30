@@ -164,7 +164,7 @@ on_widest! {
     fn meet(a: &Cloud<'_>, path_a: &Path, b: &Cloud<'_>, path_b: &Path, most: f64, gap: [f64; 2]) -> Option<Impact> = meet_wide;
 }
 
-const MOST_ROUNDS: usize = 25;
+const MOST_ROUNDS: usize = 100;
 const MOST_CUTS: usize = 50;
 
 #[inline(always)]
@@ -202,27 +202,37 @@ fn meet_wide<W: Wide>(
         // Along this direction they are apart now. Until when?
         let mut between = Between::new(a, path_a, b, path_b, &cache, place_a.way(near.normal), now);
         let mut then = most;
-        for _ in 0..=a.count() + b.count() {
+        let mut cuts = 0;
+        while cuts <= a.count() + b.count() {
             let (at_end, ends) = between.least::<W>(then);
-            if at_end > gap + slack {
-                if let Direction::Fixed(_) = between.direction {
-                    return None;
-                }
-                // A direction that turned on the way may have the two in front of each other although one
-                // went through. So ask one that stays.
-                between.direction = Direction::Fixed(between.way(&place_a, &place_b));
-                then = most;
-                continue;
-            }
             if at_end >= gap - slack {
-                now = then;
-                break;
+                if let Direction::Fixed(_) = between.direction {
+                    // Only the end of the way says that they never meet.
+                    if at_end > gap + slack && then == most {
+                        return None;
+                    }
+                    now = then;
+                    break;
+                }
+                // A direction that turned on the way may have the two in front of each other, or just
+                // touching, although one went through. So it counts only if the one from the beginning
+                // still has them on the same side; else that one, which stays, has to find it.
+                let stays = Direction::Fixed(between.way(&place_a, &place_b));
+                between.direction = stays;
+                if at_end <= gap + slack && between.least::<W>(then).0 >= 0.0 {
+                    now = then;
+                    break;
+                }
+                then = most;
+                cuts = 0;
+                continue;
             }
             let at_start = between.of(ends, now);
             if at_start <= gap + slack {
                 return impact(now);
             }
             then = between.cut(ends, [now, then], [at_start, at_end], gap, slack);
+            cuts += 1;
         }
     }
 }
@@ -442,17 +452,26 @@ pub struct Scratch {
 const GRAIN: usize = 8;
 /// A shape is fast if a point of it moved more than this part of its inner radius.
 const FAST_PART: f32 = 0.5;
+/// What would sink in no deeper than this part of its inner radius, or than the other, is left to contacts.
+const LITTLE_PART: f64 = 0.2;
+const LITTLE: f64 = 2.0 * SLOP as f64;
+/// What runs into something at no more than this angle (its sine) is not stopped by it, only turned.
+pub(crate) const GRAZES: f64 = 0.25;
 /// The middle of a shape goes no further towards something that is as close as this already.
 const CLOSEST: f64 = 0.25 * SLOP as f64;
 
 impl Sweep {
     /// The most that any point within `radius` of the centre moves.
     fn moves(&self, radius: f32) -> f32 {
+        self.centres[0].distance(self.centres[1]) + self.turns_by() * radius
+    }
+
+    /// The most that turning moves what is one away from the centre.
+    fn turns_by(&self) -> f32 {
         let [p, q] = self.turns;
         // The sine of half the angle, from what the turn from one to the other is.
         let by = p.conjugate() * q;
-        let sine = (by.x * by.x + by.y * by.y + by.z * by.z).sqrt();
-        self.centres[0].distance(self.centres[1]) + 2.0 * sine * radius
+        2.0 * (by.x * by.x + by.y * by.y + by.z * by.z).sqrt()
     }
 }
 
@@ -547,6 +566,7 @@ fn first_stop(
 ) -> Option<Stop> {
     let body = &bodies[index as usize];
     let bullet = body.flags & flag::BULLET != 0;
+    let held = !body.joints.is_empty();
     let sweep = Sweep::of(body);
     let ends = [0.0, 1.0].map(|part| sweep.at(part));
     let mut first: Option<Stop> = None;
@@ -556,7 +576,7 @@ fn first_stop(
         let far = (bounds.min - body.local_centre).abs();
         let far = far.max((bounds.max - body.local_centre).abs()).length();
         // Surfaces are never pushed, so none of them comes here.
-        let Some(mover) = Mover::new(&collider.shape, &sweep, floors) else {
+        let Some(mover) = Mover::new(&collider.shape, &sweep, floors, held) else {
             continue;
         };
         if collider.sensor || !bullet && sweep.moves(far) <= FAST_PART * mover.inner {
@@ -628,11 +648,15 @@ struct Mover<'a> {
     /// Radius of a ball about the middle that is all inside, and of one that has all inside.
     inner: f32,
     outer: f32,
+    /// The most that turning alone moves any of its points.
+    turned: f64,
     floors: &'a Floors,
+    /// Whether it hangs on a joint.
+    held: bool,
 }
 
 impl<'a> Mover<'a> {
-    fn new(shape: &'a Shape, sweep: &Sweep, floors: &'a Floors) -> Option<Self> {
+    fn new(shape: &'a Shape, sweep: &Sweep, floors: &'a Floors, held: bool) -> Option<Self> {
         let middle = middle_of(shape);
         let path = Path::from(sweep);
         let (inner, outer) = shape.inner_and_outer(middle);
@@ -643,7 +667,9 @@ impl<'a> Mover<'a> {
             middle,
             inner,
             outer,
+            turned: f64::from(sweep.turns_by() * outer),
             floors,
+            held,
         })
     }
 
@@ -676,7 +702,8 @@ impl<'a> Mover<'a> {
                 return;
             }
             let (corner, front) = (there.point(a), there.way(up));
-            if self.left_to_contacts([begins, ends], corner, front, 0.0) {
+            let gentle = self.held || begins - ends + self.turned < self.little();
+            if gentle && self.left_to_contacts([begins, ends], corner, front, 0.0) {
                 return;
             }
             let most = first.map_or(most, |hit| hit.part);
@@ -705,36 +732,72 @@ impl<'a> Mover<'a> {
                 || deepest(&self.cloud, &self.path.at(1.0), point, normal) <= thick.max(inner))
     }
 
+    /// What sinks in no deeper than this is left to contacts.
+    fn little(&self) -> f64 {
+        LITTLE.max(LITTLE_PART * f64::from(self.inner))
+    }
+
+    /// Whether it goes on although it met something. What is free only does so
+    /// if it sinks in little or runs along: nobody wants to see things land in the ground.
+    ///
+    /// Putting back a body on a joint opens the joint, and one that hangs together with others is seldom
+    /// deep in for long, so for that it is enough if contacts can deal with it.
+    fn goes_on(&self, hit: &Impact, other: &Cloud, there: &Place) -> bool {
+        let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
+        // Where a round shape is thickest does not matter, so it counts how far its core gets.
+        let from = point + normal * f64::from(self.cloud.radius);
+        let way = self.end_of(from, hit.part) - from;
+        let sinks = -way.dot(normal);
+        let gentle = sinks < self.little() || sinks < GRAZES * way.length();
+        // Whatever is met is all behind the plane through the point.
+        let ways = self.middles.map(|m| (m - point).dot(normal));
+        let thick = deepest(other, there, point, normal);
+        (self.held || gentle) && self.left_to_contacts(ways, point, normal, thick)
+    }
+
+    /// Where a point of it that is `at` some place at a moment gets to by the end.
+    fn end_of(&self, at: DVec3, part: f32) -> DVec3 {
+        let then = self.path.at(part.into()).point_in(at);
+        self.path.at(1.0).point(then)
+    }
+
+    /// Whether what it met is only the end of the next tile of the ground, which is not in the way.
+    fn is_hidden(&self, hit: &Impact, other: &Cloud, there: &Place) -> bool {
+        let corners = (0..other.count()).map(|i| there.point(other.point(i as u8)));
+        let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
+        // The point is half way between the two, and only what is not round stops before they touch.
+        let radii = f64::from(other.radius) + f64::from(self.cloud.radius);
+        let point = point - normal * (0.5 * (f64::from(SLOP) - radii).max(0.0));
+        let end = self.end_of(point, hit.part);
+        (self.floors).hide(point, end, normal, corners, other.radius.into())
+    }
+
     fn meets_convex(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
         let radii = f64::from(other.radius) + f64::from(self.cloud.radius);
-        let (slop, core) = (f64::from(SLOP), 0.5 * f64::from(self.inner));
+        let slop = f64::from(SLOP);
         let gap = [slop.max(radii), 0.25 * slop];
+        let there = place.at(0.0);
         let hit = meet(other, place, &self.cloud, &self.path, most.into(), gap)?;
-        // The end of the next tile of the ground is not in the way.
-        let hidden = || {
-            let there = place.at(0.0);
-            let corners = (0..other.count()).map(|i| there.point(other.point(i as u8)));
-            let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
-            let point = point - normal * (0.5 * slop);
-            (self.floors).hide(point, normal, corners, other.radius.into())
-        };
-        if hit.part > 0.0 && !hidden() {
-            // Whatever is met is all behind the plane through the point.
-            let (normal, point) = (DVec3::from(hit.normal), DVec3::from(hit.point));
-            let ways = self.middles.map(|m| (m - point).dot(normal));
-            let deep = deepest(other, &place.at(0.0), point, normal);
-            return (!self.left_to_contacts(ways, point, normal, deep)).then_some(hit);
+        if hit.part > 0.0 && !self.is_hidden(&hit, other, &there) {
+            return (!self.goes_on(&hit, other, &there)).then_some(hit);
         }
-        // They touch already, or would not. Then at least the middle must stay on its side.
+        // They touch already, or would not. Then at least the middle must stay on its side, and who
+        // lies on one end can still come down on the other.
+        let middle = self.middle_meets(other, place, most);
+        let most = middle.map_or(most, |hit| hit.part);
+        self.comes_down(other, place, most).or(middle)
+    }
+
+    fn middle_meets(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
         let middle = Cloud::ball(self.middle, 0.0);
-        let place_other = place.at(0.0);
-        let start = place_other.seen(&self.path.at(0.0));
+        let start = place.at(0.0).seen(&self.path.at(0.0));
         let near = cores(other, &middle, &start, &mut Cache::Nothing, f64::INFINITY);
         let free = near.gap - f64::from(other.radius);
         if free <= 0.0 {
             return None;
         }
-        let close = core.max(slop).min(0.5 * free);
+        let core = (0.5 * f64::from(self.inner)).max(SLOP.into());
+        let close = core.min(0.5 * free);
         let gap = [close + f64::from(other.radius), 0.25 * close];
         let mut hit = meet(other, place, &middle, &self.path, most.into(), gap)?;
         if free < CLOSEST {
@@ -742,6 +805,50 @@ impl<'a> Mover<'a> {
             hit.part = 0.0;
         }
         Some(hit)
+    }
+
+    /// The first moment at which a corner that does not touch from the beginning turns into something,
+    /// if contacts alone could not hold it.
+    fn comes_down(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
+        if self.held || self.turned < self.little() {
+            return None;
+        }
+        let there = place.at(0.0);
+        let [begins, ends] = [0.0, 1.0].map(|part| self.path.at(part));
+        // What stays in front of a plane before the other does not go in.
+        let (face, up) = if other.count() == 3 {
+            let [a, b, c] = [0, 1, 2].map(|i| there.point(other.point(i)));
+            let up = (b - a).cross(c - a);
+            (a, up * (1.0 / up.length()))
+        } else {
+            let (seen, nothing) = (there.seen(&begins), &mut Cache::Nothing);
+            let near = cores(other, &self.cloud, &seen, nothing, f64::INFINITY);
+            if near.gap <= 0.0 {
+                return None;
+            }
+            (there.point(near.a), there.way(near.normal))
+        };
+        let (radius, slop) = (f64::from(self.cloud.radius), f64::from(SLOP));
+        let radii = radius + f64::from(other.radius);
+        let mut first: Option<Impact> = None;
+        for i in 0..self.cloud.count() {
+            let corner = self.cloud.point(i as u8);
+            let [from, to] = [begins, ends].map(|p| (p.point(corner) - face).dot(up) - radii);
+            if from <= 1.5 * slop || to > -self.little() {
+                continue;
+            }
+            let ball = Cloud::ball(corner.into(), self.cloud.radius);
+            let gap = [slop.max(radii), 0.25 * slop];
+            let most = first.map_or(most, |hit| hit.part);
+            let hit = meet(other, place, &ball, &self.path, most.into(), gap);
+            let stops = |hit: &Impact| {
+                hit.part > 0.0
+                    && !self.goes_on(hit, other, &there)
+                    && !self.is_hidden(hit, other, &there)
+            };
+            first = hit.filter(stops).or(first);
+        }
+        first
     }
 }
 
@@ -856,6 +963,54 @@ pub(crate) mod tests {
         }
         assert!(met > 250 && missed > 250, "{met} met, {missed} did not");
         assert!(dips * 50 < met, "{dips} dips of {met}");
+    }
+
+    /// Two triangles that creep past each other edge to edge, a hair farther apart than things rest. It
+    /// takes many small steps along the way, and giving up halfway would stop what is free to go on.
+    #[test]
+    fn a_slow_near_miss_is_no_touch() {
+        let v = Vec3::new;
+        let a = Cloud::triangle([
+            v(-0.85028267, 0.62485135, -0.8582865),
+            v(-0.9850044, -0.036087275, 0.12938726),
+            v(0.4399532, -0.03701985, 0.17756593),
+        ]);
+        let b = Cloud::triangle([
+            v(0.77586186, 0.51335704, -0.9614917),
+            v(-0.15557265, -0.60226226, 0.6817144),
+            v(0.7213303, -0.4250157, 0.65213525),
+        ]);
+        let from = Sweep {
+            local_centre: v(0.07335186, -0.07175274, 0.07616061),
+            centres: [
+                v(0.28906584, -0.7348013, -1.0226998),
+                v(-0.039562464, 0.8450835, -0.3318559),
+            ],
+            turns: [
+                Quat::new(0.04028206, -0.35472208, 0.93178254, 0.06580933),
+                Quat::new(0.030538145, -0.19177535, 0.9496645, 0.24581908),
+            ],
+        };
+        let to = Sweep {
+            local_centre: v(-0.1325708, 0.19784477, 0.23448378),
+            centres: [
+                v(-0.28906584, 0.7348013, 1.0226998),
+                v(0.93315196, 0.73213005, -0.71232057),
+            ],
+            turns: [
+                Quat::new(0.30903354, -0.9473766, -0.07641289, 0.03371593),
+                Quat::new(0.44225633, -0.87793, -0.0045211497, -0.18337832),
+            ],
+        };
+        let (pa, pb) = (Path::from(&from), Path::from(&to));
+        let least = (0..=10_000).map(|i| {
+            let part = f64::from(i) / 10_000.0;
+            let place = pa.at(part).seen(&pb.at(part));
+            cores(&a, &b, &place, &mut Cache::Nothing, f64::INFINITY).gap
+        });
+        let least = least.fold(f64::INFINITY, f64::min);
+        assert!(least > 1.5 * f64::from(SLOP), "{least}");
+        assert_eq!(time_of_impact(&a, &from, &b, &to, 1.0), None);
     }
 
     /// Far away from zero it is as exact as the numbers of the poses.
@@ -984,6 +1139,54 @@ pub(crate) mod tests {
         Pose::new(Vec3::new(x, y, z), Quat::IDENTITY)
     }
 
+    /// A plate and a needle that go through a wall of 1 cm and end metres behind it, turned so that the
+    /// edge that was closest seems to end exactly as far in front as things rest. Found by the rooms below.
+    #[test]
+    fn what_ends_far_behind_is_not_just_touching() {
+        let v = Vec3::new;
+        let wall = Hull::cube(v(4.01, 4.01, 0.005)).expect("a wall");
+        let plate = Hull::cube(v(1.0, 0.3, 0.002)).expect("a plate");
+        let needle = Hull::cube(v(0.005, 1.5, 0.005)).expect("a needle");
+        let sweep = |centres, turns| Sweep {
+            local_centre: Vec3::ZERO,
+            centres,
+            turns,
+        };
+        let plates = sweep(
+            [
+                v(3.9950001, -1.355513, 0.48124102),
+                v(3.2669942, 7.0678744, -13.881707),
+            ],
+            [
+                Quat::new(0.8084529, -0.288008, 0.48080245, -0.17967832),
+                Quat::new(0.6710977, -0.117458284, 0.69319147, -0.23519549),
+            ],
+        );
+        let needles = sweep(
+            [
+                v(3.9960132, 3.999179, 0.013910785),
+                v(-7.05271, 3.9305518, 12.491842),
+            ],
+            [
+                Quat::new(0.42252237, -0.6838259, -0.5219745, -0.28530613),
+                Quat::new(0.5789467, -0.6467628, -0.40937158, -0.2809513),
+            ],
+        );
+        for (hull, sweep, side) in [(&plate, plates, -4.005), (&needle, needles, 4.005)] {
+            let (wall, hull) = (Cloud::hull(&wall), Cloud::hull(hull));
+            let still = Sweep::still(&at(0.0, 0.0, side));
+            let hit = time_of_impact(&wall, &still, &hull, &sweep, 1.0).expect("it goes through");
+            let place = Place::from(&still.at(0.0)).seen(&Path::from(&sweep).at(hit.part.into()));
+            let gap = cores(&wall, &hull, &place, &mut Cache::Nothing, f64::INFINITY).gap;
+            assert!(
+                (gap - f64::from(SLOP)).abs() < 0.3 * f64::from(SLOP),
+                "{gap}"
+            );
+            // On the side it came from.
+            assert!(sweep.centre(hit.part).z.abs() < 4.0, "{hit:?}");
+        }
+    }
+
     /// A closed room of 8 by 8 by 8 metres with walls of 1 cm, and everything in it at 1,000 m/s, again
     /// and again, with nobody who solves contacts and turns it back: plates, needles, crumbs, balls, coins.
     #[test]
@@ -1109,8 +1312,8 @@ pub(crate) mod tests {
     }
 
     /// What is long comes to a thin wall end first and must not be seen on the other side, not even for
-    /// a moment, though its middle stays far in front. In thick ground it may sink for contacts to push
-    /// it out, as stopping it there would tear at its joints.
+    /// a moment, though its middle stays far in front. In thick ground what hangs on joints may sink for
+    /// contacts to push it out, as stopping it there would tear at them.
     #[test]
     fn nothing_long_pokes_through_a_wall() {
         let mut dice = Dice::new(17);
@@ -1159,7 +1362,11 @@ pub(crate) mod tests {
         });
         let i = scene.add(Kind::Dynamic, shin, at(0.0, 0.21, 0.0));
         scene.fly(i, Vec3::Y * -0.1, Vec3::ZERO);
+        scene.bodies[i].joints.push(0);
         assert_eq!(scene.stop(&Pool::one(), &[i as u32]), []);
+        // Without a joint nothing tears, and then it stays on top.
+        scene.bodies[i].joints.clear();
+        assert_eq!(scene.stop(&Pool::one(), &[i as u32]).len(), 1);
     }
 
     /// What slides over the ground is not held up by it, also when gravity pressed it in a little or it

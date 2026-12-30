@@ -112,8 +112,10 @@ impl Shape {
         }
     }
 
-    /// The box around it where `pose` puts it. As small as it can be for all but hulls with slanting
-    /// faces and surfaces: turning the box from [`Self::bounds`] would make that of a ball far too large.
+    /// The box around it where `pose` puts it: as small as it can be, except for surfaces.
+    ///
+    /// No side of it moves farther than [`Self::inner_and_outer`] says that points of the shape can. The
+    /// world counts on that when it leaves the box in the tree as it is, and its check looks at the same.
     pub fn bounds_in(&self, pose: &Pose) -> Aabb {
         match self {
             Self::Sphere(s) => {
@@ -125,7 +127,8 @@ impl Shape {
                 Self::Capsule(Capsule { a, b, ..*c }).bounds()
             }
             Self::Round(r) => r.bounds_in(&pose.then(&r.pose)),
-            Self::Hull(_) | Self::Mesh { .. } | Self::Height(_) => boxed(self.bounds(), pose),
+            Self::Hull(h) => h.bounds_in(pose),
+            Self::Mesh { .. } | Self::Height(_) => boxed(self.bounds(), pose),
         }
     }
 
@@ -331,6 +334,7 @@ mod tests {
         let mut dice = crate::collide::tests::Dice::new(7);
         let of = |r: Result<Round, _>| Shape::Round(Arc::new(r.unwrap()));
         let aside = Pose::new(Vec3::new(0.1, -0.2, 0.3), dice.turn());
+        let points: Vec<Vec3> = (0..20).map(|_| dice.vec()).collect();
         let shapes = [
             Shape::Sphere(Sphere {
                 centre: Vec3::new(0.2, 0.0, -0.1),
@@ -344,8 +348,24 @@ mod tests {
             Shape::Hull(Arc::new(Hull::cube(Vec3::new(0.4, 0.3, 0.5)).unwrap())),
             of(Round::cylinder(0.5, 0.3, aside)),
             of(Round::cone(0.5, 0.6, aside)),
+            Shape::Hull(Arc::new(Hull::cylinder(0.6, 0.2, 12).unwrap())),
+            Shape::Hull(Arc::new(Hull::of(&points[..4]).unwrap())),
+            Shape::Hull(Arc::new(Hull::of(&points).unwrap())),
+            Shape::Mesh {
+                mesh: Arc::new(Mesh::new(&points[..3], &[[0, 1, 2]]).unwrap()),
+                scale: Vec3::new(1.0, -2.0, 0.5),
+            },
         ];
         for shape in &shapes {
+            if let Shape::Hull(h) = shape {
+                let pose = Pose::new(dice.vec(), dice.turn());
+                let is = shape.bounds_in(&pose);
+                let corners = h.corners.iter().map(|&p| pose.point(p));
+                let (min, max) = corners.fold((Vec3::splat(9.0), Vec3::splat(-9.0)), |m, p| {
+                    (m.0.min(p), m.1.max(p))
+                });
+                assert!(is.min.approx_eq(min, 1e-6) && is.max.approx_eq(max, 1e-6));
+            }
             let (_, outer) = shape.inner_and_outer(Vec3::ZERO);
             for _ in 0..2000 {
                 let from = Pose::new(dice.vec(), dice.turn());
