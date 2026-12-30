@@ -7,7 +7,7 @@ mod tests;
 
 use foundation::vec::DVec3;
 
-use crate::math::{Aabb, Mat3, Pose, Vec3, sin_cos};
+use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos};
 use crate::shape::ShapeError;
 use crate::tuning::MOST_HULL;
 
@@ -111,6 +111,34 @@ impl Hull {
             }
         }
         best
+    }
+
+    /// The box around it where `pose` puts it.
+    pub fn bounds_in(&self, pose: &Pose) -> Aabb {
+        if self.cube.is_some() {
+            return boxed(self.bounds, pose);
+        }
+        let turn = pose.turn.to_mat3().transpose();
+        let mut ends = [[0.0; 2]; 3];
+        for (end, way) in ends.iter_mut().zip(turn.cols) {
+            let (mut least, mut most) = ([f32::MAX; 8], [f32::MIN; 8]);
+            for [x, y, z] in &self.wide_corners {
+                for i in 0..8 {
+                    let along = way.x * x[i] + way.y * y[i] + way.z * z[i];
+                    least[i] = least[i].min(along);
+                    most[i] = most[i].max(along);
+                }
+            }
+            *end = [
+                least.into_iter().fold(f32::MAX, f32::min),
+                most.into_iter().fold(f32::MIN, f32::max),
+            ];
+        }
+        let [x, y, z] = ends;
+        Aabb {
+            min: pose.at + Vec3::new(x[0], y[0], z[0]),
+            max: pose.at + Vec3::new(x[1], y[1], z[1]),
+        }
     }
 
     /// The half-edges of a face, beginning with this one.
