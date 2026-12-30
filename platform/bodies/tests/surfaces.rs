@@ -598,3 +598,46 @@ fn threads_change_nothing_on_a_mesh() {
         assert_eq!(run(threads), one, "{threads} threads");
     }
 }
+
+/// Four kilometres out a number for a place has steps of a quarter of a millimetre, and that is all that
+/// one may feel of it.
+#[test]
+fn far_from_the_middle_of_the_world_things_slide_the_same() {
+    let along: Vec<f32> = (0..=LONG).map(|x| x as f32 - 4.0).collect();
+    let (vertices, triangles) = strip(&along, |x| 0.02 * (0.5 * x).sin());
+    let ground = mesh(&vertices, &triangles);
+    for (name, body, high) in bodies() {
+        let ways = [Vec3::ZERO, v(4000.0, 300.0, -3000.0)].map(|out| {
+            let mut world = world();
+            stand(&mut world, ground.clone(), Pose::new(out, Quat::IDENTITY));
+            let start = out + v(0.0, high + 0.01, 0.13);
+            let mut new = dynamic(Pose::new(start, Quat::IDENTITY));
+            new.velocity = v(10.0, 0.0, 0.0);
+            let id = world.add_body(&new).expect("a body");
+            let collider = NewCollider {
+                material: SLIDES,
+                ..NewCollider::new(body.clone())
+            };
+            world.add_collider(id, &collider).expect("a collider");
+            let way = (0..240).map(|_| {
+                world.step(DT).expect("a step");
+                let body = world.body(id).expect("it is there");
+                (body.pose.at - out, body.velocity)
+            });
+            way.collect::<Vec<_>>()
+        });
+        for (step, ((here, _), (far, velocity))) in ways[0].iter().zip(&ways[1]).enumerate() {
+            let off = *here - *far;
+            println!("{name} {step} {off:.4?} {velocity:.3?}");
+            assert!(off.y.abs() < 0.01, "{name} {step}: {off:?}");
+            assert!(
+                off.x.abs().max(off.z.abs()) < 0.03,
+                "{name} {step}: {off:?}"
+            );
+            assert!(
+                (velocity.x - 10.0).abs() < 0.1,
+                "{name} {step}: {velocity:?}"
+            );
+        }
+    }
+}

@@ -785,6 +785,10 @@ fn go(
         joints(Stage::Push);
         overflow.push(states(), step);
         colours().for_each(|(_, all)| stage(Stage::Push, all));
+        // Once more before anything moves: a floor that stops a foot at once would otherwise pull it
+        // out of the leg for a whole substep.
+        joints(Stage::Push);
+        colours().for_each(|(joints, _)| stage(Stage::Push, joints));
         clock.lap(&mut times.push);
         stage(Stage::Advance, &plan.bodies);
         clock.lap(&mut times.advance);

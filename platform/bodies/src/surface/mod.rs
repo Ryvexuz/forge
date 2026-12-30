@@ -11,6 +11,7 @@ mod build;
 mod collide;
 mod height;
 mod mesh;
+mod patch;
 mod ray;
 mod seams;
 #[cfg(test)]
@@ -153,6 +154,23 @@ impl<'a> Surface<'a> {
         hit.behind = normal.dot(way) > 0.0;
         hit.normal = if hit.behind { -normal } else { normal };
         Some(hit)
+    }
+}
+
+impl seams::Ground for Surface<'_> {
+    #[inline]
+    fn corners(&self, triangle: u32) -> [Vec3; 3] {
+        self.corners(triangle)
+    }
+
+    #[inline]
+    fn normal(&self, triangle: u32) -> Vec3 {
+        normal(&self.corners(triangle))
+    }
+
+    #[inline]
+    fn beyond(&self, triangle: u32, edge: usize) -> Option<(u32, usize)> {
+        self.beyond(triangle, edge)
     }
 }
 

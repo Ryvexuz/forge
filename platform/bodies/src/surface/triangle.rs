@@ -6,7 +6,6 @@
 
 use foundation::vec::DVec3;
 
-use super::Surface;
 use super::seams::LEAN;
 use crate::collide::opposite_face;
 use crate::distance::{Cloud, Cores, Place, cores};
@@ -39,21 +38,23 @@ impl Between {
 #[derive(Debug, Clone, Copy)]
 pub struct Triangle {
     pub number: u32,
+    /// The number that [`super::seams::Ground`] knows it by.
+    pub here: u32,
     pub corners: [Vec3; 3],
     /// Looks out of the front.
     pub plane: Plane,
 }
 
 impl Triangle {
-    /// `corners` are already in the space of the convex shape.
+    /// With the corners in the space of the surface and in that of the convex shape.
     #[inline]
-    pub fn new(surface: &Surface, between: &Between, number: u32, corners: [Vec3; 3]) -> Self {
-        let there = surface.corners(number);
-        let normal = exact_normal(&there);
+    pub fn new(between: &Between, number: u32, there: &[Vec3; 3], corners: [Vec3; 3]) -> Self {
+        let normal = exact_normal(there);
         // Measured from the convex shape, which is near, instead of from the middle of the surface.
         let offset = (DVec3::from(there[0]) - DVec3::from(between.at)).dot(normal);
         Self {
             number,
+            here: number,
             corners,
             plane: Plane {
                 normal: between.back.mul_vec3(normal.into()),
@@ -262,50 +263,178 @@ fn nearest(t: &Triangle, cloud: &Cloud, cache: &mut Cache, most: f32) -> (Cores,
     (found, Part::of(corners))
 }
 
-pub fn capsule(
-    t: &Triangle,
+/// Where the line within a capsule and a triangle are closest.
+enum Nearest {
+    /// More than what counts apart.
+    Far,
+    /// Not at all, the line goes through.
+    Through,
+    At {
+        /// On the line.
+        at: Vec3,
+        normal: Vec3,
+        gap: f32,
+        part: Part,
+    },
+}
+
+/// Next to nothing apart they have no direction.
+const NOTHING: f32 = 1e-5;
+
+/// Knows of a line how high its ends are above the plane of the triangle, and how far out of each edge
+/// they are, times the length of the edge.
+struct Line {
     ends: [Vec3; 2],
-    radius: f32,
-    cache: &mut Cache,
-    out: &mut Vec<Spot>,
-) -> Option<Touch> {
-    if t.plane.distance((ends[0] + ends[1]) * 0.5) < 0.0 {
-        return None;
+    heights: [f32; 2],
+    outside: [[f32; 2]; 3],
+}
+
+impl Line {
+    #[inline(always)]
+    fn new(t: &Triangle, ends: [Vec3; 2]) -> Self {
+        Self {
+            ends,
+            heights: ends.map(|p| t.plane.distance(p)),
+            outside: [0, 1, 2].map(|e| {
+                let outward = t.edge(e).cross(t.plane.normal);
+                ends.map(|p| outward.dot(p - t.corners[e]))
+            }),
+        }
     }
+
+    /// Whether all of it is quickly seen to be farther away than `most`.
+    #[inline(always)]
+    fn is_away(&self, t: &Triangle, most: f32) -> bool {
+        let past = |e: usize| {
+            let least = self.outside[e][0].min(self.outside[e][1]);
+            least > 0.0 && least * least > most * most * t.edge(e).length_sq()
+        };
+        self.heights[0].min(self.heights[1]) > most || past(0) || past(1) || past(2)
+    }
+
+    #[inline(always)]
+    fn nearest(&self, t: &Triangle, most: f32) -> Nearest {
+        let [low, high] = self.heights;
+        if low * high <= 0.0 && low != high {
+            let part = low / (low - high);
+            let within = |o: &[f32; 2]| o[0] + (o[1] - o[0]) * part <= 0.0;
+            if self.outside.iter().all(within) {
+                return Nearest::Through;
+            }
+        }
+        let mut best = (most * most, None);
+        for (end, height) in self.heights.into_iter().enumerate() {
+            let within = self.outside.iter().all(|o| o[end] <= 0.0);
+            if within && height * height <= best.0 {
+                let up = t.plane.normal * height;
+                best = (height * height, Some((self.ends[end], up, Part::Front)));
+            }
+        }
+        for e in 0..3 {
+            let (on, at, along) =
+                closest_of_lines([t.corners[e], t.corners[(e + 1) % 3]], self.ends);
+            let apart = at - on;
+            if apart.length_sq() < best.0 {
+                let part = if along <= 0.0 {
+                    Part::Corner(e)
+                } else if along >= 1.0 {
+                    Part::Corner((e + 1) % 3)
+                } else {
+                    Part::Edge(e)
+                };
+                best = (apart.length_sq(), Some((at, apart, part)));
+            }
+        }
+        let gap = best.0.sqrt();
+        match best.1 {
+            None => Nearest::Far,
+            Some(_) if gap <= NOTHING => Nearest::Through,
+            Some((at, apart, part)) => Nearest::At {
+                at,
+                normal: apart * (1.0 / gap),
+                gap,
+                part,
+            },
+        }
+    }
+}
+
+/// The points of two lines that are closest, and how far along the first that is, from 0 to 1. After
+/// Ericson, "Real-Time Collision Detection", 5.1.9. The first line has a length.
+#[inline(always)]
+fn closest_of_lines(one: [Vec3; 2], two: [Vec3; 2]) -> (Vec3, Vec3, f32) {
+    let (a, b, r) = (one[1] - one[0], two[1] - two[0], one[0] - two[0]);
+    let (aa, bb, br) = (a.length_sq(), b.length_sq(), b.dot(r));
+    let ar = a.dot(r);
+    let to_unit = |v: f32| v.clamp(0.0, 1.0);
+    if bb <= 0.0 {
+        let s = to_unit(-ar / aa);
+        return (one[0] + a * s, two[0], s);
+    }
+    let ab = a.dot(b);
+    let under = aa * bb - ab * ab;
+    let s = if under > 0.0 {
+        to_unit((ab * br - ar * bb) / under)
+    } else {
+        0.0
+    };
+    let t = ab * s + br;
+    let (s, t) = if t < 0.0 {
+        (to_unit(-ar / aa), 0.0)
+    } else if t > bb {
+        (to_unit((ab - ar) / aa), 1.0)
+    } else {
+        (s, t / bb)
+    };
+    (one[0] + a * s, two[0] + b * t, s)
+}
+
+pub fn capsule(t: &Triangle, ends: [Vec3; 2], radius: f32, out: &mut Vec<Spot>) -> Option<Touch> {
+    let line = Line::new(t, ends);
     let most = radius + SPECULATIVE;
-    let cloud = Cloud::line(ends[0], ends[1], 0.0);
-    let (found, part) = nearest(t, &cloud, cache, most);
-    if found.gap > most.into() {
+    let [one, two] = line.heights;
+    if one + two < 0.0 || line.is_away(t, most) {
         return None;
     }
-    if found.gap > 1e-5 {
-        let normal: Vec3 = found.normal.into();
-        let gap = found.gap as f32 - radius;
-        // Two points hold better than one, unless the nearest place is somewhere else.
-        let begin = out.len();
-        if t.plane.normal.dot(normal) > 0.2
-            && let Some(touch) = capsule_on_front(t, ends, radius, out)
-        {
-            if out[begin..].iter().any(|s| s.gap < gap + 0.1 * SLOP) {
-                return Some(touch);
+    let begin = out.len();
+    let least = |out: &[Spot]| out[begin..].iter().fold(f32::MAX, |m, s| m.min(s.gap));
+    let front = capsule_on_front(t, ends, radius, out);
+    // Nothing of the line is nearer to the triangle than its lower end is to the plane.
+    let lowest = one.min(two);
+    if front.is_some() && lowest > NOTHING && least(out) < lowest - radius + 0.1 * SLOP {
+        return front;
+    }
+    match line.nearest(t, most) {
+        Nearest::Far => {
+            out.truncate(begin);
+            return None;
+        }
+        Nearest::At {
+            at,
+            normal,
+            gap,
+            part,
+        } => {
+            let gap = gap - radius;
+            // Two points hold better than one, unless the nearest place is somewhere else.
+            if front.is_some() && t.plane.normal.dot(normal) > 0.2 && least(out) < gap + 0.1 * SLOP
+            {
+                return front;
             }
             out.truncate(begin);
+            out.push(Spot {
+                at: at - normal * radius,
+                gap,
+                feature: name(t.number, 0),
+                triangle: t.number,
+            });
+            return Some(Touch::new(normal, part));
         }
-        out.push(Spot {
-            at: Vec3::from(found.b) - normal * radius,
-            gap,
-            feature: name(t.number, 0),
-            triangle: t.number,
-        });
-        return Some(Touch::new(normal, part));
+        Nearest::Through => {}
     }
 
     // Its line goes through the triangle.
-    let begin = out.len();
-    let edge = capsule_edge(t, ends);
-    let front = capsule_on_front(t, ends, radius, out);
-    let least = |out: &[Spot]| out[begin..].iter().fold(f32::MAX, |m, s| m.min(s.gap));
-    if let Some((edge, normal, gap)) = edge
+    if let Some((edge, normal, gap)) = capsule_edge(t, ends)
         && (front.is_none() || gap - radius > least(out) + SLOP)
     {
         let along = [t.edge(edge), ends[1] - ends[0]];
@@ -879,7 +1008,7 @@ pub fn hull_nearest(t: &Triangle, hull: &Hull, out: &mut Vec<Spot>) -> Option<To
     let cloud = Cloud::hull(hull);
     let (found, part) = nearest(t, &cloud, &mut Cache::Nothing, SPECULATIVE);
     // Next to nothing apart they have no direction.
-    if found.gap < 1e-5 || found.gap > SPECULATIVE.into() {
+    if found.gap < NOTHING.into() || found.gap > SPECULATIVE.into() {
         return None;
     }
     out.push(Spot {
@@ -889,4 +1018,53 @@ pub fn hull_nearest(t: &Triangle, hull: &Hull, out: &mut Vec<Spot>) -> Option<To
         triangle: t.number,
     });
     Some(Touch::new(found.normal.into(), part))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::tests::Dice;
+
+    /// What is written out for lines says the same as the search for any two shapes.
+    #[test]
+    fn a_line_and_a_triangle_are_as_far_apart_as_any_two_shapes() {
+        let mut dice = Dice::new(31);
+        for i in 0..50_000 {
+            let corners = [0; 3].map(|_| dice.vec(1.0));
+            let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]);
+            if normal.length() < 0.05 {
+                continue;
+            }
+            let normal = normal.normalize();
+            let offset = normal.dot(corners[0]);
+            let t = Triangle {
+                number: 0,
+                here: 0,
+                corners,
+                plane: Plane { normal, offset },
+            };
+            let first = dice.vec(1.5);
+            // Some along an edge, some without a length, the rest any.
+            let ends = match i % 8 {
+                0 => [first, first + (corners[1] - corners[0]) * 0.7],
+                1 => [first; 2],
+                _ => [first, dice.vec(1.5)],
+            };
+            let cloud = Cloud::line(ends[0], ends[1], 0.0);
+            let (known, _) = nearest(&t, &cloud, &mut Cache::Nothing, 10.0);
+            let line = Line::new(&t, ends);
+            match line.nearest(&t, 10.0) {
+                Nearest::Far => panic!("{t:?} {ends:?} is not that far"),
+                Nearest::Through => assert!(known.gap < 1e-4, "{t:?} {ends:?}: {}", known.gap),
+                Nearest::At {
+                    at, normal, gap, ..
+                } => {
+                    assert!((f64::from(gap) - known.gap).abs() < 1e-4, "{t:?} {ends:?}");
+                    let (on, _) = closest(&t.corners, at);
+                    assert!((on + normal * gap - at).length() < 1e-3, "{t:?} {ends:?}");
+                    assert!(!line.is_away(&t, gap + 1e-4), "{t:?} {ends:?}");
+                }
+            }
+        }
+    }
 }

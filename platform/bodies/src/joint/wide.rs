@@ -1659,8 +1659,10 @@ impl SwingTwistWide8 {
         let p = load3::<W>(&self.linear_impulse);
         let twist =
             W::from_array(self.twist_lower_impulse).sub(W::from_array(self.twist_upper_impulse));
-        let ang = load3::<W>(&self.twist_axis) * twist + load3::<W>(&self.cone_friction)
-            - load3::<W>(&self.swing_axis) * W::from_array(self.swing_impulse);
+        // Added up in the order of `SwingTwist::total_angular_impulse`, for the same bits.
+        let ang = load3::<W>(&self.cone_friction)
+            - load3::<W>(&self.swing_axis) * W::from_array(self.swing_impulse)
+            + load3::<W>(&self.twist_axis) * twist;
 
         let m_a = W::from_array(self.inv_m_a);
         let m_b = W::from_array(self.inv_m_b);
@@ -2343,6 +2345,54 @@ mod tests {
                     "{name}[{i}] wz {} vs {}",
                     sw.spin.z,
                     ss.spin.z
+                );
+            }
+        }
+    }
+
+    /// Friction, cone and twist all push at once, which few joints do for long.
+    #[test]
+    fn warm_swing_twists_match_scalar_bits() {
+        let step = Step::new(1.0 / 60.0, 4, Vec3::new(0.0, -9.81, 0.0));
+        let bodies: Vec<Body> = (0..16)
+            .map(|i| {
+                let t = i as f32 * 0.37;
+                let axis = Vec3::new(1.0, 0.5 + t, -0.3).normalize();
+                let turn = unit(quat_from_axis_angle(axis, 0.2 + 0.05 * t));
+                let spin = Vec3::new(1.1, -0.7 * t, 0.9);
+                dyn_body(2.0 + t, Vec3::new(t, 1.0, 0.1), turn, Vec3::ZERO, spin)
+            })
+            .collect();
+        let mut joints: Vec<Joint> = (0..8)
+            .map(|i| {
+                let t = 0.1 + i as f32 * 0.29;
+                let mut kind = SwingTwist::elliptical(0.5, 0.35, [-0.25, 0.25]);
+                kind.linear_impulse = Vec3::new(t, 1.7, -0.3 * t);
+                kind.cone_friction = Vec3::new(0.013 * t, -0.021, 0.007);
+                kind.swing_axis = Vec3::new(0.3, t, -0.6).normalize();
+                kind.swing_impulse = 0.31 * t;
+                kind.twist_lower_impulse = 0.17 + 0.03 * t;
+                let frames = [0.2, -0.2].map(|x| Pose::new(Vec3::new(x, 0.0, 0.0), Quat::IDENTITY));
+                Joint::new([2 * i, 2 * i + 1], frames, JointKind::SwingTwist(kind)).unwrap()
+            })
+            .collect();
+        let mut one = make_states(&bodies);
+        let mut many = one.clone();
+        let mut wide = SwingTwistWide8::default();
+        let ids = std::array::from_fn(|i| i as u32);
+        wide.prepare_from_ids(&ids, &joints, &bodies, &world_body(), &step);
+        warm_swing_twists_wide(&[wide], &mut many);
+        for (joint, pair) in joints.iter_mut().zip(one.as_chunks_mut::<2>().0) {
+            let [a, b] = joint.bodies.map(|b| &bodies[b as usize]);
+            joint.prepare(a, b, &step);
+            let [a, b] = pair;
+            joint.warm(a, b);
+        }
+        for (one, many) in one.iter().zip(&many) {
+            for (one, many) in [(one.velocity, many.velocity), (one.spin, many.spin)] {
+                assert_eq!(
+                    one.to_array().map(f32::to_bits),
+                    many.to_array().map(f32::to_bits)
                 );
             }
         }

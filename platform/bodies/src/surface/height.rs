@@ -14,6 +14,9 @@ const HOLE: u16 = u16::MAX;
 /// The largest number for a height.
 const TOP: f32 = 65534.0;
 
+/// Those of a block in a row, and the first of the next one.
+type Heights = [f32; 24];
+
 /// Ground over a rectangle around the origin, open where it has holes.
 ///
 /// Cell `(column, row)` lies between four points and has the triangles `2 · (row · columns of cells +
@@ -26,6 +29,8 @@ pub struct Height {
     /// How long and wide a cell is, and the corner of the ground with the lowest `x` and `z`.
     cell: [f32; 2],
     start: [f32; 2],
+    /// Cells for each metre.
+    per: [f32; 2],
     /// Row by row, each within the range of its block. Two bytes are enough: over a block that rises
     /// by ten metres they are 0.15 mm apart.
     heights: Vec<u16>,
@@ -47,19 +52,6 @@ struct Block {
     /// The cells of this block, which also have points of the next ones, are between these.
     low: f32,
     high: f32,
-}
-
-impl Block {
-    /// The numbers of the lowest and of the highest point that may lie between two heights.
-    #[inline(always)]
-    fn numbers(&self, low: f32, high: f32) -> (u16, u16) {
-        if self.step == 0.0 {
-            return (0, HOLE);
-        }
-        // One more on each side for what rounding does. Too large and too small ones stop at the ends.
-        let number = |h: f32| (h - self.base) / self.step;
-        ((number(low) - 1.0) as u16, (number(high) + 2.0) as u16)
-    }
 }
 
 impl Height {
@@ -85,6 +77,7 @@ impl Height {
             rows,
             cell: [size.x / cells as f32, size.z / rows as f32],
             start: [-0.5 * size.x, -0.5 * size.z],
+            per: [cells as f32 / size.x, rows as f32 / size.z],
             heights: vec![HOLE; heights.len()],
             blocks: Vec::new(),
             holes: Vec::new(),
@@ -252,6 +245,61 @@ impl Height {
         })
     }
 
+    /// Where points with this number lie along x or z, also those before the first one.
+    #[inline(always)]
+    pub(super) fn along(&self, axis: usize, number: i64) -> f32 {
+        self.start[axis] + self.cell[axis] * number as f32
+    }
+
+    /// Cells along x and along z.
+    pub(super) fn sides(&self) -> [usize; 2] {
+        [self.columns, self.rows]
+    }
+
+    /// Cells for each metre along x and along z.
+    pub(super) fn per(&self) -> [f32; 2] {
+        self.per
+    }
+
+    pub(super) fn has_holes(&self) -> bool {
+        !self.holes.is_empty()
+    }
+
+    pub(super) fn is_open_at(&self, column: i64, row: i64) -> bool {
+        let inside = |n: i64, count: usize| (0..count as i64).contains(&n);
+        inside(column, self.columns)
+            && inside(row, self.rows)
+            && self.is_open(row as usize * self.columns + column as usize)
+    }
+
+    /// The heights of eight points in a row, not a number where none is.
+    #[inline(always)]
+    pub(super) fn eight(&self, column: i64, row: i64) -> [f32; 8] {
+        let wide = self.columns + 1;
+        if row < 0 || row > self.rows as i64 {
+            return [f32::NAN; 8];
+        }
+        let row = row as usize;
+        if column < 0 || column as usize + 8 > wide {
+            return std::array::from_fn(|i| {
+                let column = column + i as i64;
+                let inside = (0..wide as i64).contains(&column);
+                let height = inside.then(|| self.at(column as usize, row)).flatten();
+                height.unwrap_or(f32::NAN)
+            });
+        }
+        let column = column as usize;
+        let numbers = self.heights[row * wide + column..].first_chunk::<8>();
+        let numbers = numbers.unwrap_or(&[HOLE; 8]);
+        let (one, two) = (self.block(column, row), self.block(column + 7, row));
+        let here = SIDE - column % SIDE;
+        std::array::from_fn(|i| {
+            let block = if i < here { one } else { two };
+            let height = block.base + block.step * f32::from(numbers[i]);
+            if numbers[i] == HOLE { f32::NAN } else { height }
+        })
+    }
+
     #[inline(always)]
     fn is_open(&self, cell: usize) -> bool {
         let bits = self.holes.get(cell / 64);
@@ -350,11 +398,11 @@ impl Height {
 
     /// The cells along an axis that something between two places is in.
     #[inline(always)]
-    fn cells(&self, axis: usize, low: f32, high: f32) -> std::ops::Range<usize> {
+    pub(super) fn cells(&self, axis: usize, low: f32, high: f32) -> std::ops::Range<usize> {
         let count = [self.columns, self.rows][axis];
         // What is on the border is in both cells, also when rounding has moved it.
         let more = 1e-6 * count as f32 * self.cell[axis];
-        let cell = |v: f32| (v - self.start[axis]) / self.cell[axis];
+        let cell = |v: f32| (v - self.start[axis]) * self.per[axis];
         let (low, high) = (cell(low - more), cell(high + more));
         if high < 0.0 || low > count as f32 {
             return 0..0;
@@ -366,7 +414,7 @@ impl Height {
     /// Adds the numbers of the triangles whose heights meet those of a box that they are under, over
     /// or in, in rising order.
     pub(super) fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
-        self.each_cell(area, |x, z, two| {
+        self.each_cell(area, |x, z, two, _| {
             let first = 2 * (z * self.columns + x) as u32;
             match two {
                 [true, true] => out.extend_from_slice(&[first, first + 1]),
@@ -379,69 +427,84 @@ impl Height {
     /// The same with their corners.
     #[inline]
     pub(super) fn each_triangle(&self, area: &Aabb, mut each: impl FnMut(u32, [Vec3; 3])) {
-        self.each_cell(area, |x, z, there| {
+        self.each_cell(area, |x, z, there, heights| {
             let first = 2 * (z * self.columns + x) as u32;
-            let two = self.two(x, z, self.around(x, z));
+            let two = self.two(x, z, heights);
             for (i, corners) in two.into_iter().enumerate().filter(|(i, _)| there[*i]) {
                 each(first + i as u32, corners);
             }
         });
     }
 
-    /// Calls `each` with column and row of the cells near a box, and with which of the two triangles
-    /// is; one is at least.
+    /// The heights of the points from `start` to `end` in a row, those that are missing not a number.
+    /// Only the last may be in the next block. What comes after them in `out` means nothing.
     #[inline(always)]
-    fn each_cell(&self, area: &Aabb, mut each: impl FnMut(usize, usize, [bool; 2])) {
+    fn unpack(&self, start: usize, end: usize, row: usize, out: &mut Heights) {
+        let block = self.block(start, row);
+        let from = row * (self.columns + 1) + start;
+        let numbers = &self.heights[from..];
+        for (k, eight) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            if 8 * k > end - start {
+                break;
+            }
+            let mut last = [HOLE; 8];
+            let known = numbers[8 * k..].first_chunk::<8>().unwrap_or_else(|| {
+                let left = &numbers[8 * k..];
+                last[..left.len()].copy_from_slice(left);
+                &last
+            });
+            *eight = known.map(|number| {
+                let height = block.base + block.step * f32::from(number);
+                if number == HOLE { f32::NAN } else { height }
+            });
+        }
+        if end.is_multiple_of(SIDE) {
+            out[end - start] = self.at(end, row).unwrap_or(f32::NAN);
+        }
+    }
+
+    /// Calls `each` with column and row of the cells near a box, with which of the two triangles is,
+    /// one at least, and with the heights as [`Self::around`] has them.
+    #[inline(always)]
+    fn each_cell(&self, area: &Aabb, mut each: impl FnMut(usize, usize, [bool; 2], [f32; 4])) {
         let (low, high) = (area.min.y, area.max.y);
         if low > self.bounds.max.y || high < self.bounds.min.y {
             return;
         }
-        let wide = self.columns + 1;
         let across = self.cells(0, area.min.x, area.max.x);
+        let within_one = across.start / SIDE == across.end.saturating_sub(1) / SIDE;
+        // Of two rows of points, by turns the front and the back of a row of cells, and which was last.
+        let mut points = [[0.0; 24]; 2];
+        let mut known = usize::MAX;
         for z in self.cells(1, area.min.z, area.max.z) {
             let mut start = across.start;
             while start < across.end {
-                let next = (start / SIDE + 1) * SIDE;
-                let run = start..next.min(across.end);
-                start = next;
+                let run = start..((start / SIDE + 1) * SIDE).min(across.end);
+                start = run.end;
                 let block = self.block(run.start, z);
                 if block.low > high || low > block.high {
                     continue;
                 }
-                // The last cells of a block along either side also have points of the next one.
-                let inner = if z % SIDE == SIDE - 1 {
-                    run.start
-                } else {
-                    run.end.min(next - 1)
-                };
-                if inner > run.start {
-                    let (least, most) = block.numbers(low, high);
-                    let row = |z: usize| &self.heights[z * wide + run.start..=z * wide + inner];
-                    let (front, back) = (row(z), row(z + 1));
-                    for (i, (ab, cd)) in front.windows(2).zip(back.windows(2)).enumerate() {
-                        let (b, c) = (ab[1], cd[0]);
-                        let (under, over) = (b.min(c), b.max(c));
-                        // A hole is the largest number of all.
-                        let meets = |one: u16| {
-                            let top = over.max(one);
-                            (under.min(one) <= most) & (top >= least) & (top != HOLE)
-                        };
-                        let two = [meets(ab[0]), meets(cd[1])];
-                        let x = run.start + i;
-                        if two[0] | two[1] && !self.is_open(z * self.columns + x) {
-                            each(x, z, two);
-                        }
-                    }
+                if !within_one || known != z {
+                    self.unpack(run.start, run.end, z, &mut points[z % 2]);
                 }
-                for x in inner..run.end {
-                    let [a, b, c, d] = self.around(x, z);
+                self.unpack(run.start, run.end, z + 1, &mut points[(z + 1) % 2]);
+                known = z + 1;
+                let (front, back) = (&points[z % 2], &points[(z + 1) % 2]);
+                for (x, (ab, cd)) in run.zip(front.windows(2).zip(back.windows(2))) {
+                    let heights @ [a, b, c, d] = [ab[0], ab[1], cd[0], cd[1]];
+                    let within = |h: f32| h <= high && h >= low;
+                    // Most often one of the two points that both triangles have says it for both.
+                    let shared = within(b) || within(c);
                     let meets = |one: f32| {
-                        let there = !(one + b + c).is_nan();
-                        there && one.min(b).min(c) <= high && one.max(b).max(c) >= low
+                        let all = [one, b, c];
+                        let apart =
+                            || all.iter().all(|&h| h > high) || all.iter().all(|&h| h < low);
+                        !(one + b + c).is_nan() && (shared || !apart())
                     };
                     let two = [meets(a), meets(d)];
-                    if two != [false; 2] && !self.is_open(z * self.columns + x) {
-                        each(x, z, two);
+                    if (two[0] || two[1]) && !self.is_open(z * self.columns + x) {
+                        each(x, z, two, heights);
                     }
                 }
             }

@@ -102,7 +102,7 @@ fn drive_wide<W: Wide>(
             }
         }
         if tumbling != 0 {
-            tumble::<W>(states, tumbles, tumbling, step.h);
+            tumble::<W>(states, tumbles, tumbling, &gained, step.h);
         }
         for ((state, before), gained) in states.iter_mut().zip(before).zip(gained) {
             let row: *mut Row = std::ptr::from_mut(state).cast();
@@ -120,7 +120,20 @@ fn drive_wide<W: Wide>(
 
 /// See [`super::moves::gyroscope`]. `which` has a bit for each that tumbles.
 #[inline(always)]
-fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) {
+fn tumble<W: Wide>(
+    states: &mut [State],
+    tumbles: &[Tumble],
+    which: u8,
+    gained: &[W; LANES],
+    h: f32,
+) {
+    let yes = f32::from_bits(u32::MAX);
+    let kept = std::array::from_fn(|i| match states.get(i) {
+        Some(state) if state.flags & (flag::AFRESH | flag::JOINTED) == 0 => yes,
+        _ => 0.0,
+    });
+    let [_, _, _, _, gx, gy, gz, _] = W::turn(*gained);
+    let gained = Wide3::new(gx, gy, gz) * W::from_array(kept).and(W::all(1.0));
     let first = eight(states, &State::STILL);
     // SAFETY: a state is sixteen numbers of four bytes, and they are borrowed.
     let ([vx, vy, vz, mass, sx, sy, sz, flags], [_, _, _, _, tx, ty, tz, tw]) = unsafe {
@@ -147,8 +160,12 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
         zz,
     };
     let turn = times((Wide3::new(tx, ty, tz), tw), (Wide3::new(qx, qy, qz), qw));
-    let w = turn_by((turn.0 * W::all(-1.0), turn.1), Wide3::new(sx, sy, sz));
+    let back = (turn.0 * W::all(-1.0), turn.1);
+    let w = turn_by(back, Wide3::new(sx, sy, sz));
     let (h, two) = (W::all(h), W::all(2.0));
+    let alone = w - turn_by(back, gained);
+    let missed = w.cross(i.times(w)) - alone.cross(i.times(alone));
+    let missed = missed * (h.mul(W::all(0.5)));
     // One step of Newton's is as exact as the numbers are for what turns less than this in a substep.
     let fast = W::all(1e-5).less(w.dot(w).mul(h.mul(h)));
     let zero = W::zero();
@@ -158,7 +175,7 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
             break;
         }
         let l = i.times(m);
-        let off = i.times(m - w) * two + m.cross(l) * h;
+        let off = i.times(m - w) * two + m.cross(l) * h + missed;
         // How `off` changes with each component of `m`: unit × l + m × column.
         let x = Wide3::new(i.xx, i.xy, i.xz);
         let y = Wide3::new(i.xy, i.yy, i.yz);
@@ -392,12 +409,13 @@ mod tests {
             };
 
             let mut one = start.clone();
+            let mut gained = vec![Vec3::ZERO; count];
             for substep in 0..4 {
                 for (i, state) in one.iter_mut().enumerate() {
-                    let body = &bodies[i];
+                    let (body, had) = (&bodies[i], gained[i]);
                     moves::drive(state, &drives[i]);
                     if state.flags & flag::GYROSCOPIC != 0 {
-                        moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
+                        moves::gyroscope(state, body.pose.turn, &body.local_inertia, had, step.h);
                     }
                     let mut before = Before {
                         velocity: state.velocity,
@@ -416,6 +434,7 @@ mod tests {
                     state.spin += free(push, locked >> 3);
                     moves::advance(state, &step, tumbles[i].axle);
                     renew(i, state, &mut before);
+                    gained[i] = state.spin - before.spin;
                 }
             }
 

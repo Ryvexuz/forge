@@ -4,8 +4,8 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
 
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Material;
@@ -89,15 +89,30 @@ fn hills(world: &mut World, count: usize) {
     }
 }
 
+/// Lets each thread of the pool find room for what it keeps for itself. While the computer is busy with
+/// other things, a helper may come to its first contact only after hundreds of steps.
+fn everyone_begins(pool: &Pool) {
+    let all_there = Barrier::new(pool.size());
+    pool.each(pool.size(), |_| {
+        // Nobody goes on before each has one, so nobody takes two.
+        all_there.wait();
+        let mut world = world_with(Pool::one());
+        hills(&mut world, 200);
+        steps(&mut world, 60);
+    });
+}
+
 /// One test for all, because two at once would count each other.
 #[test]
 fn a_step_like_the_last_asks_for_no_memory() {
     for (threads, on_hills) in [(1, false), (4, false), (1, true), (4, true)] {
-        let mut world = world_with(if threads > 1 {
+        let pool = if threads > 1 {
             Pool::new(threads)
         } else {
             Pool::one()
-        });
+        };
+        everyone_begins(&pool);
+        let mut world = world_with(pool);
         if on_hills {
             hills(&mut world, 200);
         } else {

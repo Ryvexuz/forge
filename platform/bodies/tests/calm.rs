@@ -288,9 +288,49 @@ fn what_collides_in_space_keeps_its_momentum() {
     assert!(turned < 0.02 * before.2, "{turned} of {}", before.2);
 }
 
-/// Lets a top that leans by 0.3 circle on its tip for a while. How far it came, how far it should
-/// have, and the least and the most it leaned.
-fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
+/// How a top on its tip moves by the equations of mechanics: how far it circled, and the least and the
+/// most that it leaned. It begins leaning by `lean` and circling at `circle`; `across` and `about` are
+/// its inertia at the tip, `pull` how hard gravity turns it over when it lies.
+fn exact(
+    lean: f64,
+    circle: f64,
+    spin: f64,
+    [across, about, pull]: [f64; 3],
+    time: f64,
+) -> [f64; 3] {
+    let own = about * spin;
+    let whole = across * circle * lean.sin().powi(2) + own * lean.cos();
+    let circles = |lean: f64| (whole - own * lean.cos()) / (across * lean.sin().powi(2));
+    // How `lean`, how fast that changes, and the way round change.
+    let change = |[lean, falls, _]: [f64; 3]| {
+        let (sin, cos) = lean.sin_cos();
+        let round = circles(lean);
+        let more = across * round * round * sin * cos - own * round * sin + pull * sin;
+        [falls, more / across, round]
+    };
+    let mut now = [lean, 0.0, 0.0];
+    let (mut least, mut most) = (lean, lean);
+    let count = 100_000;
+    let h = time / f64::from(count);
+    for _ in 0..count {
+        let add = |by: [f64; 3], h: f64| [0, 1, 2].map(|i| now[i] + by[i] * h);
+        let a = change(now);
+        let b = change(add(a, 0.5 * h));
+        let c = change(add(b, 0.5 * h));
+        let d = change(add(c, h));
+        now = add(
+            [0, 1, 2].map(|i| (a[i] + 2.0 * (b[i] + c[i]) + d[i]) / 6.0),
+            h,
+        );
+        (least, most) = (least.min(now[0]), most.max(now[0]));
+    }
+    [now[2], least, most]
+}
+
+/// Lets a top that leans by 0.3 circle on its tip for four seconds, from the beginning as fast as it can
+/// do that steadily, or from standing. How far it circled and the least and the most that it leaned, as
+/// it came and as it should be.
+fn circle(fast: f32, rate: f32, steady: bool) -> [[f32; 3]; 2] {
     let mut world = restless();
     ground(&mut world, of(1.0, 0.0));
     let mut points = vec![Vec3::ZERO];
@@ -299,7 +339,7 @@ fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
         points.push(v(0.4 * angle.cos(), 0.3, 0.4 * angle.sin()));
     }
     let hull = Shape::Hull(Arc::new(Hull::of(&points).expect("a top")));
-    let lean = 0.3f32;
+    let (lean, time) = (0.3f32, 4.0);
     let turn = Quat::new((lean * 0.5).cos(), 0.0, 0.0, -(lean * 0.5).sin());
     let top = put(
         &mut world,
@@ -310,13 +350,15 @@ fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
     );
     let body = world.body(top).expect("it is there");
     let (arm, axis) = (body.centre, turn.rotate_vec(Vec3::Y));
-    let far = arm.length();
+    let (far, mass) = (arm.length(), 1.0 / body.inverse_mass);
     let about = axis.dot(outside(turn, &body.local_inertia).mul_vec3(axis));
     let side = turn.rotate_vec(Vec3::Z);
-    let across = side.dot(outside(turn, &body.local_inertia).mul_vec3(side)) + far * far;
+    let across = side.dot(outside(turn, &body.local_inertia).mul_vec3(side)) + mass * far * far;
+    let pull = mass * G * far;
     // The slow one of the two rates at which a top that spins this fast can circle steadily.
-    let (a, b, c) = (across * lean.cos(), about * fast, G * far);
-    let circle = (b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
+    let (a, b) = (across * lean.cos(), about * fast);
+    let slow = (b - (b * b - 4.0 * a * pull).sqrt()) / (2.0 * a);
+    let circle = if steady { slow } else { 0.0 };
     let spin = axis * (fast - circle * lean.cos()) + Vec3::Y * circle;
     world
         .set_velocity(top, spin.cross(arm), spin)
@@ -324,7 +366,7 @@ fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
     let mut angle = 0.0f32;
     let mut last = axis;
     let (mut least, mut most) = (lean, lean);
-    for _ in 0..seconds * rate as usize {
+    for _ in 0..(time * rate) as usize {
         world.step(1.0 / rate).expect("a step");
         let now = world.body(top).expect("it is there").pose.way(Vec3::Y);
         angle += (last.z * now.x - last.x * now.z).atan2(last.x * now.x + last.z * now.z);
@@ -332,20 +374,36 @@ fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
         (least, most) = (least.min(leans), most.max(leans));
         last = now;
     }
-    [angle, circle * seconds as f32, least, most]
+    let inertia = [across, about, pull].map(f64::from);
+    let should = exact(
+        lean.into(),
+        circle.into(),
+        fast.into(),
+        inertia,
+        time.into(),
+    );
+    [[angle, least, most], should.map(|v| v as f32)]
 }
 
-/// A top on its tip circles as slowly as its spin is fast.
+/// A top on its tip circles as slowly as its spin is fast, and does not sink. Without a push from the
+/// side it nods while it circles.
 ///
-/// It also sinks, and should not: contacts keep their arms for a whole step, in which this one turns
-/// by 38 degrees at 60 steps a second. With shorter steps that goes away in proportion. In Box3D,
-/// which does the same, this top leans 0.561 after the four seconds at 60 and 0.342 at 240.
+/// The one that circles steadily should keep to 0.3. In Box3D it leans 0.561 after the four seconds at
+/// 60 steps a second, and 0.342 at 240.
 #[test]
 fn a_top_circles_on_its_tip() {
-    for (rate, sinks_to) in [(60.0, 0.561), (240.0, 0.345)] {
-        let [came, should, least, most] = circle(40.0, rate, 4);
-        assert!((came - should).abs() < 0.02 * should, "{came} of {should}");
-        assert!(least > 0.29 && most < sinks_to, "{least} to {most}");
+    for (rate, steady, off) in [
+        (60.0, true, 0.015),
+        (240.0, true, 0.022),
+        (60.0, false, 0.02),
+        (240.0, false, 0.02),
+    ] {
+        let [came, should] = circle(40.0, rate, steady);
+        println!("{rate}, steady {steady}: {came:?} of {should:?}");
+        assert!((came[0] - should[0]).abs() < 0.02 * should[0], "{came:?}");
+        for i in [1, 2] {
+            assert!((came[i] - should[i]).abs() < off, "{came:?} {should:?}");
+        }
     }
 }
 

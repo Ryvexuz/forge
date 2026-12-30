@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use super::tests::ground;
-use super::{Mesh, Surface, collide, normal};
+use super::{Height, Mesh, Surface, collide, normal};
 use crate::contact::SurfaceContact;
 use crate::distance::{Cloud, distance};
 use crate::hull::Hull;
-use crate::manifold::{Cache, LocalManifold};
+use crate::manifold::{Cache, LocalManifold, LocalPoint};
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle};
 use crate::shape::{Capsule, Shape, Sphere};
 use crate::tree::tests::Dice;
@@ -303,4 +303,131 @@ fn what_comes_nearer_step_by_step_is_seen_in_time() {
         }
     }
     assert!(felt > 150 * bodies().len(), "{felt}");
+}
+
+/// A mesh with a scale is felt like one whose corners were scaled before, also if it is mirrored, and not
+/// the same along each axis.
+#[test]
+fn a_scale_is_the_same_as_other_corners() {
+    let mut dice = Dice::new(11);
+    let hills = |x: f32, z: f32| 0.4 * (1.1 * x).sin() * (0.8 * z).cos();
+    let (vertices, triangles) = ground(12, &mut dice, hills);
+    let one = Arc::new(Mesh::new(&vertices, &triangles).unwrap());
+    let mut touched = 0;
+    for scale in [
+        Vec3::new(2.0, 2.0, 2.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(0.7, 1.6, 1.3),
+        Vec3::new(1.5, 0.5, -0.8),
+        Vec3::new(-0.9, 1.2, -1.4),
+        Vec3::new(1.3, -1.1, 0.8),
+        Vec3::new(-1.2, -0.6, -0.9),
+    ] {
+        let shape = Shape::Mesh {
+            mesh: one.clone(),
+            scale,
+        };
+        // Mirrored corners go around the other way.
+        let turns = scale.x * scale.y * scale.z < 0.0;
+        let other = |t: &[u32; 3]| if turns { [t[0], t[2], t[1]] } else { *t };
+        let scaled: Vec<Vec3> = vertices.iter().map(|&p| p * scale).collect();
+        let plain = mesh(&scaled, &triangles.iter().map(other).collect::<Vec<_>>());
+        let (a, b) = (Surface::of(&shape).unwrap(), Surface::of(&plain).unwrap());
+        let up = scale.y.signum();
+        for body in bodies() {
+            for _ in 0..150 {
+                let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.1));
+                let side = Vec3::new(dice.range(-4.0, 4.0), 0.0, dice.range(-4.0, 4.0)) * scale;
+                let mut pose = Pose::new(side + Vec3::Y * (4.0 * up), turn);
+                for _ in 0..60 {
+                    let gap = gap(&b, &body, &pose);
+                    if gap < 0.012 {
+                        break;
+                    }
+                    pose.at.y -= up * (gap - 0.01).min(0.3);
+                }
+                let (one, two) = (touch(&a, &body, &pose), touch(&b, &body, &pose));
+                let tell = || format!("{scale:?} {body:?} {pose:?}\n{one:#?}\n{two:#?}");
+                assert_eq!(one.is_empty(), two.is_empty(), "{}", tell());
+                if one.is_empty() {
+                    continue;
+                }
+                touched += 1;
+                assert!((least(&one) - least(&two)).abs() < 1e-3, "{}", tell());
+                for m in &one {
+                    assert!(m.normal.y * up > 0.0, "{}", tell());
+                    let same = |o: &LocalManifold| o.normal.dot(m.normal) > 0.999;
+                    assert!(two.iter().any(same), "{}", tell());
+                }
+            }
+        }
+    }
+    assert!(touched > 3000, "{touched}");
+}
+
+/// Balls and capsules on ground from heights are looked at in a way of their own. They feel what they
+/// feel on a mesh of the same triangles, also at holes, at the end and far out.
+#[test]
+fn round_things_feel_the_same_on_heights_and_on_a_mesh() {
+    let mut dice = Dice::new(29);
+    let (columns, rows) = (40, 30);
+    let heights: Vec<f32> = (0..columns * rows)
+        .map(|_| match dice.below(40) {
+            0 => f32::NAN,
+            // Flat parts and steep ones.
+            n if n < 20 => 0.0,
+            _ => dice.range(-0.4, 0.4),
+        })
+        .collect();
+    let size = Vec3::new(19.5, 1.0, 17.4);
+    let open = |x: usize, z: usize| (x * 7 + z * 3).is_multiple_of(31);
+    let heights = Height::new(&heights, columns, size)
+        .unwrap()
+        .with_holes(open);
+    let all = heights.bounds();
+    let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+    heights.each_triangle(&all, |_, corners| {
+        triangles.push([0, 1, 2].map(|i| vertices.len() as u32 + i));
+        vertices.extend(corners);
+    });
+    let mesh = mesh(&vertices, &triangles);
+    let (mesh, ground) = (Surface::of(&mesh).unwrap(), Surface::Height(&heights));
+    let bodies = [
+        ball(0.3),
+        ball(0.05),
+        capsule(Vec3::X * 0.4, 0.25),
+        capsule(Vec3::Y * 0.3, 0.1),
+        // Too long for the few cells. It meets so many planes that some become one, and which one's
+        // normal they get depends on the order of the triangles.
+        capsule(Vec3::X * 1.8, 0.2),
+    ];
+    let mut touching = 0;
+    for i in 0..20_000 {
+        let body = &bodies[i % bodies.len()];
+        let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.0));
+        let at = Vec3::new(dice.range(-10.0, 10.0), 0.0, dice.range(-9.0, 9.0));
+        // From well inside to just above.
+        let up = dice.range(-0.4, 0.35) - lowest(body, turn);
+        let pose = Pose::new(at + Vec3::Y * up, turn);
+        let (one, two) = (touch(&ground, body, &pose), touch(&mesh, body, &pose));
+        touching += usize::from(!two.is_empty());
+        let has = |all: &[LocalManifold], m: &LocalManifold| {
+            all.iter().any(|o| {
+                let same = |p: &LocalPoint| {
+                    let near =
+                        |q: &LocalPoint| (p.at - q.at).length() + (p.gap - q.gap).abs() < 1e-3;
+                    o.points().iter().any(near)
+                };
+                o.count == m.count && o.normal.dot(m.normal) > 0.9999 && m.points().iter().all(same)
+            })
+        };
+        let same = one.len() == two.len() && one.iter().all(|m| has(&two, m));
+        let is_long = i % bodies.len() == bodies.len() - 1;
+        let (deep, too) = (least(&one), least(&two));
+        assert!(
+            (same || is_long) && (deep == too || (deep - too).abs() < 1e-4),
+            "{i}: {body:?} at {pose:?}: {one:?} but on the mesh {two:?}"
+        );
+    }
+    assert!(touching > 5000, "{touching}");
 }

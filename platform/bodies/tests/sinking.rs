@@ -10,7 +10,8 @@ fn nobody_sinks(shape: usize) {
     for (rough, grid) in [(false, false), (false, true), (true, false), (true, true)] {
         let wave = Wave::new(rough, grid);
         let mut sum = Outcome::default();
-        for number in 0..if rough { 1 } else { 4 } {
+        // Fewer than that on the rough one, and two of them by chance would be too many.
+        for number in 0..if rough { 2 } else { 4 } {
             sum.add(&generation(&wave, shape, 14, number));
         }
         println!("rough {rough} grid {grid}: {sum:?}");

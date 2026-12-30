@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 
 use super::Surface;
-use super::seams::{Seams, Verdict};
+use super::height::Height;
+use super::patch::Patch;
+use super::seams::{Ground, Seams, Verdict};
 use super::triangle::{self, Between, Part, Spot, Touch, Triangle, Work, is_own_corner, level};
 use crate::collider::Material;
 use crate::contact::SurfaceContact;
 use crate::hull::Hull;
 use crate::manifold::{Cache, LocalManifold, LocalPoint};
-use crate::math::{Aabb, Pose, Vec3, boxed, square};
+use crate::math::{Aabb, Pose, Quat, Vec3, boxed, square};
 use crate::shape::Shape;
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::tree::within;
@@ -45,6 +47,14 @@ pub fn collide(
     out.clear();
     seen.materials.clear();
     MEMORY.with_borrow_mut(|memory| {
+        if let Surface::Height(ground) = surface
+            && matches!(convex, Shape::Sphere(_) | Shape::Capsule(_))
+            && touches_cells(ground, convex, pose, memory)
+        {
+            // These have been found from where the shape is, but as the ground is turned.
+            let pose = Pose::new(pose.at, Quat::IDENTITY);
+            return join(memory, &pose, surface, seen, out);
+        }
         look_around(surface, convex, pose, seen, memory);
         if !seen.caches.is_empty() {
             touches(surface, convex, pose, seen, memory);
@@ -99,7 +109,8 @@ struct Memory {
 struct Near {
     /// Its place in the caches.
     place: u32,
-    /// In the space of the shape.
+    /// In the space of the surface and in that of the shape.
+    there: [Vec3; 3],
     corners: [Vec3; 3],
 }
 
@@ -122,6 +133,24 @@ struct Found {
     plane: usize,
 }
 
+impl Found {
+    /// With the points from `first` to `end`.
+    #[inline(always)]
+    fn new(t: &Triangle, touch: &Touch, first: usize, end: usize) -> Self {
+        Self {
+            normal: touch.normal,
+            front: t.plane.normal,
+            flat: touch.flat,
+            shared: matches!(touch.part, Part::Edge(_) | Part::Corner(_)),
+            triangle: t.number,
+            corners: t.corners,
+            first,
+            count: end - first,
+            plane: 0,
+        }
+    }
+}
+
 /// Touching triangles that become one manifold.
 #[derive(Debug, Clone, Copy)]
 struct OnePlane {
@@ -136,6 +165,9 @@ struct OnePlane {
     away: f32,
 }
 
+/// How far ahead of a moving shape triangles are looked up, in parts of its longest side.
+const AHEAD: f32 = 0.25;
+
 /// Keeps `caches` up to date with the triangles around the shape.
 fn look_around(
     surface: &Surface,
@@ -145,13 +177,20 @@ fn look_around(
     memory: &mut Memory,
 ) {
     let bounds = boxed(convex.bounds(), pose);
-    if let Some(around) = seen.around
-        && within(&bounds, &around)
-    {
-        return;
-    }
     // As far as it may go until this is done again, and what it can feel from there.
-    let around = bounds.expand(BOX_MARGIN);
+    let mut around = bounds.expand(BOX_MARGIN);
+    if let Some(before) = seen.around {
+        if within(&bounds, &before) {
+            return;
+        }
+        // It will go on as it came, but what is too far ahead costs more than it saves.
+        let size = bounds.max - bounds.min;
+        let most = AHEAD * size.x.max(size.y).max(size.z);
+        let ahead = (bounds.min + bounds.max - before.min - before.max) * 0.5;
+        let ahead = ahead.max(Vec3::splat(-most)).min(Vec3::splat(most));
+        around.min += ahead.min(Vec3::ZERO);
+        around.max += ahead.max(Vec3::ZERO);
+    }
     seen.around = Some(around);
     memory.near.clear();
     surface.near(&around.expand(SPECULATIVE), &mut memory.near);
@@ -175,6 +214,64 @@ on_widest! {
         = touches_wide;
 }
 
+on_widest! {
+    /// The same for something round on ground from heights, without any list. False if there are too many
+    /// cells below it.
+    fn touches_cells(ground: &Height, convex: &Shape, pose: &Pose, memory: &mut Memory) -> bool
+        = touches_cells_wide;
+}
+
+#[inline(always)]
+fn touches_cells_wide<W: Wide>(
+    ground: &Height,
+    convex: &Shape,
+    pose: &Pose,
+    memory: &mut Memory,
+) -> bool {
+    let (ends, radius) = match convex {
+        Shape::Sphere(s) => ([s.centre; 2], s.radius),
+        Shape::Capsule(c) => ([c.a, c.b], c.radius),
+        _ => return false,
+    };
+    let ends = ends.map(|p| pose.way(p));
+    let most = radius + SPECULATIVE;
+    let area = Aabb {
+        min: pose.at + ends[0].min(ends[1]) - Vec3::splat(most),
+        max: pose.at + ends[0].max(ends[1]) + Vec3::splat(most),
+    };
+    memory.spots.clear();
+    memory.touches.clear();
+    let bounds = ground.bounds();
+    if area.min.y > bounds.max.y || area.max.y < bounds.min.y {
+        return true;
+    }
+    let Some(patch) = Patch::new::<W>(ground, &area, pose.at) else {
+        return false;
+    };
+    let seams = Seams {
+        ground: &patch,
+        between: &Between::new(&Pose::IDENTITY),
+    };
+    let is_ball = matches!(convex, Shape::Sphere(_));
+    let spots = &mut memory.spots;
+    patch.each_below::<W>(ends, most, |t| {
+        let first = spots.len();
+        let touch = if is_ball {
+            ball_on(&t, &seams, ends[0], radius, spots)
+        } else {
+            capsule_on(&t, &seams, ends, radius, spots)
+        };
+        match touch {
+            Some(touch) => memory
+                .touches
+                .push(Found::new(&t, &touch, first, spots.len())),
+            None => spots.truncate(first),
+        }
+    });
+    drop_doubles(&memory.spots, &mut memory.touches);
+    true
+}
+
 #[inline(always)]
 fn touches_wide<W: Wide>(
     surface: &Surface<'_>,
@@ -185,7 +282,7 @@ fn touches_wide<W: Wide>(
 ) {
     let between = Between::new(pose);
     let seams = Seams {
-        surface: *surface,
+        ground: *surface,
         between: &between,
     };
     in_reach::<W>(surface, convex.bounds(), &between, seen, &mut memory.left);
@@ -194,39 +291,11 @@ fn touches_wide<W: Wide>(
     let (work, spots) = (&mut memory.work, &mut memory.spots);
     for near in &memory.left {
         let (number, cache) = &mut seen.caches[near.place as usize];
-        let t = Triangle::new(surface, &between, *number, near.corners);
+        let t = Triangle::new(&between, *number, &near.there, near.corners);
         let first = spots.len();
         let touch = match convex {
-            Shape::Sphere(s) => {
-                let touch = triangle::sphere(&t, s.centre, s.radius, spots)
-                    .map(|touch| straighten(&t, touch, &mut spots[first..]));
-                touch.filter(|touch| {
-                    let (verdict, owner) = seams.judge(&t, touch.part, touch.normal);
-                    // The neighbour does not see it if its middle is behind that one.
-                    let stays = |e: usize| {
-                        let deep = spots[first..].iter().any(|s| s.gap < -DEEP);
-                        let height = |n: Vec3| n.dot(s.centre - t.corners[e]);
-                        deep && seams.beyond(&t, e).is_some_and(|n| height(n) < 0.0)
-                    };
-                    verdict == Verdict::Keep
-                        || (verdict == Verdict::Leave && owner.is_some_and(stays))
-                })
-            }
-            Shape::Capsule(c) => {
-                let ends = [c.a, c.b];
-                let touch = triangle::capsule(&t, ends, c.radius, cache, spots);
-                touch.and_then(|touch| {
-                    let touch = straighten(&t, touch, &mut spots[first..]);
-                    let (verdict, _) = seams.judge(&t, touch.part, touch.normal);
-                    match settle(verdict, &spots[first..]) {
-                        Verdict::Keep => return Some(touch),
-                        Verdict::Front => {}
-                        Verdict::Leave | Verdict::Drop => return None,
-                    }
-                    spots.truncate(first);
-                    triangle::capsule_on_front(&t, ends, c.radius, spots)
-                })
-            }
+            Shape::Sphere(s) => ball_on(&t, &seams, s.centre, s.radius, spots),
+            Shape::Capsule(c) => capsule_on(&t, &seams, [c.a, c.b], c.radius, spots),
             Shape::Hull(h) => {
                 let touch = triangle::hull::<W>(&t, h, cache, work, spots);
                 touch.and_then(|touch| {
@@ -277,22 +346,59 @@ fn touches_wide<W: Wide>(
             spots.truncate(first);
             continue;
         };
-        memory.touches.push(Found {
-            normal: touch.normal,
-            front: t.plane.normal,
-            flat: touch.flat,
-            shared: matches!(touch.part, Part::Edge(_) | Part::Corner(_)),
-            triangle: t.number,
-            corners: t.corners,
-            first,
-            count: spots.len() - first,
-            plane: 0,
-        });
+        memory
+            .touches
+            .push(Found::new(&t, &touch, first, spots.len()));
     }
     drop_doubles(&memory.spots, &mut memory.touches);
     if let Shape::Hull(hull) = convex {
         drop_what_lies_lower(hull, &memory.spots, &mut memory.touches);
     }
+}
+
+/// Where a ball touches a triangle, if the triangles around it let it push that way.
+#[inline(always)]
+pub(super) fn ball_on<G: Ground>(
+    t: &Triangle,
+    seams: &Seams<'_, G>,
+    centre: Vec3,
+    radius: f32,
+    spots: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let first = spots.len();
+    let touch = triangle::sphere(t, centre, radius, spots)?;
+    let touch = straighten(t, touch, &mut spots[first..]);
+    let (verdict, owner) = seams.judge(t, touch.part, touch.normal);
+    // The neighbour does not see it if its middle is behind that one.
+    let stays = |e: usize| {
+        let deep = spots[first..].iter().any(|s| s.gap < -DEEP);
+        let height = |n: Vec3| n.dot(centre - t.corners[e]);
+        deep && seams.beyond(t, e).is_some_and(|n| height(n) < 0.0)
+    };
+    let keep = verdict == Verdict::Keep || (verdict == Verdict::Leave && owner.is_some_and(stays));
+    keep.then_some(touch)
+}
+
+/// The same for a capsule.
+#[inline(always)]
+pub(super) fn capsule_on<G: Ground>(
+    t: &Triangle,
+    seams: &Seams<'_, G>,
+    ends: [Vec3; 2],
+    radius: f32,
+    spots: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let first = spots.len();
+    let touch = triangle::capsule(t, ends, radius, spots)?;
+    let touch = straighten(t, touch, &mut spots[first..]);
+    let (verdict, _) = seams.judge(t, touch.part, touch.normal);
+    match settle(verdict, &spots[first..]) {
+        Verdict::Keep => return Some(touch),
+        Verdict::Front => {}
+        Verdict::Leave | Verdict::Drop => return None,
+    }
+    spots.truncate(first);
+    triangle::capsule_on_front(t, ends, radius, spots)
 }
 
 fn least(spots: &[Spot]) -> f32 {
@@ -343,8 +449,10 @@ fn in_reach<W: Wide>(
     );
     for (block, eight) in seen.caches.chunks_mut(8).enumerate() {
         let mut lanes = [[[0.0; 8]; 3]; 3];
+        let mut there = [[Vec3::ZERO; 3]; 8];
         for (i, (triangle, _)) in eight.iter().enumerate() {
-            for (k, p) in surface.corners(*triangle).into_iter().enumerate() {
+            there[i] = surface.corners(*triangle);
+            for (k, p) in there[i].iter().enumerate() {
                 lanes[k][0][i] = p.x;
                 lanes[k][1][i] = p.y;
                 lanes[k][2][i] = p.z;
@@ -372,6 +480,7 @@ fn in_reach<W: Wide>(
             }
             left.push(Near {
                 place: (8 * block + i) as u32,
+                there: there[i],
                 corners: corners.map(|p| Vec3::new(p[0][i], p[1][i], p[2][i])),
             });
         }
@@ -556,7 +665,7 @@ struct Flat {
 }
 
 /// More points than this are thinned out before pairs of them are compared.
-const MANY: usize = 64;
+const MANY: usize = 12;
 /// Lengths and gaps that differ by less than this are the same, and then the lower or the earlier
 /// one counts, so that the choice stays the same from step to step.
 const SAME: f32 = 0.25 * SLOP;
@@ -598,7 +707,7 @@ fn most_useful(points: &mut [Flat]) -> usize {
     let square = |a: &Flat, b: &Flat| (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
     let area = |a: &Flat, b: &Flat, p: &Flat| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
     let (mut pair, mut best) = ((0, 0), (0.0, f32::MAX));
-    if points.len() <= 4 * MANY {
+    if points.len() <= 64 {
         for i in 0..points.len() {
             for j in i + 1..points.len() {
                 let gap = points[i].spot.gap + points[j].spot.gap;
@@ -678,15 +787,27 @@ fn drop_inner(points: &mut Vec<Flat>) {
             }
         }
     }
-    let ring = far.map(|(_, i)| (points[i].x, points[i].y));
+    // Straight out of each side of the ring, and how far out the side is.
+    let (mut nx, mut ny, mut side) = ([0.0; 8], [0.0; 8], [f32::MAX; 8]);
+    for k in 0..8 {
+        let (a, b) = (&points[far[k].1], &points[far[(k + 1) % 8].1]);
+        let (x, y) = (b.y - a.y, a.x - b.x);
+        let long = (x * x + y * y).sqrt();
+        if long > 0.0 {
+            (nx[k], ny[k]) = (x / long, y / long);
+            side[k] = nx[k] * a.x + ny[k] * a.y;
+        }
+    }
+    // Those of the ring stay, and what is outside of any side of it or close to one.
+    let mut place = 0..;
     points.retain(|p| {
-        // Outside of any side of the ring, or close to one.
-        (0..8).any(|k| {
-            let (a, b) = (ring[k], ring[(k + 1) % 8]);
-            let (nx, ny) = (b.1 - a.1, a.0 - b.0);
-            let long = (nx * nx + ny * ny).sqrt();
-            long > 0.0 && nx * (p.x - a.0) + ny * (p.y - a.1) >= -SAME * long
-        })
+        let place = place.next();
+        let mut out = [0.0; 8];
+        for k in 0..8 {
+            out[k] = nx[k] * p.x + ny[k] * p.y - side[k];
+        }
+        out.iter().fold(f32::MIN, |m, &o| m.max(o)) >= -SAME
+            || far.iter().any(|&(_, i)| Some(i) == place)
     });
 }
 
@@ -719,4 +840,53 @@ fn keep_deepest(points: &mut [Flat], deepest: Flat) {
         }
     }
     points[place] = deepest;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifold::Feature;
+
+    /// What is kept of `count` points that all have the same gap.
+    fn kept(count: usize, place: impl Fn(f32) -> (f32, f32)) -> Vec<Flat> {
+        let flat = |i: usize| {
+            let (x, y) = place(i as f32);
+            let spot = Spot {
+                at: Vec3::new(x, y, 0.0),
+                gap: 0.01,
+                feature: i as Feature,
+                triangle: 0,
+            };
+            Flat { x, y, spot }
+        };
+        let mut points = (0..count).map(flat).collect();
+        reduce(&mut points);
+        points
+    }
+
+    /// However many there are, and wherever they lie, something is kept and it lies as far apart.
+    #[test]
+    fn points_that_hold_best_are_picked_from_any() {
+        for count in [1, 2, 5, 13, 70] {
+            assert_eq!(kept(count, |_| (0.3, 0.1)).len(), 1, "{count} in one place");
+            let line = kept(count, |i| (i * 0.1, i * 0.05));
+            assert_eq!(line.len(), count.min(2), "{count} on a line");
+            let long = line.iter().fold(0f32, |m, p| m.max(p.x));
+            assert_eq!(long, (count - 1) as f32 * 0.1, "{count} on a line");
+        }
+        // Rings within each other: four of the outermost, that span nearly a square in it.
+        for count in [16, 64, 160] {
+            let round = kept(count, |i| {
+                let (sin, cos) = (i * std::f32::consts::TAU / 16.0).sin_cos();
+                let radius = 1.0 / (1.0 + (i / 16.0).floor());
+                (radius * cos, radius * sin)
+            });
+            assert_eq!(round.len(), 4, "{count} all around");
+            for p in &round {
+                assert!((p.x * p.x + p.y * p.y - 1.0).abs() < 1e-3, "{round:?}");
+            }
+            let middle = round.iter().fold((0.0, 0.0), |m, p| (m.0 + p.x, m.1 + p.y));
+            assert!(middle.0.abs() + middle.1.abs() < 1.0, "{round:?}");
+        }
+    }
 }
