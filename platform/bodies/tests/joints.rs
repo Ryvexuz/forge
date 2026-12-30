@@ -548,6 +548,60 @@ fn slider_spring_swings_at_given_hertz() {
     }
 }
 
+/// A spring has to move the mass that really swings: a door turns about its edge, and what slides
+/// beside its rail cannot turn out of the way.
+#[test]
+fn a_spring_swings_at_its_hertz_wherever_the_joint_is() {
+    let size = Vec3::new(0.3, 0.2, 1.0);
+    for alone in [true, false] {
+        for slides in [true, false] {
+            let run = |damping: f32| {
+                let mut bodies = vec![
+                    box_body(20.0, size, Vec3::ZERO),
+                    box_body(35.0, size, Vec3::new(0.0, 0.0, -1.2)),
+                ];
+                let drive = Some(Drive::Spring {
+                    target: 0.3,
+                    hertz: 1.0,
+                    damping,
+                    max_force: None,
+                });
+                // At the edge of the first and across it.
+                let (kind, way) = if slides {
+                    let mut slider = Slider::new();
+                    slider.drive = drive;
+                    (JointKind::Slider(slider), Vec3::Y)
+                } else {
+                    let mut hinge = Hinge::new();
+                    hinge.drive = drive;
+                    (JointKind::Hinge(hinge), Vec3::X)
+                };
+                let ends = [if alone { NONE } else { 1 }, 0];
+                let frames = world_frames(&bodies, ends, Vec3::new(0.0, 0.0, -0.6), way);
+                let mut joints = vec![Joint::new(ends, frames, kind).unwrap()];
+                let step = Step::new(DT, 8, Vec3::ZERO);
+                let (mut most, mut when) = (0.0_f32, 0);
+                for i in 1..=60 {
+                    step_joints(&mut bodies, &mut joints, &step);
+                    if joints[0].position() > most {
+                        (most, when) = (joints[0].position(), i);
+                    }
+                }
+                (most, when)
+            };
+            // From rest it is farthest out after half a swing, at twice the way.
+            let (most, when) = run(0.0);
+            let what = format!("alone {alone}, slides {slides}: {most} after {when} steps");
+            assert!(
+                (29..=31).contains(&when) && (0.54..0.61).contains(&most),
+                "{what}"
+            );
+            let (most, _) = run(1.0);
+            assert!((0.28..0.302).contains(&most), "calm: {most}");
+        }
+    }
+}
+
 // ============================================================================
 // 5. Ragdoll of 11 capsules hanging and falling (< 5 mm, < 2 deg)
 // ============================================================================

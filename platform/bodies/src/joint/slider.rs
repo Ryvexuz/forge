@@ -126,7 +126,9 @@ impl Slider {
                 }
                 Drive::Spring { hertz, damping, .. } => {
                     rows |= ROW_SPRING;
-                    self.spring_soft = Soft::new(hertz, damping, step.h);
+                    // What slides cannot turn out of the way, so all of it has to be moved.
+                    let times = common.times_to_shift(common.r_a + d, self.axis);
+                    self.spring_soft = Soft::heavier(hertz, damping, step.h, times);
                 }
             }
         } else {

@@ -163,7 +163,9 @@ impl Hinge {
                 }
                 Drive::Spring { hertz, damping, .. } => {
                     rows |= ROW_SPRING;
-                    self.spring_soft = Soft::new(hertz, damping, step.h);
+                    // What swings turns about the hinge and not about its own middle.
+                    let times = common.times_to_turn(axis);
+                    self.spring_soft = Soft::heavier(hertz, damping, step.h, times);
                 }
             }
         } else {

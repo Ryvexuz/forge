@@ -23,12 +23,17 @@ impl Soft {
     /// Swings `hertz` times in a second and calms down by `damping`, where 1 does not swing at all,
     /// over substeps of `h` seconds. With zero hertz it does nothing.
     pub fn new(hertz: f32, damping: f32, h: f32) -> Self {
+        Self::heavier(hertz, damping, h, 1.0)
+    }
+
+    /// The same for something this many times as heavy as what the constraint sees of it.
+    pub fn heavier(hertz: f32, damping: f32, h: f32, times: f32) -> Self {
         if hertz == 0.0 {
             return Self::default();
         }
         let omega = 2.0 * std::f32::consts::PI * hertz;
         let a = 2.0 * damping + h * omega;
-        let b = h * omega * a;
+        let b = h * omega * a * times;
         let c = 1.0 / (1.0 + b);
         Self {
             bias: omega / a,

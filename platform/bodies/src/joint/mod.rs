@@ -16,7 +16,7 @@ pub mod wide;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::math::{Mat3, Pose, Quat, Vec3, invert_or_zero, unit};
+use crate::math::{Mat3, Pose, Quat, Vec3, invert_or_zero, skew, unit};
 use crate::step::{Soft, Step};
 
 pub use ball::Ball;
@@ -583,6 +583,41 @@ impl Common {
         }
     }
 
+    /// How much heavier it is to turn the two about `axis` with their ends held together, and no
+    /// other turn left to them, than each about its own centre.
+    pub(crate) fn times_to_turn(&self, axis: Vec3) -> f32 {
+        let (shift, both, turn) = self.weights(self.r_a);
+        let free = less(&turn, &(both * invert_or_zero(&shift) * both.transpose()));
+        let held = invert_or_zero(&free);
+        (axis.dot(turn * axis) * axis.dot(held * axis)).max(1.0)
+    }
+
+    /// How much heavier it is to move the two apart along `axis` while neither can turn or move
+    /// aside, than to push them at their ends, the first at `r_a`.
+    pub(crate) fn times_to_shift(&self, r_a: Vec3, axis: Vec3) -> f32 {
+        let (shift, both, turn) = self.weights(r_a);
+        let free = less(
+            &shift,
+            &(both.transpose() * invert_angular_block(&turn) * both),
+        );
+        let held = invert_or_zero(&free);
+        (axis.dot(shift * axis) * axis.dot(held * axis)).max(1.0)
+    }
+
+    /// What a push at the ends does to their speed, what it does to the spin, and what a turn does
+    /// to the spin.
+    fn weights(&self, r_a: Vec3) -> (Mat3, Mat3, Mat3) {
+        let (a, b) = (skew(r_a), skew(self.r_b));
+        let (spin_a, spin_b) = (self.inv_i_a * a, self.inv_i_b * b);
+        let mass = Mat3::from_diagonal(self.inv_m_a + self.inv_m_b);
+        let turned = add_mat3(&(a.transpose() * spin_a), &(b.transpose() * spin_b));
+        (
+            add_mat3(&mass, &turned),
+            add_mat3(&spin_a, &spin_b),
+            add_mat3(&self.inv_i_a, &self.inv_i_b),
+        )
+    }
+
     #[inline]
     pub(crate) fn anchors(&self, a: &State, b: &State) -> (Vec3, Vec3) {
         (a.turn().rotate_vec(self.r_a), b.turn().rotate_vec(self.r_b))
@@ -748,6 +783,11 @@ fn solve_singular_3x3(k: [[f32; 3]; 3], rhs: Vec3) -> Vec3 {
         out[j] = s[1];
     }
     Vec3::from_array(out)
+}
+
+fn less(a: &Mat3, b: &Mat3) -> Mat3 {
+    let [x, y, z] = [0, 1, 2].map(|i| a.cols[i] - b.cols[i]);
+    Mat3::from_cols(x, y, z)
 }
 
 /// Inverts a symmetric 3×3 angular inertia sum, or computes the pseudoinverse on the active
