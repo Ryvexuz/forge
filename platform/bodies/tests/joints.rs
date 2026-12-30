@@ -1522,6 +1522,22 @@ fn invalid_joint_specs_return_errors() {
     let mut h = Hinge::new();
     h.limits = Some([1.0, -1.0]);
     assert!(Joint::new([NONE, 0], [Pose::IDENTITY; 2], JointKind::Hinge(h)).is_err());
+    let mut h_neg = Hinge::new();
+    h_neg.friction = -0.1;
+    assert!(Joint::new([NONE, 0], [Pose::IDENTITY; 2], JointKind::Hinge(h_neg)).is_err());
+    let mut b_neg = Ball::new();
+    b_neg.friction = f32::NAN;
+    assert!(Joint::new([NONE, 0], [Pose::IDENTITY; 2], JointKind::Ball(b_neg)).is_err());
+    let mut st_neg = SwingTwist::circular(0.5, [-0.3, 0.3]);
+    st_neg.friction = -1.0;
+    assert!(
+        Joint::new(
+            [NONE, 0],
+            [Pose::IDENTITY; 2],
+            JointKind::SwingTwist(st_neg)
+        )
+        .is_err()
+    );
     assert!(
         Joint::new(
             [NONE, 0],
@@ -3015,4 +3031,230 @@ fn hundred_ragdolls_thrown_on_the_floor_all_sleep_within_five_seconds() {
             "falling ragdoll arm was too stiff: elbow={max_elbow_bend:.3} rad shoulder={max_shoulder_swing:.3} rad ke={ke_end:.4}/{ke_start:.4}"
         );
     }
+}
+
+/// Plain hinges (doors with limits) and balls (pendulums) have zero friction by default and swing
+/// freely; explicit `friction > 0` damps them under load; swing-twist defaults to `0.25`.
+#[test]
+fn joint_friction_setting_keeps_doors_and_pendulums_free_and_damps_hanging_arm() {
+    use bodies::collider::Material;
+    use bodies::shape::{Capsule, Shape};
+    use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
+
+    assert_eq!(Hinge::new().friction, 0.0);
+    assert_eq!(Ball::new().friction, 0.0);
+    assert_eq!(
+        SwingTwist::circular(1.0, [-0.5, 0.5]).friction,
+        SwingTwist::DEFAULT_FRICTION
+    );
+
+    // 1. Plain limited hinge (door / pendulum) with default friction = 0 swings freely;
+    //    explicit friction = 0.25 damps it under gravity load.
+    let run_hinge = |friction: f32| -> (f32, f32) {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            pool: threads::Pool::one(),
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let l = 0.4f32;
+        let theta0 = 0.8f32;
+        let pivot = Vec3::new(0.0, 2.0, 0.0);
+        let turn = quat_from_axis_angle(Vec3::Z, theta0);
+        let pos = pivot + turn.rotate_vec(Vec3::new(0.0, -l, 0.0));
+        let arm = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, turn),
+                ..NewBody::default()
+            })
+            .unwrap();
+        w.add_collider(
+            arm,
+            &NewCollider {
+                weight: Weight::Mass(2.5),
+                material: Material::default(),
+                ..NewCollider::new(Shape::Capsule(Capsule {
+                    a: Vec3::Y * -0.15,
+                    b: Vec3::Y * 0.15,
+                    radius: 0.05,
+                }))
+            },
+        )
+        .unwrap();
+        let frame_world = Pose::new(pivot, quat_between(Vec3::X, Vec3::Z));
+        let frame_arm = Pose::new(Vec3::new(0.0, l, 0.0), quat_between(Vec3::X, Vec3::Z));
+        let mut h = Hinge::new();
+        h.limits = Some([-2.0, 2.0]);
+        h.friction = friction;
+        let jid = w
+            .add_joint(&NewJoint::new(
+                None,
+                arm,
+                [frame_world, frame_arm],
+                JointKind::Hinge(h),
+            ))
+            .unwrap();
+        let mut peak_early = 0.0f32;
+        let mut peak_late = 0.0f32;
+        for s in 0..300 {
+            w.step(DT).unwrap();
+            let ang = w.joint(jid).unwrap().position().abs();
+            if s < 60 {
+                peak_early = peak_early.max(ang);
+            } else if s >= 240 {
+                peak_late = peak_late.max(ang);
+            }
+        }
+        (peak_early, peak_late)
+    };
+    let (h_free_0, h_free_5) = run_hinge(0.0);
+    let (h_fric_0, h_fric_5) = run_hinge(0.25);
+    println!(
+        "hinge pendulum peaks (rad): free={h_free_0:.3}->{h_free_5:.3} fric(0.25)={h_fric_0:.3}->{h_fric_5:.3}"
+    );
+    assert!(
+        h_free_5 > 0.92 * h_free_0,
+        "plain limited hinge lost amplitude: {h_free_0:.3} -> {h_free_5:.3}"
+    );
+    assert!(
+        h_fric_5 < 0.85 * h_fric_0,
+        "hinge with friction=0.25 did not damp: {h_fric_0:.3} -> {h_fric_5:.3}"
+    );
+
+    // 2. Plain ball pendulum with default friction = 0 swings freely; friction = 0.25 damps it.
+    let run_ball = |friction: f32| -> (f32, f32) {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            pool: threads::Pool::one(),
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let l = 0.4f32;
+        let theta0 = 0.8f32;
+        let pivot = Vec3::new(0.0, 2.0, 0.0);
+        let turn = quat_from_axis_angle(Vec3::Z, theta0);
+        let pos = pivot + turn.rotate_vec(Vec3::new(0.0, -l, 0.0));
+        let arm = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, turn),
+                ..NewBody::default()
+            })
+            .unwrap();
+        w.add_collider(
+            arm,
+            &NewCollider {
+                weight: Weight::Mass(2.5),
+                material: Material::default(),
+                ..NewCollider::new(Shape::Capsule(Capsule {
+                    a: Vec3::Y * -0.15,
+                    b: Vec3::Y * 0.15,
+                    radius: 0.05,
+                }))
+            },
+        )
+        .unwrap();
+        let frame = Pose::new(pivot, Quat::IDENTITY);
+        let frames = [frame, w.body(arm).unwrap().pose.seen(&frame)];
+        let mut b = Ball::new();
+        b.friction = friction;
+        w.add_joint(&NewJoint::new(None, arm, frames, JointKind::Ball(b)))
+            .unwrap();
+        let mut peak_early = 0.0f32;
+        let mut peak_late = 0.0f32;
+        for s in 0..300 {
+            w.step(DT).unwrap();
+            let dir = (w.body(arm).unwrap().centre - pivot).normalize();
+            let ang = atan2(dir.x.hypot(dir.z), (-dir.y).clamp(-1.0, 1.0));
+            if s < 60 {
+                peak_early = peak_early.max(ang);
+            } else if s >= 240 {
+                peak_late = peak_late.max(ang);
+            }
+        }
+        (peak_early, peak_late)
+    };
+    let (b_free_0, b_free_5) = run_ball(0.0);
+    let (b_fric_0, b_fric_5) = run_ball(0.25);
+    println!(
+        "ball pendulum peaks (rad): free={b_free_0:.3}->{b_free_5:.3} fric(0.25)={b_fric_0:.3}->{b_fric_5:.3}"
+    );
+    assert!(
+        b_free_5 > 0.92 * b_free_0,
+        "plain ball pendulum lost amplitude: {b_free_0:.3} -> {b_free_5:.3}"
+    );
+    assert!(
+        b_fric_5 < 0.85 * b_fric_0,
+        "ball with friction=0.25 did not damp: {b_fric_0:.3} -> {b_fric_5:.3}"
+    );
+
+    // 3. Hanging ragdoll arm on a SwingTwist shoulder: default friction = 0.25 vs 0.0.
+    let run_arm = |friction: f32| -> [f32; 5] {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            pool: threads::Pool::one(),
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let pivot = Vec3::new(0.0, 2.0, 0.0);
+        let l = 0.17f32; // ragdoll upper arm COM distance from shoulder
+        let theta0 = 0.8f32;
+        let turn = quat_from_axis_angle(Vec3::Z, theta0);
+        let pos = pivot + turn.rotate_vec(Vec3::new(0.0, -l, 0.0));
+        let arm = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, turn),
+                ..NewBody::default()
+            })
+            .unwrap();
+        w.add_collider(
+            arm,
+            &NewCollider {
+                weight: Weight::Mass(2.5),
+                material: Material::default(),
+                ..NewCollider::new(Shape::Capsule(Capsule {
+                    a: Vec3::Y * -0.11,
+                    b: Vec3::Y * 0.11,
+                    radius: 0.055,
+                }))
+            },
+        )
+        .unwrap();
+        let frame_world = Pose::new(pivot, quat_between(Vec3::X, -Vec3::Y));
+        let frame_arm = Pose::new(Vec3::new(0.0, l, 0.0), quat_between(Vec3::X, -Vec3::Y));
+        let mut st = SwingTwist::circular(1.2, [-0.5, 0.5]);
+        st.friction = friction;
+        w.add_joint(&NewJoint::new(
+            None,
+            arm,
+            [frame_world, frame_arm],
+            JointKind::SwingTwist(st),
+        ))
+        .unwrap();
+        let mut peaks = [0.0f32; 5];
+        for s in 0..300 {
+            w.step(DT).unwrap();
+            let dir = (w.body(arm).unwrap().centre - pivot).normalize();
+            let ang = atan2(dir.x.hypot(dir.z), (-dir.y).clamp(-1.0, 1.0));
+            let sec = s / 60;
+            peaks[sec] = peaks[sec].max(ang);
+        }
+        peaks
+    };
+    let arm_free = run_arm(0.0);
+    let arm_def = run_arm(SwingTwist::DEFAULT_FRICTION);
+    println!("hanging arm swing peaks per sec (rad): free={arm_free:?} default(0.25)={arm_def:?}");
+    assert!(
+        arm_free[4] > 0.90 * arm_free[0],
+        "swing-twist with friction=0 lost amplitude: {arm_free:?}"
+    );
+    assert!(
+        arm_def[4] < 0.30 * arm_def[0],
+        "swing-twist default friction did not settle hanging arm: {arm_def:?}"
+    );
 }
