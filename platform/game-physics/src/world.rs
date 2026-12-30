@@ -649,6 +649,13 @@ impl World {
         Ok(())
     }
 
+    /// Puts a dynamic body to sleep at once, with everything that it holds or is held by. Nothing
+    /// happens if something that moves by itself carries one of them.
+    pub fn sleep(&mut self, id: Id) -> Result<(), Error> {
+        let (body, _) = self.dynamic(id)?;
+        Ok(self.engine.sleep(body)?)
+    }
+
     /// Sets how much air brakes a dynamic body, as in [`BodySpec`]. It does not wake it.
     pub fn set_damping(&mut self, id: Id, linear: f32, angular: f32) -> Result<(), Error> {
         let (body, _) = self.dynamic(id)?;

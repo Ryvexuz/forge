@@ -353,6 +353,9 @@ pub struct Limp {
     jumped: bool,
     /// Where they were some steps ago, and how many.
     earlier: (Vec<Transform>, u32),
+    /// It slept when it was put away. So it does again once it has touched what it lies on, or a head
+    /// that lies on its edge would roll on.
+    slept: bool,
     /// They get nowhere.
     calm: bool,
     /// How stiff it has become.
@@ -665,6 +668,7 @@ impl Limps {
             earlier: (limbs.clone(), 0),
             limbs,
             jumped: false,
+            slept: false,
             calm: false,
             stiff: 0,
             joints,
@@ -701,6 +705,11 @@ impl Limps {
                     *limb = body.transform;
                     struck |= body.velocity.length() > STRUCK;
                 }
+            }
+            if std::mem::take(&mut limp.slept) && !struck {
+                // The limbs are there: they were made like that.
+                let _ = physics.sleep(limp.first);
+                continue;
             }
             // Whoever moves by themselves is not stuck.
             struck |= limp.braced.as_ref().is_some_and(|braced| braced.stirs);
@@ -892,6 +901,7 @@ impl Limps {
             stirs: true,
             guard: guards.then(Guarding::default),
         });
+        limp.slept = bodies.iter().all(|body| body.sleeping);
         for ((limb, body), id) in limp.limbs.iter_mut().zip(bodies).zip(limp.first..) {
             let at = body.transform;
             *limb = at;

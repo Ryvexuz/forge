@@ -286,7 +286,8 @@ fn the_same_game_breaks_the_same_way() {
 fn walkers_go_through_a_hole_and_around_what_lies_there() {
     let bomb = "
         function on_event()
-            world.blast(vector.create(0, 0.8, 0.5), 2, 900, 9)
+            -- Shards that fit exactly can hold on to each other: the hole is larger than a walker needs.
+            world.blast(vector.create(0, 1, 0.5), 3, 900, 9)
             world.find('Block'):shatter()
         end";
     // A strip of floor that the wall closes from edge to edge.

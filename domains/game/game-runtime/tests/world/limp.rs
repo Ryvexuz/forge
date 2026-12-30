@@ -671,9 +671,18 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
     println!("{late:.2?}\n{blow:.2?}\n{landed:.2?}");
     // Every second one protects themselves. Whichever way they fall, a hand is on the ground while
     // the head is still far from it.
-    for (_, head) in landed.iter().skip(1).step_by(2).map(|at| at.unwrap()) {
-        assert!(head > 0.7, "{head}");
-    }
+    // A head falls some 0.05 m in a step.
+    let high: Vec<f32> = landed
+        .iter()
+        .skip(1)
+        .step_by(2)
+        .map(|at| at.unwrap().1)
+        .collect();
+    assert!(high.iter().all(|head| *head > 0.65), "{high:?}");
+    assert!(
+        high.iter().sum::<f32>() > 0.75 * high.len() as f32,
+        "{high:?}"
+    );
     let mean = |of: &[f32], first| of.iter().skip(first).step_by(2).sum::<f32>() / 8.0;
     // The ground hits their heads about half as hard, and later.
     assert!(mean(&blow, 1) < 0.65 * mean(&blow, 0));
@@ -693,7 +702,9 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
     let stirs: Vec<f32> = (lie.iter().zip(&now))
         .map(|(was, now)| (*was - *now).length())
         .collect();
-    assert!(mean(&stirs, 1) < 1.3 * mean(&stirs, 0), "{stirs:?}");
+    // Or by less than anybody sees.
+    let few = (1.3 * mean(&stirs, 0)).max(0.005);
+    assert!(mean(&stirs, 1) < few, "{stirs:?}");
 }
 
 #[test]

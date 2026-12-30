@@ -568,6 +568,26 @@ fn a_resting_body_sleeps_until_struck() {
 }
 
 #[test]
+fn a_body_that_is_put_to_sleep_stays_where_it_is() {
+    let mut w = world();
+    floor(&mut w, 1);
+    // On its edge, a little past the middle.
+    let mut spec = dynamic(cube(v(1.0, 1.0, 1.0)), 2.0, v(0.0, 0.708, 0.0));
+    spec.transform.rotation = Quat::from_axis_angle(v(0.0, 0.0, 1.0), 0.8);
+    w.add(2, &spec).unwrap();
+    w.step(DT).unwrap();
+    w.sleep(2).unwrap();
+    let before = w.body(2).unwrap();
+    assert!(before.sleeping);
+    run(&mut w, 2.0);
+    assert_eq!(w.body(2).unwrap(), before);
+    w.apply_impulse(2, v(0.01, 0.0, 0.0)).unwrap();
+    run(&mut w, 2.0);
+    assert!(at(&w, 2).y < 0.55, "{:?}", at(&w, 2));
+    assert!(w.sleep(1).is_err() && w.sleep(9).is_err());
+}
+
+#[test]
 fn casts_and_overlaps_find_what_is_there() {
     let mut w = world();
     w.add(4, &fixed(cube(v(1.0, 4.0, 4.0)), v(5.0, 0.0, 0.0)))
