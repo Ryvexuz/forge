@@ -21,7 +21,7 @@ use crate::body::{Body, BodyId, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::{Collider, ColliderId, Filter, Material};
 use crate::contact::{Contact, SurfaceContact};
-use crate::events::Event;
+use crate::events::{Event, Pair};
 use crate::graph::Graph;
 use crate::island::Islands;
 use crate::joint::{Joint, JointError};
@@ -46,6 +46,9 @@ pub struct Config {
     /// when it sleeps. Without it a heap sleeps and wakes as one, and one piece that never comes to rest
     /// keeps all of it awake.
     pub rest_alone: bool,
+    /// Bodies that there is room for from the start. There can be more, but making room for them copies
+    /// all that are there.
+    pub room: usize,
     /// Whether what is fast for its size is stopped at what stands in its way.
     pub sweep: bool,
 }
@@ -58,6 +61,7 @@ impl Default for Config {
             substeps: 4,
             sleep: true,
             rest_alone: true,
+            room: 0,
             sweep: true,
         }
     }
@@ -212,6 +216,8 @@ pub struct World {
     rising: Vec<u32>,
     /// Joints that gave way in this step, with the force and torque that they held.
     broken: Vec<(u32, f32, f32)>,
+    /// How long the last step was.
+    dt: f32,
     times: Times,
     scratch: step::Scratch,
 }
@@ -220,18 +226,20 @@ impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
         need(config.gravity.is_finite(), "gravity")?;
         need((1..=64).contains(&config.substeps), "number of substeps")?;
+        let room = config.room;
         Ok(Self {
             config,
-            bodies: Vec::new(),
+            bodies: Vec::with_capacity(room),
             free_bodies: Vec::new(),
-            colliders: Vec::new(),
+            colliders: Vec::with_capacity(room),
             free_colliders: Vec::new(),
-            contacts: Vec::new(),
+            // About as many as in a heap of boxes.
+            contacts: Vec::with_capacity(4 * room),
             free_contacts: Vec::new(),
             spare: Vec::new(),
             joints: Vec::new(),
             free_joints: Vec::new(),
-            awake: Vec::new(),
+            awake: Vec::with_capacity(room),
             awake_sorted: true,
             awake_contacts: Bits::default(),
             rested: Bits::default(),
@@ -243,6 +251,7 @@ impl World {
             begun: Vec::new(),
             rising: Vec::new(),
             broken: Vec::new(),
+            dt: 0.0,
             times: Times::default(),
             scratch: step::Scratch::default(),
         })
@@ -309,6 +318,15 @@ impl World {
             .iter()
             .map(|&contact| &self.contacts[contact as usize]);
         all.filter(|contact| contact.is_touching())
+    }
+
+    /// Every pair that touches.
+    pub fn touching(&self) -> impl Iterator<Item = Pair> {
+        let all = (0..self.contacts.len() as u32).filter(|&index| {
+            let contact = &self.contacts[index as usize];
+            contact.colliders[0] != NONE && contact.is_touching()
+        });
+        all.map(|index| self.pair(index))
     }
 
     /// What the last step told.

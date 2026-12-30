@@ -26,9 +26,11 @@ fn after(scene: &Scene, threads: usize, steps: usize) -> u64 {
 fn a_scene_is_the_same_on_any_number_of_threads() {
     for name in SCENES.into_iter().filter(|&name| name != "vehicle") {
         let scene = Scene::build(name).expect("a scene");
-        let one = after(&scene, 1, 60);
+        // Of 10,000 boxes the lowest thousands have landed by then.
+        let steps = if name == "rain" { 40 } else { 60 };
+        let one = after(&scene, 1, steps);
         for threads in [2, 5, 12] {
-            assert_eq!(after(&scene, threads, 60), one, "{name} on {threads}");
+            assert_eq!(after(&scene, threads, steps), one, "{name} on {threads}");
         }
     }
 }

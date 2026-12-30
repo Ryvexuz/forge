@@ -63,6 +63,29 @@ fn a_chain_hangs_and_wakes_as_one() {
 }
 
 #[test]
+fn a_joint_tells_what_it_carries() {
+    let mut world = world();
+    let light = dynamic(at(0.0, 9.0, 0.0));
+    let weight = add(&mut world, &light, cube(v(0.1, 0.1, 0.1))).0;
+    let frames = [at(0.0, 10.0, 0.0), at(0.0, 1.0, 0.0)];
+    let kind = JointKind::Ball(Ball::default());
+    let joint = world
+        .add_joint(&NewJoint::new(None, weight, frames, kind))
+        .unwrap();
+    // It goes on carrying while it sleeps.
+    for _ in 0..3 {
+        steps(&mut world, 60);
+        let (force, _) = world.joint_load(joint).unwrap();
+        assert!(
+            (force - v(0.0, 8.0 * 9.81, 0.0)).length() < 0.5,
+            "8 kg are {force:?}"
+        );
+    }
+    world.remove_joint(joint).unwrap();
+    assert_eq!(world.joint_load(joint), None);
+}
+
+#[test]
 fn a_joint_breaks_and_says_so() {
     let mut world = world();
     let links = chain(&mut world, 1, 100.0);

@@ -116,6 +116,12 @@ impl World {
         joint.filter(|joint| joint.generation == id.generation)
     }
 
+    /// The newtons and newton metres with which a joint held the second body in the last step.
+    pub fn joint_load(&self, id: JointId) -> Option<(Vec3, Vec3)> {
+        let step = Step::new(self.dt, self.config.substeps, self.config.gravity);
+        self.joint(id).map(|joint| joint.load(&step))
+    }
+
     pub fn joints_of(&self, id: BodyId) -> impl Iterator<Item = JointId> {
         let joints = self.body(id).map_or(&[][..], |body| &body.joints);
         joints.iter().map(|&joint| self.joint_id(joint))
