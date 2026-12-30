@@ -80,6 +80,7 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - The arms of a contact stay as they were when the step began, which is right for all that turns
   little. What turns more than `FAR_TURN` in a substep gets its inertia and its arms worked out anew in
   each, and its contacts push from nothing (`flag::AFRESH`): then every push can only take energy.
+  Limbs get new arms only: their joints do not begin again, and would be pulled apart.
   What rolls faster than `ROLL_TURN` gets new arms and keeps its pushes, so that a wheel still
   carries its car.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
