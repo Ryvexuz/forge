@@ -286,7 +286,7 @@ fn clipped(
 /// `corner`. A wedge standing on its edge needs that: its steep faces are no less opposite than the
 /// one that lies on the ground.
 #[inline(always)]
-fn opposite_face(hull: &Hull, normal: Vec3, corner: usize) -> usize {
+pub(crate) fn opposite_face(hull: &Hull, normal: Vec3, corner: usize) -> usize {
     let first = hull.starts[corner] as usize;
     let from = hull.corners[corner];
     let (mut flattest, mut least) = (first, f32::MAX);

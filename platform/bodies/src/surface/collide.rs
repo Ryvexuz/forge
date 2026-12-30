@@ -1,0 +1,667 @@
+//! Where a convex shape touches a surface.
+//!
+//! Follows Box3D's `mesh_contact.c` (MIT, © Erin Catto): find the triangles that are near, let each
+//! say where it touches, drop what only a triangle by itself would say, and join what lies in one
+//! plane. Triangles that are near are known for as long as the shape stays about where it is.
+
+use std::cell::RefCell;
+
+use super::Surface;
+use super::seams::{Seams, Verdict};
+use super::triangle::{self, Between, Part, Spot, Touch, Triangle, Work, is_own_corner, level};
+use crate::collider::Material;
+use crate::contact::SurfaceContact;
+use crate::hull::Hull;
+use crate::manifold::{Cache, LocalManifold, LocalPoint};
+use crate::math::{Aabb, Pose, Vec3, boxed, square};
+use crate::shape::Shape;
+use crate::simd::{Wide, Wide3, on_widest};
+use crate::tree::within;
+use crate::tuning::{BOX_MARGIN, MOST_MANIFOLDS, POINTS, SLOP, SPECULATIVE, SURFACE_REST};
+
+/// Cosine of the angle up to which two manifolds, and the triangles under them, count as one plane:
+/// about 5°.
+const ONE_PLANE: f32 = 0.996;
+/// Overlap from which on the triangle that has the better normal may no longer see the shape.
+const DEEP: f32 = 2.0 * SLOP;
+
+/// Finds where `convex`, which stands at `pose` in the space of `surface`, touches it. `out` gets at
+/// most [`MOST_MANIFOLDS`], in the space of the surface, with normals out of it.
+///
+/// Things rest [`SURFACE_REST`] above it, so `gap` is that much smaller than what is seen. `seen`
+/// belongs to this pair and remembers what is near; only its `manifolds` are left to the caller.
+pub fn collide(
+    surface: &Surface,
+    convex: &Shape,
+    pose: &Pose,
+    seen: &mut SurfaceContact,
+    out: &mut Vec<LocalManifold>,
+) {
+    thread_local! {
+        static MEMORY: RefCell<Memory> = RefCell::default();
+    }
+    out.clear();
+    seen.materials.clear();
+    MEMORY.with_borrow_mut(|memory| {
+        look_around(surface, convex, pose, seen, memory);
+        if !seen.caches.is_empty() {
+            touches(surface, convex, pose, seen, memory);
+            join(memory, pose, surface, seen, out);
+        }
+    });
+}
+
+/// What the points of a contact rub on: the average of the materials under them. `all` are those of
+/// the collider with the surface.
+pub fn material(seen: &SurfaceContact, all: &[Material]) -> Option<Material> {
+    let last = all.len().checked_sub(1)?;
+    if seen.materials.is_empty() {
+        return Some(all[0]);
+    }
+    let mut sum = Material {
+        friction: 0.0,
+        bounce: 0.0,
+        rolling: 0.0,
+        belt: Vec3::ZERO,
+    };
+    let part = 1.0 / seen.materials.len() as f32;
+    for &number in &seen.materials {
+        let one = &all[usize::from(number).min(last)];
+        sum.friction += part * one.friction;
+        sum.bounce += part * one.bounce;
+        sum.rolling += part * one.rolling;
+        sum.belt += one.belt * part;
+    }
+    Some(sum)
+}
+
+/// Lists that keep their memory, so that a steady step asks for none.
+#[derive(Debug, Default)]
+struct Memory {
+    near: Vec<u32>,
+    caches: Vec<(u32, Cache)>,
+    left: Vec<Near>,
+    work: Work,
+    spots: Vec<Spot>,
+    touches: Vec<Found>,
+    planes: Vec<OnePlane>,
+    flat: Vec<Flat>,
+}
+
+/// A triangle whose box meets that of the shape.
+#[derive(Debug, Clone, Copy)]
+struct Near {
+    /// Its place in the caches.
+    place: u32,
+    /// In the space of the shape.
+    corners: [Vec3; 3],
+}
+
+/// A triangle that touches.
+#[derive(Debug, Clone, Copy)]
+struct Found {
+    normal: Vec3,
+    front: Vec3,
+    /// See [`Touch::flat`].
+    flat: bool,
+    triangle: u32,
+    /// Its corner that is highest along any direction is needed later.
+    corners: [Vec3; 3],
+    /// Its points among all.
+    first: usize,
+    count: usize,
+    /// Which plane it went to.
+    plane: usize,
+}
+
+/// Touching triangles that become one manifold.
+#[derive(Debug, Clone, Copy)]
+struct OnePlane {
+    normal: Vec3,
+    front: Vec3,
+    triangle: u32,
+    least: f32,
+    keep: bool,
+}
+
+/// Keeps `caches` up to date with the triangles around the shape.
+fn look_around(
+    surface: &Surface,
+    convex: &Shape,
+    pose: &Pose,
+    seen: &mut SurfaceContact,
+    memory: &mut Memory,
+) {
+    let bounds = boxed(convex.bounds(), pose);
+    if let Some(around) = seen.around
+        && within(&bounds, &around)
+    {
+        return;
+    }
+    let more = Vec3::splat(BOX_MARGIN + SPECULATIVE);
+    let area = Aabb {
+        min: bounds.min - more,
+        max: bounds.max + more,
+    };
+    seen.around = Some(area);
+    memory.near.clear();
+    surface.near(&area, &mut memory.near);
+    // Both lists rise.
+    memory.caches.clear();
+    let mut old = seen.caches.iter().peekable();
+    for &triangle in &memory.near {
+        while old.next_if(|(t, _)| *t < triangle).is_some() {}
+        let known = old.next_if(|(t, _)| *t == triangle);
+        let cache = known.map_or(Cache::Nothing, |known| known.1);
+        memory.caches.push((triangle, cache));
+    }
+    seen.caches.clear();
+    seen.caches.extend_from_slice(&memory.caches);
+}
+
+on_widest! {
+    fn touches(surface: &Surface<'_>, convex: &Shape, pose: &Pose, seen: &mut SurfaceContact, memory: &mut Memory)
+        = touches_wide;
+}
+
+#[inline(always)]
+fn touches_wide<W: Wide>(
+    surface: &Surface<'_>,
+    convex: &Shape,
+    pose: &Pose,
+    seen: &mut SurfaceContact,
+    memory: &mut Memory,
+) {
+    let between = Between::new(pose);
+    let seams = Seams {
+        surface: *surface,
+        between: &between,
+    };
+    in_reach::<W>(surface, convex.bounds(), &between, seen, &mut memory.left);
+    memory.spots.clear();
+    memory.touches.clear();
+    let (work, spots) = (&mut memory.work, &mut memory.spots);
+    for near in &memory.left {
+        let (number, cache) = &mut seen.caches[near.place as usize];
+        let t = Triangle::new(surface, &between, *number, near.corners);
+        let first = spots.len();
+        let touch = match convex {
+            Shape::Sphere(s) => {
+                let touch = triangle::sphere(&t, s.centre, s.radius, spots)
+                    .map(|touch| straighten(&t, touch, &mut spots[first..]));
+                touch.filter(|touch| {
+                    let (verdict, owner) = seams.judge(&t, touch.part, touch.normal);
+                    // The neighbour does not see it if its middle is behind that one.
+                    let stays = |e: usize| {
+                        let deep = spots[first..].iter().any(|s| s.gap < -DEEP);
+                        let height = |n: Vec3| n.dot(s.centre - t.corners[e]);
+                        deep && seams.beyond(&t, e).is_some_and(|n| height(n) < 0.0)
+                    };
+                    verdict == Verdict::Keep
+                        || (verdict == Verdict::Leave && owner.is_some_and(stays))
+                })
+            }
+            Shape::Capsule(c) => {
+                let ends = [c.a, c.b];
+                let touch = triangle::capsule(&t, ends, c.radius, cache, spots);
+                touch.and_then(|touch| {
+                    let touch = straighten(&t, touch, &mut spots[first..]);
+                    let (verdict, _) = seams.judge(&t, touch.part, touch.normal);
+                    match settle(verdict, &spots[first..]) {
+                        Verdict::Keep => return Some(touch),
+                        Verdict::Front => {}
+                        Verdict::Leave | Verdict::Drop => return None,
+                    }
+                    spots.truncate(first);
+                    triangle::capsule_on_front(&t, ends, c.radius, spots)
+                })
+            }
+            Shape::Hull(h) => {
+                let touch = triangle::hull::<W>(&t, h, cache, work, spots);
+                touch.and_then(|touch| {
+                    let touch = straighten(&t, touch, &mut spots[first..]);
+                    let verdict = match touch.part {
+                        Part::HullFace => seams.judge_hull_face(&t, touch.normal, &spots[first..]),
+                        part => seams.judge(&t, part, touch.normal).0,
+                    };
+                    let verdict = settle(verdict, &spots[first..]);
+                    if verdict == Verdict::Keep && !touch.closer {
+                        return Some(touch);
+                    }
+                    let apart = spots[first..].iter().all(|s| s.gap > 0.0);
+                    let front = match verdict {
+                        Verdict::Keep => Some(touch),
+                        Verdict::Front => {
+                            spots.truncate(first);
+                            triangle::hull_on_front::<W>(&t, h, cache, work, spots)
+                        }
+                        Verdict::Leave | Verdict::Drop => {
+                            spots.truncate(first);
+                            None
+                        }
+                    };
+                    if !apart {
+                        return front;
+                    }
+                    // As long as they are apart the closest points know best, if the surface lets
+                    // them.
+                    let least = least(&spots[first..]);
+                    let count = spots.len();
+                    let nearest = triangle::hull_nearest(&t, h, spots)
+                        .filter(|_| spots[count].gap < least - 0.1 * SLOP)
+                        .map(|n| straighten(&t, n, &mut spots[count..]))
+                        .filter(|n| seams.judge(&t, n.part, n.normal).0 == Verdict::Keep);
+                    if nearest.is_some() {
+                        spots.drain(first..count);
+                        return nearest;
+                    }
+                    spots.truncate(count);
+                    front
+                })
+            }
+            // Two surfaces never touch.
+            Shape::Mesh { .. } | Shape::Height(_) => None,
+        };
+        let Some(touch) = touch else {
+            spots.truncate(first);
+            continue;
+        };
+        memory.touches.push(Found {
+            normal: touch.normal,
+            front: t.plane.normal,
+            flat: touch.flat,
+            triangle: t.number,
+            corners: t.corners,
+            first,
+            count: spots.len() - first,
+            plane: 0,
+        });
+    }
+    if let Shape::Hull(hull) = convex {
+        drop_what_lies_lower(hull, &memory.spots, &mut memory.touches);
+    }
+}
+
+fn least(spots: &[Spot]) -> f32 {
+    spots.iter().fold(f32::MAX, |m, s| m.min(s.gap))
+}
+
+/// Gives a touch that is off by less than two degrees the normal of the triangle.
+fn straighten(t: &Triangle, touch: Touch, spots: &mut [Spot]) -> Touch {
+    if touch.part == Part::Front || !level(touch.normal, t.plane.normal) {
+        return touch;
+    }
+    for spot in spots {
+        spot.gap = t.plane.distance(spot.at);
+    }
+    Touch {
+        normal: t.plane.normal,
+        part: Part::Front,
+        ..touch
+    }
+}
+
+/// Deep inside, the triangle that has the better normal may be behind the shape and say nothing, so
+/// then this one speaks for both.
+fn settle(verdict: Verdict, spots: &[Spot]) -> Verdict {
+    if verdict == Verdict::Leave && spots.iter().any(|s| s.gap < -DEEP) {
+        Verdict::Front
+    } else {
+        verdict
+    }
+}
+
+/// The triangles whose box meets that of the shape, in the space of the latter.
+#[inline(always)]
+fn in_reach<W: Wide>(
+    surface: &Surface<'_>,
+    bounds: Aabb,
+    between: &Between,
+    seen: &mut SurfaceContact,
+    left: &mut Vec<Near>,
+) {
+    left.clear();
+    let [x, y, z] = between.back.cols.map(Wide3::<W>::all);
+    let at = Wide3::<W>::all(between.at);
+    let more = Vec3::splat(SPECULATIVE);
+    let (min, max) = (
+        Wide3::<W>::all(bounds.min - more),
+        Wide3::<W>::all(bounds.max + more),
+    );
+    for (block, eight) in seen.caches.chunks_mut(8).enumerate() {
+        let mut lanes = [[[0.0; 8]; 3]; 3];
+        for (i, (triangle, _)) in eight.iter().enumerate() {
+            for (k, p) in surface.corners(*triangle).into_iter().enumerate() {
+                lanes[k][0][i] = p.x;
+                lanes[k][1][i] = p.y;
+                lanes[k][2][i] = p.z;
+            }
+        }
+        let [a, b, c] = lanes.map(|p| {
+            let [px, py, pz] = p.map(W::from_array);
+            let p = Wide3::new(px, py, pz) - at;
+            x * p.x + y * p.y + z * p.z
+        });
+        let meets = |a: W, b: W, c: W, min: W, max: W| {
+            (a.min(b).min(c).at_most(max)).and(min.at_most(a.max(b).max(c)))
+        };
+        let hit = meets(a.x, b.x, c.x, min.x, max.x)
+            .and(meets(a.y, b.y, c.y, min.y, max.y))
+            .and(meets(a.z, b.z, c.z, min.z, max.z))
+            .bits();
+        let corners = [a, b, c].map(|p| [p.x.to_array(), p.y.to_array(), p.z.to_array()]);
+        for (i, (_, cache)) in eight.iter_mut().enumerate() {
+            if hit >> i & 1 == 0 {
+                if matches!(cache, Cache::Axis { .. } | Cache::Behind { .. }) {
+                    *cache = Cache::Nothing;
+                }
+                continue;
+            }
+            left.push(Near {
+                place: (8 * block + i) as u32,
+                corners: corners.map(|p| Vec3::new(p[0][i], p[1][i], p[2][i])),
+            });
+        }
+    }
+}
+
+/// If the hull stands flat on a triangle, then others that lie lower than that and want to push it
+/// in another direction are ones that it only seems to reach.
+fn drop_what_lies_lower(hull: &Hull, spots: &[Spot], touches: &mut Vec<Found>) {
+    let Some(found) = touches.iter().find(|f| f.flat) else {
+        return;
+    };
+    let up = found.front;
+    let bottom = hull.corners[hull.support(-up)].dot(up);
+    let gap = least(&spots[found.first..][..found.count]);
+    let bottom = bottom.min(bottom - gap + 0.25 * SLOP);
+    touches.retain(|f| {
+        let highest = f.corners.iter().fold(f32::MIN, |m, p| m.max(p.dot(up)));
+        level(f.normal, up) || highest >= bottom
+    });
+}
+
+/// Joins triangles in one plane to manifolds and picks the points that hold best.
+fn join(
+    memory: &mut Memory,
+    pose: &Pose,
+    surface: &Surface,
+    seen: &mut SurfaceContact,
+    out: &mut Vec<LocalManifold>,
+) {
+    let Memory {
+        touches,
+        planes,
+        spots,
+        flat,
+        ..
+    } = memory;
+    planes.clear();
+    for found in touches.iter_mut() {
+        let least = least(&spots[found.first..][..found.count]);
+        let same = |p: &OnePlane| {
+            p.normal.dot(found.normal) > ONE_PLANE && p.front.dot(found.front) > ONE_PLANE
+        };
+        found.plane = planes.iter().position(same).unwrap_or(planes.len());
+        if let Some(plane) = planes.get_mut(found.plane) {
+            if least < plane.least {
+                (plane.least, plane.triangle) = (least, found.triangle);
+            }
+        } else {
+            planes.push(OnePlane {
+                normal: found.normal,
+                front: found.front,
+                triangle: found.triangle,
+                least,
+                keep: true,
+            });
+        }
+    }
+    if planes.len() > MOST_MANIFOLDS {
+        keep_the_best(planes, pose);
+    }
+    let one_material = !surface.has_materials();
+    for (i, plane) in planes.iter().enumerate().filter(|(_, p)| p.keep) {
+        let (u, v) = square(plane.front);
+        flat.clear();
+        let mut origin = None;
+        for found in touches.iter().filter(|f| f.plane == i) {
+            for spot in &spots[found.first..][..found.count] {
+                let from = spot.at - *origin.get_or_insert(spot.at);
+                flat.push(Flat {
+                    x: from.dot(u),
+                    y: from.dot(v),
+                    spot: *spot,
+                });
+            }
+        }
+        reduce(flat);
+        let mut manifold = LocalManifold {
+            normal: pose.way(plane.normal),
+            count: flat.len(),
+            triangle: plane.triangle,
+            ..LocalManifold::default()
+        };
+        for (point, Flat { spot, .. }) in manifold.points.iter_mut().zip(flat.iter()) {
+            let gap = spot.gap - SURFACE_REST;
+            *point = LocalPoint {
+                at: pose.point(spot.at - plane.normal * (0.5 * gap)),
+                gap,
+                feature: spot.feature,
+            };
+            if !one_material {
+                seen.materials.push(surface.material(spot.triangle));
+            }
+        }
+        out.push(manifold);
+    }
+}
+
+/// Of too many planes keeps the deepest in each of the eight directions of the surface, and then the
+/// deepest of the others.
+fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
+    let mut best = [None; 8];
+    for (i, plane) in planes.iter_mut().enumerate() {
+        plane.keep = false;
+        let n = pose.way(plane.normal).to_array();
+        let direction = (0..3).fold(0, |d, axis| d | usize::from(n[axis] > 0.0) << axis);
+        match &mut best[direction] {
+            Some((_, least)) if *least <= plane.least => {}
+            best => *best = Some((i, plane.least)),
+        }
+    }
+    let mut kept = 0;
+    for (i, _) in best.into_iter().flatten() {
+        planes[i].keep = true;
+        kept += 1;
+    }
+    while kept < MOST_MANIFOLDS {
+        let left = (0..planes.len()).filter(|&i| !planes[i].keep);
+        let deepest = left.reduce(|a, b| {
+            if planes[b].least < planes[a].least {
+                b
+            } else {
+                a
+            }
+        });
+        let Some(deepest) = deepest else {
+            break;
+        };
+        planes[deepest].keep = true;
+        kept += 1;
+    }
+}
+
+/// A point in the plane of its manifold.
+#[derive(Debug, Clone, Copy)]
+struct Flat {
+    x: f32,
+    y: f32,
+    spot: Spot,
+}
+
+/// More points than this are thinned out before pairs of them are compared.
+const MANY: usize = 64;
+/// Lengths and gaps that differ by less than this are the same, and then the lower or the earlier
+/// one counts, so that the choice stays the same from step to step.
+const SAME: f32 = 0.25 * SLOP;
+
+/// Whether one that scores `score` is better than the best so far, both with their gaps.
+#[inline]
+fn better(score: f32, gap: f32, best: (f32, f32), same: f32) -> bool {
+    score > best.0 + same || (score >= best.0 - same && gap < best.1 - SLOP)
+}
+
+/// Keeps the up to [`POINTS`] points that hold best: the two farthest from each other, the one
+/// farthest from the line between them, and the one farthest outside of these three.
+fn reduce(points: &mut Vec<Flat>) {
+    if points.len() > POINTS {
+        let deepest = *points
+            .iter()
+            .reduce(|a, b| if b.spot.gap < a.spot.gap { b } else { a })
+            .unwrap_or(&points[0]);
+        if points.len() > MANY {
+            drop_inner(points);
+        }
+        let count = most_useful(points);
+        points.truncate(count);
+        keep_deepest(points, deepest);
+    } else {
+        let count = most_useful(points);
+        points.truncate(count);
+    }
+    // Corners of the shape itself keep their place in the list while it slides from one triangle to
+    // the next.
+    points.sort_unstable_by_key(|p| (!is_own_corner(p.spot.feature), p.spot.feature));
+}
+
+/// Moves the points that hold best to the front and says how many.
+fn most_useful(points: &mut [Flat]) -> usize {
+    if points.len() < 2 {
+        return points.len();
+    }
+    let square = |a: &Flat, b: &Flat| (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
+    let area = |a: &Flat, b: &Flat, p: &Flat| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+    let (mut pair, mut best) = ((0, 0), (0.0, f32::MAX));
+    if points.len() <= 4 * MANY {
+        for i in 0..points.len() {
+            for j in i + 1..points.len() {
+                let gap = points[i].spot.gap + points[j].spot.gap;
+                let score = square(&points[i], &points[j]);
+                if better(score, gap, best, SAME * SAME) {
+                    (pair, best) = ((i, j), (score, gap));
+                }
+            }
+        }
+    } else {
+        // From any point to the farthest and from there again.
+        let farthest = |from: usize| {
+            let (mut found, mut best) = (from, (0.0, f32::MAX));
+            for (i, p) in points.iter().enumerate().filter(|(i, _)| *i != from) {
+                let score = square(&points[from], p);
+                if better(score, p.spot.gap, best, SAME * SAME) {
+                    (found, best) = (i, (score, p.spot.gap));
+                }
+            }
+            (found, best)
+        };
+        let (first, _) = farthest(0);
+        let (second, found) = farthest(first);
+        (pair, best) = ((first, second), found);
+    }
+    if best.0 < SAME * SAME {
+        let deepest = (0..points.len())
+            .reduce(|a, b| {
+                let deeper = points[b].spot.gap < points[a].spot.gap;
+                if deeper { b } else { a }
+            })
+            .unwrap_or(0);
+        points.swap(0, deepest);
+        return 1;
+    }
+    points.swap(0, pair.0.min(pair.1));
+    points.swap(1, pair.0.max(pair.1));
+    let pick = |points: &[Flat], from: usize, score: &dyn Fn(&Flat) -> f32| {
+        let (mut found, mut best) = (None, (0.0, f32::MAX));
+        for (i, p) in points.iter().enumerate().skip(from) {
+            let score = score(p);
+            if score > SAME * SAME && better(score, p.spot.gap, best, SAME * SAME) {
+                (found, best) = (Some(i), (score, p.spot.gap));
+            }
+        }
+        found
+    };
+    let (a, b) = (points[0], points[1]);
+    let Some(third) = pick(points, 2, &|p| area(&a, &b, p).abs()) else {
+        return 2;
+    };
+    points.swap(2, third);
+    let c = points[2];
+    let sign = if area(&a, &b, &c) < 0.0 { -1.0 } else { 1.0 };
+    let outside = |p: &Flat| {
+        let sides = [area(&b, &a, p), area(&c, &b, p), area(&a, &c, p)];
+        sides.iter().fold(f32::MIN, |m, &s| m.max(sign * s))
+    };
+    let Some(fourth) = pick(points, 3, &outside) else {
+        return 3;
+    };
+    points.swap(3, fourth);
+    4
+}
+
+/// Takes out what lies within the eight points that are farthest in eight directions.
+fn drop_inner(points: &mut Vec<Flat>) {
+    let along = |p: &Flat| {
+        let (x, y) = (p.x, p.y);
+        [x, x + y, y, y - x, -x, -x - y, -y, x - y]
+    };
+    let mut far = [(f32::MIN, 0); 8];
+    for (i, p) in points.iter().enumerate() {
+        for (far, along) in far.iter_mut().zip(along(p)) {
+            if along > far.0 {
+                *far = (along, i);
+            }
+        }
+    }
+    let ring = far.map(|(_, i)| (points[i].x, points[i].y));
+    points.retain(|p| {
+        // Outside of any side of the ring, or close to one.
+        (0..8).any(|k| {
+            let (a, b) = (ring[k], ring[(k + 1) % 8]);
+            let (nx, ny) = (b.1 - a.1, a.0 - b.0);
+            let long = (nx * nx + ny * ny).sqrt();
+            long > 0.0 && nx * (p.x - a.0) + ny * (p.y - a.1) >= -SAME * long
+        })
+    });
+}
+
+/// If all points that were kept are clearly above the deepest one and that has not arrived yet, it
+/// takes the place of the one that is missed least.
+fn keep_deepest(points: &mut [Flat], deepest: Flat) {
+    let least = points.iter().fold(f32::MAX, |m, p| m.min(p.spot.gap));
+    if deepest.spot.gap <= 0.0 || deepest.spot.gap >= least - 0.5 * SLOP {
+        return;
+    }
+    let area = |ring: &[Flat]| {
+        let mut most = 0f32;
+        for (i, a) in ring.iter().enumerate() {
+            for (j, b) in ring.iter().enumerate().skip(i + 1) {
+                for c in &ring[j + 1..] {
+                    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x);
+                    most = most.max(area.abs());
+                }
+            }
+        }
+        most
+    };
+    let (mut place, mut most) = (0, f32::MIN);
+    for i in 0..points.len() {
+        let old = std::mem::replace(&mut points[i], deepest);
+        let area = area(points);
+        points[i] = old;
+        if area > most {
+            (place, most) = (i, area);
+        }
+    }
+    points[place] = deepest;
+}

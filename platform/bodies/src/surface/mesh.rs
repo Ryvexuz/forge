@@ -139,6 +139,10 @@ impl Mesh {
         material.copied().unwrap_or(0)
     }
 
+    pub(super) fn has_materials(&self) -> bool {
+        !self.materials.is_empty()
+    }
+
     pub(super) fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
         near(self, area, out);
     }

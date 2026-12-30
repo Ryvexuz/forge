@@ -248,6 +248,10 @@ impl Height {
         material.copied().unwrap_or(0)
     }
 
+    pub(super) fn has_materials(&self) -> bool {
+        !self.materials.is_empty()
+    }
+
     /// The cells along an axis that something between two places is in.
     #[inline(always)]
     fn cells(&self, axis: usize, low: f32, high: f32) -> std::ops::Range<usize> {

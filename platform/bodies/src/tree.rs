@@ -117,7 +117,7 @@ fn around(a: &Aabb, b: &Aabb) -> Aabb {
 }
 
 #[inline]
-fn within(inner: &Aabb, outer: &Aabb) -> bool {
+pub(crate) fn within(inner: &Aabb, outer: &Aabb) -> bool {
     outer.min.x <= inner.min.x
         && outer.min.y <= inner.min.y
         && outer.min.z <= inner.min.z

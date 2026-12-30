@@ -94,6 +94,9 @@ pub enum Cache {
         b: u8,
         gap: f32,
     },
+    /// The middle of a hull was this far above a triangle, or below it if negative, and so there
+    /// was nothing to do.
+    Behind { gap: f32 },
     /// The corners that the closest points lay between.
     Simplex {
         metric: f32,

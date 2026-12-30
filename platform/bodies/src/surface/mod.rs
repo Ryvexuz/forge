@@ -8,12 +8,18 @@
 //! Only the front of a triangle holds things, the side from which its corners go against the clock.
 
 mod build;
+mod collide;
 mod height;
 mod mesh;
 mod ray;
+mod seams;
 #[cfg(test)]
 pub(crate) mod tests;
+#[cfg(test)]
+mod touch_tests;
+mod triangle;
 
+pub use collide::{collide, material};
 pub use height::Height;
 pub use mesh::Mesh;
 pub use ray::RayHit;
@@ -91,6 +97,14 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Whether any of them is not of the first material.
+    pub fn has_materials(&self) -> bool {
+        match self {
+            Self::Mesh(mesh, _) => mesh.has_materials(),
+            Self::Height(height) => height.has_materials(),
+        }
+    }
+
     /// Adds the numbers of the triangles that may touch the box, in rising order.
     pub fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
         match self {
@@ -154,6 +168,6 @@ fn scaled(area: Aabb, scale: Vec3) -> Aabb {
 
 /// Of length one, out of the front.
 #[inline]
-pub(crate) fn normal(&[a, b, c]: &[Vec3; 3]) -> Vec3 {
-    (b - a).cross(c - a).normalize()
+pub(crate) fn normal(corners: &[Vec3; 3]) -> Vec3 {
+    triangle::exact_normal(corners).into()
 }

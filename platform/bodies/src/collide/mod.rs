@@ -11,6 +11,8 @@ mod round;
 #[cfg(test)]
 pub(crate) mod tests;
 
+pub(crate) use hulls::opposite_face;
+
 use crate::manifold::{Cache, Feature, LocalManifold, LocalPoint};
 use crate::math::{Pose, Vec3};
 use crate::shape::Shape;
