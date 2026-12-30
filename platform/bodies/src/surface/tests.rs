@@ -92,9 +92,12 @@ fn surfaces() -> Vec<Shape> {
     let wild = Arc::new(Mesh::new(&vertices, &triangles).unwrap());
     let (vertices, triangles) = ground(40, &mut dice, |x, z| (x * z).abs().sqrt() * 0.3);
     let flat = Arc::new(Mesh::new(&vertices, &triangles).unwrap());
+    let sheet = Arc::new(Mesh::two_sided(&vertices, &triangles, &[]).unwrap());
     let one = Vec3::ONE;
     let mut all = Vec::new();
     for (mesh, scale) in [
+        (&sheet, one),
+        (&sheet, Vec3::new(0.3, -1.0, -5.0)),
         (&wild, one),
         (&wild, Vec3::new(-2.0, 0.5, 1.0)),
         (&flat, one),
@@ -235,7 +238,8 @@ fn what_is_beyond_an_edge_has_the_same_edge() {
         let edges = 3 * surface.triangles() as usize;
         match &shape {
             Shape::Mesh { mesh, .. } if mesh.triangles() > 3100 => {
-                assert_eq!(met, edges - 4 * 40, "only the rim is open")
+                let sides = 1 + usize::from(mesh.both);
+                assert_eq!(met, edges - sides * 4 * 40, "only the rim is open")
             }
             Shape::Height(h) if h.is_there(0) => assert!(met > edges / 2),
             _ => {}
@@ -357,6 +361,34 @@ fn any_number_of_threads_builds_the_same_mesh() {
     for t in 0..one.triangles() {
         let corners = one.corners(t).map(|p| p.to_array().map(f32::to_bits));
         assert!(known.contains(&(corners, one.material(t))));
+    }
+}
+
+#[test]
+fn a_sheet_has_a_front_on_both_sides_and_takes_no_more_memory() {
+    let mut dice = Dice::new(4);
+    let (vertices, triangles) = ground(8, &mut dice, |x, z| 0.1 * x * z);
+    let of: Vec<u16> = (0..triangles.len() as u16).collect();
+    let one = Mesh::with_materials(&vertices, &triangles, &of).unwrap();
+    let sheet = Mesh::two_sided(&vertices, &triangles, &of).unwrap();
+    assert_eq!(sheet.memory(), one.memory());
+    assert_eq!(sheet.triangles(), 2 * one.triangles());
+    for scale in [Vec3::ONE, Vec3::new(1.0, -2.0, 1.0)] {
+        let surface = Surface::Mesh(&sheet, scale);
+        for t in 0..one.triangles() {
+            let (front, back) = (surface.corners(2 * t), surface.corners(2 * t + 1));
+            assert_eq!(normal(&front), -normal(&back));
+            let middle = (front[0] + front[1] + front[2]) / 3.0;
+            for (number, corners) in [(2 * t, front), (2 * t + 1, back)] {
+                let out = normal(&corners);
+                let hit = surface.ray(middle + out, -out, 2.0).unwrap();
+                assert_eq!((hit.triangle, hit.behind), (number, false));
+                assert!((hit.normal - out).length() < 1e-6);
+                let mut found = Vec::new();
+                surface.add_materials(number, middle, &mut found);
+                assert_eq!(found, [(one.material(t), 1.0)]);
+            }
+        }
     }
 }
 
