@@ -1957,3 +1957,238 @@ fn whole_engine_runs_pendulum_chain_hinge_slider_ragdoll_tower_and_breaking() {
         assert_eq!(run(1), run(4));
     }
 }
+
+#[test]
+fn ragdoll_floor_impact_does_not_stretch_joints() {
+    use bodies::body::{BodyId, Kind, flag};
+    use bodies::collider::Material;
+    use bodies::hull::Hull;
+    use bodies::shape::{Capsule, Shape};
+    use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
+    use std::sync::Arc;
+
+    let run = |sweep: bool| -> (f32, usize) {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            pool: threads::Pool::one(),
+            substeps: 4,
+            sleep: false,
+            sweep,
+            ..Config::default()
+        })
+        .unwrap();
+
+        // Static floor with top at y = 0.
+        let floor = w
+            .add_body(&NewBody {
+                kind: Kind::Static,
+                pose: Pose::new(Vec3::new(0.0, -0.5, 0.0), Quat::IDENTITY),
+                ..NewBody::default()
+            })
+            .unwrap();
+        let floor_shape = Shape::Hull(Arc::new(Hull::cube(Vec3::new(20.0, 0.5, 20.0)).unwrap()));
+        w.add_collider(
+            floor,
+            &NewCollider {
+                weight: Weight::Mass(0.0),
+                material: Material {
+                    friction: 0.5,
+                    ..Material::default()
+                },
+                ..NewCollider::new(floor_shape)
+            },
+        )
+        .unwrap();
+
+        let add_capsule = |w: &mut World, mass: f32, r: f32, len: f32, pos: Vec3| -> BodyId {
+            let id = w
+                .add_body(&NewBody {
+                    kind: Kind::Dynamic,
+                    pose: Pose::new(pos, Quat::IDENTITY),
+                    ..NewBody::default()
+                })
+                .unwrap();
+            let half = 0.5 * (len - 2.0 * r).max(0.01);
+            let shape = Shape::Capsule(Capsule {
+                a: Vec3::new(0.0, -half, 0.0),
+                b: Vec3::new(0.0, half, 0.0),
+                radius: r,
+            });
+            w.add_collider(
+                id,
+                &NewCollider {
+                    weight: Weight::Mass(mass),
+                    material: Material {
+                        friction: 0.5,
+                        ..Material::default()
+                    },
+                    ..NewCollider::new(shape)
+                },
+            )
+            .unwrap();
+            id
+        };
+
+        let world_frame = |w: &World, a: Option<BodyId>, b: BodyId, anchor: Vec3, axis: Vec3| {
+            let q = quat_between(Vec3::X, axis.normalize());
+            let world_p = Pose::new(anchor, q);
+            let fa = match a {
+                Some(id) => w.body(id).unwrap().pose.seen(&world_p),
+                None => world_p,
+            };
+            let fb = w.body(b).unwrap().pose.seen(&world_p);
+            [fa, fb]
+        };
+
+        let bones = [
+            add_capsule(&mut w, 12.0, 0.13, 0.36, Vec3::new(0.0, 2.0, 0.0)),
+            add_capsule(&mut w, 25.0, 0.13, 0.46, Vec3::new(0.0, 2.41, 0.0)),
+            add_capsule(&mut w, 5.0, 0.10, 0.28, Vec3::new(0.0, 2.78, 0.0)),
+            add_capsule(&mut w, 2.5, 0.055, 0.33, Vec3::new(-0.22, 2.43, 0.0)),
+            add_capsule(&mut w, 1.8, 0.050, 0.32, Vec3::new(-0.22, 2.10, 0.0)),
+            add_capsule(&mut w, 2.5, 0.055, 0.33, Vec3::new(0.22, 2.43, 0.0)),
+            add_capsule(&mut w, 1.8, 0.050, 0.32, Vec3::new(0.22, 2.10, 0.0)),
+            add_capsule(&mut w, 8.0, 0.080, 0.42, Vec3::new(-0.10, 1.64, 0.0)),
+            add_capsule(&mut w, 4.0, 0.065, 0.40, Vec3::new(-0.10, 1.23, 0.0)),
+            add_capsule(&mut w, 8.0, 0.080, 0.42, Vec3::new(0.10, 1.64, 0.0)),
+            add_capsule(&mut w, 4.0, 0.065, 0.40, Vec3::new(0.10, 1.23, 0.0)),
+        ];
+
+        let mut rag_joints = Vec::new();
+        for (a, b, anc, ax, sy, sz, tw) in [
+            (
+                0,
+                1,
+                Vec3::new(0.0, 2.18, 0.0),
+                Vec3::Y,
+                0.4,
+                0.4,
+                [-0.3, 0.3],
+            ),
+            (
+                1,
+                2,
+                Vec3::new(0.0, 2.64, 0.0),
+                Vec3::Y,
+                0.5,
+                0.5,
+                [-0.5, 0.5],
+            ),
+            (
+                1,
+                3,
+                Vec3::new(-0.22, 2.59, 0.0),
+                -Vec3::Y,
+                1.2,
+                1.0,
+                [-0.6, 0.6],
+            ),
+            (
+                1,
+                5,
+                Vec3::new(0.22, 2.59, 0.0),
+                -Vec3::Y,
+                1.2,
+                1.0,
+                [-0.6, 0.6],
+            ),
+            (
+                0,
+                7,
+                Vec3::new(-0.10, 1.85, 0.0),
+                -Vec3::Y,
+                0.9,
+                0.6,
+                [-0.4, 0.4],
+            ),
+            (
+                0,
+                9,
+                Vec3::new(0.10, 1.85, 0.0),
+                -Vec3::Y,
+                0.9,
+                0.6,
+                [-0.4, 0.4],
+            ),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], anc, ax);
+            rag_joints.push((
+                a,
+                b,
+                w.add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::SwingTwist(SwingTwist::elliptical(sy, sz, tw)),
+                ))
+                .unwrap(),
+            ));
+        }
+        for (a, b, anc, lim) in [
+            (3, 4, Vec3::new(-0.22, 2.26, 0.0), [-2.2, 0.0]),
+            (5, 6, Vec3::new(0.22, 2.26, 0.0), [-2.2, 0.0]),
+            (7, 8, Vec3::new(-0.10, 1.43, 0.0), [0.0, 2.2]),
+            (9, 10, Vec3::new(0.10, 1.43, 0.0), [0.0, 2.2]),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], anc, Vec3::X);
+            let mut h = Hinge::new();
+            h.limits = Some(lim);
+            rag_joints.push((
+                a,
+                b,
+                w.add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::Hinge(h),
+                ))
+                .unwrap(),
+            ));
+        }
+
+        w.set_velocity(bones[0], Vec3::new(1.0, 0.0, 0.8), Vec3::ZERO)
+            .unwrap();
+
+        let mut max_sep = 0.0f32;
+        let mut stops = 0usize;
+        for _ in 0..120 {
+            w.step(DT).unwrap();
+            for &id in &bones {
+                if w.body(id).unwrap().flags & flag::STOPPED != 0 {
+                    stops += 1;
+                }
+            }
+            for &(ai, bi, jid) in &rag_joints {
+                let j = w.joint(jid).unwrap();
+                let ba = w.body(bones[ai]).unwrap();
+                let bb = w.body(bones[bi]).unwrap();
+                let pa = ba.pose.then(&j.frames[0]).at;
+                let pb = bb.pose.then(&j.frames[1]).at;
+                max_sep = max_sep.max((pb - pa).length());
+            }
+        }
+        // None of the bones fell through the floor.
+        for &id in &bones {
+            assert!(
+                w.body(id).unwrap().centre.y > 0.02,
+                "bone fell through floor"
+            );
+        }
+        (max_sep, stops)
+    };
+
+    let (sep_sweep, stops) = run(true);
+    let (sep_nosweep, _) = run(false);
+    // A normal ragdoll fall onto a floor must not trigger premature CCD stops on limbs whose core
+    // stays above the floor, so `sweep = true` must not add extra joint stretch over `sweep = false`.
+    assert_eq!(
+        stops, 0,
+        "ragdoll limbs were prematurely stopped {stops} times"
+    );
+    assert!(
+        sep_sweep <= sep_nosweep + 1e-4,
+        "sweep added joint stretch: sweep={:.2}mm vs nosweep={:.2}mm",
+        sep_sweep * 1000.0,
+        sep_nosweep * 1000.0
+    );
+}
