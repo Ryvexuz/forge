@@ -95,6 +95,7 @@ impl Small {
         });
         self.colliders.push(Collider {
             shape,
+            mass,
             material: Material::default(),
             filter: Filter::default(),
             body: index,

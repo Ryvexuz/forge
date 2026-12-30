@@ -1,7 +1,7 @@
 //! Colliders: a shape on a body, and how it behaves when it touches something.
 
 use crate::math::{Aabb, Vec3};
-use crate::shape::Shape;
+use crate::shape::{Mass, Shape};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ColliderId {
@@ -70,6 +70,8 @@ impl Filter {
 pub struct Collider {
     /// In the space of the body.
     pub shape: Shape,
+    /// What it adds to the mass of its body, in the same space.
+    pub mass: Mass,
     pub material: Material,
     pub filter: Filter,
     pub body: u32,
