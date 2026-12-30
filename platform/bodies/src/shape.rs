@@ -8,6 +8,33 @@ use std::sync::Arc;
 use crate::hull::Hull;
 use crate::math::{Aabb, Mat3, Vec3};
 
+/// Why something cannot be a shape.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeError {
+    /// A coordinate or a radius is endless or not a number.
+    NotFinite,
+    /// Next to no thickness in some direction, or none at all: too few points, all in one plane or
+    /// on one line, or a radius that is not above zero.
+    TooThin,
+    /// More corners, faces or edges than [`crate::tuning::MOST_HULL`].
+    TooManyCorners,
+    /// Its faces do not close.
+    Broken,
+}
+
+impl std::fmt::Display for ShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::NotFinite => "a shape has a coordinate that is endless or not a number",
+            Self::TooThin => "a shape has no thickness",
+            Self::TooManyCorners => "a hull has too many corners",
+            Self::Broken => "a hull has faces that do not close",
+        })
+    }
+}
+
+impl std::error::Error for ShapeError {}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Shape {
     Sphere(Sphere),
@@ -63,5 +90,198 @@ impl Shape {
             },
             Self::Hull(h) => h.bounds,
         }
+    }
+
+    /// Whether it can be simulated. Hulls have been checked when they were built.
+    pub fn check(&self) -> Result<(), ShapeError> {
+        let (finite, radius) = match self {
+            Self::Sphere(s) => (s.centre.is_finite(), s.radius),
+            Self::Capsule(c) => (c.a.is_finite() && c.b.is_finite(), c.radius),
+            Self::Hull(_) => return Ok(()),
+        };
+        if !finite || !radius.is_finite() {
+            Err(ShapeError::NotFinite)
+        } else if radius <= 0.0 {
+            Err(ShapeError::TooThin)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// With `density` in kilograms for each cubic metre.
+    pub fn mass(&self, density: f32) -> Mass {
+        match self {
+            Self::Sphere(s) => {
+                let mass = density * ball(s.radius);
+                Mass {
+                    mass,
+                    centre: s.centre,
+                    inertia: Mat3::from_diagonal(Vec3::splat(0.4 * mass * s.radius * s.radius)),
+                }
+            }
+            Self::Capsule(c) => {
+                let (r, along) = (c.radius, c.b - c.a);
+                let length = along.length();
+                let ends = density * ball(r);
+                let middle = density * std::f32::consts::PI * r * r * length;
+                let about = (0.4 * ends + 0.5 * middle) * r * r;
+                let across = 0.4 * ends * r * r
+                    + 0.125 * ends * (3.0 * r + 2.0 * length) * length
+                    + middle * (3.0 * r * r + length * length) / 12.0;
+                let axis = along.try_normalize(1e-12).unwrap_or(Vec3::Y);
+                let more = |v: f32| axis * (v * (about - across));
+                let mut inertia = Mat3::from_cols(more(axis.x), more(axis.y), more(axis.z));
+                inertia.cols[0].x += across;
+                inertia.cols[1].y += across;
+                inertia.cols[2].z += across;
+                Mass {
+                    mass: ends + middle,
+                    centre: (c.a + c.b) * 0.5,
+                    inertia,
+                }
+            }
+            Self::Hull(h) => Mass {
+                mass: density * h.volume,
+                centre: h.centre,
+                inertia: Mat3 {
+                    cols: h.inertia.cols.map(|c| c * density),
+                },
+            },
+        }
+    }
+
+    /// Radius of the largest ball that fits into it, and of the one about `centre` that has all of
+    /// it inside. The first tells how far it may move unseen, so it does not depend on `centre`.
+    pub fn inner_and_outer(&self, centre: Vec3) -> (f32, f32) {
+        match self {
+            Self::Sphere(s) => (s.radius, s.centre.distance(centre) + s.radius),
+            Self::Capsule(c) => {
+                let far = c.a.distance(centre).max(c.b.distance(centre));
+                (c.radius, far + c.radius)
+            }
+            Self::Hull(h) => {
+                let far = h
+                    .corners
+                    .iter()
+                    .fold(0f32, |m, p| m.max((*p - centre).length_sq()));
+                (h.inner, far.sqrt())
+            }
+        }
+    }
+}
+
+fn ball(radius: f32) -> f32 {
+    4.0 / 3.0 * std::f32::consts::PI * radius * radius * radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Mass, centre and inertia by counting small cubes.
+    fn counted(shape: &Shape, inside: impl Fn(Vec3) -> bool) -> Mass {
+        const N: usize = 60;
+        let b = shape.bounds();
+        let step = (b.max - b.min) * (1.0 / N as f32);
+        let mut all = Vec::new();
+        for i in 0..N * N * N {
+            let cell = Vec3::new(
+                (i % N) as f32 + 0.5,
+                (i / N % N) as f32 + 0.5,
+                (i / N / N) as f32 + 0.5,
+            );
+            let p = b.min + cell * step;
+            if inside(p) {
+                all.push(p);
+            }
+        }
+        let each = step.x * step.y * step.z;
+        let mean = |f: &dyn Fn(Vec3) -> Vec3| {
+            let mut sum = foundation::vec::DVec3::ZERO;
+            for &p in &all {
+                sum += f(p).into();
+            }
+            Vec3::from(sum * (1.0 / all.len() as f64))
+        };
+        let mass = each * all.len() as f32;
+        let centre = mean(&|p| p);
+        let column = |axis: Vec3| mean(&|p| (p - centre).cross(axis.cross(p - centre))) * mass;
+        Mass {
+            mass,
+            centre,
+            inertia: Mat3::from_cols(column(Vec3::X), column(Vec3::Y), column(Vec3::Z)),
+        }
+    }
+
+    fn same(a: Mass, b: Mass) {
+        assert!((a.mass / b.mass - 1.0).abs() < 0.01, "{a:?} {b:?}");
+        assert!(a.centre.approx_eq(b.centre, 0.01), "{a:?} {b:?}");
+        assert!(a.inertia.approx_eq(b.inertia, 0.02 * a.mass), "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn mass_is_what_counting_gives() {
+        let s = Sphere {
+            centre: Vec3::new(1.0, 2.0, -3.0),
+            radius: 0.7,
+        };
+        let shape = Shape::Sphere(s);
+        same(
+            shape.mass(1.0),
+            counted(&shape, |p| p.distance(s.centre) < s.radius),
+        );
+        let c = Capsule {
+            a: Vec3::new(0.2, -0.5, 0.1),
+            b: Vec3::new(-0.6, 0.9, 0.8),
+            radius: 0.4,
+        };
+        let shape = Shape::Capsule(c);
+        same(
+            shape.mass(1.0),
+            counted(&shape, |p| {
+                let along = c.b - c.a;
+                let t = ((p - c.a).dot(along) / along.length_sq()).clamp(0.0, 1.0);
+                p.distance(c.a + along * t) < c.radius
+            }),
+        );
+        let h = Arc::new(Hull::cube(Vec3::new(0.3, 0.5, 0.8)).unwrap());
+        let shape = Shape::Hull(h);
+        same(shape.mass(1.0), counted(&shape, |_| true));
+        let heavy = shape.mass(1000.0);
+        assert!((heavy.mass / shape.mass(1.0).mass - 1000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_capsule_without_length_weighs_what_a_ball_does() {
+        let (at, radius) = (Vec3::new(3.0, 0.0, 1.0), 0.5);
+        let capsule = Shape::Capsule(Capsule {
+            a: at,
+            b: at,
+            radius,
+        });
+        let ball = Shape::Sphere(Sphere { centre: at, radius });
+        same(capsule.mass(2.0), ball.mass(2.0));
+    }
+
+    #[test]
+    fn everything_lies_between_the_inner_and_the_outer_ball() {
+        let cube = Shape::Hull(Arc::new(Hull::cube(Vec3::new(1.0, 2.0, 2.0)).unwrap()));
+        assert_eq!(cube.inner_and_outer(Vec3::ZERO), (1.0, 3.0));
+        let (_, outer) = cube.inner_and_outer(Vec3::X);
+        assert!((outer - 12f32.sqrt()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_radius_must_be_above_zero() {
+        let ball = |radius| {
+            Shape::Sphere(Sphere {
+                centre: Vec3::ZERO,
+                radius,
+            })
+            .check()
+        };
+        assert_eq!(ball(0.1), Ok(()));
+        assert_eq!(ball(0.0), Err(ShapeError::TooThin));
+        assert_eq!(ball(f32::NAN), Err(ShapeError::NotFinite));
     }
 }
