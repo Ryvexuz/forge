@@ -127,6 +127,7 @@ impl World {
         let index = self.find_joint(id)?;
         kind.check()?;
         self.joints[index as usize].kind = kind;
+        self.graph.touch_joints();
         let bodies = self.joints[index as usize].bodies;
         bodies.into_iter().for_each(|body| self.stir(body));
         Ok(())

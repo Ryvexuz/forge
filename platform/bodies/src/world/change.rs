@@ -199,6 +199,9 @@ impl World {
         need(locked & !flag::LOCKED == 0, "locked axes")?;
         let body = &mut self.bodies[index as usize];
         body.flags = body.flags & !flag::LOCKED | locked;
+        if !body.joints.is_empty() {
+            self.graph.touch_joints();
+        }
         self.weigh_body(index);
         self.wake_body(index);
         Ok(())

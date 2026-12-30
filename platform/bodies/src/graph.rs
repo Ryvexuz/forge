@@ -59,6 +59,9 @@ pub struct Graph {
     colours: [Colour; COLOURS],
     /// For each body, which colours something that pushes it has: bit `i` for colour `i`.
     taken: Vec<u32>,
+    /// Incremented whenever the joint lists change (or a joint's kind/settings change), so the
+    /// solver only re-groups joints into eights when needed.
+    joints_version: u64,
 }
 
 impl Default for Graph {
@@ -66,6 +69,7 @@ impl Default for Graph {
         Self {
             colours: std::array::from_fn(|_| Colour::default()),
             taken: Vec::new(),
+            joints_version: 1,
         }
     }
 }
@@ -73,6 +77,16 @@ impl Default for Graph {
 impl Graph {
     pub fn colours(&self) -> &[Colour; COLOURS] {
         &self.colours
+    }
+
+    /// Changes whenever joints enter, leave, or change in a way that affects grouping.
+    pub fn joints_version(&self) -> u64 {
+        self.joints_version
+    }
+
+    /// Marks the joint grouping stale (for example after changing a joint's kind or body locks).
+    pub fn touch_joints(&mut self) {
+        self.joints_version = self.joints_version.wrapping_add(1).max(1);
     }
 
     /// Puts something between two bodies, given as an index or as nobody if it cannot be pushed, into
@@ -96,6 +110,9 @@ impl Graph {
                 self.taken[body as usize] |= 1 << colour;
             }
         }
+        if list == List::Joints {
+            self.touch_joints();
+        }
         let list = self.colours[colour as usize].list(list);
         list.push(index);
         (colour, list.len() as u32 - 1)
@@ -114,6 +131,9 @@ impl Graph {
             for body in bodies.into_iter().flatten() {
                 self.taken[body as usize] &= !(1 << colour);
             }
+        }
+        if list == List::Joints {
+            self.touch_joints();
         }
         let list = self.colours[colour as usize].list(list);
         list.swap_remove(place as usize);
