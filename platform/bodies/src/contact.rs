@@ -25,22 +25,29 @@ pub mod flag {
     pub const RESTED: u32 = 1 << 9;
 }
 
+/// Contacts are many and lie scattered, so what is needed together shares lines of the cache: the
+/// first line has what the solver reads once, and `points` of the manifold have the three from the
+/// fourth on to themselves. The solver leaves out the second and the last. The order below is the one
+/// in memory.
 #[derive(Debug, Clone, PartialEq)]
+#[repr(C, align(64))]
 pub struct Contact {
     /// First the one whose shape ranks higher, or the lower index of two that rank the same.
     pub colliders: [u32; 2],
     pub bodies: [u32; 2],
     pub flags: u32,
-    /// Where it is in the constraint graph, if it is.
-    pub colour: u32,
-    pub place: u32,
-    /// Its place in the `contacts` of its bodies.
-    pub in_body: [u32; 2],
     pub friction: f32,
     pub bounce: f32,
     pub rolling: f32,
     /// How fast the surface of the first runs over that of the second, in the world.
     pub belt: Vec3,
+    /// Where it is in the constraint graph, if it is.
+    pub colour: u32,
+    /// Instead of `manifold` and `cache`, if the first shape is a surface.
+    pub surface: Option<Box<SurfaceContact>>,
+    pub place: u32,
+    /// Its place in the `contacts` of its bodies.
+    pub in_body: [u32; 2],
     /// The second body in the first when the points were found, and how both were turned.
     pub then: Pose,
     pub turns: [Quat; 2],
@@ -49,9 +56,10 @@ pub struct Contact {
     pub manifold: Manifold,
     /// See [`flag::RESTED`]. Newton seconds of a step, on the second body.
     pub rested: Vec3,
-    /// Instead of `manifold` and `cache`, if the first shape is a surface.
-    pub surface: Option<Box<SurfaceContact>>,
 }
+
+const _: () = assert!(size_of::<Contact>() == 7 * 64);
+const _: () = assert!(std::mem::offset_of!(Contact, manifold.points) == 3 * 64);
 
 /// What a contact with triangles has more of.
 #[derive(Debug, Clone, PartialEq, Default)]
