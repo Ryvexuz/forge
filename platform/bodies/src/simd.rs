@@ -91,6 +91,14 @@ impl<W: Wide> Wide3<W> {
         Self { x, y, z }
     }
     #[inline(always)]
+    pub fn from_arrays([x, y, z]: &[[f32; 8]; 3]) -> Self {
+        Self::new(W::from_array(*x), W::from_array(*y), W::from_array(*z))
+    }
+    #[inline(always)]
+    pub fn to_arrays(self) -> [[f32; 8]; 3] {
+        [self.x.to_array(), self.y.to_array(), self.z.to_array()]
+    }
+    #[inline(always)]
     pub fn all(v: crate::math::Vec3) -> Self {
         Self::new(W::all(v.x), W::all(v.y), W::all(v.z))
     }

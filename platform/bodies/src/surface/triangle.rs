@@ -123,6 +123,8 @@ pub struct Touch {
     pub flat: bool,
     /// Two edges are nearer to each other than any of the points.
     pub closer: bool,
+    /// The two are known to be at least this far apart.
+    pub apart: f32,
 }
 
 impl Touch {
@@ -132,6 +134,7 @@ impl Touch {
             part,
             flat: false,
             closer: false,
+            apart: f32::MIN,
         }
     }
 }
@@ -568,8 +571,8 @@ fn lowest<W: Wide>(plane: &Plane, hull: &Hull, work: &mut Work) -> (usize, f32) 
     let offset = W::all(plane.offset);
     let mut least = W::all(f32::MAX);
     for (block, heights) in hull.wide_corners.iter().zip(&mut work.heights) {
-        let [x, y, z] = block.map(W::from_array);
-        let height = Wide3::new(x, y, z).dot(normal).sub(offset);
+        let corners = Wide3::<W>::from_arrays(block);
+        let height = corners.dot(normal).sub(offset);
         least = least.min(height);
         *heights = height.to_array();
     }
@@ -582,14 +585,24 @@ fn lowest<W: Wide>(plane: &Plane, hull: &Hull, work: &mut Work) -> (usize, f32) 
 /// The face of the hull that the triangle is farthest above, and [`Work::along`].
 #[inline(always)]
 fn hull_face<W: Wide>(t: &Triangle, hull: &Hull, work: &mut Work) -> Axis {
-    let edges = [0, 1, 2].map(|e| Wide3::<W>::all(t.edge(e)));
+    // Written out: `map` may become a function that lacks the wide instructions.
+    let edges = [
+        Wide3::<W>::all(t.edge(0)),
+        Wide3::<W>::all(t.edge(1)),
+        Wide3::<W>::all(t.edge(2)),
+    ];
     let first = Wide3::<W>::all(t.corners[0]);
     let (mut face, mut most) = (0, f32::MIN);
     let count = hull.planes.len();
     for (block, planes) in hull.wide_planes.iter().enumerate() {
-        let [x, y, z, offsets] = planes.map(W::from_array);
-        let normals = Wide3::new(x, y, z);
-        let along = edges.map(|e| normals.dot(e));
+        let [x, y, z, offsets] = *planes;
+        let normals = Wide3::new(W::from_array(x), W::from_array(y), W::from_array(z));
+        let offsets = W::from_array(offsets);
+        let along = [
+            normals.dot(edges[0]),
+            normals.dot(edges[1]),
+            normals.dot(edges[2]),
+        ];
         for (all, along) in work.along.iter_mut().zip(along) {
             all[block] = along.to_array();
         }
@@ -616,7 +629,11 @@ fn hull_face<W: Wide>(t: &Triangle, hull: &Hull, work: &mut Work) -> Axis {
 #[inline(always)]
 fn edges(t: &Triangle, hull: &Hull, work: &Work) -> Option<Axis> {
     let heights = work.heights.as_flattened();
-    let long = [0, 1, 2].map(|e| t.edge(e).length_sq());
+    let long = [
+        t.edge(0).length_sq(),
+        t.edge(1).length_sq(),
+        t.edge(2).length_sq(),
+    ];
     let mut best: Option<Axis> = None;
     for (i, pair) in hull.edges.as_chunks::<2>().0.iter().enumerate() {
         let (from, to) = (pair[0].from as usize, pair[1].from as usize);
@@ -651,7 +668,7 @@ fn edges(t: &Triangle, hull: &Hull, work: &Work) -> Option<Axis> {
 /// the hull.
 #[inline(always)]
 fn between_faces(hull: &Hull, faces: [usize; 2], c: f32, d: f32) -> Vec3 {
-    let [first, second] = faces.map(|f| hull.planes[f].normal);
+    let (first, second) = (hull.planes[faces[0]].normal, hull.planes[faces[1]].normal);
     -(first + (second - first) * (c / (c - d))).normalize()
 }
 
@@ -832,28 +849,37 @@ fn again<W: Wide>(
             let (least, flat) = on_front(t, hull, corner, work, out)?;
             steady(Some(least)).then_some(Some(Touch {
                 flat,
+                apart: gap,
                 ..Touch::new(t.plane.normal, Part::Front)
             }))
         }
         AxisKind::FaceB => {
             let plane = hull.planes.get(b)?;
-            let gap = t.corners.map(|p| plane.distance(p));
-            let gap = gap[0].min(gap[1]).min(gap[2]);
+            let [p, q, r] = t.corners;
+            let gap = plane
+                .distance(p)
+                .min(plane.distance(q))
+                .min(plane.distance(r));
             if gap > SPECULATIVE {
                 return Some(None);
             }
             // Deep inside it may have come closer to another way out.
-            (gap >= -2.0 * SLOP && steady(on_hull_face(t, hull, b, work, out)))
-                .then(|| Some(Touch::new(-plane.normal, Part::HullFace)))
+            (gap >= -2.0 * SLOP && steady(on_hull_face(t, hull, b, work, out))).then(|| {
+                Some(Touch {
+                    apart: gap,
+                    ..Touch::new(-plane.normal, Part::HullFace)
+                })
+            })
         }
         // Only to tell that they are apart. Around an edge a hull can turn through the triangle
         // without getting any nearer to it.
         AxisKind::Edges => {
             let pair = [hull.edges.get(b)?, hull.edges.get(b + 1)?];
             let (from, to) = hull.ends(b);
-            let faces = pair.map(|half| half.face as usize);
+            let faces = [pair[0].face as usize, pair[1].face as usize];
             let along = t.edge(a);
-            let [c, d] = faces.map(|f| hull.planes[f].normal.dot(along));
+            let c = hull.planes[faces[0]].normal.dot(along);
+            let d = hull.planes[faces[1]].normal.dot(along);
             let up = t.plane.normal.dot(to - from);
             let least = PARALLEL_EDGES * PARALLEL_EDGES * along.length_sq();
             if c * d >= 0.0 || c * up <= 0.0 || (c * c).max(d * d) < least {
@@ -970,6 +996,7 @@ pub fn hull<W: Wide>(
         return Some(Touch {
             flat,
             closer,
+            apart: front.gap.max(side.gap),
             ..Touch::new(face.normal, part)
         });
     }
@@ -998,6 +1025,7 @@ pub fn hull_on_front<W: Wide>(
     remember(cache, &axis, least);
     Some(Touch {
         flat,
+        apart: gap,
         ..Touch::new(t.plane.normal, Part::Front)
     })
 }
@@ -1017,7 +1045,10 @@ pub fn hull_nearest(t: &Triangle, hull: &Hull, out: &mut Vec<Spot>) -> Option<To
         feature: name(t.number, 0),
         triangle: t.number,
     });
-    Some(Touch::new(found.normal.into(), part))
+    Some(Touch {
+        apart: found.gap as f32,
+        ..Touch::new(found.normal.into(), part)
+    })
 }
 
 #[cfg(test)]

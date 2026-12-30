@@ -48,12 +48,14 @@ pub fn collide(
     seen.materials.clear();
     MEMORY.with_borrow_mut(|memory| {
         if let Surface::Height(ground) = surface
-            && matches!(convex, Shape::Sphere(_) | Shape::Capsule(_))
-            && touches_cells(ground, convex, pose, memory)
+            && touches_cells(ground, convex, pose, seen, memory)
         {
-            // These have been found from where the shape is, but as the ground is turned.
-            let pose = Pose::new(pose.at, Quat::IDENTITY);
-            return join(memory, &pose, surface, seen, out);
+            // What is round has been looked at from where it is, but as the ground is turned.
+            let turn = match convex {
+                Shape::Hull(_) => pose.turn,
+                _ => Quat::IDENTITY,
+            };
+            return join(memory, &Pose::new(pose.at, turn), surface, seen, out);
         }
         look_around(surface, convex, pose, seen, memory);
         if !seen.caches.is_empty() {
@@ -97,6 +99,7 @@ struct Memory {
     near: Vec<u32>,
     caches: Vec<(u32, Cache)>,
     left: Vec<Near>,
+    triangles: Vec<Triangle>,
     work: Work,
     spots: Vec<Spot>,
     touches: Vec<Found>,
@@ -215,9 +218,9 @@ on_widest! {
 }
 
 on_widest! {
-    /// The same for something round on ground from heights, without any list. False if there are too many
-    /// cells below it.
-    fn touches_cells(ground: &Height, convex: &Shape, pose: &Pose, memory: &mut Memory) -> bool
+    /// The same on ground from heights, without a list of all that is near. False if there are too many
+    /// cells below the shape.
+    fn touches_cells(ground: &Height, convex: &Shape, pose: &Pose, seen: &mut SurfaceContact, memory: &mut Memory) -> bool
         = touches_cells_wide;
 }
 
@@ -226,18 +229,21 @@ fn touches_cells_wide<W: Wide>(
     ground: &Height,
     convex: &Shape,
     pose: &Pose,
+    seen: &mut SurfaceContact,
     memory: &mut Memory,
 ) -> bool {
+    let more = Vec3::splat(SPECULATIVE);
     let (ends, radius) = match convex {
-        Shape::Sphere(s) => ([s.centre; 2], s.radius),
-        Shape::Capsule(c) => ([c.a, c.b], c.radius),
-        _ => return false,
+        Shape::Sphere(s) => ([pose.way(s.centre); 2], s.radius),
+        Shape::Capsule(c) => ([pose.way(c.a), pose.way(c.b)], c.radius),
+        _ => ([Vec3::ZERO; 2], 0.0),
     };
-    let ends = ends.map(|p| pose.way(p));
-    let most = radius + SPECULATIVE;
-    let area = Aabb {
-        min: pose.at + ends[0].min(ends[1]) - Vec3::splat(most),
-        max: pose.at + ends[0].max(ends[1]) + Vec3::splat(most),
+    let area = match convex {
+        Shape::Hull(hull) => boxed(hull.bounds, pose).expand(SPECULATIVE),
+        _ => Aabb {
+            min: pose.at + ends[0].min(ends[1]) - Vec3::splat(radius) - more,
+            max: pose.at + ends[0].max(ends[1]) + Vec3::splat(radius) + more,
+        },
     };
     memory.spots.clear();
     memory.touches.clear();
@@ -245,30 +251,70 @@ fn touches_cells_wide<W: Wide>(
     if area.min.y > bounds.max.y || area.max.y < bounds.min.y {
         return true;
     }
-    let Some(patch) = Patch::new::<W>(ground, &area, pose.at) else {
+    let turn = match convex {
+        Shape::Hull(_) => Some(pose.turn.to_mat3().transpose()),
+        _ => None,
+    };
+    let Some(patch) = Patch::new::<W>(ground, &area, pose.at, turn.as_ref()) else {
         return false;
     };
     let seams = Seams {
         ground: &patch,
         between: &Between::new(&Pose::IDENTITY),
     };
-    let is_ball = matches!(convex, Shape::Sphere(_));
-    let spots = &mut memory.spots;
-    patch.each_below::<W>(ends, most, |t| {
-        let first = spots.len();
-        let touch = if is_ball {
-            ball_on(&t, &seams, ends[0], radius, spots)
-        } else {
-            capsule_on(&t, &seams, ends, radius, spots)
-        };
-        match touch {
-            Some(touch) => memory
-                .touches
-                .push(Found::new(&t, &touch, first, spots.len())),
+    let Memory {
+        spots,
+        touches,
+        caches,
+        triangles,
+        work,
+        ..
+    } = memory;
+    let mut tell =
+        |t: &Triangle, touch: Option<Touch>, first: usize, spots: &mut Vec<Spot>| match touch {
+            Some(touch) => touches.push(Found::new(t, &touch, first, spots.len())),
             None => spots.truncate(first),
+        };
+    match convex {
+        Shape::Sphere(_) => patch.each_below::<W>(ends, radius + SPECULATIVE, |t| {
+            let first = spots.len();
+            let touch = ball_on(&t, &seams, ends[0], radius, spots);
+            tell(&t, touch, first, spots);
+        }),
+        Shape::Capsule(_) => patch.each_below::<W>(ends, radius + SPECULATIVE, |t| {
+            let first = spots.len();
+            let touch = capsule_on(&t, &seams, ends, radius, spots);
+            tell(&t, touch, first, spots);
+        }),
+        Shape::Hull(hull) => {
+            // Which way kept it from each triangle is all that is remembered. Both lists rise.
+            caches.clear();
+            triangles.clear();
+            let mut old = seen.caches.iter().peekable();
+            patch.each_in::<W>(&hull.bounds.expand(SPECULATIVE), |t| triangles.push(t));
+            // In a loop of its own: within what `each_in` calls, wide instructions would each be a call.
+            for t in triangles.iter() {
+                while old.next_if(|(number, _)| *number < t.number).is_some() {}
+                let known = old.next_if(|(number, _)| *number == t.number);
+                let mut cache = known.map_or(Cache::Nothing, |known| known.1);
+                let first = spots.len();
+                let touch = hull_on::<W, _>(t, &seams, hull, &mut cache, work, spots);
+                tell(t, touch, first, spots);
+                if cache != Cache::Nothing {
+                    caches.push((t.number, cache));
+                }
+            }
+            seen.around = None;
+            seen.caches.clear();
+            seen.caches.reserve(ROOM);
+            seen.caches.extend_from_slice(caches);
         }
-    });
-    drop_doubles(&memory.spots, &mut memory.touches);
+        Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => {}
+    }
+    drop_doubles(spots, touches);
+    if let Shape::Hull(hull) = convex {
+        drop_what_lies_lower(hull, spots, touches);
+    }
     true
 }
 
@@ -296,49 +342,7 @@ fn touches_wide<W: Wide>(
         let touch = match convex {
             Shape::Sphere(s) => ball_on(&t, &seams, s.centre, s.radius, spots),
             Shape::Capsule(c) => capsule_on(&t, &seams, [c.a, c.b], c.radius, spots),
-            Shape::Hull(h) => {
-                let touch = triangle::hull::<W>(&t, h, cache, work, spots);
-                touch.and_then(|touch| {
-                    let touch = straighten(&t, touch, &mut spots[first..]);
-                    let verdict = match touch.part {
-                        Part::HullFace => seams.judge_hull_face(&t, touch.normal, &spots[first..]),
-                        part => seams.judge(&t, part, touch.normal).0,
-                    };
-                    let verdict = settle(verdict, &spots[first..]);
-                    if verdict == Verdict::Keep && !touch.closer {
-                        return Some(touch);
-                    }
-                    let apart = spots[first..].iter().all(|s| s.gap > 0.0);
-                    let front = match verdict {
-                        Verdict::Keep => Some(touch),
-                        Verdict::Front => {
-                            spots.truncate(first);
-                            triangle::hull_on_front::<W>(&t, h, cache, work, spots)
-                        }
-                        Verdict::Leave | Verdict::Drop => {
-                            spots.truncate(first);
-                            None
-                        }
-                    };
-                    if !apart {
-                        return front;
-                    }
-                    // As long as they are apart the closest points know best, if the surface lets
-                    // them.
-                    let least = least(&spots[first..]);
-                    let count = spots.len();
-                    let nearest = triangle::hull_nearest(&t, h, spots)
-                        .filter(|_| spots[count].gap < least - 0.1 * SLOP)
-                        .map(|n| straighten(&t, n, &mut spots[count..]))
-                        .filter(|n| seams.judge(&t, n.part, n.normal).0 == Verdict::Keep);
-                    if nearest.is_some() {
-                        spots.drain(first..count);
-                        return nearest;
-                    }
-                    spots.truncate(count);
-                    front
-                })
-            }
+            Shape::Hull(h) => hull_on::<W, _>(&t, &seams, h, cache, work, spots),
             // Two surfaces never touch, and a hull stands in for what is round.
             Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => None,
         };
@@ -399,6 +403,64 @@ pub(super) fn capsule_on<G: Ground>(
     }
     spots.truncate(first);
     triangle::capsule_on_front(t, ends, radius, spots)
+}
+
+/// The same for a hull.
+#[inline(always)]
+fn hull_on<W: Wide, G: Ground>(
+    t: &Triangle,
+    seams: &Seams<'_, G>,
+    h: &Hull,
+    cache: &mut Cache,
+    work: &mut Work,
+    spots: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let first = spots.len();
+    let touch = triangle::hull::<W>(t, h, cache, work, spots);
+    touch.and_then(|touch| {
+        let touch = straighten(t, touch, &mut spots[first..]);
+        let verdict = match touch.part {
+            Part::HullFace => seams.judge_hull_face(t, touch.normal, &spots[first..]),
+            part => seams.judge(t, part, touch.normal).0,
+        };
+        let verdict = settle(verdict, &spots[first..]);
+        if verdict == Verdict::Keep && !touch.closer {
+            return Some(touch);
+        }
+        let apart = spots[first..].iter().all(|s| s.gap > 0.0);
+        let front = match verdict {
+            Verdict::Keep => Some(touch),
+            Verdict::Front => {
+                spots.truncate(first);
+                triangle::hull_on_front::<W>(t, h, cache, work, spots)
+            }
+            Verdict::Leave | Verdict::Drop => {
+                spots.truncate(first);
+                None
+            }
+        };
+        if !apart {
+            return front;
+        }
+        // As long as they are apart the closest points know best, if the surface lets them, and if
+        // anything can be closer than what has been found.
+        let least = least(&spots[first..]);
+        let known = front.map_or(touch.apart, |front| front.apart.max(touch.apart));
+        if known >= least - 0.1 * SLOP {
+            return front;
+        }
+        let count = spots.len();
+        let nearest = triangle::hull_nearest(t, h, spots)
+            .filter(|_| spots[count].gap < least - 0.1 * SLOP)
+            .map(|n| straighten(t, n, &mut spots[count..]))
+            .filter(|n| seams.judge(t, n.part, n.normal).0 == Verdict::Keep);
+        if nearest.is_some() {
+            spots.drain(first..count);
+            return nearest;
+        }
+        spots.truncate(count);
+        front
+    })
 }
 
 fn least(spots: &[Spot]) -> f32 {
@@ -699,77 +761,107 @@ fn reduce(points: &mut Vec<Flat>) {
     points.sort_unstable_by_key(|p| (!is_own_corner(p.spot.feature), p.spot.feature));
 }
 
+/// Which of `count` has the highest score: whoever is ahead by less than `same` is not, and of these the
+/// first counts unless another has a gap that is smaller by more than a slop. `None` if no score is above
+/// `same`.
+#[inline(always)]
+fn best(
+    count: usize,
+    score: impl Fn(usize) -> f32,
+    gap: impl Fn(usize) -> f32,
+    same: f32,
+) -> Option<usize> {
+    // First the score alone, which needs no jumps, as hardly any two are the same.
+    let most = (0..count).fold(0.0, |most, i| {
+        let score = score(i);
+        if score > most { score } else { most }
+    });
+    if most <= same {
+        return None;
+    }
+    let (mut found, mut least) = (None, f32::MAX);
+    for i in (0..count).filter(|&i| score(i) >= most - same) {
+        let gap = gap(i);
+        if found.is_none() || gap < least - SLOP {
+            (found, least) = (Some(i), gap);
+        }
+    }
+    found
+}
+
+/// More than this many are not all compared with each other.
+const FEW: usize = 64;
+
 /// Moves the points that hold best to the front and says how many.
 fn most_useful(points: &mut [Flat]) -> usize {
-    if points.len() < 2 {
-        return points.len();
+    let count = points.len();
+    if count < 2 {
+        return count;
     }
     let square = |a: &Flat, b: &Flat| (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
     let area = |a: &Flat, b: &Flat, p: &Flat| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    let (mut pair, mut best) = ((0, 0), (0.0, f32::MAX));
-    if points.len() <= 64 {
-        for i in 0..points.len() {
-            for j in i + 1..points.len() {
-                let gap = points[i].spot.gap + points[j].spot.gap;
-                let score = square(&points[i], &points[j]);
-                if better(score, gap, best, SAME * SAME) {
-                    (pair, best) = ((i, j), (score, gap));
+    let same = SAME * SAME;
+    let mut pair = [0; 2];
+    let most = if count <= FEW {
+        let mut most = 0.0;
+        for (i, a) in points.iter().enumerate() {
+            for b in &points[i + 1..] {
+                let score = square(a, b);
+                most = if score > most { score } else { most };
+            }
+        }
+        let mut least = f32::MAX;
+        for (i, a) in points.iter().enumerate() {
+            for (j, b) in points.iter().enumerate().skip(i + 1) {
+                if square(a, b) >= most - same {
+                    let gap = a.spot.gap + b.spot.gap;
+                    if pair == [0; 2] || gap < least - SLOP {
+                        (pair, least) = ([i, j], gap);
+                    }
                 }
             }
         }
+        most
     } else {
         // From any point to the farthest and from there again.
-        let farthest = |from: usize| {
-            let (mut found, mut best) = (from, (0.0, f32::MAX));
-            for (i, p) in points.iter().enumerate().filter(|(i, _)| *i != from) {
-                let score = square(&points[from], p);
-                if better(score, p.spot.gap, best, SAME * SAME) {
-                    (found, best) = (i, (score, p.spot.gap));
-                }
-            }
-            (found, best)
-        };
-        let (first, _) = farthest(0);
-        let (second, found) = farthest(first);
-        (pair, best) = ((first, second), found);
-    }
-    if best.0 < SAME * SAME {
-        let deepest = (0..points.len())
-            .reduce(|a, b| {
-                let deeper = points[b].spot.gap < points[a].spot.gap;
-                if deeper { b } else { a }
-            })
-            .unwrap_or(0);
-        points.swap(0, deepest);
+        for _ in 0..2 {
+            let from = pair[1];
+            let far = |i: usize| square(&points[from], &points[i]);
+            let to = best(count, far, |i| points[i].spot.gap, same);
+            pair = [from, to.unwrap_or(from)];
+        }
+        pair.sort_unstable();
+        square(&points[pair[0]], &points[pair[1]])
+    };
+    if most <= same {
+        let deeper = |a: usize, b: usize| points[b].spot.gap < points[a].spot.gap;
+        let deepest = (0..count).reduce(|a, b| if deeper(a, b) { b } else { a });
+        points.swap(0, deepest.unwrap_or(0));
         return 1;
     }
-    points.swap(0, pair.0.min(pair.1));
-    points.swap(1, pair.0.max(pair.1));
-    let pick = |points: &[Flat], from: usize, score: &dyn Fn(&Flat) -> f32| {
-        let (mut found, mut best) = (None, (0.0, f32::MAX));
-        for (i, p) in points.iter().enumerate().skip(from) {
-            let score = score(p);
-            if score > SAME * SAME && better(score, p.spot.gap, best, SAME * SAME) {
-                (found, best) = (Some(i), (score, p.spot.gap));
-            }
-        }
-        found
-    };
+    points.swap(0, pair[0]);
+    points.swap(1, pair[1]);
+
     let (a, b) = (points[0], points[1]);
-    let Some(third) = pick(points, 2, &|p| area(&a, &b, p).abs()) else {
+    let left = &points[2..];
+    let wide = |i: usize| area(&a, &b, &left[i]).abs();
+    let Some(third) = best(left.len(), wide, |i| left[i].spot.gap, same) else {
         return 2;
     };
-    points.swap(2, third);
+    points.swap(2, 2 + third);
     let c = points[2];
     let sign = if area(&a, &b, &c) < 0.0 { -1.0 } else { 1.0 };
-    let outside = |p: &Flat| {
-        let sides = [area(&b, &a, p), area(&c, &b, p), area(&a, &c, p)];
-        sides.iter().fold(f32::MIN, |m, &s| m.max(sign * s))
+    let left = &points[3..];
+    let outside = |i: usize| {
+        let p = &left[i];
+        let more = |a: f32, b: f32| if a > b { a } else { b };
+        let sides = more(area(&b, &a, p) * sign, area(&c, &b, p) * sign);
+        more(sides, area(&a, &c, p) * sign)
     };
-    let Some(fourth) = pick(points, 3, &outside) else {
+    let Some(fourth) = best(left.len(), outside, |i| left[i].spot.gap, same) else {
         return 3;
     };
-    points.swap(3, fourth);
+    points.swap(3, 3 + fourth);
     4
 }
 
