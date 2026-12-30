@@ -469,14 +469,14 @@ pub struct Stopping<'a> {
 ///
 /// All are held against what stands. Those with [`flag::BULLET`] are also held against what moves,
 /// where that is at the end of the step: stop the others first and tell `broad` their boxes, then come
-/// with the bullets. `keep` says which pairs of colliders, the lower number first, meet at all; filters
+/// with the bullets. `keep` says of two colliders, the lower number first, whether they meet at all; filters
 /// and sensors are looked at here.
 ///
 /// What a body touches already does not stop it, or nothing could slide along the ground; contacts take
 /// care of that. But the middle of a shape never gets to the other side of anything.
 pub fn stop_fast<'s>(
     stopping: Stopping,
-    keep: impl Fn(u32, u32) -> bool + Sync,
+    keep: impl Fn(&[Body], u32, u32) -> bool + Sync,
     scratch: &'s mut Scratch,
 ) -> &'s [Stop] {
     let Stopping {
@@ -530,7 +530,7 @@ fn first_stop(
     bodies: &[Body],
     colliders: &[Collider],
     broad: &Broad,
-    keep: &impl Fn(u32, u32) -> bool,
+    keep: &impl Fn(&[Body], u32, u32) -> bool,
     triangles: &mut Vec<u32>,
 ) -> Option<Stop> {
     let body = &bodies[index as usize];
@@ -560,7 +560,7 @@ fn first_stop(
                 if against.body == index
                     || against.sensor
                     || !against.filter.lets(&collider.filter)
-                    || !keep(own.min(other), own.max(other))
+                    || !keep(bodies, own.min(other), own.max(other))
                 {
                     return true;
                 }
@@ -920,7 +920,7 @@ pub(crate) mod tests {
                 colliders: &self.colliders,
                 broad: &self.broad,
             };
-            stop_fast(stopping, |_, _| true, &mut Scratch::default()).to_vec()
+            stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
         }
     }
 
