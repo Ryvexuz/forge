@@ -261,7 +261,7 @@ impl Free {
                 w_a -= common.inv_i_a * delta;
                 w_b += common.inv_i_b * delta;
             } else {
-                if let Some(muscle) = &self.muscle {
+                if push && let Some(muscle) = &self.muscle {
                     let mut w = [w_a, w_b];
                     solve_muscle_3d(
                         muscle,

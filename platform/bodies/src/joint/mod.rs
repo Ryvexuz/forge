@@ -388,6 +388,19 @@ impl Joint {
         }
     }
 
+    /// Magnitude of the muscle torque held in the last substep, in newton metres (zero if the
+    /// joint has no muscle).
+    pub fn muscle_torque(&self, step: &Step) -> f32 {
+        let inv_h = step.per_h;
+        match &self.kind {
+            JointKind::Ball(j) if j.muscle.is_some() => j.muscle_impulse.length() * inv_h,
+            JointKind::SwingTwist(j) if j.muscle.is_some() => j.muscle_impulse.length() * inv_h,
+            JointKind::Hinge(j) if j.muscle.is_some() => j.drive_impulse.abs() * inv_h,
+            JointKind::Free(j) if j.muscle.is_some() => j.muscle_impulse.length() * inv_h,
+            _ => 0.0,
+        }
+    }
+
     /// Current joint coordinate (hinge angle in radians, slider travel in metres, or distance
     /// between anchor points in metres; zero for kinds without a single scalar coordinate).
     pub fn position(&self) -> f32 {

@@ -255,7 +255,7 @@ impl Hinge {
                 let mut axial_impulse = 0.0;
 
                 if rows & ROW_MUSCLE != 0 {
-                    if let Some(muscle) = &self.muscle {
+                    if push && let Some(muscle) = &self.muscle {
                         let denom = muscle.stiffness * step.h + muscle.damping;
                         if denom > 0.0 && muscle.max_torque > 0.0 {
                             let mut target = twist_angle_x(muscle.target);

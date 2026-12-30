@@ -2192,3 +2192,451 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
         sep_nosweep * 1000.0
     );
 }
+
+#[test]
+fn sixty_figures_with_ten_muscles_keep_walking_pose_and_stay_calm() {
+    use bodies::body::{BodyId, Kind};
+    use bodies::collider::Material;
+    use bodies::hull::Hull;
+    use bodies::joint::{AxisMotion, Free};
+    use bodies::math::{sin_cos, unit};
+    use bodies::shape::{Capsule, Shape};
+    use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
+    use core::f32::consts::TAU;
+    use std::sync::Arc;
+
+    const FIGURES: usize = 60;
+    let mut w = World::new(Config {
+        gravity: Vec3::new(0.0, -G, 0.0),
+        pool: threads::Pool::new(4),
+        substeps: 4,
+        sleep: false,
+        ..Config::default()
+    })
+    .unwrap();
+
+    // Static floor with top at y = 0.
+    let floor = w
+        .add_body(&NewBody {
+            kind: Kind::Static,
+            pose: Pose::new(Vec3::new(0.0, -0.5, 0.0), Quat::IDENTITY),
+            ..NewBody::default()
+        })
+        .unwrap();
+    let floor_shape = Shape::Hull(Arc::new(Hull::cube(Vec3::new(60.0, 0.5, 60.0)).unwrap()));
+    w.add_collider(
+        floor,
+        &NewCollider {
+            weight: Weight::Mass(0.0),
+            material: Material {
+                friction: 0.6,
+                ..Material::default()
+            },
+            ..NewCollider::new(floor_shape)
+        },
+    )
+    .unwrap();
+
+    let add_capsule = |w: &mut World, mass: f32, r: f32, len: f32, pos: Vec3| -> BodyId {
+        let id = w
+            .add_body(&NewBody {
+                kind: Kind::Dynamic,
+                pose: Pose::new(pos, Quat::IDENTITY),
+                linear_damping: 0.05,
+                angular_damping: 1.2,
+                ..NewBody::default()
+            })
+            .unwrap();
+        let half = 0.5 * (len - 2.0 * r).max(0.01);
+        let shape = Shape::Capsule(Capsule {
+            a: Vec3::new(0.0, -half, 0.0),
+            b: Vec3::new(0.0, half, 0.0),
+            radius: r,
+        });
+        w.add_collider(
+            id,
+            &NewCollider {
+                weight: Weight::Mass(mass),
+                material: Material {
+                    friction: 0.5,
+                    ..Material::default()
+                },
+                ..NewCollider::new(shape)
+            },
+        )
+        .unwrap();
+        id
+    };
+
+    let world_frame = |w: &World, a: Option<BodyId>, b: BodyId, anchor: Vec3, axis: Vec3| {
+        let q = quat_between(Vec3::X, axis.normalize());
+        let world_p = Pose::new(anchor, q);
+        let fa = match a {
+            Some(id) => w.body(id).unwrap().pose.seen(&world_p),
+            None => world_p,
+        };
+        let fb = w.body(b).unwrap().pose.seen(&world_p);
+        [fa, fb]
+    };
+
+    // Game-like muscle parameters (matching `limp.rs`: ~7 Hz, damping ratio 0.8, realistic torque
+    // caps of 45..140 N·m).
+    let make_muscle = |inertia: f32, hertz: f32, max_torque: f32, target: Quat| -> Muscle {
+        let rate = TAU * hertz;
+        Muscle {
+            target,
+            stiffness: inertia * rate * rate,
+            damping: 2.0 * 0.8 * inertia * rate,
+            max_torque,
+        }
+    };
+
+    struct Figure {
+        bones: [BodyId; 11],
+        /// 10 muscled joints: `(body_a_idx, body_b_idx, joint_id, max_torque, inertia, is_hinge)`.
+        muscles: [(usize, usize, bodies::world::JointId, f32, f32, bool); 10],
+        phase_offset: f32,
+    }
+
+    let mut figures = Vec::with_capacity(FIGURES);
+    for fig in 0..FIGURES {
+        let gx = (fig % 10) as f32 * 2.2 - 10.0;
+        let gz = (fig / 10) as f32 * 2.2 - 5.5;
+        // Half the figures rest with feet touching the floor, half slightly suspended.
+        let gy = if fig.is_multiple_of(2) { -0.07 } else { 0.0 };
+        let base = Vec3::new(gx, gy, gz);
+
+        let bones = [
+            add_capsule(&mut w, 12.0, 0.13, 0.36, base + Vec3::new(0.0, 1.05, 0.0)), // 0 pelvis
+            add_capsule(&mut w, 25.0, 0.13, 0.46, base + Vec3::new(0.0, 1.46, 0.0)), // 1 torso
+            add_capsule(&mut w, 5.0, 0.10, 0.28, base + Vec3::new(0.0, 1.83, 0.0)),  // 2 head
+            add_capsule(&mut w, 2.5, 0.055, 0.33, base + Vec3::new(-0.22, 1.48, 0.0)), // 3 l_uarm
+            add_capsule(&mut w, 1.8, 0.050, 0.32, base + Vec3::new(-0.22, 1.15, 0.0)), // 4 l_farm
+            add_capsule(&mut w, 2.5, 0.055, 0.33, base + Vec3::new(0.22, 1.48, 0.0)), // 5 r_uarm
+            add_capsule(&mut w, 1.8, 0.050, 0.32, base + Vec3::new(0.22, 1.15, 0.0)), // 6 r_farm
+            add_capsule(&mut w, 8.0, 0.080, 0.42, base + Vec3::new(-0.10, 0.69, 0.0)), // 7 l_thigh
+            add_capsule(&mut w, 4.0, 0.065, 0.40, base + Vec3::new(-0.10, 0.28, 0.0)), // 8 l_shin
+            add_capsule(&mut w, 8.0, 0.080, 0.42, base + Vec3::new(0.10, 0.69, 0.0)), // 9 r_thigh
+            add_capsule(&mut w, 4.0, 0.065, 0.40, base + Vec3::new(0.10, 0.28, 0.0)), // 10 r_shin
+        ];
+
+        // Soft pelvis suspension (simulates the walker's upright balance controller while still
+        // letting external pushes shove and tilt the figure).
+        let mut hold = Free::new();
+        hold.linear = [AxisMotion::Free; 3];
+        hold.angular = [AxisMotion::Free; 3];
+        hold.linear_drive = [
+            Some(Drive::Spring {
+                target: 0.0,
+                hertz: 3.0,
+                damping: 0.85,
+                max_force: Some(1200.0),
+            }),
+            Some(Drive::Spring {
+                target: 0.0,
+                hertz: 6.0,
+                damping: 0.9,
+                max_force: Some(2500.0),
+            }),
+            Some(Drive::Spring {
+                target: 0.0,
+                hertz: 3.0,
+                damping: 0.85,
+                max_force: Some(1200.0),
+            }),
+        ];
+        hold.muscle = Some(make_muscle(2.5, 5.0, 260.0, Quat::IDENTITY));
+        let hold_frames = world_frame(
+            &w,
+            None,
+            bones[0],
+            base + Vec3::new(0.0, 1.05, 0.0),
+            Vec3::Y,
+        );
+        w.add_joint(&NewJoint::new(
+            None,
+            bones[0],
+            hold_frames,
+            JointKind::Free(Box::new(hold)),
+        ))
+        .unwrap();
+
+        let mut muscles = Vec::with_capacity(10);
+        // 6 SwingTwist joints: waist, neck, L/R shoulders, L/R hips.
+        for (a, b, anc, ax, sy, sz, tw, inertia, max_t) in [
+            (
+                0,
+                1,
+                Vec3::new(0.0, 1.23, 0.0),
+                Vec3::Y,
+                0.5,
+                0.5,
+                [-0.4, 0.4],
+                1.2,
+                140.0,
+            ),
+            (
+                1,
+                2,
+                Vec3::new(0.0, 1.69, 0.0),
+                Vec3::Y,
+                0.5,
+                0.5,
+                [-0.5, 0.5],
+                0.15,
+                50.0,
+            ),
+            (
+                1,
+                3,
+                Vec3::new(-0.22, 1.64, 0.0),
+                -Vec3::Y,
+                1.2,
+                1.0,
+                [-0.6, 0.6],
+                0.18,
+                65.0,
+            ),
+            (
+                1,
+                5,
+                Vec3::new(0.22, 1.64, 0.0),
+                -Vec3::Y,
+                1.2,
+                1.0,
+                [-0.6, 0.6],
+                0.18,
+                65.0,
+            ),
+            (
+                0,
+                7,
+                Vec3::new(-0.10, 0.90, 0.0),
+                -Vec3::Y,
+                1.0,
+                0.7,
+                [-0.4, 0.4],
+                0.55,
+                110.0,
+            ),
+            (
+                0,
+                9,
+                Vec3::new(0.10, 0.90, 0.0),
+                -Vec3::Y,
+                1.0,
+                0.7,
+                [-0.4, 0.4],
+                0.55,
+                110.0,
+            ),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], base + anc, ax);
+            let mut st = SwingTwist::elliptical(sy, sz, tw);
+            st.muscle = Some(make_muscle(inertia, 7.0, max_t, Quat::IDENTITY));
+            let jid = w
+                .add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::SwingTwist(st),
+                ))
+                .unwrap();
+            muscles.push((a, b, jid, max_t, inertia, false));
+        }
+
+        // 4 Hinge joints: L/R elbows, L/R knees.
+        for (a, b, anc, lim, inertia, max_t) in [
+            (3, 4, Vec3::new(-0.22, 1.31, 0.0), [-2.2, 0.0], 0.08, 45.0),
+            (5, 6, Vec3::new(0.22, 1.31, 0.0), [-2.2, 0.0], 0.08, 45.0),
+            (7, 8, Vec3::new(-0.10, 0.48, 0.0), [0.0, 2.2], 0.22, 95.0),
+            (9, 10, Vec3::new(0.10, 0.48, 0.0), [0.0, 2.2], 0.22, 95.0),
+        ] {
+            let f = world_frame(&w, Some(bones[a]), bones[b], base + anc, Vec3::X);
+            let mut h = Hinge::new();
+            h.limits = Some(lim);
+            h.muscle = Some(make_muscle(inertia, 7.0, max_t, Quat::IDENTITY));
+            let jid = w
+                .add_joint(&NewJoint::new(
+                    Some(bones[a]),
+                    bones[b],
+                    f,
+                    JointKind::Hinge(h),
+                ))
+                .unwrap();
+            muscles.push((a, b, jid, max_t, inertia, true));
+        }
+
+        figures.push(Figure {
+            bones,
+            muscles: muscles.try_into().unwrap(),
+            phase_offset: (fig as f32) * 0.37,
+        });
+    }
+
+    // Walking gait target orientation in each joint's constraint frame.
+    let gait_targets = |phase: f32| -> [Quat; 10] {
+        let (s, c) = sin_cos(phase);
+        // Waist/neck: small counter-rotation; shoulders/hips: swing about local Z (sagittal);
+        // elbows/knees: flex about local +X.
+        let q_axis = |ax: Vec3, ang: f32| unit(quat_from_axis_angle(ax, ang));
+        [
+            q_axis(Vec3::X, 0.12 * s),                       // 0 waist twist
+            q_axis(Vec3::X, -0.10 * s),                      // 1 neck counter-twist
+            q_axis(Vec3::Z, -0.35 * s),                      // 2 L shoulder
+            q_axis(Vec3::Z, 0.35 * s),                       // 3 R shoulder
+            q_axis(Vec3::Z, 0.40 * s),                       // 4 L hip
+            q_axis(Vec3::Z, -0.40 * s),                      // 5 R hip
+            q_axis(Vec3::X, -0.35 - 0.20 * (0.5 - 0.5 * c)), // 6 L elbow
+            q_axis(Vec3::X, -0.35 - 0.20 * (0.5 + 0.5 * c)), // 7 R elbow
+            q_axis(Vec3::X, 0.15 + 0.45 * (0.5 - 0.5 * s)),  // 8 L knee
+            q_axis(Vec3::X, 0.15 + 0.45 * (0.5 + 0.5 * s)),  // 9 R knee
+        ]
+    };
+
+    let apply_targets = |w: &mut World, figures: &[Figure], t: f32, walking: bool| {
+        for fig in figures {
+            let phase = if walking {
+                TAU * 1.4 * t + fig.phase_offset
+            } else {
+                0.4
+            };
+            let targets = gait_targets(phase);
+            for (mi, &(_, _, jid, max_t, inertia, _)) in fig.muscles.iter().enumerate() {
+                let mut kind = w.joint(jid).unwrap().kind.clone();
+                let m = make_muscle(inertia, 7.0, max_t, targets[mi]);
+                match &mut kind {
+                    JointKind::SwingTwist(st) => st.muscle = Some(m),
+                    JointKind::Hinge(h) => h.muscle = Some(m),
+                    _ => unreachable!(),
+                }
+                w.set_joint(jid, kind).unwrap();
+            }
+        }
+    };
+
+    let step_info = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+    let mut max_torque_ratio = 0.0f32;
+    let mut max_sep_walk = 0.0f32;
+
+    // Phase 1: Walking pose for 1.25 s (75 steps) while being pushed around.
+    for s in 0..75 {
+        let t = s as f32 * DT;
+        apply_targets(&mut w, &figures, t, true);
+        // Periodic sideways pushes to torsos and limbs.
+        if s == 15 || s == 35 || s == 50 {
+            for (fi, fig) in figures.iter().enumerate() {
+                let dir = if (fi + s).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                w.push(fig.bones[1], Vec3::new(dir * 60.0, 0.0, dir * 35.0), None)
+                    .unwrap();
+                w.push(fig.bones[3], Vec3::new(-dir * 8.0, 0.0, 5.0), None)
+                    .unwrap();
+            }
+        }
+        w.step(DT).unwrap();
+
+        for fig in &figures {
+            for &(a, b, jid, max_t, _, _) in &fig.muscles {
+                let j = w.joint(jid).unwrap();
+                let torque = j.muscle_torque(&step_info);
+                max_torque_ratio = max_torque_ratio.max(torque / max_t);
+                assert!(
+                    torque <= max_t * (1.0 + 1e-4),
+                    "muscle torque {torque:.2} exceeded limit {max_t:.2}"
+                );
+                let pa = w.body(fig.bones[a]).unwrap().pose.then(&j.frames[0]).at;
+                let pb = w.body(fig.bones[b]).unwrap().pose.then(&j.frames[1]).at;
+                max_sep_walk = max_sep_walk.max((pb - pa).length());
+            }
+        }
+    }
+
+    // Measure tracking of walking pose at the end of Phase 1 (25 steps after the last push).
+    let end_t = 74.0 * DT;
+    let mut err_sum = 0.0f32;
+    let mut err_count = 0usize;
+    for fig in &figures {
+        let targets = gait_targets(TAU * 1.4 * end_t + fig.phase_offset);
+        for (mi, &(a, b, jid, _, _, _)) in fig.muscles.iter().enumerate() {
+            let j = w.joint(jid).unwrap();
+            let fa = w.body(fig.bones[a]).unwrap().pose.then(&j.frames[0]);
+            let fb = w.body(fig.bones[b]).unwrap().pose.then(&j.frames[1]);
+            let rel = fa.turn.conjugate() * fb.turn;
+            let dot = rel.dot(targets[mi]).abs().min(1.0);
+            let ang_err = 2.0 * bodies::math::acos(dot);
+            err_sum += ang_err;
+            err_count += 1;
+        }
+    }
+    let mean_walk_err_deg = (err_sum / err_count as f32).to_degrees();
+    assert!(
+        mean_walk_err_deg < 12.0,
+        "60 figures lost walking pose: mean joint error {mean_walk_err_deg:.2} deg"
+    );
+    assert!(
+        max_sep_walk < 0.015,
+        "60 muscled figures joint separation {:.2} mm",
+        max_sep_walk * 1000.0
+    );
+
+    // Phase 2: Freeze targets in a static pose and verify no trembling at rest.
+    apply_targets(&mut w, &figures, 0.0, false);
+    for _ in 0..120 {
+        w.step(DT).unwrap();
+        for fig in &figures {
+            for &(_, _, jid, max_t, _, _) in &fig.muscles {
+                let torque = w.joint(jid).unwrap().muscle_torque(&step_info);
+                assert!(
+                    torque <= max_t * (1.0 + 1e-4),
+                    "rest settle torque {torque:.2} > {max_t:.2}"
+                );
+            }
+        }
+    }
+
+    // Snapshot resting poses, then run 45 more steps (0.75 s) checking for any trembling.
+    let rest_poses: Vec<Vec<Quat>> = figures
+        .iter()
+        .map(|fig| {
+            fig.bones
+                .iter()
+                .map(|&id| w.body(id).unwrap().pose.turn)
+                .collect()
+        })
+        .collect();
+
+    let mut max_rest_spin = 0.0f32;
+    let mut max_rest_vel = 0.0f32;
+    let mut max_rest_jitter_deg = 0.0f32;
+    for _ in 0..45 {
+        w.step(DT).unwrap();
+        for (fi, fig) in figures.iter().enumerate() {
+            for (bi, &id) in fig.bones.iter().enumerate() {
+                let body = w.body(id).unwrap();
+                max_rest_spin = max_rest_spin.max(body.spin.length());
+                max_rest_vel = max_rest_vel.max(body.velocity.length());
+                let dot = body.pose.turn.dot(rest_poses[fi][bi]).abs().min(1.0);
+                let jitter = (2.0 * bodies::math::acos(dot)).to_degrees();
+                max_rest_jitter_deg = max_rest_jitter_deg.max(jitter);
+            }
+            for &(_, _, jid, max_t, _, _) in &fig.muscles {
+                let torque = w.joint(jid).unwrap().muscle_torque(&step_info);
+                max_torque_ratio = max_torque_ratio.max(torque / max_t);
+                assert!(
+                    torque <= max_t * (1.0 + 1e-4),
+                    "rest torque {torque:.2} > {max_t:.2}"
+                );
+            }
+        }
+    }
+
+    assert!(
+        max_rest_spin < 0.05 && max_rest_vel < 0.02 && max_rest_jitter_deg < 0.5,
+        "muscled figures trembled at rest: spin={max_rest_spin:.4} rad/s vel={max_rest_vel:.4} m/s jitter={max_rest_jitter_deg:.3} deg (walk_err={mean_walk_err_deg:.2} deg max_torque_ratio={max_torque_ratio:.3})"
+    );
+    w.check();
+}

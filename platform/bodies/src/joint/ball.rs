@@ -110,7 +110,7 @@ impl Ball {
         if !common.fixed_rotation && (self.muscle.is_some() || self.max_motor_torque > 0.0) {
             let (quat_a, quat_b) = common.rotations(a, b);
 
-            if let Some(muscle) = &self.muscle {
+            if push && let Some(muscle) = &self.muscle {
                 let rel_q = quat_a.conjugate() * quat_b;
                 let mut w = [w_a, w_b];
                 solve_muscle_3d(

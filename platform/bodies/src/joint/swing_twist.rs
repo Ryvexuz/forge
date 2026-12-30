@@ -190,7 +190,7 @@ impl SwingTwist {
             let rel_q = quat_a.conjugate() * quat_b;
 
             // 1. Pose muscle (target clamped inside the cone and twist limits so it never fights).
-            if let Some(mut muscle) = self.muscle {
+            if push && let Some(mut muscle) = self.muscle {
                 muscle.target = self.clamp_target(muscle.target);
                 let mut w = [w_a, w_b];
                 solve_muscle_3d(
