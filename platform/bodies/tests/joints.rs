@@ -945,6 +945,50 @@ fn fixed_tower_does_not_sag_visibly() {
 // 7. Load reported for a hanging mass matches weight within 5% in ALL kinds
 // ============================================================================
 
+/// A rigid joint holds as well from ten metres away as from between the two, and still says how much it
+/// twists at the place that it was given.
+#[test]
+fn it_does_not_matter_where_a_rigid_joint_is() {
+    let size = Vec3::splat(0.4);
+    let mut near = None;
+    for pin in [
+        Vec3::new(0.4, 5.0, 0.0),
+        Vec3::ZERO,
+        Vec3::new(-10.0, 3.0, 2.0),
+    ] {
+        let mut bodies = vec![
+            box_body(10.0, size, Vec3::new(0.0, 5.0, 0.0)),
+            box_body(10.0, size, Vec3::new(0.8, 5.0, 0.0)),
+        ];
+        let weld = |bodies: &[Body], ends| {
+            let frames = world_frames(bodies, ends, pin, Vec3::X);
+            Joint::new(ends, frames, JointKind::Fixed(Fixed::new())).unwrap()
+        };
+        let mut joints = vec![weld(&bodies, [NONE, 0]), weld(&bodies, [0, 1])];
+        let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+        for _ in 0..240 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        for (body, x) in bodies.iter().zip([0.0, 0.8]) {
+            let off = body.centre - Vec3::new(x, 5.0, 0.0);
+            assert!(off.length() < 4e-3, "{pin:?}: {off:?}");
+        }
+        let near = *near.get_or_insert(bodies[1].centre);
+        assert!((bodies[1].centre - near).length() < 1e-4, "{pin:?}");
+        for (joint, wanted, arm) in [(&joints[0], 20.0, 0.4), (&joints[1], 10.0, 0.8)] {
+            let (force, torque) = joint.load(&step);
+            let weight = wanted * G;
+            assert!((force.length() - weight).abs() < 0.01 * weight, "{force:?}");
+            // As a lever that holds the weight in the middle of what hangs there.
+            let twist = weight * Vec3::new(arm - pin.x, 0.0, -pin.z).length();
+            assert!(
+                (torque.length() - twist).abs() < 0.02 * weight,
+                "{torque:?} {twist}"
+            );
+        }
+    }
+}
+
 #[test]
 fn hanging_mass_load_matches_weight_in_all_kinds() {
     let mass = 10.0_f32;
