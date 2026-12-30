@@ -1,0 +1,100 @@
+"""Runs engines on the scenes, judges all with the same judge, and prints a table for a document.
+
+    compare.py <folder> <rounds> <scene,scene,…> <threads,threads,…> <engine> …
+
+<folder> has `bin/` with parity_bench (Rapier and the judge), box3d_bench, jolt_bench and
+parity_bodies (ours), whichever are asked for, and `scenes/` as `parity_bench dump` writes them. A round
+takes each engine once, every second one in the reverse order. Each number is the middle of the rounds,
+and the worst step is the best of them: what the machine did meanwhile is in the others. An engine
+`ours:name` is `bin/parity_bodies-name`, for before and after.
+"""
+
+import hashlib
+import json
+import os
+import statistics
+import subprocess
+import sys
+
+FOLDER = os.path.abspath(sys.argv[1])
+ROUNDS = int(sys.argv[2])
+SCENES = sys.argv[3].split(",")
+THREADS = sys.argv[4].split(",")
+ENGINES = sys.argv[5:]
+
+
+def program(name):
+    return os.path.join(FOLDER, "bin", name)
+
+
+def command(engine, scene, threads, poses):
+    file = os.path.join(FOLDER, "scenes", scene + ".scene")
+    # Names for the scenes that the harness builds itself, a file for others.
+    name = file if scene.startswith("pile") else scene
+    if engine == "rapier":
+        return [program("parity_bench"), "run", name, threads, "0", poses]
+    if engine == "jolt":
+        return [program("jolt_bench"), file, threads, "10", "2", "0.02", poses]
+    if engine == "box3d":
+        return [program("box3d_bench"), file, threads, "4", poses]
+    ours = "parity_bodies" + engine[4:].replace(":", "-")
+    return [program(ours), name, threads, "4", poses]
+
+
+def values(text):
+    return dict(word.split("=", 1) for word in text.split() if "=" in word)
+
+
+def run(engine, scene, threads):
+    poses = os.path.join(FOLDER, "poses-" + engine.replace(":", "-"))
+    done = subprocess.run(command(engine, scene, threads, poses), capture_output=True, text=True)
+    if done.returncode != 0:
+        print(engine, scene, done.stderr.strip()[-300:], file=sys.stderr)
+        return None
+    lines = done.stdout.strip().splitlines()
+    result = values(lines[-1])
+    result["more"] = lines[:-1]
+    with open(poses, "rb") as file:
+        result["hash"] = hashlib.sha256(file.read()).hexdigest()[:10]
+    name = command("rapier", scene, "1", poses)[2]
+    judge = subprocess.run([program("parity_bench"), "judge", name, poses], capture_output=True, text=True)
+    result.update(values(judge.stdout))
+    os.remove(poses)
+    return result
+
+
+def main():
+    head = "| Scene | Threads | Engine | median | p99 | worst | mean ms | overlap most / end mm | joint mm | drift mm | escaped | MB |"
+    print(head)
+    print("|" + " --- |" * (head.count("|") - 1))
+    for scene in SCENES:
+        for threads in THREADS:
+            results = {engine: [] for engine in ENGINES}
+            for turn in range(ROUNDS):
+                for engine in ENGINES if turn % 2 == 0 else ENGINES[::-1]:
+                    result = run(engine, scene, threads)
+                    if result:
+                        results[engine].append(result)
+                        with open(os.path.join(FOLDER, "runs.jsonl"), "a") as file:
+                            file.write(json.dumps({"scene": scene, **result}) + "\n")
+            for engine, runs in results.items():
+                if not runs:
+                    print(f"| {scene} | {threads} | {engine} | – |")
+                    continue
+                middle = lambda key: statistics.median(float(r.get(key, "nan")) for r in runs)
+                worst = min(float(r.get("worst_ms", "nan")) for r in runs)
+                mm = lambda key: f"{1000 * middle(key):.1f}"
+                same = "" if len({r["hash"] for r in runs}) == 1 else " (differs between runs!)"
+                steps = runs[0]["steps"].split("/")
+                short = "" if steps[0] == steps[1] else f" ({steps[0]} of {steps[1]} steps)"
+                print(
+                    f"| {scene} | {threads} | {engine}{same}{short} | {middle('median_ms'):.2f} | {middle('p99_ms'):.2f}"
+                    f" | {worst:.2f} | {middle('mean_ms'):.2f} | {mm('pen_max_m')} / {mm('pen_end_m')}"
+                    f" | {mm('joint_err_m')} | {mm('drift_m')} | {runs[0].get('escaped')} | {middle('mem_mb'):.0f} |",
+                    flush=True,
+                )
+                for line in runs[-1]["more"]:
+                    print(f"  {engine}: {line}", file=sys.stderr)
+
+
+main()

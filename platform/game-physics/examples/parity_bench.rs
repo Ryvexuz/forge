@@ -331,11 +331,12 @@ fn run(name: &str, threads: usize, iterations: usize, poses_path: &str) {
         format!(" car_speed={:.2}", car.current_vehicle_speed)
     });
     println!(
-        "engine=rapier scene={} threads={threads} iters={iterations} steps={done}/{} median_ms={:.3} p99_ms={:.3} mean_ms={mean:.3} mem_mb={:.1} {}{car}",
+        "engine=rapier scene={} threads={threads} iters={iterations} steps={done}/{} median_ms={:.3} p99_ms={:.3} worst_ms={:.3} mean_ms={mean:.3} mem_mb={:.1} {}{car}",
         scene.name,
         scene.steps,
         times[done / 2],
         times[(done * 99 / 100).min(done - 1)],
+        times[done - 1],
         peak.saturating_sub(before) as f64 / 1024.0,
         report(&judge(&scene, poses_path)),
     );

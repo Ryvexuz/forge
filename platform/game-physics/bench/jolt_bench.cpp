@@ -359,8 +359,8 @@ int main(int argc, char **argv) {
     char car_speed[48] = "";
     if (car != nullptr)
         std::snprintf(car_speed, sizeof(car_speed), " car_speed=%.2f", handles[car_body]->GetLinearVelocity().Length());
-    std::printf("engine=jolt threads=%d vel=%s pos=%s slop=%s steps=%zu/%d median_ms=%.3f p99_ms=%.3f mean_ms=%.3f mem_mb=%.1f errors=%u%s\n",
-        threads, argv[3], argv[4], argv[5], done, steps, times[done / 2], times[std::min(done - 1, done * 99 / 100)],
+    std::printf("engine=jolt threads=%d vel=%s pos=%s slop=%s steps=%zu/%d median_ms=%.3f p99_ms=%.3f worst_ms=%.3f mean_ms=%.3f mem_mb=%.1f errors=%u%s\n",
+        threads, argv[3], argv[4], argv[5], done, steps, times[done / 2], times[std::min(done - 1, done * 99 / 100)], times[done - 1],
         sum / double(done), double(std::max(0L, peak - before)) / 1024.0, errors, car_speed);
     return 0;
 }

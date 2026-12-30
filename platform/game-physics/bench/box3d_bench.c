@@ -361,8 +361,8 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < done; ++i) sum += times[i];
     qsort(times, done, sizeof(double), ascending);
     const size_t high = done * 99 / 100 < done - 1 ? done * 99 / 100 : done - 1;
-    printf("engine=box3d threads=%d substeps=%d steps=%zu/%d median_ms=%.3f p99_ms=%.3f mean_ms=%.3f mem_mb=%.1f\n",
-           threads, substeps, done, steps, times[done / 2], times[high], sum / (double)done,
+    printf("engine=box3d threads=%d substeps=%d steps=%zu/%d median_ms=%.3f p99_ms=%.3f worst_ms=%.3f mean_ms=%.3f mem_mb=%.1f\n",
+           threads, substeps, done, steps, times[done / 2], times[high], times[done - 1], sum / (double)done,
            (double)(peak > before ? peak - before : 0) / 1024.0);
     b3DestroyWorld(world);
     if (mesh != NULL) b3DestroyMesh(mesh);
