@@ -69,13 +69,21 @@ pub(super) struct Touch {
 }
 
 impl Touch {
+    /// Its slip in parts of the best.
+    fn slip(&self) -> Ways {
+        let fastest = self.runs.abs().max(self.rolls.abs()).max(FREE);
+        Ways {
+            along: self.slides.along / (fastest * BEST_ALONG),
+            across: self.slides.across / (self.runs.abs().max(FREE) * BEST_ACROSS),
+        }
+    }
+
     /// What rubber does when the impulse along has taken `part` of that slip away. A wheel is so
     /// light that this happens within the smallest of steps.
-    fn rubber(&self, part: f32) -> Ways {
-        let fastest = self.runs.abs().max(self.rolls.abs()).max(FREE);
-        let along = self.slides.along * (1.0 - part) / fastest / BEST_ALONG;
-        let across = self.slides.across / self.runs.abs().max(FREE) / BEST_ACROSS;
-        let slip = along.hypot(across);
+    fn rubber(&self, slip: Ways, part: f32) -> Ways {
+        let along = slip.along * (1.0 - part);
+        let across = slip.across;
+        let slip = Ways { along, across }.length();
         if slip <= 0.0 {
             return Ways::default();
         }
@@ -98,16 +106,17 @@ impl Touch {
             return glued;
         }
         // The slip that is left has to fit the force that left it.
+        let slip = self.slip();
         let (mut less, mut more) = (0.0, 1.0);
         for _ in 0..SEARCHES {
             let part = 0.5 * (less + more);
-            if self.rubber(part).along.abs() > part * self.stops.along.abs() {
+            if self.rubber(slip, part).along.abs() > part * self.stops.along.abs() {
                 less = part;
             } else {
                 more = part;
             }
         }
-        let rubber = self.rubber(0.5 * (less + more));
+        let rubber = self.rubber(slip, 0.5 * (less + more));
         Ways {
             along: glued.along + (rubber.along - glued.along) * free,
             across: glued.across + (rubber.across - glued.across) * free,
