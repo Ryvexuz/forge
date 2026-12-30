@@ -5,11 +5,11 @@ use super::*;
 use crate::contact::flag;
 use crate::events::{Blow, Pair};
 use crate::manifold::{Cache, Manifold};
-use crate::math::{Quat, boxed};
+use crate::math::Quat;
 
 /// The box that a collider needs in the tree: whoever comes that near gets a contact.
 pub(super) fn near(shape: &Shape, pose: &Pose) -> Aabb {
-    boxed(shape.bounds(), pose).expand(tuning::SPECULATIVE)
+    shape.bounds_in(pose).expand(tuning::SPECULATIVE)
 }
 
 /// In what [`World::settle`] is told: that a contact began, ended or goes…

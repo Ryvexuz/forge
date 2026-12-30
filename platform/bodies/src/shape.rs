@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use crate::hull::Hull;
-use crate::math::{Aabb, Mat3, Vec3};
+use crate::math::{Aabb, Mat3, Pose, Vec3, boxed};
 use crate::round::Round;
 use crate::surface::{Height, Mesh, Surface};
 
@@ -109,6 +109,23 @@ impl Shape {
             Self::Round(r) => r.bounds(),
             Self::Mesh { mesh, scale } => Surface::Mesh(mesh, *scale).bounds(),
             Self::Height(height) => height.bounds(),
+        }
+    }
+
+    /// The box around it where `pose` puts it. As small as it can be for all but hulls with slanting
+    /// faces and surfaces: turning the box from [`Self::bounds`] would make that of a ball far too large.
+    pub fn bounds_in(&self, pose: &Pose) -> Aabb {
+        match self {
+            Self::Sphere(s) => {
+                let centre = pose.point(s.centre);
+                Self::Sphere(Sphere { centre, ..*s }).bounds()
+            }
+            Self::Capsule(c) => {
+                let (a, b) = (pose.point(c.a), pose.point(c.b));
+                Self::Capsule(Capsule { a, b, ..*c }).bounds()
+            }
+            Self::Round(r) => r.bounds_in(&pose.then(&r.pose)),
+            Self::Hull(_) | Self::Mesh { .. } | Self::Height(_) => boxed(self.bounds(), pose),
         }
     }
 
@@ -306,6 +323,43 @@ mod tests {
         assert_eq!(cube.inner_and_outer(Vec3::ZERO), (1.0, 3.0));
         let (_, outer) = cube.inner_and_outer(Vec3::X);
         assert!((outer - 12f32.sqrt()).abs() < 1e-6);
+    }
+
+    /// The world looks at a box again only once its body has moved that far.
+    #[test]
+    fn a_box_grows_no_faster_than_the_shape_moves() {
+        let mut dice = crate::collide::tests::Dice::new(7);
+        let of = |r: Result<Round, _>| Shape::Round(Arc::new(r.unwrap()));
+        let aside = Pose::new(Vec3::new(0.1, -0.2, 0.3), dice.turn());
+        let shapes = [
+            Shape::Sphere(Sphere {
+                centre: Vec3::new(0.2, 0.0, -0.1),
+                radius: 0.8,
+            }),
+            Shape::Capsule(Capsule {
+                a: Vec3::new(0.2, -0.5, 0.1),
+                b: Vec3::new(-0.6, 0.9, 0.8),
+                radius: 0.4,
+            }),
+            Shape::Hull(Arc::new(Hull::cube(Vec3::new(0.4, 0.3, 0.5)).unwrap())),
+            of(Round::cylinder(0.5, 0.3, aside)),
+            of(Round::cone(0.5, 0.6, aside)),
+        ];
+        for shape in &shapes {
+            let (_, outer) = shape.inner_and_outer(Vec3::ZERO);
+            for _ in 0..2000 {
+                let from = Pose::new(dice.vec(), dice.turn());
+                let turn = crate::math::turned(from.turn, dice.vec() * 0.2);
+                let to = Pose::new(from.at + dice.vec() * 0.05, turn);
+                let part = to.turn * from.turn.conjugate();
+                let turned = 2.0 * Vec3::new(part.x, part.y, part.z).length() * outer;
+                let way = to.at.distance(from.at) + turned;
+                let (was, is) = (shape.bounds_in(&from), shape.bounds_in(&to));
+                let out = (was.min - is.min).max(is.max - was.max);
+                let out = out.x.max(out.y).max(out.z);
+                assert!(out <= way + 1e-6, "{out} {way} {shape:?}");
+            }
+        }
     }
 
     #[test]

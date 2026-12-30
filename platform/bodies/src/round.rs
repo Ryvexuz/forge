@@ -111,7 +111,12 @@ impl Round {
     }
 
     pub fn bounds(&self) -> Aabb {
-        let up = self.pose.way(Vec3::Y);
+        self.bounds_in(&self.pose)
+    }
+
+    /// The box around it if `pose` were where it is.
+    pub(crate) fn bounds_in(&self, pose: &Pose) -> Aabb {
+        let up = pose.way(Vec3::Y);
         // How far a disc of radius one reaches along each axis.
         let wide = Vec3::ONE - up * up;
         let wide = wide.max(Vec3::ZERO).to_array().map(f32::sqrt);
@@ -121,7 +126,7 @@ impl Round {
             (self.top, self.half_height),
         ];
         let boxes = ends.map(|(r, y)| {
-            let middle = self.pose.at + up * y;
+            let middle = pose.at + up * y;
             (middle - wide * r, middle + wide * r)
         });
         Aabb {
