@@ -610,6 +610,13 @@ fn middle_of(shape: &Shape) -> Vec3 {
     }
 }
 
+/// How far a shape reaches behind a plane.
+fn deepest(cloud: &Cloud, place: &Place, point: DVec3, normal: DVec3) -> f64 {
+    let points = (0..cloud.count()).map(|i| place.point(cloud.point(i as u8)));
+    let deep = points.map(|p| (point - p).dot(normal));
+    deep.fold(f64::NEG_INFINITY, f64::max) + f64::from(cloud.radius)
+}
+
 /// A shape on its way.
 struct Mover<'a> {
     cloud: Cloud<'a>,
@@ -657,16 +664,18 @@ impl<'a> Mover<'a> {
         let there = path.at(0.0);
         let middles = self.middles.map(|m| there.point_in(m));
         let reach = f64::from(self.outer) + 2.0 * f64::from(SLOP);
-        let core = 0.5 * f64::from(self.inner);
         let mut first: Option<Impact> = None;
         Surface::of(other)?.each_triangle(&boxed(*area, &from_there), triangles, |_, corners| {
             let [a, b, c] = corners.map(DVec3::from);
             let up = (b - a).cross(c - a);
             let up = up * (1.0 / up.length());
             let [begins, ends] = middles.map(|m| (m - a).dot(up));
-            // From behind there is nothing. Who stays far in front, or whose core ends on the front
-            // side, does not pass through and is left to contacts.
-            if begins < 0.0 || begins.min(ends) > reach || ends > core {
+            // From behind there is nothing, and who stays far in front does not meet it.
+            if begins < 0.0 || begins.min(ends) > reach {
+                return;
+            }
+            let (corner, front) = (there.point(a), there.way(up));
+            if self.left_to_contacts([begins, ends], corner, front, 0.0) {
                 return;
             }
             let most = first.map_or(most, |hit| hit.part);
@@ -678,6 +687,21 @@ impl<'a> Mover<'a> {
             }
         });
         first
+    }
+
+    /// Whether contacts can deal with it although it sinks into what lies behind a plane, `thick` deep,
+    /// so that it need not stop and lose the rest of the step. `ways` is how far in front its middle
+    /// begins and ends.
+    ///
+    /// Its middle has to end well in front. And it slides along, or no end of it comes out at the back:
+    /// contacts would push it out again, but a door must not be seen through a wall for a moment, nor
+    /// touch what is behind.
+    fn left_to_contacts(&self, ways: [f64; 2], point: DVec3, normal: DVec3, thick: f64) -> bool {
+        let ([begins, ends], inner) = (ways, f64::from(self.inner));
+        let core = 0.5 * inner;
+        ends > core
+            && (begins - ends < core
+                || deepest(&self.cloud, &self.path.at(1.0), point, normal) <= thick.max(inner))
     }
 
     fn meets_convex(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
@@ -694,11 +718,11 @@ impl<'a> Mover<'a> {
             (self.floors).hide(point, normal, corners, other.radius.into())
         };
         if hit.part > 0.0 && !hidden() {
-            // Whatever is met is all behind the plane through the point. If the core still ends on
-            // the front side, it has not passed through and is left to contacts.
+            // Whatever is met is all behind the plane through the point.
             let (normal, point) = (DVec3::from(hit.normal), DVec3::from(hit.point));
-            let ends = (self.middles[1] - point).dot(normal);
-            return (ends <= core).then_some(hit);
+            let ways = self.middles.map(|m| (m - point).dot(normal));
+            let deep = deepest(other, &place.at(0.0), point, normal);
+            return (!self.left_to_contacts(ways, point, normal, deep)).then_some(hit);
         }
         // They touch already, or would not. Then at least the middle must stay on its side.
         let middle = Cloud::ball(self.middle, 0.0);
@@ -1081,6 +1105,60 @@ pub(crate) mod tests {
         }
         // 16 m in a room of 8 m always end at a wall.
         assert_eq!(stopped, 60 * fast.len());
+    }
+
+    /// What is long comes to a thin wall end first and must not be seen on the other side, not even for
+    /// a moment, though its middle stays far in front. In thick ground it may sink for contacts to push
+    /// it out, as stopping it there would tear at its joints.
+    #[test]
+    fn nothing_long_pokes_through_a_wall() {
+        let mut dice = Dice::new(17);
+        for long in [
+            Vec3::new(1.5, 0.02, 0.02),
+            Vec3::new(0.4, 0.006, 0.006),
+            Vec3::new(1.0, 0.45, 0.02),
+        ] {
+            let slim = long.y.min(long.z);
+            for speed in [5.0, 20.0, 40.0, 100.0, 1000.0] {
+                for _ in 0..40 {
+                    let mut scene = Scene::new();
+                    let wall = cube(Vec3::new(0.005, 9.0, 9.0));
+                    scene.add(Kind::Static, wall, at(0.005, 0.0, 0.0));
+                    let way = speed / 60.0;
+                    let turn = Quat::new(1.0, 0.0, 0.0, dice.range(-0.05, 0.05)).normalize();
+                    let front = |pose: &Pose| {
+                        let ends = (0..8).map(|k| {
+                            let side = |bit: i32| if k >> bit & 1 == 1 { 1.0 } else { -1.0 };
+                            let corner = long * Vec3::new(side(0), side(1), side(2));
+                            pose.point(corner).x
+                        });
+                        ends.fold(f32::MIN, f32::max)
+                    };
+                    let mut pose = Pose::new(Vec3::ZERO, turn);
+                    // Its foremost corner begins a little before the wall.
+                    pose.at.x = -front(&pose) - 0.02 - dice.range(0.0, 0.9) * way;
+                    let i = scene.add(Kind::Dynamic, cube(long), pose);
+                    scene.fly(i, Vec3::X * way, Vec3::ZERO);
+                    scene.stop(&Pool::one(), &[i as u32]);
+                    let end = front(&scene.bodies[i].pose);
+                    assert!(
+                        end < slim.max(0.01) + SLOP,
+                        "{long:?} at {speed} m/s: {end}"
+                    );
+                }
+            }
+        }
+        let mut scene = Scene::new();
+        let ground = cube(Vec3::new(9.0, 0.5, 9.0));
+        scene.add(Kind::Static, ground, at(0.0, -0.5, 0.0));
+        let shin = Shape::Capsule(crate::shape::Capsule {
+            a: Vec3::Y * -0.14,
+            b: Vec3::Y * 0.14,
+            radius: 0.065,
+        });
+        let i = scene.add(Kind::Dynamic, shin, at(0.0, 0.21, 0.0));
+        scene.fly(i, Vec3::Y * -0.1, Vec3::ZERO);
+        assert_eq!(scene.stop(&Pool::one(), &[i as u32]), []);
     }
 
     /// What slides over the ground is not held up by it, also when gravity pressed it in a little or it
