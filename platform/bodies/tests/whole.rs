@@ -1,0 +1,177 @@
+//! What holds for the engine as a whole: the same bits for any number of threads, copies that go on
+//! as the original would, and lists that fit together whatever happens.
+
+mod common;
+
+use bodies::body::{BodyId, Kind};
+use bodies::collider::Filter;
+use bodies::math::{Pose, Vec3};
+use bodies::world::{NewBody, NewCollider, World};
+use common::*;
+use threads::Pool;
+
+#[test]
+fn threads_change_nothing() {
+    let run = |threads: usize| {
+        let mut world = world_with(Pool::new(threads));
+        heap(&mut world, 500, Vec3::ZERO);
+        let mut hashes = Vec::new();
+        for _ in 0..12 {
+            steps(&mut world, 10);
+            hashes.push((hash(&world), world.events().len()));
+        }
+        world.check();
+        hashes
+    };
+    let one = run(1);
+    for threads in [2, 5, 12] {
+        assert_eq!(run(threads), one, "{threads} threads");
+    }
+}
+
+#[test]
+fn a_copy_goes_on_as_the_original() {
+    let mut world = world();
+    heap(&mut world, 200, Vec3::ZERO);
+    for _ in 0..4 {
+        steps(&mut world, 25);
+        let mut copy = world.clone();
+        steps(&mut world, 25);
+        steps(&mut copy, 25);
+        copy.check();
+        assert_eq!(hash(&copy), hash(&world));
+        assert_eq!(copy.events(), world.events());
+        world = copy;
+    }
+}
+
+#[test]
+fn ten_kilometres_away_a_heap_lies_as_well() {
+    // How high it lies on average, how fast its fastest is, and how many are awake.
+    let run = |middle: Vec3| {
+        let mut world = world();
+        heap(&mut world, 150, middle);
+        steps(&mut world, 900);
+        world.check();
+        let (mut height, mut fastest, mut awake) = (0.0, 0.0f32, 0);
+        for (_, body) in world.bodies().filter(|(_, b)| b.kind == Kind::Dynamic) {
+            let from = body.pose.at - middle;
+            assert!(from.x.abs() < 4.0 && from.z.abs() < 4.0, "{from:?}");
+            assert!(from.y > 0.1, "{from:?}");
+            height += from.y / 150.0;
+            fastest = fastest.max(body.velocity.length());
+            awake += usize::from(body.is_awake());
+        }
+        (height, fastest, awake)
+    };
+    let (near, far) = (run(Vec3::ZERO), run(v(10_000.0, 0.0, -10_000.0)));
+    println!("{near:?} {far:?}");
+    assert!((near.0 - far.0).abs() < 0.05, "{near:?} {far:?}");
+    assert!(near.1 < 0.5 && far.1 < 0.5, "{near:?} {far:?}");
+}
+
+/// Anything a game may do between two steps, at random, with everything looked through after each.
+#[test]
+fn a_thousand_changes_leave_everything_in_order() {
+    let mut world = world();
+    let ground = floor(&mut world);
+    let mut dice = Dice(3);
+    let mut all: Vec<BodyId> = Vec::new();
+    for round in 0..1000 {
+        let pick = |dice: &mut Dice, all: &[BodyId]| all[dice.below(all.len())];
+        match dice.below(16) {
+            _ if all.len() < 40 => all.push(random_body(&mut world, &mut dice)),
+            0..5 if all.len() < 120 => all.push(random_body(&mut world, &mut dice)),
+            5 | 6 => {
+                let gone = all.swap_remove(dice.below(all.len()));
+                world.remove_body(gone).unwrap();
+            }
+            7 => {
+                let id = pick(&mut dice, &all);
+                world.set_pose(id, random_pose(&mut dice)).unwrap();
+            }
+            8 => {
+                let id = pick(&mut dice, &all);
+                let kind = [Kind::Static, Kind::Kinematic, Kind::Dynamic][dice.below(3)];
+                world.set_kind(id, kind).unwrap();
+            }
+            9 => {
+                let id = pick(&mut dice, &all);
+                let extra = NewCollider::new(ball(0.2 + 0.1 * dice.side()));
+                world.add_collider(id, &extra).unwrap();
+            }
+            10 => {
+                let id = pick(&mut dice, &all);
+                let last = world.colliders_of(id).last();
+                if let Some(collider) = last {
+                    world.remove_collider(collider).unwrap();
+                }
+            }
+            11 => {
+                let id = pick(&mut dice, &all);
+                let group = dice.below(3) as u32;
+                let filter = Filter {
+                    group,
+                    ..Filter::default()
+                };
+                let first = world.colliders_of(id).next();
+                if let Some(collider) = first {
+                    world.set_filter(collider, filter).unwrap();
+                }
+            }
+            12 => {
+                let id = pick(&mut dice, &all);
+                world.sleep(id).unwrap();
+            }
+            13 => {
+                let id = pick(&mut dice, &all);
+                world.wake(id).unwrap();
+            }
+            _ => {
+                let id = pick(&mut dice, &all);
+                if world.body(id).unwrap().kind != Kind::Static {
+                    let (way, spin) = (dice.way() * 4.0, dice.way() * 3.0);
+                    world.set_velocity(id, way, spin).unwrap();
+                }
+            }
+        }
+        world.check();
+        if round % 2 == 0 {
+            world.step(DT).unwrap();
+            world.check();
+        }
+    }
+    all.into_iter()
+        .for_each(|id| world.remove_body(id).unwrap());
+    world.remove_body(ground).unwrap();
+    world.check();
+    world.step(DT).unwrap();
+    assert_eq!(world.bodies().count(), 0);
+}
+
+fn random_pose(dice: &mut Dice) -> Pose {
+    let at = dice.way() * 3.0 + v(0.0, 3.0, 0.0);
+    Pose::new(at, dice.turn())
+}
+
+fn random_body(world: &mut World, dice: &mut Dice) -> BodyId {
+    let shape = match dice.below(3) {
+        0 => ball(0.3 + 0.2 * dice.side()),
+        1 => capsule(0.3, 0.2),
+        _ => cube(v(0.4, 0.3, 0.5)),
+    };
+    let kind = [Kind::Dynamic, Kind::Dynamic, Kind::Dynamic, Kind::Kinematic][dice.below(4)];
+    let new = NewBody {
+        kind,
+        ..dynamic(random_pose(dice))
+    };
+    let id = add(world, &new, shape).0;
+    if dice.below(8) == 0 {
+        let sensor = NewCollider {
+            sensor: true,
+            ..NewCollider::new(ball(0.8))
+        };
+        world.add_collider(id, &sensor).unwrap();
+    }
+    id
+}

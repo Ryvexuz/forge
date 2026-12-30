@@ -12,14 +12,31 @@ impl World {
     }
 
     /// Puts a dynamic body to sleep at once, with everything that it holds or is held by. The next
-    /// thing that touches one of them wakes them all.
+    /// thing that touches one of them wakes them all. If something that moves by itself touches one
+    /// already, nothing happens.
     pub fn sleep(&mut self, id: BodyId) -> Result<(), Error> {
         let index = self.find_body(id)?;
         let island = self.bodies[index as usize].island;
         if island != NONE && self.islands.get(island).awake {
-            self.rest_island(island);
+            let bodies = &self.islands.get(island).bodies;
+            if !bodies.iter().any(|&body| self.is_carried(body)) {
+                self.rest_island(island);
+            }
         }
         Ok(())
+    }
+
+    /// Whether an awake kinematic body touches or holds it.
+    fn is_carried(&self, index: u32) -> bool {
+        let body = &self.bodies[index as usize];
+        let contacts = body.contacts.iter().map(|&c| &self.contacts[c as usize]);
+        let solid = contacts.filter(|c| c.is_touching() && c.flags & contact::SENSOR == 0);
+        let joints = body.joints.iter().map(|&j| self.joints[j as usize].bodies);
+        let mut pairs = solid.map(|c| c.bodies).chain(joints).flatten();
+        pairs.any(|other| {
+            let other = self.bodies.get(other as usize);
+            other.is_some_and(|other| other.kind == Kind::Kinematic && other.is_awake())
+        })
     }
 
     /// A body that is new, or of a new kind, takes its place among the awake.

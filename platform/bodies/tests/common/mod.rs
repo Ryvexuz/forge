@@ -80,6 +80,44 @@ pub fn height(world: &World, body: BodyId) -> f32 {
     world.body(body).expect("it is there").pose.at.y
 }
 
+/// Boxes, balls and capsules that fall on a heap in a yard, `count` of them.
+pub fn heap(world: &mut World, count: usize, middle: Vec3) {
+    let mut dice = Dice(count as u64);
+    let place = |x: f32, y: f32, z: f32| {
+        let mut pose = at(x, y, z);
+        pose.at += middle;
+        pose
+    };
+    let mut wall = |pose, half| {
+        let stands = NewBody {
+            pose,
+            ..NewBody::default()
+        };
+        add(world, &stands, cube(half));
+    };
+    wall(place(0.0, -0.5, 0.0), v(20.0, 0.5, 20.0));
+    for side in [-4.0, 4.0] {
+        wall(place(side, 3.0, 0.0), v(0.5, 4.0, 4.5));
+        wall(place(0.0, 3.0, side), v(4.5, 4.0, 0.5));
+    }
+    for i in 0..count {
+        let (x, z) = (i % 6, i / 6 % 6);
+        let shape = match i % 5 {
+            0 => ball(0.3),
+            1 => capsule(0.25, 0.2),
+            2 => cube(v(0.5, 0.15, 0.3)),
+            _ => cube(Vec3::splat(0.28)),
+        };
+        let mut pose = place(
+            x as f32 - 2.5 + 0.1 * dice.side(),
+            1.0 + (i / 36) as f32,
+            z as f32 - 2.5 + 0.1 * dice.side(),
+        );
+        pose.turn = dice.turn();
+        add(world, &dynamic(pose), shape);
+    }
+}
+
 /// All there is to see of the bodies, in one number.
 pub fn hash(world: &World) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
