@@ -23,6 +23,7 @@ pub use collide::{collide, material};
 pub use height::Height;
 pub use mesh::Mesh;
 pub use ray::RayHit;
+pub(crate) use triangle::level;
 
 use crate::math::{Aabb, Vec3};
 use crate::shape::Shape;

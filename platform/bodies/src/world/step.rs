@@ -6,6 +6,7 @@ use super::contacts::{NEWS, near, roused};
 use super::joints::held_apart;
 use super::*;
 use crate::contact::flag as contact;
+use crate::hidden::{self, Around};
 use crate::refresh::refresh;
 use crate::shared::each_of;
 use crate::solver::{self, Solving};
@@ -15,6 +16,8 @@ use crate::sweep::{self, Stopping, stop_fast};
 /// Contacts and bodies that go to a thread at once.
 const CONTACTS: usize = 32;
 const BODIES: usize = 64;
+/// In what a contact says about itself: it holds a body on something that cannot be pushed.
+const HOLDS: u8 = 1 << 7;
 /// Bodies of islands that are looked through in one step for whether they fell apart. One island is
 /// looked through however large it is.
 const SPLIT: usize = 1000;
@@ -192,9 +195,52 @@ impl World {
                 if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
                     changed |= NEWS;
                 }
+                let holds = contact::TOUCHING | contact::FIXED;
+                if one.flags & (holds | contact::SENSOR) == holds {
+                    changed |= HOLDS;
+                }
                 changed
             },
         );
+        self.hide_seams(scratch);
+    }
+
+    /// Finds the bodies that lie on several others that cannot be pushed, and takes away what only
+    /// seems to stick out between those.
+    fn hide_seams(&mut self, scratch: &mut Scratch) {
+        let on = &mut scratch.left;
+        on.clear();
+        for (&index, changed) in scratch.contacts.iter().zip(&mut scratch.changed) {
+            if *changed & HOLDS != 0 {
+                *changed &= !HOLDS;
+                let [a, b] = self.contacts[index as usize].bodies;
+                let pushed = self.bodies[a as usize].kind == Kind::Dynamic;
+                on.push(if pushed { a } else { b });
+            }
+        }
+        on.sort_unstable();
+        // Only those that are there more than once, and those once.
+        let mut kept = 0;
+        for i in 1..on.len() {
+            if on[i] == on[i - 1] && (kept == 0 || on[kept - 1] != on[i]) {
+                on[kept] = on[i];
+                kept += 1;
+            }
+        }
+        on.truncate(kept);
+        let around = Around {
+            bodies: &self.bodies,
+            colliders: &self.colliders,
+        };
+        let contacts = &self.contacts;
+        self.config.pool.change(on, BODIES, |one| {
+            if !hidden::any(&around.bodies[*one as usize], around, contacts) {
+                *one = NONE;
+            }
+        });
+        for &one in on.iter().filter(|&&one| one != NONE) {
+            hidden::hide(&around.bodies[one as usize], around, &mut self.contacts);
+        }
     }
 
     /// Looks at each body once after it moved: does it rest, is it fast, did it leave its boxes?
@@ -254,6 +300,7 @@ impl World {
             bodies: &mut self.bodies,
             fast: &scratch.fast,
             colliders,
+            contacts: &self.contacts,
             broad: &self.broad,
         };
         let keep = |bodies: &[Body], a: u32, b: u32| {

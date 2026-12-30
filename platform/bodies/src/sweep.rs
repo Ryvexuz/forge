@@ -10,7 +10,9 @@ use threads::Pool;
 use crate::body::{Body, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
+use crate::contact::Contact;
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
+use crate::hidden::{Around, Floors};
 use crate::manifold::Cache;
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, unit};
 use crate::shape::Shape;
@@ -426,6 +428,7 @@ struct Share {
     to: usize,
     stops: Vec<Stop>,
     triangles: Vec<u32>,
+    floors: Floors,
 }
 
 /// What [`stop_fast`] keeps between steps, so that it does not ask for memory in each.
@@ -461,6 +464,8 @@ pub struct Stopping<'a> {
     /// Indices of those with [`flag::FAST`].
     pub fast: &'a [u32],
     pub colliders: &'a [Collider],
+    /// What the bodies lay on when the step began.
+    pub contacts: &'a [Contact],
     pub broad: &'a Broad,
 }
 
@@ -485,6 +490,7 @@ pub fn stop_fast<'s>(
         bodies,
         fast,
         colliders,
+        contacts,
         broad,
     } = stopping;
     let count = fast.len().div_ceil(GRAIN);
@@ -500,7 +506,13 @@ pub fn stop_fast<'s>(
     let seen: &[Body] = bodies;
     pool.change(shares, 1, |share| {
         for &body in &fast[share.from..share.to] {
-            let stop = first_stop(body, seen, colliders, broad, &keep, &mut share.triangles);
+            let around = Around {
+                bodies: seen,
+                colliders,
+            };
+            (share.floors).find(&seen[body as usize], around, contacts);
+            let (floors, triangles) = (&share.floors, &mut share.triangles);
+            let stop = first_stop(body, around, broad, &keep, floors, triangles);
             share.stops.extend(stop);
         }
     });
@@ -527,10 +539,10 @@ fn put_back(body: &mut Body, part: f32, step: &Step) {
 
 fn first_stop(
     index: u32,
-    bodies: &[Body],
-    colliders: &[Collider],
+    Around { bodies, colliders }: Around,
     broad: &Broad,
     keep: &impl Fn(&[Body], u32, u32) -> bool,
+    floors: &Floors,
     triangles: &mut Vec<u32>,
 ) -> Option<Stop> {
     let body = &bodies[index as usize];
@@ -544,7 +556,7 @@ fn first_stop(
         let far = (bounds.min - body.local_centre).abs();
         let far = far.max((bounds.max - body.local_centre).abs()).length();
         // Surfaces are never pushed, so none of them comes here.
-        let Some(mover) = Mover::new(&collider.shape, &sweep) else {
+        let Some(mover) = Mover::new(&collider.shape, &sweep, floors) else {
             continue;
         };
         if collider.sensor || !bullet && sweep.moves(far) <= FAST_PART * mover.inner {
@@ -608,10 +620,11 @@ struct Mover<'a> {
     /// Radius of a ball about the middle that is all inside, and of one that has all inside.
     inner: f32,
     outer: f32,
+    floors: &'a Floors,
 }
 
 impl<'a> Mover<'a> {
-    fn new(shape: &'a Shape, sweep: &Sweep) -> Option<Self> {
+    fn new(shape: &'a Shape, sweep: &Sweep, floors: &'a Floors) -> Option<Self> {
         let middle = middle_of(shape);
         let path = Path::from(sweep);
         let (inner, outer) = shape.inner_and_outer(middle);
@@ -622,6 +635,7 @@ impl<'a> Mover<'a> {
             middle,
             inner,
             outer,
+            floors,
         })
     }
 
@@ -672,7 +686,15 @@ impl<'a> Mover<'a> {
         let (slop, core) = (f64::from(SLOP), 0.5 * f64::from(self.inner));
         let gap = [slop.max(radii), 0.25 * slop];
         let hit = meet(other, place, &self.cloud, &self.path, most.into(), gap)?;
-        if hit.part > 0.0 {
+        // The end of the next tile of the ground is not in the way.
+        let hidden = || {
+            let there = place.at(0.0);
+            let corners = (0..other.count()).map(|i| there.point(other.point(i as u8)));
+            let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
+            let point = point - normal * (0.5 * slop);
+            (self.floors).hide(point, normal, corners, other.radius.into())
+        };
+        if hit.part > 0.0 && !hidden() {
             // Whatever is met is all behind the plane through the point. Who only sinks a little towards
             // it and ends well in front slides along, and has not gone through.
             let (normal, point) = (DVec3::from(hit.normal), DVec3::from(hit.point));
@@ -680,7 +702,7 @@ impl<'a> Mover<'a> {
             let slides = begins - ends < core && ends > core;
             return (!slides).then_some(hit);
         }
-        // They touch already. Then at least the middle must stay on its side.
+        // They touch already, or would not. Then at least the middle must stay on its side.
         let middle = Cloud::ball(self.middle, 0.0);
         let place_other = place.at(0.0);
         let start = place_other.seen(&self.path.at(0.0));
@@ -919,6 +941,7 @@ pub(crate) mod tests {
                 bodies: &mut self.bodies,
                 fast,
                 colliders: &self.colliders,
+                contacts: &[],
                 broad: &self.broad,
             };
             stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()

@@ -20,8 +20,10 @@ use crate::tree::within;
 use crate::tuning::{BOX_MARGIN, MOST_MANIFOLDS, POINTS, SLOP, SPECULATIVE, SURFACE_REST};
 
 /// Cosine of the angle up to which two manifolds, and the triangles under them, count as one plane:
-/// about 5°.
-const ONE_PLANE: f32 = 0.996;
+/// 0.2°. All of it gets the normal of one, so with more a body feels slopes that are not there.
+const ONE_PLANE: f32 = 0.999_994;
+/// The same if there would be too many otherwise: 5°.
+const ABOUT_ONE_PLANE: f32 = 0.996;
 /// Overlap from which on the triangle that has the better normal may no longer see the shape.
 const DEEP: f32 = 2.0 * SLOP;
 
@@ -396,26 +398,9 @@ fn join(
         flat,
         ..
     } = memory;
-    planes.clear();
-    for found in touches.iter_mut() {
-        let least = least(&spots[found.first..][..found.count]);
-        let same = |p: &OnePlane| {
-            p.normal.dot(found.normal) > ONE_PLANE && p.front.dot(found.front) > ONE_PLANE
-        };
-        found.plane = planes.iter().position(same).unwrap_or(planes.len());
-        if let Some(plane) = planes.get_mut(found.plane) {
-            if least < plane.least {
-                (plane.least, plane.triangle) = (least, found.triangle);
-            }
-        } else {
-            planes.push(OnePlane {
-                normal: found.normal,
-                front: found.front,
-                triangle: found.triangle,
-                least,
-                keep: true,
-            });
-        }
+    sort_out(touches, spots, planes, ONE_PLANE);
+    if planes.len() > MOST_MANIFOLDS {
+        sort_out(touches, spots, planes, ABOUT_ONE_PLANE);
     }
     if planes.len() > MOST_MANIFOLDS {
         keep_the_best(planes, pose);
@@ -454,6 +439,30 @@ fn join(
             }
         }
         out.push(manifold);
+    }
+}
+
+/// Puts each touch into the first plane whose normal it has, but for an angle with this cosine.
+fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, cos: f32) {
+    planes.clear();
+    for found in touches {
+        let least = least(&spots[found.first..][..found.count]);
+        let same =
+            |p: &OnePlane| p.normal.dot(found.normal) > cos && p.front.dot(found.front) > cos;
+        found.plane = planes.iter().position(same).unwrap_or(planes.len());
+        if let Some(plane) = planes.get_mut(found.plane) {
+            if least < plane.least {
+                (plane.least, plane.triangle) = (least, found.triangle);
+            }
+        } else {
+            planes.push(OnePlane {
+                normal: found.normal,
+                front: found.front,
+                triangle: found.triangle,
+                least,
+                keep: true,
+            });
+        }
     }
 }
 

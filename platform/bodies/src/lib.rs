@@ -17,6 +17,7 @@ pub mod contact;
 pub mod distance;
 pub mod events;
 pub mod graph;
+mod hidden;
 pub mod hull;
 pub mod island;
 pub mod joint;
