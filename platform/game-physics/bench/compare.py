@@ -9,6 +9,9 @@ with the best of them in brackets, and the worst step is the best of them: what 
 in the others. An engine
 `ours:name` is `bin/parity_bodies-name`, for before and after, and with `+alone` after it single bodies may
 rest in a heap that moves.
+
+All runs are added to `runs.jsonl` in the folder. With 0 rounds nothing runs, and the table is made of
+those, so that a long series can be measured in pieces.
 """
 
 import hashlib
@@ -73,13 +76,18 @@ def main():
     for scene in SCENES:
         for threads in THREADS:
             results = {engine: [] for engine in ENGINES}
+            if ROUNDS == 0:
+                with open(os.path.join(FOLDER, "runs.jsonl")) as file:
+                    for one in map(json.loads, file):
+                        if (one["scene"], one["threads"]) == (scene, threads) and one["engine"] in results:
+                            results[one["engine"]].append(one)
             for turn in range(ROUNDS):
                 for engine in ENGINES if turn % 2 == 0 else ENGINES[::-1]:
                     result = run(engine, scene, threads)
                     if result:
                         results[engine].append(result)
                         with open(os.path.join(FOLDER, "runs.jsonl"), "a") as file:
-                            file.write(json.dumps({"scene": scene, **result}) + "\n")
+                            file.write(json.dumps({**result, "scene": scene, "threads": threads, "engine": engine}) + "\n")
             for engine, runs in results.items():
                 if not runs:
                     print(f"| {scene} | {threads} | {engine} | – |")
@@ -97,7 +105,7 @@ def main():
                     f" | {mm('joint_err_m')} | {mm('drift_m')} | {runs[0].get('escaped')} | {middle('mem_mb'):.0f} |",
                     flush=True,
                 )
-                for line in runs[-1]["more"]:
+                for line in runs[-1]["more"] if ROUNDS else []:
                     print(f"  {engine}: {line}", file=sys.stderr)
 
 
