@@ -466,6 +466,44 @@ fn each_triangle_has_its_own_friction() {
     }
 }
 
+/// Two rows of three points on ground of two cells: ice at the left edge and in the middle, asphalt at
+/// the right edge. It gets rougher evenly from the middle to there, whatever the heights are like.
+#[test]
+fn between_its_points_ground_is_mixed() {
+    let height = || Height::new(&[0.0; 6], 3, v(80.0, 1.0, 80.0)).unwrap();
+    for wrong in [vec![0; 5], vec![0; 3], Vec::new()] {
+        assert!(height().with_mixed_materials(3, wrong).is_err());
+    }
+    let mixed = height().with_mixed_materials(3, vec![0, 0, 1, 0, 0, 1]);
+    let mut world = world();
+    let owner = world.add_body(&NewBody::default()).unwrap();
+    let asphalt = Material {
+        friction: 1.0,
+        ..SLIDES
+    };
+    let floor = NewCollider {
+        materials: vec![SLIDES, asphalt],
+        ..NewCollider::new(Shape::Height(Arc::new(mixed.unwrap())))
+    };
+    world.add_collider(owner, &floor).unwrap();
+    let boxes = [-20.0, 10.0, 20.0, 30.0].map(|x| {
+        let mut new = dynamic(at(x, 0.255, 0.0));
+        new.velocity = v(0.0, 0.0, 4.0);
+        (x, place(&mut world, &new, cube(v(0.4, 0.25, 0.4)), SLIDES))
+    });
+    steps(&mut world, 30);
+    for (x, id) in boxes {
+        // The box itself is of ice, so it is held half as much as by the ground alone.
+        let friction = 0.5 * (x / 40.0_f32).max(0.0);
+        let wanted = 4.0 - friction * 9.81 * 0.5;
+        let speed = world.body(id).unwrap().velocity.z;
+        assert!(
+            (speed - wanted).abs() < 0.05,
+            "at {x}: {speed} and not {wanted}"
+        );
+    }
+}
+
 #[test]
 fn a_surface_does_not_fall() {
     let mut world = world();

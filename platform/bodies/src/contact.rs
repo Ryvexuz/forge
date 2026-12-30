@@ -65,9 +65,9 @@ const _: () = assert!(std::mem::offset_of!(Contact, manifold.points) == 3 * 64);
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct SurfaceContact {
     pub manifolds: Vec<Manifold>,
-    /// Which of the collider's materials the triangle under each point is of, for all points of all
-    /// manifolds one after the other. Empty if the surface does not tell them apart.
-    pub materials: Vec<u16>,
+    /// Which of the collider's materials there are under the points of all manifolds, and at how many
+    /// of the points. Empty if the surface does not tell them apart.
+    pub materials: Vec<(u16, f32)>,
     /// For each triangle that was near.
     pub caches: Vec<(u32, Cache)>,
     /// The box, in the space of the surface, that `caches` has all triangles of.

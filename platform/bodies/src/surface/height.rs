@@ -32,8 +32,10 @@ pub struct Height {
     blocks: Vec<Block>,
     /// One bit for each cell, or nothing at all.
     holes: Vec<u64>,
-    /// One for each cell, or nothing at all.
+    /// One for each cell or for each of the points of `mixed`, or nothing at all.
     materials: Vec<u16>,
+    /// Points along x and along z between which materials are mixed.
+    mixed: Option<[usize; 2]>,
     bounds: Aabb,
 }
 
@@ -87,6 +89,7 @@ impl Height {
             blocks: Vec::new(),
             holes: Vec::new(),
             materials: Vec::new(),
+            mixed: None,
             bounds: Aabb::EMPTY,
         };
         let across = columns.div_ceil(SIDE);
@@ -163,7 +166,25 @@ impl Height {
         self.materials = cells
             .map(|i| material(i % self.columns, i / self.columns))
             .collect();
+        self.mixed = None;
         self
+    }
+
+    /// Which of the collider's materials the ground is of at points that reach from edge to edge, row
+    /// by row with `columns` along x. There can be more or fewer than of the heights. Between them the
+    /// materials are mixed.
+    pub fn with_mixed_materials(
+        mut self,
+        columns: usize,
+        points: Vec<u16>,
+    ) -> Result<Self, ShapeError> {
+        let rows = points.len().checked_div(columns).unwrap_or(0);
+        if columns < 2 || rows < 2 || rows * columns != points.len() {
+            return Err(ShapeError::WrongLists);
+        }
+        self.mixed = Some([columns, rows]);
+        self.materials = points;
+        Ok(self)
     }
 
     pub fn bounds(&self) -> Aabb {
@@ -303,10 +324,24 @@ impl Height {
         (inside && self.is_there(other)).then_some((other, edge))
     }
 
-    #[inline]
-    pub(super) fn material(&self, triangle: u32) -> u16 {
-        let material = self.materials.get(triangle as usize / 2);
-        material.copied().unwrap_or(0)
+    /// The materials at a place on a triangle, and how much of each.
+    pub(super) fn materials(&self, triangle: u32, at: Vec3) -> [(u16, f32); 4] {
+        let Some(points) = self.mixed else {
+            let material = self.materials.get(triangle as usize / 2);
+            return [(material.copied().unwrap_or(0), 0.25); 4];
+        };
+        let [(x, u), (z, v)] = [(0, at.x), (1, at.z)].map(|(axis, at)| {
+            let whole = self.cell[axis] * [self.columns, self.rows][axis] as f32;
+            let last = (points[axis] - 1) as f32;
+            let along = ((at - self.start[axis]) / whole * last).clamp(0.0, last);
+            let first = (along as usize).min(points[axis] - 2);
+            (first, along - first as f32)
+        });
+        [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(right, down)| {
+            let part = |far: usize, part: f32| if far == 1 { part } else { 1.0 - part };
+            let number = self.materials[(z + down) * points[0] + x + right];
+            (number, part(right, u) * part(down, v))
+        })
     }
 
     pub(super) fn has_materials(&self) -> bool {

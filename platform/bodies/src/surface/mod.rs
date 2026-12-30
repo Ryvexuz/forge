@@ -89,12 +89,18 @@ impl<'a> Surface<'a> {
         }
     }
 
-    /// Which of the collider's materials a triangle has.
-    #[inline]
-    pub fn material(&self, triangle: u32) -> u16 {
-        match self {
-            Self::Mesh(mesh, _) => mesh.material(triangle),
-            Self::Height(height) => height.material(triangle),
+    /// Adds to `sum` which of the collider's materials there are at a place on a triangle, and how
+    /// much of each: one in all.
+    pub fn add_materials(&self, triangle: u32, at: Vec3, sum: &mut Vec<(u16, f32)>) {
+        let found = match self {
+            Self::Mesh(mesh, _) => [(mesh.material(triangle), 0.25); 4],
+            Self::Height(height) => height.materials(triangle, at),
+        };
+        for (number, part) in found.into_iter().filter(|(_, part)| *part > 0.0) {
+            match sum.iter_mut().find(|(known, _)| *known == number) {
+                Some((_, parts)) => *parts += part,
+                None => sum.push((number, part)),
+            }
         }
     }
 

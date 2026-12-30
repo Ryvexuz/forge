@@ -66,8 +66,9 @@ pub fn material(seen: &SurfaceContact, all: &[Material]) -> Option<Material> {
         rolling: 0.0,
         belt: Vec3::ZERO,
     };
-    let part = 1.0 / seen.materials.len() as f32;
-    for &number in &seen.materials {
+    let whole: f32 = seen.materials.iter().map(|(_, part)| part).sum();
+    for &(number, part) in &seen.materials {
+        let part = part / whole;
         let one = &all[usize::from(number).min(last)];
         sum.friction += part * one.friction;
         sum.bounce += part * one.bounce;
@@ -435,7 +436,7 @@ fn join(
                 feature: spot.feature,
             };
             if !one_material {
-                seen.materials.push(surface.material(spot.triangle));
+                surface.add_materials(spot.triangle, point.at, &mut seen.materials);
             }
         }
         out.push(manifold);
