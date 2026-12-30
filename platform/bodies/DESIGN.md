@@ -16,7 +16,8 @@ of threads.
 | Quick rejection of far pairs, compact bodies and contacts | Jolt | a third of Rapier's memory |
 | Swing and twist limits, motors that go to a pose | Jolt | ragdolls that hold a pose |
 | Same bits everywhere, always on instead of an option | Rapier's idea | replays and network play between different computers; costs nothing without fused multiply-add |
-| One body asleep by itself, load on each contact, seams between tiles of ground, water, tyres, characters | ours, in `game-physics` | they stay and get this underneath |
+| One body asleep by itself in a heap that moves | ours | a heap that something stirs costs what is stirred, see below |
+| Load on each contact, seams between tiles of ground, water, tyres, characters | ours, in `game-physics` | they stay and get this underneath |
 
 Code follows Box3D (MIT, © Erin Catto) in many places, and Jolt (MIT, © Jorrit Rouwe) and Parry
 (Apache-2.0, © Dimforge) in some. A file that follows one says so in its first lines, and the notices
@@ -32,9 +33,29 @@ are in `THIRD_PARTY_NOTICES.md`.
 3. **Solve**: awake bodies' velocities go into dense `State`s. For each substep: gravity and damping,
    warm start, push (corrects overlap), move, relax (takes the correction's speed away again).
    Then bounces, and impulses go back to the contacts.
-4. **Finish**: new poses and boxes. Whatever moved far for its size is swept against what stands,
-   and stopped where it would have passed through. What stayed still long enough sleeps.
+4. **Finish**: new poses. Whatever moved far for its size is swept against what stands, and stopped
+   where it would have passed through; bullets come last and are swept against everything. Boxes in
+   the tree are made anew only for bodies that moved further than their `roam`, the room that was
+   left, and only contacts of such bodies (`NEW_BOX`) compare boxes in the next step. What stayed
+   still long enough sleeps.
 5. **Events**: began, ended, sensors, broken joints.
+
+## Sleep
+
+Bodies that touch or are joined are an island, and an island in which all are still sleeps: it costs
+nothing until something wakes it. In a big heap that something stirs, that never happens. So with
+`Config::rest_alone`, which is on, a body that is still for `sleep_after` rests by itself:
+
+- The solver counts it with its own mass but does not move it (`Solving::resting`). Were it as heavy
+  as the ground, its neighbours would press on it twice as hard and nothing would come to rest.
+- Each of its contacts remembers the load it carried then (`RESTED`). Once a load differs by more
+  than `REST_LOAD` allows, or a contact begins or ends, the body wakes.
+- A blow has to go through a row of resting bodies as through moving ones, so a big change of load
+  wakes all within `REST_REACH` contacts at once.
+- Bodies on joints rest only with their whole island: a ragdoll with one arm asleep looks broken.
+
+An island is split only when a part of it could sleep, those that waited longest first and at most
+`SPLIT` bodies in a step. With `rest_alone` only islands with joints need it.
 
 ## Rules of the whole crate
 
@@ -85,6 +106,7 @@ The solver takes what it needs and owns the threads while it runs:
         pub pool: &'a Pool,
         pub bodies: &'a mut [Body],
         pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
+        pub resting: &'a [u32],        // asleep by themselves: they weigh, but do not move
         pub contacts: &'a mut [Contact],
         pub joints: &'a mut [Joint],   // `bodies[0]` may be `NONE`, the world
         pub graph: &'a Graph,          // every contact and joint that is to be solved
