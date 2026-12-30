@@ -514,8 +514,8 @@ asset pipe_wrench model "props/pipe_wrench.glb"
   bytes 398640
 
 asset plan_script script "scripts/lib/plan.luau"
-  sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
-  bytes 3682
+  sha256 007fb995fc03f0372c252da7dbce26d940833d1fac5ec8231dd24633bc0823ae
+  bytes 4247
 
 asset plate_color_texture texture "textures/plate_color.jpg"
   sha256 4102e56d0bb4b8ab008005f5f8350ffc4098df360d304b27fa9a2a34bbf3f675

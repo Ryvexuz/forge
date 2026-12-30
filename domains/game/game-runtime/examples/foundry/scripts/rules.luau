@@ -29,6 +29,7 @@ replicate({
 	cards = "all",
 	won = "all",
 	kills = "all",
+	steam_kills = "all", -- how many of them the steam guns broke
 	seconds = "all",
 	score = "all",
 	grade = "all",
@@ -53,7 +54,7 @@ local function deal()
 	local pool = table.clone(plan.card_names)
 	local free = false
 	for _, site in world.find_all("site") do
-		free = free or not site:get("ready")
+		free = free or site:get("level") < #plan.gun_costs
 	end
 	local broken = false
 	for _, place in world.find_all("place") do
@@ -150,6 +151,7 @@ function start()
 	entity:set("iron", plan.iron)
 	entity:set("iron_most", plan.iron)
 	entity:set("kills", 0)
+	entity:set("steam_kills", 0)
 	entity:set("seconds", 0)
 	entity:set("score", 0)
 	entity:set("hits", 0)
@@ -167,9 +169,10 @@ function fixed_update(dt)
 	local phase = entity:get("phase")
 	local cooling = plan.heat_per_second * grade().cooling * state.bellows
 	add("heat", -cooling * dt * (if phase == "fight" then 1 else 0.35))
-	if entity:get("heat") <= 0 and phase == "fight" then
+	local heat = entity:get("heat")
+	if heat < plan.cold and phase == "fight" then
 		-- Cold iron cracks.
-		add("iron", -1.2 * dt)
+		add("iron", -plan.cracks * (1 - heat / plan.cold) * state.harm * dt)
 	end
 	if entity:get("iron") <= 0 then
 		finish(false)
@@ -214,11 +217,15 @@ local function take_card(worker, name)
 			end
 		end
 	elseif name == "steam" then
+		-- An empty base first, and then the weakest gun.
+		local weakest = nil
 		for _, site in world.find_all("site") do
-			if not site:get("ready") then
-				site:send("build")
-				break
+			if not weakest or site:get("level") < weakest:get("level") then
+				weakest = site
 			end
+		end
+		if weakest then
+			weakest:send("build")
 		end
 	end
 	audio.play("card", { at = worker.position })
@@ -330,6 +337,9 @@ function on_event(name, data)
 		state.alive -= 1
 		entity:set("left", #state.queue + state.alive)
 		add("kills", 1)
+		if data.steam then
+			add("steam_kills", 1)
+		end
 		add("score", plan.machines[data.kind].score * grade().score)
 		if data.kind == "colossus" then
 			entity:set("boss", nil)
@@ -344,6 +354,7 @@ function on_event(name, data)
 		add("scrap", data)
 	elseif name == "mend" then
 		add("iron", plan.iron_mended, entity:get("iron_most"))
+		add("heat", -plan.iron_heat)
 	elseif name == "ring" and entity:get("phase") == "rest" then
 		-- Whoever does not need the break gets something for it.
 		add("scrap", math.floor(entity:get("clock") / 2))

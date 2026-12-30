@@ -257,11 +257,12 @@ local function chance()
 		end
 	end
 	local site = mates.nearest("site", at, 2.4, function(other)
-		return not other:get("ready")
+		return other:get("level") < #plan.gun_costs
 	end)
 	if site then
-		local cost = plan.gun_cost
-		return `Build a steam gun: {cost} scrap`, 1.6, function()
+		local level = site:get("level")
+		local cost = plan.gun_costs[level + 1]
+		return `{if level == 0 then "Build a steam gun" else "Make the steam gun stronger"}: {cost} scrap`, 1.6, function()
 			rules:send("scrap", -cost)
 			site:send("build")
 		end, scrap < cost
@@ -278,6 +279,9 @@ local function chance()
 		end, scrap < cost
 	end
 	if rules:get("iron") <= rules:get("iron_most") - 5 and vector.magnitude(mates.flat(furnace.position - at)) < 5.2 then
+		if rules:get("heat") < plan.cold then
+			return "!Cold iron cannot be mended. Bring coal", 1.2, function() end, true
+		end
 		local cost = plan.iron_cost
 		return `Mend the furnace: {cost} scrap`, 1.2, function()
 			rules:send("scrap", -cost)

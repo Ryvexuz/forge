@@ -32,11 +32,12 @@ network or type an address. The pause menu of whoever hosts shows the address.
 | Pause | Escape or P | Start |
 
 - **Fire.** Coal from the heap in the yard keeps the furnace hot. A hot fire makes rivets and steam
-  guns stronger; when it is cold, the steam guns stand still. Hands that carry coal cannot shoot.
+  guns stronger. As it gets cold the steam guns slow down, and stop when it is out; the furnace cracks,
+  and cold iron cannot be mended. Hands that carry coal cannot shoot.
 - **Walls.** Machines take the open gates or break brick walls, and so do your rivets. A hole is a
   new way in. Barricades can close the gates.
-- **Scrap** from broken machines and crates pays for walls (10), barricades (15), steam guns (70) and
-  iron for the furnace (10). Barrels blow up.
+- **Scrap** from broken machines and crates pays for walls (10), barricades (15), steam guns (70, then
+  60 and 90 to make one stronger) and iron for the furnace (10, and some of its heat). Barrels blow up.
 - **Between waves** everybody picks one of three cards. The bell calls the next wave early, for scrap.
 - **Machines.** The scrapper saws whatever is next to it. The breaker walks up to a wall and rams it.
   The spitter keeps away and throws slag. The colossus smashes everything, walls too.
@@ -53,6 +54,7 @@ the script that makes it, then `make_levels.py`, because levels hold the size an
 | `make_textures.py`, `make_pictures.py` | surfaces, sky; logo, icons, screen edges |
 | `make_models.py` (with `shapes.py`) | glTF models with joints and animations |
 | `make_workers.py` (with `figures.py`) | the workers, from files of the Rocketbox library that it names |
+| `make_fire.py` | the simulated flames of the furnace |
 | `make_effects.py` | particle effects |
 | `make_sounds.py` | sounds, five layers of music, the sound bank |
 | `make_levels.py` (with `levelfile.py`) | the three levels |
@@ -79,5 +81,6 @@ broadsword-game --level levels/day.bslevel --rehearse rehearsals/coal.txt
 
 | Level | Rehearsals |
 |---|---|
-| `day` | `coal`, `walls`, `mend`, `yard`, `fall`, `breaker`, `gamepad`, `together` (two players), `lose` |
-| `menu` | `menus`, `company` (hosting and joining from the menu), `win` (six waves), `win_night` (seven waves) |
+| `day` | `coal`, `walls`, `yard`, `fall`, `breaker`, `gamepad`, `together` (two players), `lose` |
+| `night` | `mend` |
+| `menu` | `menus`, `company` (hosting and joining from the menu), `win` (six waves), `win_night` (seven waves), `camp` (nobody fetches coal, and that must lose) |

@@ -44,18 +44,28 @@ plan.first_rest = 24
 plan.iron = 100
 plan.heat = 70
 plan.heat_per_second = 0.85
-plan.coal = 34
+plan.coal = 45
 plan.scrap = 40
 plan.wall_cost = 10
 plan.barricade_cost = 15
-plan.gun_cost = 70
-plan.iron_cost, plan.iron_mended = 10, 12
+-- To build a steam gun, and to make it better twice. What a shot of each does.
+plan.gun_costs = { 70, 60, 90 }
+plan.gun_harm = { 11, 17, 25 }
+-- Mending is hot work: it takes this much of the fire's heat, and cold iron cannot be mended.
+plan.iron_cost, plan.iron_mended, plan.iron_heat = 10, 12, 8
 
--- Below `cold`, steam guns stand still and rivets are weak. Above `hot` both are at their best.
+-- Below `cold` rivets are weak, steam guns slow, and the furnace cracks, the faster the colder it is:
+-- `cracks` a second without any heat. Above `hot` rivets and steam guns are at their best.
+plan.cracks = 2.4
 plan.cold, plan.hot = 25, 60
 
 function plan.fire(heat)
 	return if heat < plan.cold then 0.6 elseif heat < plan.hot then 1 else 1.25
+end
+
+-- Shots of a steam gun in a second. It gets slower with the fire and stops only when that is out.
+function plan.steam(heat)
+	return if heat <= 2 then 0 else 0.8 + 3.2 * math.min(1, heat / plan.hot)
 end
 
 -- Cards between waves. Those with `mine` count for whoever takes them, the others for all.
@@ -67,7 +77,7 @@ plan.cards = {
 	plates = { title = "Thick plates", text = "The furnace is mended and holds 30 more.", icon = "icon_shield" },
 	bellows = { title = "New bellows", text = "The fire dies a quarter more slowly.", icon = "icon_flame" },
 	masons = { title = "Masons", text = "All broken walls stand again.", icon = "icon_brick" },
-	steam = { title = "Steam gun", text = "A gun on the next free base.", icon = "icon_gun" },
+	steam = { title = "Steam gun", text = "Another steam gun, or a better one.", icon = "icon_gun" },
 }
 plan.card_names = { "rivets", "jacket", "boots", "heart", "plates", "bellows", "masons", "steam" }
 

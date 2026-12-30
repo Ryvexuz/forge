@@ -144,6 +144,7 @@ local function finish(rules)
 			ui.label { if won then "The iron is poured, and the works go on." else `The machines got through in wave {rules:get("wave")} of {rules:get("waves")}.`, text_size = 24, color = "#d8c6aa", margin = { 0, 0, 0, 12 } },
 			number("Waves held", `{if won then rules:get("wave") else rules:get("wave") - 1} of {rules:get("waves")}`),
 			number("Machines scrapped", rules:get("kills")),
+			number("By steam guns", rules:get("steam_kills")),
 			number("Time", panels.time(rules:get("seconds"))),
 			number("Iron left", `{math.max(0, math.ceil(rules:get("iron")))} of {rules:get("iron_most")}`),
 			ui.row { height = 2, background = "#b8733370", margin = { 0, 6, 0, 6 } },
@@ -333,7 +334,8 @@ function frame_update(dt)
 	if worker:get("strikes") ~= seen.strikes then
 		seen.strikes, seen.strike = worker:get("strikes"), now + 0.09
 	end
-	warn("cold", rules:get("heat") < plan.cold, "The fire is dying! Bring coal", "warn")
+	warn("cold", rules:get("heat") < plan.cold, "The fire is dying! Steam guns get weak, and the furnace cracks. Bring coal", "warn")
+	warn("out", rules:get("heat") <= 2, "The fire is out! Steam guns stand still. Bring coal", "warn")
 	warn("iron", rules:get("iron") < 0.35 * rules:get("iron_most"), "The furnace is breaking!", "warn")
 	if worker:get("jammed") and not seen.warned.jammed then
 		seen.jams += 1

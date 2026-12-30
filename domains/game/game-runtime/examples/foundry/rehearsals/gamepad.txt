@@ -1,7 +1,7 @@
 # A gamepad alone: walk, look, shoot, jump, carry coal.
 wait 30
 hold pad:left_y -1
-wait 30
+wait 40
 let go pad:left_y
 expect me z < 6
 hold pad:right_x 1

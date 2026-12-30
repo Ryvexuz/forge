@@ -1,0 +1,32 @@
+# Stays at the furnace all the time, shoots until the gun is hot and mends while it cools. Even with the
+# easiest grade and all the help there is, that must not be enough: without coal the fire goes out, cold
+# iron cannot be mended, and it cracks.
+#   broadsword-game --level levels/menu.bslevel --rehearse rehearsals/camp.txt
+wait 10
+press "Settings"
+wait 20
+press "A lot"
+wait 5
+press "Done"
+wait 10
+press "Play"
+wait 20
+press "Apprentice"
+wait 5
+press day
+until 300 level day
+wait 30
+go me 0 4.9 by camera
+until 1900 Rules phase = fight
+repeat 40000 until lost
+    hold mouse:left
+    wait 60
+    let go mouse:left
+    hold e
+    wait 76
+    let go e
+    wait 3
+end
+expect Rules heat < 2
+expect Rules wave > 1
+expect Rules wave < 5

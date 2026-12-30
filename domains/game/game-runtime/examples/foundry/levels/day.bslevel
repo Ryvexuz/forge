@@ -242,8 +242,8 @@ asset crate_script script "scripts/crate.luau"
   bytes 553
 
 asset display_script script "scripts/display.luau"
-  sha256 4d4b18f15c7860ec3c5f19d0e84198b376bb1ecd739289999cb52eb42c2fde14
-  bytes 18072
+  sha256 68cd209c4377b9764e6dbc81da111b60041bbcf37e7f005737304401436e5879
+  bytes 18271
 
 asset done effect "effects/done.bsfx"
   sha256 87a5a38a42215743741956d3ba03539fce3942e0a53fe392248edbe48c398651
@@ -342,8 +342,8 @@ asset ground model "models/ground.glb"
   bytes 342120
 
 asset gun_script script "scripts/gun.luau"
-  sha256 a54ab32007acd10dd62866e8a8c8768eb103a0de7c5f9bb4f29a52e051cbf00c
-  bytes 2153
+  sha256 ed599be83f63926be658dc1708a0f256f62679a24ecc61721ae4ca53f0187ec3
+  bytes 3008
 
 asset hall model "models/hall.glb"
   sha256 4f3d6f5be93ef42d67802c0ad135862f5b922f075de0844b8440c067f3cd1847
@@ -498,8 +498,8 @@ asset lost_1 sound "sounds/lost_1.ogg"
   bytes 16740
 
 asset machine_script script "scripts/machine.luau"
-  sha256 20352f2cbacc86513bc126c4907daab7357da5c4e283a98397644f5496232bd8
-  bytes 16758
+  sha256 5fd30516056c7098cc6fdeff053eca522a68ad95a674e52ad78f5705c2a45e10
+  bytes 16801
 
 asset mates_script script "scripts/lib/mates.luau"
   sha256 a6a32c867064f94db0209e6efedbebda69544c0f7460bf919aecc0612dce407e
@@ -610,8 +610,8 @@ asset place_script script "scripts/place.luau"
   bytes 2249
 
 asset plan_script script "scripts/lib/plan.luau"
-  sha256 7c2c5354ebbceb52aa4021145262e55aeaf4bfdcc0ac9545443a5e1c24f7bb6b
-  bytes 3682
+  sha256 007fb995fc03f0372c252da7dbce26d940833d1fac5ec8231dd24633bc0823ae
+  bytes 4247
 
 asset plate_color_texture texture "textures/plate_color.jpg"
   sha256 4102e56d0bb4b8ab008005f5f8350ffc4098df360d304b27fa9a2a34bbf3f675
@@ -670,8 +670,8 @@ asset rubble model "models/rubble.glb"
   bytes 39224
 
 asset rules_script script "scripts/rules.luau"
-  sha256 e3a60a966abdc0364a5c8112295c124a6100d9cd75fd8026e923dd630a461db2
-  bytes 9449
+  sha256 3854f5bd1c919086bad18b80532e92c8cf06fa7c8f5bacd3a2852932540b4275
+  bytes 9854
 
 asset saw_1 sound "sounds/saw_1.wav"
   sha256 3e606173cdc146de2a9de704df8da0ad944f74a863ac806ce61d74720eeab8ce
@@ -734,8 +734,8 @@ asset sheet_rough_texture texture "textures/sheet_rough.jpg"
   bytes 78336
 
 asset site_script script "scripts/site.luau"
-  sha256 f3effa0860869a1fca8c14bd37d6e9236c5ad615ce6439c494944fc462ebaf7d
-  bytes 532
+  sha256 b9efaf022101b9cd7d7d495e60461da74b5b223b8a7ab0796e8e0d2e35ede0ee
+  bytes 706
 
 asset slag_ball model "models/slag_ball.glb"
   sha256 3cd02418b8ee92217e25e0318b1539aa158168ace5e6f8cad78b4a67a0113314
@@ -1046,8 +1046,8 @@ asset worker_4 model "models/worker_4.glb"
   bytes 1600332
 
 asset worker_script script "scripts/worker.luau"
-  sha256 98e8d55059fc3b2c35ba43d60ee7be9917b0cfb2572d159b3bfba72591ae2036
-  bytes 16643
+  sha256 066613c6aedfa548fee85cb1da02eea366384b2f4c15d51b866181600ce56bac
+  bytes 16886
 
 asset wreck_a model "models/wreck_a.glb"
   sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1

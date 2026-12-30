@@ -489,7 +489,7 @@ local function burst()
 	entity:destroy()
 end
 
-local function die(way, at)
+local function die(way, at, steam)
 	state.dead = true
 	entity:remove_tag("machine")
 	entity:add_tag("broken")
@@ -499,7 +499,7 @@ local function die(way, at)
 	effects.play("steam", { on = entity, at = vector.create(0, entity:get("middle"), 0) })
 	audio.play("ram", { at = at })
 	entity:go_limp({ push = (way * 160 + vector.create(0, 60, 0)) * weight[settings.kind], at = at, stiff = 0.35, soften = 0.8 })
-	mates.rules():send("machine_down", { kind = settings.kind })
+	mates.rules():send("machine_down", { kind = settings.kind, steam = steam })
 	task.delay(lies[settings.kind], burst)
 end
 
@@ -532,7 +532,7 @@ function on_event(name, data)
 		mates.rules():set("boss", math.max(0, hp / entity:get("hp_most")))
 	end
 	if hp <= 0 then
-		die(way, data.at)
+		die(way, data.at, data.steam or false)
 	else
 		entity:flinch(push)
 	end
