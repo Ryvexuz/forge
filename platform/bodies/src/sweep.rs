@@ -664,10 +664,9 @@ impl<'a> Mover<'a> {
             let up = (b - a).cross(c - a);
             let up = up * (1.0 / up.length());
             let [begins, ends] = middles.map(|m| (m - a).dot(up));
-            // From behind there is nothing. Who stays far in front, or only sinks a little and ends in
-            // front, does not meet it either.
-            let slides = begins - ends < core && ends > core;
-            if begins < 0.0 || begins.min(ends) > reach || slides {
+            // From behind there is nothing. Who stays far in front, or whose core ends on the front
+            // side, does not pass through and is left to contacts.
+            if begins < 0.0 || begins.min(ends) > reach || ends > core {
                 return;
             }
             let most = first.map_or(most, |hit| hit.part);
@@ -695,12 +694,11 @@ impl<'a> Mover<'a> {
             (self.floors).hide(point, normal, corners, other.radius.into())
         };
         if hit.part > 0.0 && !hidden() {
-            // Whatever is met is all behind the plane through the point. Who only sinks a little towards
-            // it and ends well in front slides along, and has not gone through.
+            // Whatever is met is all behind the plane through the point. If the core still ends on
+            // the front side, it has not passed through and is left to contacts.
             let (normal, point) = (DVec3::from(hit.normal), DVec3::from(hit.point));
-            let [begins, ends] = self.middles.map(|m| (m - point).dot(normal));
-            let slides = begins - ends < core && ends > core;
-            return (!slides).then_some(hit);
+            let ends = (self.middles[1] - point).dot(normal);
+            return (ends <= core).then_some(hit);
         }
         // They touch already, or would not. Then at least the middle must stay on its side.
         let middle = Cloud::ball(self.middle, 0.0);
