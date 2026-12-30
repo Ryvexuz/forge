@@ -11,6 +11,7 @@ use threads::prelude::*;
 
 use super::mesh::{INNER, LEAF, Mesh, Node};
 use crate::NONE;
+use crate::eights::Boxes;
 use crate::math::{Aabb, Vec3};
 use crate::shape::ShapeError;
 
@@ -588,7 +589,7 @@ fn flatten(root: &Twig, parts: &mut Vec<Part>) -> Vec<Node> {
             node,
             triangle,
             count,
-            ..Node::around(&areas)
+            boxes: Boxes::around(&areas),
         };
         let inner = twig.places.iter().filter_map(|(_, inner)| inner.as_ref());
         for (i, inner) in inner.enumerate() {
@@ -605,47 +606,9 @@ fn flatten(root: &Twig, parts: &mut Vec<Part>) -> Vec<Node> {
 
 impl Node {
     const EMPTY: Self = Self {
-        low: [0.0; 3],
-        step: [0.0; 3],
-        boxes: [[0; 8]; 6],
+        boxes: Boxes::EMPTY,
         node: 0,
         triangle: 0,
         count: [0; 8],
     };
-
-    fn around(areas: &[Aabb]) -> Self {
-        let all = areas.iter().fold(Aabb::EMPTY, |all, &area| all.union(area));
-        let mut node = Self {
-            low: all.min.to_array(),
-            ..Self::EMPTY
-        };
-        let high = all.max.to_array();
-        for axis in 0..3 {
-            let low = node.low[axis];
-            let mut step = (high[axis] - low) / 255.0;
-            while low + step * 255.0 < high[axis] {
-                step = step.next_up().max(step * (1.0 + f32::EPSILON));
-            }
-            node.step[axis] = step;
-            if step == 0.0 {
-                continue;
-            }
-            // Searches work out the box in the same way, so what holds here holds there.
-            let at = |byte: u8| low + step * f32::from(byte);
-            for (i, area) in areas.iter().enumerate() {
-                let (min, max) = (area.min.to_array()[axis], area.max.to_array()[axis]);
-                let mut byte = ((min - low) / step).clamp(0.0, 255.0) as u8;
-                while byte > 0 && at(byte) > min {
-                    byte -= 1;
-                }
-                node.boxes[axis][i] = byte;
-                let mut byte = ((max - low) / step).ceil().clamp(0.0, 255.0) as u8;
-                while byte < 255 && at(byte) < max {
-                    byte += 1;
-                }
-                node.boxes[axis + 3][i] = byte;
-            }
-        }
-        node
-    }
 }
