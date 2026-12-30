@@ -17,7 +17,13 @@ const ROW_LIMIT_HIGH: u8 = 1 << 1;
 const ROW_MOTOR: u8 = 1 << 2;
 const ROW_SPRING: u8 = 1 << 3;
 const ROW_MUSCLE: u8 = 1 << 4;
+const ROW_FRICTION: u8 = 1 << 5;
 const ROW_NEEDS_ANGLE: u8 = ROW_LIMIT_LOW | ROW_LIMIT_HIGH | ROW_SPRING | ROW_MUSCLE;
+/// Load-proportional bearing friction on passive limited hinges (`limits.is_some()` with no drive
+/// or muscle): effective pin friction radius in metres (times linear reaction) and fraction of
+/// perpendicular bending torque. Zero in free fall, stops hanging limbs from swinging forever.
+pub(crate) const HINGE_BEARING_RADIUS: f32 = 0.005;
+pub(crate) const HINGE_PERP_FRICTION: f32 = 0.05;
 
 /// Hinge joint about local `+X`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -26,6 +32,7 @@ pub struct Hinge {
     pub(crate) linear_impulse: Vec3,
     pub(crate) perp_impulse: [f32; 2],
     pub(crate) drive_impulse: f32,
+    pub(crate) friction_impulse: f32,
     pub(crate) lower_impulse: f32,
     pub(crate) upper_impulse: f32,
 
@@ -79,6 +86,7 @@ impl Hinge {
             linear_impulse: Vec3::ZERO,
             perp_impulse: [0.0; 2],
             drive_impulse: 0.0,
+            friction_impulse: 0.0,
             lower_impulse: 0.0,
             upper_impulse: 0.0,
             axis: Vec3::X,
@@ -118,6 +126,7 @@ impl Hinge {
         self.linear_impulse = Vec3::ZERO;
         self.perp_impulse = [0.0; 2];
         self.drive_impulse = 0.0;
+        self.friction_impulse = 0.0;
         self.lower_impulse = 0.0;
         self.upper_impulse = 0.0;
     }
@@ -145,6 +154,7 @@ impl Hinge {
             self.rows = 0;
             self.perp_impulse = [0.0; 2];
             self.drive_impulse = 0.0;
+            self.friction_impulse = 0.0;
             self.lower_impulse = 0.0;
             self.upper_impulse = 0.0;
             common.position = 0.0;
@@ -173,6 +183,11 @@ impl Hinge {
         }
 
         if let Some([low_raw, high_raw]) = self.limits {
+            if self.drive.is_none() && self.muscle.is_none() {
+                rows |= ROW_FRICTION;
+            } else {
+                self.friction_impulse = 0.0;
+            }
             let cap = 0.99 * PI;
             let low = low_raw.clamp(-cap, cap);
             let high = high_raw.clamp(-cap, cap);
@@ -193,6 +208,7 @@ impl Hinge {
                 self.upper_impulse = 0.0;
             }
         } else {
+            self.friction_impulse = 0.0;
             self.lower_impulse = 0.0;
             self.upper_impulse = 0.0;
             if rows != 0 {
@@ -204,7 +220,8 @@ impl Hinge {
 
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
         let (r_a, r_b) = common.anchors(a, b);
-        let axial = self.drive_impulse + self.lower_impulse - self.upper_impulse;
+        let axial =
+            self.drive_impulse + self.friction_impulse + self.lower_impulse - self.upper_impulse;
         let angular = self.perp_y * self.perp_impulse[0]
             + self.perp_z * self.perp_impulse[1]
             + self.axis * axial;
@@ -241,7 +258,7 @@ impl Hinge {
 
             // 1. Axial drive, muscle, and near limits about local +X (single bitmask check).
             let rows = self.rows;
-            if rows != 0 {
+            if rows & !ROW_FRICTION != 0 {
                 let axis = self.axis;
                 let k = self.axial_k;
                 let axial_mass = self.axial_mass;
@@ -420,12 +437,30 @@ impl Hinge {
             w_b += common.inv_i_b * r_b.cross(impulse);
         }
 
+        // 4. Bearing friction on passive limited hinges (relax pass, zero when unloaded).
+        if !push && self.rows & ROW_FRICTION != 0 {
+            let lin = self.linear_impulse;
+            let lin_mag = lin.dot(lin).sqrt();
+            let p0 = self.perp_impulse[0];
+            let p1 = self.perp_impulse[1];
+            let perp_mag = (p0 * p0 + p1 * p1).sqrt();
+            let max_f = HINGE_BEARING_RADIUS * lin_mag + HINGE_PERP_FRICTION * perp_mag;
+            let cdot = (w_b - w_a).dot(self.axis);
+            let old = self.friction_impulse;
+            let next = (old - self.axial_mass * cdot).clamp(-max_f, max_f);
+            let delta = next - old;
+            self.friction_impulse = next;
+            w_a -= self.g_a * delta;
+            w_b += self.g_b * delta;
+        }
+
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);
     }
 
     pub(crate) fn load(&self, inv_h: f32) -> (Vec3, Vec3) {
-        let axial = self.drive_impulse + self.lower_impulse - self.upper_impulse;
+        let axial =
+            self.drive_impulse + self.friction_impulse + self.lower_impulse - self.upper_impulse;
         let angular = self.perp_y * self.perp_impulse[0]
             + self.perp_z * self.perp_impulse[1]
             + self.axis * axial;

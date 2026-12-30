@@ -3,7 +3,7 @@
 use super::axis::{Largest, heights, three};
 use super::{closest_and_cross, closest_of_segments, closest_on_segment, one};
 use crate::hull::Hull;
-use crate::manifold::{LocalManifold, LocalPoint};
+use crate::manifold::{AxisKind, Cache, LocalManifold, LocalPoint};
 use crate::math::{Vec3, square};
 use crate::shape::Capsule;
 use crate::simd::{Wide, Wide3, on_widest};
@@ -141,9 +141,9 @@ fn best_face<W: Wide, const N: usize>(hull: &Hull, points: [Vec3; N]) -> (usize,
     (face.min(hull.planes.len() - 1), far)
 }
 
-/// The closest points of a hull's edges and a segment outside of it.
+/// The edge of a hull that is closest to a segment outside of it.
 #[inline(always)]
-fn closest_edge<W: Wide>(hull: &Hull, ends: [Vec3; 2]) -> (Vec3, Vec3) {
+fn closest_edge<W: Wide>(hull: &Hull, ends: [Vec3; 2]) -> Nearest {
     let start = Wide3::<W>::all(ends[0]);
     let way = Wide3::<W>::all(ends[1] - ends[0]);
     let none = W::zero();
@@ -170,28 +170,142 @@ fn closest_edge<W: Wide>(hull: &Hull, ends: [Vec3; 2]) -> (Vec3, Vec3) {
         best.add(i, apart.dot(apart).neg());
     }
     let edge = (2 * best.end().0).min(hull.edges.len() - 2);
-    between_edge(hull, edge, ends)
+    let (on, off) = between_edge(hull, edge, ends);
+    Nearest::Edge(edge, on, off)
 }
 
-/// The closest points of one edge and a segment.
+/// The closest points of one edge and a segment. An end of the edge comes out bit for bit.
 fn between_edge(hull: &Hull, edge: usize, ends: [Vec3; 2]) -> (Vec3, Vec3) {
     let (p, q) = hull.ends(edge);
     let (s, t) = closest_of_segments([p, q], ends);
-    (p + (q - p) * s, ends[0] + (ends[1] - ends[0]) * t)
+    let on = if s < 1.0 { p + (q - p) * s } else { q };
+    (on, ends[0] + (ends[1] - ends[0]) * t)
 }
 
 // What is outside of a hull is closest either to the inside of a face or to an edge (whose ends are
 // the corners). In the first case the plane of that face keeps it as far away as it is, and no plane
 // can keep it farther. So the face is the one that `best_face` finds, and if that one is not below
 // it, it is an edge.
+//
+// Whether a face or an edge is the closest can be told from what is right beside it. So the one of the
+// last step is tried first, and if it still is, that is not almost the answer but the answer.
+
+/// What of a hull is closest to something outside of it.
+#[derive(Debug, Clone, Copy)]
+enum Nearest {
+    /// So far below, or apart by at least that much.
+    Face(usize, f32),
+    /// The points on both that are closest.
+    Edge(usize, Vec3, Vec3),
+}
+
+/// What was nearest in the last step, if it still is or shows that they are farther apart than `most`.
+fn still_nearest(hull: &Hull, ends: [Vec3; 2], most: f32, cache: &Cache) -> Option<Nearest> {
+    let Cache::Axis { kind, a, .. } = *cache else {
+        return None;
+    };
+    let i = usize::from(a);
+    match kind {
+        AxisKind::FaceA if i < hull.planes.len() => {
+            let far = ends.map(|p| hull.planes[i].distance(p));
+            let lower = usize::from(far[1] < far[0]);
+            let is = far[lower] > most || far[lower] > 0.0 && above(hull, i, ends[lower]);
+            is.then_some(Nearest::Face(i, far[lower]))
+        }
+        AxisKind::Edges if i + 1 < hull.edges.len() => {
+            let (on, off) = between_edge(hull, i, ends);
+            let way = off - on;
+            let past = match corner_at(hull, i, on) {
+                Some(edge) => past_corner(hull, edge, way),
+                None => past_edge(hull, i, way),
+            };
+            let outside = way.length_sq() > SAME_PLACE * SAME_PLACE;
+            (outside && past).then_some(Nearest::Edge(i, on, off))
+        }
+        _ => None,
+    }
+}
+
+fn remember(cache: &mut Cache, nearest: Nearest) {
+    let (kind, a) = match nearest {
+        Nearest::Face(face, _) => (AxisKind::FaceA, face),
+        Nearest::Edge(edge, ..) => (AxisKind::Edges, edge),
+    };
+    *cache = Cache::Axis {
+        kind,
+        a: a as u8,
+        b: 0,
+        gap: 0.0,
+    };
+}
+
+/// The half of an edge that starts at `on`, if that is one of its ends.
+fn corner_at(hull: &Hull, edge: usize, on: Vec3) -> Option<usize> {
+    let (from, to) = hull.ends(edge);
+    if on == from {
+        Some(edge)
+    } else {
+        (on == to).then_some(edge ^ 1)
+    }
+}
+
+/// Whether what lies `way` from the inside of an edge is above neither of the faces beside it.
+fn past_edge(hull: &Hull, edge: usize, way: Vec3) -> bool {
+    [edge, edge ^ 1].iter().all(|&e| {
+        let (from, to) = hull.ends(e);
+        hull.normal_beside(e).cross(to - from).dot(way) <= 0.0
+    })
+}
+
+/// Whether what lies `way` from the corner where `edge` starts is beside none of the edges there.
+fn past_corner(hull: &Hull, edge: usize, way: Vec3) -> bool {
+    edges_at(hull, edge).all(|e| {
+        let (from, to) = hull.ends(e);
+        (to - from).dot(way) <= 0.0
+    })
+}
+
+/// All half-edges that start where this one does.
+fn edges_at(hull: &Hull, edge: usize) -> impl Iterator<Item = usize> + '_ {
+    let mut next = Some(edge);
+    std::iter::from_fn(move || {
+        let e = next?;
+        let after = usize::from(hull.edges[e ^ 1].next);
+        next = (after != edge).then_some(after);
+        Some(e)
+    })
+}
+
+/// The face beside `on`, on an edge, that looks most along `way`.
+fn face_beside(hull: &Hull, edge: usize, on: Vec3, way: Vec3) -> usize {
+    let mut best = (f32::NEG_INFINITY, 0);
+    let mut see = |e: usize| {
+        let along = hull.normal_beside(e).dot(way);
+        if along > best.0 {
+            best = (along, usize::from(hull.edges[e].face));
+        }
+    };
+    match corner_at(hull, edge, on) {
+        Some(from) => edges_at(hull, from).for_each(&mut see),
+        None => [edge, edge ^ 1].into_iter().for_each(&mut see),
+    }
+    best.1
+}
 
 on_widest! {
-    pub fn hull_sphere(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifold)
-        = hull_sphere_wide;
+    pub fn hull_sphere(
+        hull: &Hull, centre: Vec3, radius: f32, cache: &mut Cache, out: &mut LocalManifold,
+    ) = hull_sphere_wide;
 }
 
 #[inline(always)]
-pub fn hull_sphere_wide<W: Wide>(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifold) {
+pub fn hull_sphere_wide<W: Wide>(
+    hull: &Hull,
+    centre: Vec3,
+    radius: f32,
+    cache: &mut Cache,
+    out: &mut LocalManifold,
+) {
     if let Some(half) = hull.cube {
         let on = centre.max(-half).min(half);
         if (centre - on).length_sq() > SAME_PLACE * SAME_PLACE * (1.0 + radius * radius) {
@@ -199,26 +313,40 @@ pub fn hull_sphere_wide<W: Wide>(hull: &Hull, centre: Vec3, radius: f32, out: &m
             return;
         }
     }
-    let (face, far) = best_face::<W, 1>(hull, [centre]);
-    if far > radius + SPECULATIVE {
+    let most = radius + SPECULATIVE;
+    let nearest = still_nearest(hull, [centre; 2], most, cache).unwrap_or_else(|| {
+        let (face, far) = best_face::<W, 1>(hull, [centre]);
+        let beside = far > 0.0 && far <= most && !above(hull, face, centre);
+        let nearest = if beside {
+            closest_edge::<W>(hull, [centre; 2])
+        } else {
+            Nearest::Face(face, far)
+        };
+        remember(cache, nearest);
+        nearest
+    });
+    let (face, far) = match nearest {
+        Nearest::Face(face, far) => (face, far),
+        Nearest::Edge(edge, on, _) => {
+            if (centre - on).length_sq() > SAME_PLACE * SAME_PLACE {
+                balls(on, 0.0, centre, radius, out);
+                return;
+            }
+            (usize::from(hull.edges[edge].face), 0.0)
+        }
+    };
+    if far > most {
         return;
     }
     let normal = hull.planes[face].normal;
-    if far > 0.0 && !above(hull, face, centre) {
-        let (on, _) = closest_edge::<W>(hull, [centre; 2]);
-        let way = centre - on;
-        if way.length_sq() > SAME_PLACE * SAME_PLACE {
-            balls(on, 0.0, centre, radius, out);
-            return;
-        }
-    }
     let at = centre - normal * (0.5 * (far + radius));
     one(out, normal, at, far - radius, 0);
 }
 
 on_widest! {
-    pub fn hull_capsule(hull: &Hull, ends: [Vec3; 2], radius: f32, out: &mut LocalManifold)
-        = hull_capsule_wide;
+    pub fn hull_capsule(
+        hull: &Hull, ends: [Vec3; 2], radius: f32, cache: &mut Cache, out: &mut LocalManifold,
+    ) = hull_capsule_wide;
 }
 
 #[inline(always)]
@@ -226,10 +354,15 @@ pub fn hull_capsule_wide<W: Wide>(
     hull: &Hull,
     ends: [Vec3; 2],
     radius: f32,
+    cache: &mut Cache,
     out: &mut LocalManifold,
 ) {
     let most = radius + SPECULATIVE;
+    if let Some(nearest) = still_nearest(hull, ends, most, cache) {
+        return beside(hull, ends, radius, nearest, out);
+    }
     let (face, far) = best_face::<W, 2>(hull, ends);
+    remember(cache, Nearest::Face(face, far));
     if far > most {
         return;
     }
@@ -245,41 +378,15 @@ pub fn hull_capsule_wide<W: Wide>(
         return;
     }
     if apart > 0.0 {
-        let lower = ends[usize::from(
-            hull.planes[face].distance(ends[1]) < hull.planes[face].distance(ends[0]),
-        )];
-        if edge.is_some() || !above(hull, face, lower) {
-            let (on, off) = closest_edge::<W>(hull, ends);
-            let way = off - on;
-            let length = way.length();
-            if length > most {
-                return;
-            }
-            if length > SAME_PLACE {
-                normal = way * (1.0 / length);
-            }
-            // Lying on a face with the end beyond its edge is still lying on it.
-            let below = hull.support_face(normal);
-            if hull.planes[below].normal.dot(normal) < 0.998
-                || !lying(hull, below, ends, radius, length - radius + SLOP, out)
-            {
-                one(
-                    out,
-                    normal,
-                    (on + off - normal * radius) * 0.5,
-                    length - radius,
-                    0,
-                );
-            }
-            return;
-        }
-        if lying(hull, face, ends, radius, SPECULATIVE, out) {
-            return;
-        }
-        // Standing on an end so near the side of the face that rounding cut it off.
-        let at = lower - normal * (0.5 * (apart + radius));
-        one(out, normal, at, apart - radius, 0);
-        return;
+        let far = ends.map(|p| hull.planes[face].distance(p));
+        let lower = ends[usize::from(far[1] < far[0])];
+        let nearest = if edge.is_some() || !above(hull, face, lower) {
+            closest_edge::<W>(hull, ends)
+        } else {
+            Nearest::Face(face, apart)
+        };
+        remember(cache, nearest);
+        return beside(hull, ends, radius, nearest, out);
     }
     // Its middle line is inside. Out through the face or past the edge, whichever is shorter; through
     // the face if both are about the same, because that gives two points.
@@ -300,6 +407,44 @@ pub fn hull_capsule_wide<W: Wide>(
         let lower = ends[usize::from(normal.dot(ends[1]) < normal.dot(ends[0]))];
         let at = lower - normal * (0.5 * (far + radius));
         one(out, normal, at, far - radius, 0);
+    }
+}
+
+/// The points of a capsule whose middle line is outside of the hull, once it is known what is nearest.
+#[inline(always)]
+fn beside(hull: &Hull, ends: [Vec3; 2], radius: f32, nearest: Nearest, out: &mut LocalManifold) {
+    let most = radius + SPECULATIVE;
+    match nearest {
+        Nearest::Face(face, far) => {
+            if far > most || lying(hull, face, ends, radius, SPECULATIVE, out) {
+                return;
+            }
+            // Standing on an end, perhaps so near the side of the face that rounding cut it off.
+            let plane = &hull.planes[face];
+            let lower = ends[usize::from(plane.distance(ends[1]) < plane.distance(ends[0]))];
+            let at = lower - plane.normal * (0.5 * (far + radius));
+            one(out, plane.normal, at, far - radius, 0);
+        }
+        Nearest::Edge(edge, on, off) => {
+            let way = off - on;
+            let length = way.length();
+            if length > most {
+                return;
+            }
+            let normal = if length > SAME_PLACE {
+                way * (1.0 / length)
+            } else {
+                hull.normal_beside(edge)
+            };
+            // Lying on a face with the end beyond its edge is still lying on it.
+            let below = face_beside(hull, edge, on, normal);
+            if hull.planes[below].normal.dot(normal) < 0.998
+                || !lying(hull, below, ends, radius, length - radius + SLOP, out)
+            {
+                let at = (on + off - normal * radius) * 0.5;
+                one(out, normal, at, length - radius, 0);
+            }
+        }
     }
 }
 

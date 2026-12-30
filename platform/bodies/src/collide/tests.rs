@@ -494,6 +494,50 @@ fn what_is_remembered_does_not_change_the_answer_much() {
     assert!(kept > 15000, "{kept}");
 }
 
+/// For balls and capsules it is even the same answer, and mostly no search is needed.
+#[test]
+fn what_a_ball_or_a_capsule_remembers_does_not_change_the_answer() {
+    let mut dice = Dice::new(12);
+    let hulls = odd_hulls().into_iter().chain([cube(0.5, 0.3, 0.8)]);
+    let (mut touching, mut kept) = (0, 0);
+    for hull in hulls {
+        for other in [ball(0.3), ball(0.02), capsule(0.6, 0.2), capsule(0.1, 0.05)] {
+            for _ in 0..8 {
+                let from = dice.way();
+                let mut pose = Pose::new(from * 4.0, dice.turn());
+                for _ in 0..20 {
+                    pose.at -= from * (best_gap(&hull, &other, &pose) + 0.002);
+                }
+                let (way, spin) = (dice.vec() * 0.004, dice.vec() * 0.02);
+                let mut cache = Cache::Nothing;
+                for _ in 0..60 {
+                    let before = cache;
+                    let mut again = LocalManifold::default();
+                    convex(&hull, &other, &pose, &mut cache, &mut again);
+                    let anew = touch(&hull, &other, &pose);
+                    assert_eq!(anew.count, again.count, "{anew:?} {again:?} {pose:?}");
+                    if anew.count > 0 {
+                        let same = anew.normal.approx_eq(again.normal, 2e-3);
+                        assert!(same, "{anew:?} {again:?}");
+                        touching += 1;
+                        kept += usize::from(before == cache);
+                    }
+                    for (p, q) in anew.points().iter().zip(again.points()) {
+                        assert!((p.gap - q.gap).abs() < 1e-5, "{anew:?} {again:?}");
+                        assert!(p.at.approx_eq(q.at, 2e-3), "{anew:?} {again:?}");
+                    }
+                    pose.at += way;
+                    pose.turn = crate::math::turned(pose.turn, spin);
+                }
+            }
+        }
+    }
+    assert!(
+        touching > 5000 && kept * 10 > touching * 8,
+        "{kept} of {touching}"
+    );
+}
+
 #[test]
 fn features_stay_while_a_box_slides_and_turns_over_another() {
     let (ground, b) = (cube(5.0, 0.5, 5.0), cube(0.5, 0.5, 0.5));
@@ -589,10 +633,10 @@ fn answer_with<W: Wide>(a: &Hull, b: &Shape, pose: &Pose, cache: &mut Cache) -> 
         }
         Shape::Capsule(b) => {
             let ends = [pose.point(b.a), pose.point(b.b)];
-            round::hull_capsule_wide::<W>(a, ends, b.radius, &mut out);
+            round::hull_capsule_wide::<W>(a, ends, b.radius, cache, &mut out);
         }
         Shape::Sphere(b) => {
-            round::hull_sphere_wide::<W>(a, pose.point(b.centre), b.radius, &mut out);
+            round::hull_sphere_wide::<W>(a, pose.point(b.centre), b.radius, cache, &mut out);
         }
         _ => unreachable!("not convex"),
     }

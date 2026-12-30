@@ -70,6 +70,23 @@ An island is split only when a part of it could sleep, those that waited longest
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
+## Things that turn fast
+
+`Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
+hulls of twelve sides or more about one line. Turning about that goes nowhere, so nothing limits it but
+the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quarter turn in a substep
+(`MOST_TURN`), 377 radians per second as games step, and an eighth in a step for what has joints.
+
+- The arms of a contact stay as they were when the step began, which is right for all that turns
+  little. What turns more than `FAR_TURN` in a substep gets its inertia and its arms worked out anew in
+  each, and its contacts push from nothing (`flag::AFRESH`): then every push can only take energy.
+  What rolls faster than `ROLL_TURN` gets new arms and keeps its pushes, so that a wheel still
+  carries its car.
+- Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
+  spins along itself has a hundred times the energy if the same spin comes to go across it.
+- `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a
+  step into parts of an eighth turn at most.
+
 ## Parts and what they offer each other
 
 Files belong to one part. Whoever needs something else from another's file asks for it, or adds it in

@@ -1,6 +1,7 @@
 //! Bodies: what moves.
 
 use crate::NONE;
+use crate::axle::Axle;
 use crate::math::{Mat3, Pose, Quat, Vec3};
 
 /// Names a body for as long as it exists. An old one never names a newer body.
@@ -47,6 +48,17 @@ pub mod flag {
     pub const CARRIED: u32 = 1 << 13;
     /// Was carried like that in the last step.
     pub const WENT: u32 = 1 << 14;
+    /// For the solver: turning about its [`Body::axle`] changes nothing in this step.
+    pub const ROUND: u32 = 1 << 15;
+    /// For the solver: it has joints.
+    pub const JOINTED: u32 = 1 << 16;
+    /// For the solver: it turned so far in a substep, other than about its axle, that its inertia is
+    /// worked out anew and what touches it pushes from the beginning. Only together with
+    /// [`TURNS`].
+    pub const AFRESH: u32 = 1 << 30;
+    /// For the solver: the arms of its contacts are worked out anew in each substep, because of
+    /// [`AFRESH`] or because it rolls fast. The highest bit, which is the quickest to look at in eight at once.
+    pub const TURNS: u32 = 1 << 31;
 }
 
 /// A body as it is kept between steps. All of them lie in one array at the index of their id, the
@@ -106,7 +118,13 @@ pub struct Body {
     pub joints: Vec<u32>,
     /// The game's own.
     pub user: u64,
+    pub axle: Axle,
+    /// How often it went all the way round in the last step, besides what `last_turn` and `pose`
+    /// tell. Less than zero if it went the other way round than the shortest way between them.
+    pub whole_turns: i8,
 }
+
+const _: () = assert!(size_of::<Body>() == 6 * 64);
 
 impl Body {
     /// One of its boxes in the tree is new.

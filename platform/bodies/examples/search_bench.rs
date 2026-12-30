@@ -456,6 +456,8 @@ impl Town {
             contacts: Vec::new(),
             joints: Vec::new(),
             user: 0,
+            axle: Default::default(),
+            whole_turns: 0,
         });
         self.colliders.push(Collider {
             mass: shape.mass(1000.0),

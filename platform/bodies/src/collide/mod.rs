@@ -31,10 +31,10 @@ pub fn convex(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut 
         }
         (Shape::Hull(a), Shape::Capsule(b)) => {
             let ends = [b_in_a.point(b.a), b_in_a.point(b.b)];
-            round::hull_capsule(a, ends, b.radius, out);
+            round::hull_capsule(a, ends, b.radius, cache, out);
         }
         (Shape::Hull(a), Shape::Sphere(b)) => {
-            round::hull_sphere(a, b_in_a.point(b.centre), b.radius, out);
+            round::hull_sphere(a, b_in_a.point(b.centre), b.radius, cache, out);
         }
         (Shape::Capsule(a), Shape::Capsule(b)) => {
             let ends = [b_in_a.point(b.a), b_in_a.point(b.b)];

@@ -2,18 +2,31 @@
 //!
 //! What touches what is found with hulls that stand in for them, turned about their axis until the
 //! part that touches is exact; see `collide/rolling.rs`. Rays, spheres and mass are exact. What moves
-//! fast and what asks for distances takes [`Round::hull`], which is at most 0.3 % of the radius thinner.
+//! fast and what asks for distances takes [`Round::hull`], which lies around it: nothing gets into it, and
+//! where that has a corner it is 0.3 % of the radius wider.
 
 use std::sync::Arc;
 
 use foundation::vec::DVec3;
 
 use crate::hull::{Hull, LEAST_THICKNESS};
-use crate::math::{Aabb, Mat3, Pose, Vec3, sin_cos};
-use crate::shape::{Mass, ShapeError};
+use crate::math::{Aabb, Mat3, Pose, Quat, Vec3, sin_cos, unit};
+use crate::shape::{Mass, Shape, ShapeError};
 
 /// Sides of the hulls that are turned to where it touches.
 pub(crate) const SIDES: usize = 16;
+
+/// What differs from round by less than this part of its width still is.
+const OVAL: f32 = 1e-3;
+
+/// The shortest turn that takes `y` to a way of length one.
+fn from_y_to(way: Vec3) -> Quat {
+    let w = 1.0 + way.y;
+    if w < 1e-6 {
+        return Quat::new(0.0, 1.0, 0.0, 0.0);
+    }
+    unit(Quat::new(w, way.z, 0.0, -way.x))
+}
 
 /// A cylinder, a cone, or a cone without its tip. Never changed once built.
 #[derive(Debug, Clone, PartialEq)]
@@ -28,7 +41,7 @@ pub struct Round {
     /// outside, one of them towards +x. Without the pose.
     pub(crate) inner: Arc<Hull>,
     pub(crate) outer: Arc<Hull>,
-    /// Close enough where nothing rests or rolls, with the pose.
+    /// Around it and close enough where nothing rests or rolls, with the pose.
     pub hull: Arc<Hull>,
 }
 
@@ -97,8 +110,35 @@ impl Round {
             pose,
             inner: hull(SIDES, 0.0, 1.0, &Pose::IDENTITY)?,
             outer: hull(SIDES, 0.5, 1.0 / sin_cos(half_side).1, &Pose::IDENTITY)?,
-            hull: hull(42, 0.0, 1.0, &pose)?,
+            hull: hull(42, 0.5, 1.0 / sin_cos(std::f32::consts::PI / 42.0).1, &pose)?,
         })
+    }
+
+    /// The same shape stretched by `scale` along the axes of the space it is in, where negative numbers
+    /// mirror it, and then put into `pose`. If it is no longer round, which only an even scale or one
+    /// along its axis leaves it, it becomes a hull around the oval.
+    pub fn scaled(&self, scale: Vec3, pose: &Pose) -> Result<Shape, ShapeError> {
+        let [x, y, z] = [Vec3::X, Vec3::Y, Vec3::Z].map(|way| self.pose.way(way) * scale);
+        let (wide, long) = (x.length(), y.length());
+        let near = |a: f32, b: f32| (a - b).abs() <= OVAL * b;
+        let square = |a: Vec3, b: Vec3| a.dot(b).abs() <= OVAL * a.length() * b.length();
+        if !(near(z.length(), wide) && square(x, z) && square(x, y) && square(z, y)) {
+            return self
+                .hull
+                .scaled(scale, pose)
+                .map(|h| Shape::Hull(Arc::new(h)));
+        }
+        let (Some(axis), at) = (y.try_normalize(0.0), self.pose.at * scale) else {
+            return Err(ShapeError::TooThin);
+        };
+        let place = pose.then(&Pose::new(at, from_y_to(axis)));
+        let round = Self::new(
+            self.bottom * wide,
+            self.top * wide,
+            self.half_height * long,
+            place,
+        );
+        round.map(|r| Shape::Round(Arc::new(r)))
     }
 
     /// Its radius at some height, the change of that for each metre up, and the cosine of how much its

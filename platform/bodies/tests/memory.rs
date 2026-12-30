@@ -7,7 +7,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bodies::body::BodyId;
+use bodies::body::{BodyId, Kind};
 use bodies::collider::Material;
 use bodies::math::{Pose, Vec3};
 use bodies::shape::Shape;
@@ -105,10 +105,18 @@ fn a_step_like_the_last_asks_for_no_memory() {
         }
         // Nothing may sleep, so that it has all its work to do.
         let all: Vec<BodyId> = world.bodies().map(|(id, _)| id).collect();
-        for id in all {
+        for &id in &all {
             world.set_sleep(id, false, 0.05, 0.5).unwrap();
         }
-        steps(&mut world, 500);
+        steps(&mut world, 400);
+        // The heap never quite stops, so that one more pair may touch than ever before, and a list that
+        // is full grows. With fewer bodies all lists have been longer than they have to be.
+        let loose = |id: &&BodyId| world.body(**id).is_some_and(|b| b.kind == Kind::Dynamic);
+        let gone: Vec<BodyId> = all.iter().filter(loose).step_by(10).copied().collect();
+        for id in gone {
+            world.remove_body(id).unwrap();
+        }
+        steps(&mut world, 100);
         let asked = asked_by(&mut world, 128);
         // Calling a helper of the solver takes three small pieces, and all of them share one. The
         // queue of a pool asks for 63 places at a time. Nothing depends on how much there is to do.

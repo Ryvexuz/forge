@@ -78,6 +78,9 @@ pub fn material(seen: &SurfaceContact, all: &[Material]) -> Option<Material> {
     Some(sum)
 }
 
+/// How many triangles a contact has room for at least. Few things are near more.
+const ROOM: usize = 32;
+
 /// Lists that keep their memory, so that a steady step asks for none.
 #[derive(Debug, Default)]
 struct Memory {
@@ -162,6 +165,8 @@ fn look_around(
         memory.caches.push((triangle, cache));
     }
     seen.caches.clear();
+    // Room for most from the first: something that roams sees now more, now fewer.
+    seen.caches.reserve(ROOM);
     seen.caches.extend_from_slice(&memory.caches);
 }
 

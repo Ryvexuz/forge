@@ -52,6 +52,87 @@ fn what_cannot_be_round_says_why() {
     assert_eq!(new(1.0, 0.0, 1.0), Ok(()));
 }
 
+/// Points all over it, on the rims most of all.
+fn points_on(round: &Round, dice: &mut Dice) -> Vec<Vec3> {
+    let mut some = Vec::new();
+    for _ in 0..200 {
+        let y = (1.5 * dice.one()).clamp(-1.0, 1.0) * round.half_height;
+        let (sin, cos) = (dice.one() * PI).sin_cos();
+        let r = round.side(y).0;
+        some.push(round.pose.point(Vec3::new(r * cos, y, r * sin)));
+    }
+    some
+}
+
+#[test]
+fn it_can_be_scaled() {
+    let mut dice = Dice::new(8);
+    let (mut rounds, mut ovals) = (0, 0);
+    for round in all_kinds(&mut dice) {
+        let upright = round.pose.turn == Quat::IDENTITY;
+        for scale in [
+            Vec3::splat(2.5),
+            Vec3::splat(-0.4),
+            Vec3::new(2.0, -2.0, 2.0),
+            Vec3::new(1.5, 0.3, -1.5),
+            Vec3::new(1.0, 1.0, 2.0),
+        ] {
+            let pose = Pose::new(dice.vec(), dice.turn());
+            let size = scale.abs();
+            let shape = round.scaled(scale, &pose).unwrap();
+            let still = size.x == size.z && (size.y == size.x || upright);
+            assert_eq!(
+                matches!(shape, Shape::Round(_)),
+                still,
+                "{scale:?} {round:?}"
+            );
+            for p in points_on(&round, &mut dice) {
+                let p = pose.point(p * scale);
+                match &shape {
+                    Shape::Round(r) => {
+                        rounds += 1;
+                        assert!(
+                            r.closest(p).2.abs() < 3e-6 * (1.0 + p.length()),
+                            "{scale:?}"
+                        );
+                    }
+                    Shape::Hull(h) => {
+                        ovals += 1;
+                        let far = |m: f32, plane: &crate::hull::Plane| m.max(plane.distance(p));
+                        let out = h.planes.iter().fold(f32::MIN, far);
+                        assert!(out < 1e-5 && out > -0.01, "{out} {scale:?}");
+                    }
+                    _ => unreachable!("neither"),
+                }
+            }
+        }
+    }
+    assert!(rounds > 5000 && ovals > 2000, "{rounds} {ovals}");
+    let flat =
+        round(0.5, 0.5, 0.5, Pose::IDENTITY).scaled(Vec3::new(1.0, 0.0, 1.0), &Pose::IDENTITY);
+    assert_eq!(flat, Err(ShapeError::TooThin));
+}
+
+/// What moves fast is stopped by the hull, so nothing round may stick out of that.
+#[test]
+fn the_hull_lies_around_it() {
+    let mut dice = Dice::new(9);
+    for round in all_kinds(&mut dice) {
+        let wide = round.bottom.max(round.top);
+        for p in points_on(&round, &mut dice) {
+            let out = round
+                .hull
+                .planes
+                .iter()
+                .fold(f32::MIN, |m, plane| m.max(plane.distance(p)));
+            assert!(out < 1e-6, "{out}");
+        }
+        for &corner in &round.hull.corners {
+            assert!(round.closest(corner).2 < 0.003 * wide);
+        }
+    }
+}
+
 #[test]
 fn mass_is_what_the_books_say() {
     let close = |a: f32, b: f32| assert!((a / b - 1.0).abs() < 1e-5, "{a} {b}");
@@ -215,6 +296,8 @@ fn everything_round_agrees_with_all_directions_tried() {
     ];
     let mut touching = 0;
     let (mut worst, mut exact, mut far_off) = (0f32, 0, 0);
+    let mut moves = Dice::new(5);
+    let (mut later, mut kept, mut lost) = (0, 0, 0f32);
     for a in &rounds {
         for b in &others {
             let (a, b) = if a.rank() >= b.rank() { (a, b) } else { (b, a) };
@@ -226,8 +309,8 @@ fn everything_round_agrees_with_all_directions_tried() {
                     let far = best_apart(a, b, &pose, way, &mut dice);
                     pose.at -= way * (far + 0.004);
                 }
-                let mut out = LocalManifold::default();
-                convex(a, b, &pose, &mut Cache::Nothing, &mut out);
+                let (mut out, mut cache) = (LocalManifold::default(), Cache::Nothing);
+                convex(a, b, &pose, &mut cache, &mut out);
                 let mut best = best_apart(a, b, &pose, way, &mut dice);
                 for _ in 0..if out.count == 0 { 100 } else { 0 } {
                     let from = dice.way();
@@ -258,10 +341,39 @@ fn everything_round_agrees_with_all_directions_tried() {
                 // Rarely another way out is a little better.
                 far_off += usize::from((least - best).abs() > 0.5 * SLOP);
                 exact += usize::from(along > best - 0.1 * SLOP);
+                // A few steps later, going on from what it remembers.
+                let (move_on, spin) = (moves.vec() * 0.002, moves.vec() * 0.02);
+                for _ in 0..4 {
+                    pose.at += move_on;
+                    pose.turn = crate::math::turned(pose.turn, spin);
+                    convex(a, b, &pose, &mut cache, &mut out);
+                }
+                let mut anew = LocalManifold::default();
+                convex(a, b, &pose, &mut Cache::Nothing, &mut anew);
+                let gap = |out: &LocalManifold| {
+                    let along = apart(a, b, &pose, out.normal);
+                    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+                    assert!(
+                        (along - least).abs() < 0.15 * SLOP,
+                        "{along} {out:?} {pose:?}"
+                    );
+                    along
+                };
+                if anew.count == 0 || out.count == 0 {
+                    let some = if out.count > 0 { &out } else { &anew };
+                    assert!(some.count == 0 || gap(some) > 0.9 * SPECULATIVE, "{some:?}");
+                    continue;
+                }
+                let (best, along) = (gap(&anew).max(gap(&out)), gap(&out));
+                later += 1;
+                lost = lost.max(best - along);
+                kept += usize::from(along > best - 0.1 * SLOP);
             }
         }
     }
-    println!("{touching} touch, {exact} along the best way, depth off by {worst} at most");
+    println!("{touching} touch, {exact} along the best way, {far_off} far off, {worst} at most");
+    println!("{later} later, {kept} still, off by {lost} at most");
+    assert!(later > 3000 && kept * 100 > later * 97 && lost < 1.5 * SLOP);
     assert!(touching > 3000 && exact * 100 > touching * 97 && far_off * 1000 < touching);
 }
 

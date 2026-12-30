@@ -7,6 +7,7 @@ use foundation::vec::DVec3;
 
 use threads::Pool;
 
+use crate::axle::Axle;
 use crate::body::{Body, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
@@ -14,13 +15,13 @@ use crate::contact::Contact;
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::hidden::{Around, Floors};
 use crate::manifold::Cache;
-use crate::math::{Aabb, Pose, Quat, Vec3, boxed, unit};
+use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle, unit};
 use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
-use crate::solver::free_to_turn;
+use crate::solver::{free, free_to_turn, short_way, swing};
 use crate::step::Step;
 use crate::surface::Surface;
-use crate::tuning::SLOP;
+use crate::tuning::{SLOP, SWEEP_TURN};
 
 /// How something moves during a step: its centre straight on and evenly, and turning about it.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +70,106 @@ impl Sweep {
         self.centres[0] * (1.0 - part) + self.centres[1] * part
     }
 }
+
+/// The way that a body took in the last step, cut into parts in which it turns so little that each is a
+/// [`Sweep`]. In a step something thin can turn all the way round, and two places do not tell that.
+///
+/// How it turned about its axle is left out, as nothing gets in the way of that.
+struct Way {
+    whole: Sweep,
+    /// How it turned in all, about this axis and so far.
+    axis: Vec3,
+    angle: f32,
+    parts: u32,
+    /// What is left out, before all else.
+    about: Quat,
+}
+
+impl Way {
+    fn of(body: &Body) -> Self {
+        let mut whole = Sweep::of(body);
+        let [first, last] = whole.turns;
+        let mut turn = last * first.conjugate();
+        let mut about = Quat::IDENTITY;
+        let whole_turn = std::f32::consts::TAU * f32::from(body.whole_turns);
+        // A hull that turns by less than that still has corners to look at.
+        let far = body.whole_turns != 0 || turn.w.abs() < COS_HALF_SWEEP_TURN;
+        let round = match body.axle {
+            Axle::None => false,
+            Axle::Sides(_) => far,
+            Axle::Ball | Axle::Round(_) => true,
+        };
+        if round && let Some(axle) = body.axle.way() {
+            let swings = swing(first.rotate_vec(axle), turn);
+            about = swings.conjugate() * turn;
+            turn = swings;
+            whole.turns[1] = unit(swings * first);
+        }
+        let (axis, angle) = if far {
+            short_way(turn, body.spin)
+        } else {
+            (Vec3::Y, 0.0)
+        };
+        let angle = angle + whole_turn;
+        Self {
+            whole,
+            axis,
+            angle,
+            parts: (angle.abs() / SWEEP_TURN).ceil().max(1.0) as u32,
+            about,
+        }
+    }
+
+    /// What is `done` of the way, from 0 to 1.
+    fn turn(&self, done: f32) -> Quat {
+        unit(quat_from_axis_angle(self.axis, self.angle * done) * self.whole.turns[0])
+    }
+
+    fn part(&self, i: u32) -> Sweep {
+        if self.parts == 1 {
+            return self.whole;
+        }
+        let ends = [i, i + 1].map(|end| end as f32 / self.parts as f32);
+        Sweep {
+            local_centre: self.whole.local_centre,
+            centres: ends.map(|end| self.whole.centre(end)),
+            turns: ends.map(|end| {
+                if end == 1.0 {
+                    self.whole.turns[1]
+                } else {
+                    self.turn(end)
+                }
+            }),
+        }
+    }
+
+    /// Where the body was then, with how it had turned about its axle.
+    fn at(&self, done: f32) -> Pose {
+        let bare = if self.parts == 1 {
+            self.whole.at(done)
+        } else {
+            let i = ((done * self.parts as f32) as u32).min(self.parts - 1);
+            self.part(i).at(done * self.parts as f32 - i as f32)
+        };
+        if self.about == Quat::IDENTITY {
+            return bare;
+        }
+        // `about` is in the world of the first moment: before it swung.
+        let first = self.whole.turns[0];
+        let some = Sweep {
+            local_centre: Vec3::ZERO,
+            centres: [Vec3::ZERO; 2],
+            turns: [Quat::IDENTITY, self.about],
+        };
+        let swung = bare.turn * first.conjugate();
+        let turn = unit(swung * some.at(done).turn * first);
+        let centre = self.whole.centre(done);
+        Pose::new(centre - turn.rotate_vec(self.whole.local_centre), turn)
+    }
+}
+
+/// Of half of [`SWEEP_TURN`].
+const COS_HALF_SWEEP_TURN: f32 = 0.923_879_5;
 
 fn dot(p: Quat, q: Quat) -> f32 {
     p.w * q.w + p.x * q.x + p.y * q.y + p.z * q.z
@@ -546,9 +647,15 @@ pub fn stop_fast<'s>(
 }
 
 fn put_back(body: &mut Body, part: f32, step: &Step) {
-    let sweep = Sweep::of(body);
-    body.pose = sweep.at(part);
-    body.centre = sweep.centre(part);
+    let way = Way::of(body);
+    let then = body.pose.turn;
+    body.pose = way.at(part);
+    // It spins as before as it sees it itself. Left as it was in the world, a stick that lies another
+    // way now would have another energy, up to a hundred times as much.
+    let spin = (body.pose.turn * then.conjugate()).rotate_vec(body.spin);
+    body.spin = free(spin, (body.flags & flag::LOCKED) >> 3);
+    body.centre = way.whole.centre(part);
+    body.whole_turns = 0;
     body.flags |= flag::STOPPED;
     let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
     body.inverse_inertia = free_to_turn(inertia, body.flags);
@@ -558,6 +665,23 @@ fn put_back(body: &mut Body, part: f32, step: &Step) {
 
 fn first_stop(
     index: u32,
+    around: Around,
+    broad: &Broad,
+    keep: &impl Fn(&[Body], u32, u32) -> bool,
+    floors: &Floors,
+    triangles: &mut Vec<u32>,
+) -> Option<Stop> {
+    let way = Way::of(&around.bodies[index as usize]);
+    (0..way.parts).find_map(|i| {
+        let mut stop = stop_in_part(index, (&way, i), around, broad, keep, floors, triangles)?;
+        stop.part = (i as f32 + stop.part) / way.parts as f32;
+        Some(stop)
+    })
+}
+
+fn stop_in_part(
+    index: u32,
+    (way, part): (&Way, u32),
     Around { bodies, colliders }: Around,
     broad: &Broad,
     keep: &impl Fn(&[Body], u32, u32) -> bool,
@@ -567,7 +691,7 @@ fn first_stop(
     let body = &bodies[index as usize];
     let bullet = body.flags & flag::BULLET != 0;
     let held = !body.joints.is_empty();
-    let sweep = Sweep::of(body);
+    let sweep = way.part(part);
     let ends = [0.0, 1.0].map(|part| sweep.at(part));
     let mut first: Option<Stop> = None;
     for &own in &body.colliders {
@@ -576,10 +700,11 @@ fn first_stop(
         let far = (bounds.min - body.local_centre).abs();
         let far = far.max((bounds.max - body.local_centre).abs()).length();
         // Surfaces are never pushed, so none of them comes here.
-        let Some(mover) = Mover::new(&collider.shape, &sweep, floors, held) else {
+        let Some(mover) = Mover::new(&collider.shape, (way, part), floors, held) else {
             continue;
         };
-        if collider.sensor || !bullet && sweep.moves(far) <= FAST_PART * mover.inner {
+        let slow = !bullet && way.parts == 1 && sweep.moves(far) <= FAST_PART * mover.inner;
+        if collider.sensor || slow {
             continue;
         }
         let area = boxed(bounds, &ends[0]).union(boxed(bounds, &ends[1]));
@@ -642,6 +767,9 @@ fn deepest(cloud: &Cloud, place: &Place, point: DVec3, normal: DVec3) -> f64 {
 struct Mover<'a> {
     cloud: Cloud<'a>,
     path: Path,
+    /// The whole way, and which part of it `path` is.
+    way: &'a Way,
+    part: u32,
     /// Its middle, and where that begins and ends.
     middle: Vec3,
     middles: [DVec3; 2],
@@ -656,18 +784,26 @@ struct Mover<'a> {
 }
 
 impl<'a> Mover<'a> {
-    fn new(shape: &'a Shape, sweep: &Sweep, floors: &'a Floors, held: bool) -> Option<Self> {
+    fn new(
+        shape: &'a Shape,
+        (way, part): (&'a Way, u32),
+        floors: &'a Floors,
+        held: bool,
+    ) -> Option<Self> {
         let middle = middle_of(shape);
-        let path = Path::from(sweep);
+        let sweep = way.part(part);
+        let path = Path::from(&sweep);
         let (inner, outer) = shape.inner_and_outer(middle);
         Some(Self {
             cloud: Cloud::of(shape)?,
             middles: [0.0, 1.0].map(|part| path.at(part).point(middle.into())),
             path,
+            way,
+            part,
             middle,
             inner,
             outer,
-            turned: f64::from(sweep.turns_by() * outer),
+            turned: f64::from(sweep.turns_by() * outer) * f64::from(way.parts - part),
             floors,
             held,
         })
@@ -727,9 +863,22 @@ impl<'a> Mover<'a> {
     fn left_to_contacts(&self, ways: [f64; 2], point: DVec3, normal: DVec3, thick: f64) -> bool {
         let ([begins, ends], inner) = (ways, f64::from(self.inner));
         let core = 0.5 * inner;
-        ends > core
-            && (begins - ends < core
-                || deepest(&self.cloud, &self.path.at(1.0), point, normal) <= thick.max(inner))
+        ends > core && (begins - ends < core || self.deepest(point, normal) <= thick.max(inner))
+    }
+
+    /// Where it is at the end of this part of its way and of each later one: what is let in now is held
+    /// up later only by its middle.
+    fn ends(&self) -> impl Iterator<Item = Place> {
+        let later = (self.part + 1..self.way.parts).map(|i| Path::from(&self.way.part(i)).at(1.0));
+        std::iter::once(self.path.at(1.0)).chain(later)
+    }
+
+    /// How far it reaches behind a plane at one of its ends.
+    fn deepest(&self, point: DVec3, normal: DVec3) -> f64 {
+        let deep = self
+            .ends()
+            .map(|place| deepest(&self.cloud, &place, point, normal));
+        deep.fold(f64::NEG_INFINITY, f64::max)
     }
 
     /// What sinks in no deeper than this is left to contacts.
@@ -746,19 +895,16 @@ impl<'a> Mover<'a> {
         let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
         // Where a round shape is thickest does not matter, so it counts how far its core gets.
         let from = point + normal * f64::from(self.cloud.radius);
-        let way = self.end_of(from, hit.part) - from;
-        let sinks = -way.dot(normal);
-        let gentle = sinks < self.little() || sinks < GRAZES * way.length();
+        let then = self.path.at(hit.part.into()).point_in(from);
+        let gentle = self.ends().all(|end| {
+            let way = end.point(then) - from;
+            let sinks = -way.dot(normal);
+            sinks < self.little() || sinks < GRAZES * way.length()
+        });
         // Whatever is met is all behind the plane through the point.
         let ways = self.middles.map(|m| (m - point).dot(normal));
         let thick = deepest(other, there, point, normal);
         (self.held || gentle) && self.left_to_contacts(ways, point, normal, thick)
-    }
-
-    /// Where a point of it that is `at` some place at a moment gets to by the end.
-    fn end_of(&self, at: DVec3, part: f32) -> DVec3 {
-        let then = self.path.at(part.into()).point_in(at);
-        self.path.at(1.0).point(then)
     }
 
     /// Whether what it met is only the end of the next tile of the ground, which is not in the way.
@@ -768,7 +914,8 @@ impl<'a> Mover<'a> {
         // The point is half way between the two, and only what is not round stops before they touch.
         let radii = f64::from(other.radius) + f64::from(self.cloud.radius);
         let point = point - normal * (0.5 * (f64::from(SLOP) - radii).max(0.0));
-        let end = self.end_of(point, hit.part);
+        let then = self.path.at(hit.part.into()).point_in(point);
+        let end = self.path.at(1.0).point(then);
         (self.floors).hide(point, end, normal, corners, other.radius.into())
     }
 
@@ -814,7 +961,7 @@ impl<'a> Mover<'a> {
             return None;
         }
         let there = place.at(0.0);
-        let [begins, ends] = [0.0, 1.0].map(|part| self.path.at(part));
+        let begins = self.path.at(0.0);
         // What stays in front of a plane before the other does not go in.
         let (face, up) = if other.count() == 3 {
             let [a, b, c] = [0, 1, 2].map(|i| there.point(other.point(i)));
@@ -833,8 +980,10 @@ impl<'a> Mover<'a> {
         let mut first: Option<Impact> = None;
         for i in 0..self.cloud.count() {
             let corner = self.cloud.point(i as u8);
-            let [from, to] = [begins, ends].map(|p| (p.point(corner) - face).dot(up) - radii);
-            if from <= 1.5 * slop || to > -self.little() {
+            let in_front = |p: Place| (p.point(corner) - face).dot(up) - radii;
+            if in_front(begins) <= 1.5 * slop
+                || self.ends().all(|end| in_front(end) > -self.little())
+            {
                 continue;
             }
             let ball = Cloud::ball(corner.into(), self.cloud.radius);
@@ -1085,6 +1234,8 @@ pub(crate) mod tests {
                 contacts: Vec::new(),
                 joints: Vec::new(),
                 user: 0,
+                axle: Default::default(),
+                whole_turns: 0,
             });
             self.colliders.push(Collider {
                 mass,

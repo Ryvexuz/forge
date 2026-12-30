@@ -94,6 +94,15 @@ pub enum Cache {
         b: u8,
         gap: f32,
     },
+    /// Which way kept a round thing and another shape apart, as parts of 32767, and what the hulls
+    /// that stood in for them touched with. See `collide/rolling.rs`.
+    Rolling {
+        kind: AxisKind,
+        a: u8,
+        b: u8,
+        way: [i16; 3],
+        gap: f32,
+    },
     /// The middle of a hull was this far above a triangle, or below it if negative, and so there
     /// was nothing to do.
     Behind { gap: f32 },

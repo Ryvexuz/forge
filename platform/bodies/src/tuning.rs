@@ -16,8 +16,27 @@ pub const RECYCLE_TURN: f32 = 0.992_403_9;
 pub const BOX_MARGIN: f32 = 0.05;
 /// The same as a part of the size of the shape. The smaller of the two counts.
 pub const BOX_MARGIN_PART: f32 = 0.125;
-/// Most turning in one step, in radians. Continuous collision needs it below a quarter turn.
-pub const MOST_TURN: f32 = 0.25 * std::f32::consts::PI;
+/// Most turning in one substep, in radians, other than about an axle: a whole turn in four of them.
+/// Contacts are followed through a step as if points moved straight on in each.
+pub const MOST_TURN: f32 = 0.5 * std::f32::consts::PI;
+/// The same in a whole step for what has joints, which keep their arms for as long.
+pub const MOST_JOINTED_TURN: f32 = 0.25 * std::f32::consts::PI;
+/// What turns by more than this in a substep is not pushed as if it still lay as it did when the step
+/// began: that would give long things energy from nowhere.
+pub const FAR_TURN: f32 = 0.05;
+/// What rolls by more than this in a step has the arms of its contacts worked out anew in each
+/// substep. How fast its ends come down depends on where its axle points times how fast it rolls, and
+/// what steers by where that pointed half a turn ago steers the wrong way: thin barrels began to
+/// wobble from three radians in a step.
+pub const ROLL_TURN: f32 = 1.0;
+/// Fastest spin about an axle, in radians per second: that of a grain rolling at [`MOST_SPEED`].
+/// Beyond it numbers no longer tell how far it turned.
+pub const MOST_SPIN: f32 = 1e5;
+/// A hull that is nearly round counts as round if it turns by more than this in a step: at sixteen
+/// sides by one of them.
+pub const SIDES_BLUR: f32 = 0.4;
+/// Something is swept in several parts if it turns by more than this in a step.
+pub const SWEEP_TURN: f32 = 0.25 * std::f32::consts::PI;
 /// Fastest that anything moves, in metres per second.
 pub const MOST_SPEED: f32 = 400.0;
 /// Slower impacts than this do not bounce.

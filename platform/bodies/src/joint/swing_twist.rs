@@ -8,7 +8,7 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, JointError, Muscle, add_mat3, quat_axis_x, solve_angular_block, solve_muscle_3d,
+    Common, JointError, Muscle, add_mat3, solve_angular_block, solve_muscle_3d,
     solve_point_constraint, twist_angle_x, write_back,
 };
 use crate::math::{Mat3, Quat, Vec3, atan2, sin, sin_cos, unit};
@@ -18,6 +18,11 @@ use crate::step::Step;
 const LOCKED_ANGLE: f32 = 0.008_726_65;
 /// Threshold above which a limit counts as free (179.5 degrees).
 const FREE_ANGLE: f32 = PI - LOCKED_ANGLE;
+/// Dry Coulomb friction along the cone wall when the swing limit carries load (`swing_impulse > 0`),
+/// plus socket bearing friction (effective friction radius in metres times linear joint load).
+/// Zero in free fall; stops hanging heads and limbs from swinging forever.
+pub(crate) const CONE_FRICTION: f32 = 0.25;
+pub(crate) const SOCKET_BEARING_RADIUS: f32 = 0.005;
 
 /// Shoulder or hip joint: point-to-point anchor with elliptical swing cone `(swing_y, swing_z)`,
 /// asymmetric twist range `twist = [min, max]` about local `+X`, and optional [`Muscle`].
@@ -39,6 +44,7 @@ pub struct SwingTwist {
     pub(crate) muscle_impulse: Vec3,
     pub(crate) motor_impulse: Vec3,
     pub(crate) swing_impulse: f32,
+    pub(crate) cone_friction: Vec3,
     pub(crate) swing_lock_impulse: [f32; 2],
     pub(crate) twist_lower_impulse: f32,
     pub(crate) twist_upper_impulse: f32,
@@ -71,6 +77,7 @@ impl SwingTwist {
             muscle_impulse: Vec3::ZERO,
             motor_impulse: Vec3::ZERO,
             swing_impulse: 0.0,
+            cone_friction: Vec3::ZERO,
             swing_lock_impulse: [0.0; 2],
             twist_lower_impulse: 0.0,
             twist_upper_impulse: 0.0,
@@ -113,6 +120,7 @@ impl SwingTwist {
         self.muscle_impulse = Vec3::ZERO;
         self.motor_impulse = Vec3::ZERO;
         self.swing_impulse = 0.0;
+        self.cone_friction = Vec3::ZERO;
         self.swing_lock_impulse = [0.0; 2];
         self.twist_lower_impulse = 0.0;
         self.twist_upper_impulse = 0.0;
@@ -130,8 +138,11 @@ impl SwingTwist {
         }
         let rel_q = common.q_a.conjugate() * qb;
         let (q_swing, _) = decompose_swing_twist_x(rel_q);
+        let sw = q_swing.w.max(0.1);
+        self.twist_axis = common
+            .q_a
+            .rotate_vec(Vec3::new(1.0, q_swing.z / sw, -q_swing.y / sw));
         let twist_to_world = common.q_a * q_swing;
-        self.twist_axis = quat_axis_x(twist_to_world);
         self.swing_lock_axes = [
             twist_to_world.rotate_vec(Vec3::Y),
             twist_to_world.rotate_vec(Vec3::Z),
@@ -230,13 +241,7 @@ impl SwingTwist {
 
             // 4. Twist limits / lock about local +X.
             self.solve_twist(
-                common,
-                twist_to_world,
-                q_twist,
-                step,
-                push,
-                &mut w_a,
-                &mut w_b,
+                common, quat_a, q_swing, q_twist, step, push, &mut w_a, &mut w_b,
             );
 
             // 5. Elliptical cone swing limits / locks about local Y and Z.
@@ -286,6 +291,42 @@ impl SwingTwist {
             w_b += common.inv_i_b * r_b.cross(impulse);
         }
 
+        // 7. Passive socket + cone-wall dry Coulomb friction (relax pass, zero when unloaded).
+        if !push && !common.fixed_rotation && self.muscle.is_none() && self.max_motor_torque == 0.0
+        {
+            let lin = self.linear_impulse;
+            let lin_mag = lin.dot(lin).sqrt();
+            let max_f = CONE_FRICTION * self.swing_impulse + SOCKET_BEARING_RADIUS * lin_mag;
+            let old = self.cone_friction;
+            if max_f > 0.0 {
+                let mut w_rel = w_b - w_a;
+                let on_cone =
+                    self.swing_impulse > 0.0 && self.swing_axis.dot(self.swing_axis) > 0.5;
+                if on_cone {
+                    let n = self.swing_axis;
+                    w_rel -= n * w_rel.dot(n);
+                }
+                let d = -solve_sym3_scalar(&self.inv_i_sum, w_rel);
+                let mut new_f = old + d;
+                if on_cone {
+                    let n = self.swing_axis;
+                    new_f -= n * new_f.dot(n);
+                }
+                let len_sq = new_f.dot(new_f);
+                if len_sq > max_f * max_f {
+                    new_f *= max_f / len_sq.sqrt();
+                }
+                let delta = new_f - old;
+                self.cone_friction = new_f;
+                w_a -= common.inv_i_a * delta;
+                w_b += common.inv_i_b * delta;
+            } else if old.dot(old) > 0.0 {
+                self.cone_friction = Vec3::ZERO;
+                w_a += common.inv_i_a * old;
+                w_b -= common.inv_i_b * old;
+            }
+        }
+
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);
     }
@@ -294,7 +335,8 @@ impl SwingTwist {
     fn solve_twist(
         &mut self,
         common: &Common,
-        twist_to_world: Quat,
+        quat_a: Quat,
+        q_swing: Quat,
         q_twist: Quat,
         step: &Step,
         push: bool,
@@ -311,7 +353,10 @@ impl SwingTwist {
             return;
         }
 
-        let axis = quat_axis_x(twist_to_world);
+        // Exact Jacobian of twist_angle = 2 * atan2(q_twist.x, q_twist.w) under q = q_swing * q_twist:
+        // in frame A, J_twist = (1, q_swing.z / q_swing.w, -q_swing.y / q_swing.w) = e_x + tan(θ/2) * perp.
+        let sw = q_swing.w.max(0.1);
+        let axis = quat_a.rotate_vec(Vec3::new(1.0, q_swing.z / sw, -q_swing.y / sw));
         self.twist_axis = axis;
         let g_a = common.inv_i_a * axis;
         let g_b = common.inv_i_b * axis;
@@ -404,6 +449,7 @@ impl SwingTwist {
 
         if free_y && free_z {
             self.swing_impulse = 0.0;
+            self.cone_friction = Vec3::ZERO;
             self.swing_lock_impulse = [0.0; 2];
             return;
         }
@@ -446,6 +492,7 @@ impl SwingTwist {
 
             if lock_y && lock_z {
                 self.swing_impulse = 0.0;
+                self.cone_friction = Vec3::ZERO;
                 return;
             }
 
@@ -457,6 +504,7 @@ impl SwingTwist {
             };
             if limit > FREE_ANGLE {
                 self.swing_impulse = 0.0;
+                self.cone_friction = Vec3::ZERO;
                 return;
             }
             let sign = if angle >= 0.0 { 1.0 } else { -1.0 };
@@ -585,7 +633,8 @@ impl SwingTwist {
 
     fn total_angular_impulse(&self) -> Vec3 {
         let twist = self.twist_lower_impulse - self.twist_upper_impulse + self.twist_lock_impulse;
-        self.muscle_impulse + self.motor_impulse - self.swing_axis * self.swing_impulse
+        self.muscle_impulse + self.motor_impulse + self.cone_friction
+            - self.swing_axis * self.swing_impulse
             + self.swing_lock_axes[0] * self.swing_lock_impulse[0]
             + self.swing_lock_axes[1] * self.swing_lock_impulse[1]
             + self.twist_axis * twist
@@ -679,6 +728,34 @@ fn solve_bilateral_angle(
     *impulse += delta;
     *w_a -= g_a * delta;
     *w_b += g_b * delta;
+}
+
+/// Symmetric 3×3 cofactor solve matching `wide::solve_sym3_w` bit-for-bit.
+#[inline]
+fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
+    let xx = m.cols[0].x;
+    let xy = m.cols[0].y;
+    let xz = m.cols[0].z;
+    let yy = m.cols[1].y;
+    let yz = m.cols[1].z;
+    let zz = m.cols[2].z;
+    let cxx = yy * zz - yz * yz;
+    let cyy = xx * zz - xz * xz;
+    let czz = xx * yy - xy * xy;
+    let cxy = xz * yz - xy * zz;
+    let cxz = xy * yz - yy * xz;
+    let cyz = xy * xz - xx * yz;
+    let det = xx * cxx + xy * cxy + xz * cxz;
+    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
+        let inv = 1.0 / det;
+        Vec3::new(
+            inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
+            inv * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
+            inv * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
+        )
+    } else {
+        Vec3::ZERO
+    }
 }
 
 /// Unilateral swing limit along outward `axis` where `c <= 0` means violated and `c > 0` means
