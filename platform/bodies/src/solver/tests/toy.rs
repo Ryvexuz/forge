@@ -367,12 +367,19 @@ pub fn solve_plainly(solving: Solving) {
             plain
         })
         .collect();
+    let mut gained = vec![Vec3::ZERO; states.len()];
     for _ in 0..step.substeps {
         for (place, state) in states.iter_mut().enumerate() {
             moves::drive(state, &drives[place]);
             if state.flags & flag::GYROSCOPIC != 0 {
                 let body = &bodies[awake[place] as usize];
-                moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
+                moves::gyroscope(
+                    state,
+                    body.pose.turn,
+                    &body.local_inertia,
+                    gained[place],
+                    step.h,
+                );
             }
         }
         let mut before = states.clone();
@@ -389,6 +396,9 @@ pub fn solve_plainly(solving: Solving) {
         }
         for c in &mut colours {
             c.hold(&mut states, &weights, step);
+        }
+        for ((gained, state), before) in gained.iter_mut().zip(&states).zip(&before) {
+            *gained = state.spin - before.spin;
         }
     }
     for _ in 0..BOUNCE_ROUNDS {

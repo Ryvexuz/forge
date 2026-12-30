@@ -126,11 +126,21 @@ pub fn drive(state: &mut State, drive: &Drive) {
 /// It is solved with the spin halfway through the substep, `2 I (m - w) + h m × I m = 0`, which
 /// leaves energy and momentum as they are, where Box3D's, with the spin at the end, loses some of
 /// both. Two steps of Newton's are plenty for the little that a body turns in a substep.
+///
+/// `gained` is what contacts gave in the last substep. The body turned with that too, but what it does
+/// to the rest of the spin was not known when that was worked out, so it is made up for here. Without
+/// it a top that circles on its tip sinks: the pull on it is always a little behind.
 #[cfg(test)]
-pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, h: f32) {
+pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, gained: Vec3, h: f32) {
     let turn = state.turn() * turn;
     let w = turn.conjugate().rotate_vec(state.spin);
     let i = Sym::of(inertia);
+    let alone = match state.flags & (flag::AFRESH | flag::JOINTED) {
+        0 => w - turn.conjugate().rotate_vec(gained),
+        // It turned before it got that, or a joint took it away again, which is not known here.
+        _ => w,
+    };
+    let missed = (w.cross(i.times(w)) - alone.cross(i.times(alone))) * (0.5 * h);
     let columns = [
         (Vec3::X, Vec3::new(i.xx, i.xy, i.xz)),
         (Vec3::Y, Vec3::new(i.xy, i.yy, i.yz)),
@@ -139,7 +149,7 @@ pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, h: f32) {
     let mut m = w;
     for _ in 0..2 {
         let l = i.times(m);
-        let off = i.times(m - w) * 2.0 + m.cross(l) * h;
+        let off = i.times(m - w) * 2.0 + m.cross(l) * h + missed;
         // How `off` changes with each component of `m`.
         let [x, y, z] =
             columns.map(|(unit, column)| column * 2.0 + (unit.cross(l) + m.cross(column)) * h);
