@@ -2,7 +2,8 @@
 //!
 //!   solver_bench <file.scene | name>[,…] <threads>[,…] [steps to skip] [steps to measure]
 //!
-//! It prints the mean of the measured steps in milliseconds, and the middle one for the whole.
+//! Of the measured steps it prints the middle one and one of the best, the twentieth part of them being
+//! better, in milliseconds. Each part of the step is sorted by itself.
 
 #[path = "../../game-physics/bench/scene.rs"]
 #[allow(dead_code)]
@@ -90,27 +91,27 @@ fn main() -> Any<()> {
             for _ in 0..skip {
                 world.step(scene.dt)?;
             }
-            let (mut whole, mut parts) = (Vec::new(), [0.0; 8]);
+            let mut parts: Vec<(&str, Vec<f32>)> = vec![("solve", Vec::new())];
+            parts.extend(
+                world
+                    .solver_times()
+                    .all()
+                    .map(|(name, _)| (name, Vec::new())),
+            );
             for _ in 0..measure {
                 world.step(scene.dt)?;
-                whole.push(world.times().solve);
-                for (sum, (_, ms)) in parts.iter_mut().zip(world.solver_times().all()) {
-                    *sum += ms;
-                }
+                let all = world.solver_times().all().map(|(_, ms)| ms);
+                let times = std::iter::once(world.times().solve).chain(all);
+                parts.iter_mut().zip(times).for_each(|(p, ms)| p.1.push(ms));
             }
-            let names = world.solver_times().all().map(|(name, _)| name);
-            whole.sort_by(f32::total_cmp);
-            let mut line = format!(
-                "{} threads {threads}: solve {:.3} (middle {:.3}, best {:.3})",
-                name.rsplit('/').next().unwrap_or(name),
-                whole.iter().sum::<f32>() / measure as f32,
-                whole[measure / 2],
-                whole[0],
-            );
-            for (name, sum) in names.iter().zip(parts) {
-                line += &format!(" {name} {:.3}", sum / measure as f32);
+            parts.iter_mut().for_each(|p| p.1.sort_by(f32::total_cmp));
+            let name = name.rsplit('/').next().unwrap_or(name);
+            for (which, at) in [("middle", measure / 2), ("best", measure / 20)] {
+                let line: Vec<String> = (parts.iter())
+                    .map(|(name, times)| format!("{name} {:.3}", times[at]))
+                    .collect();
+                println!("{name} threads {threads} {which}: {}", line.join(" "));
             }
-            println!("{line}");
         }
     }
     Ok(())
