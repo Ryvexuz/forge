@@ -167,8 +167,7 @@ impl<'a> Cloud<'a> {
 
 #[inline(always)]
 fn farthest_corner<W: Wide>(hull: &Hull, way: DVec3) -> u8 {
-    let largest = way.x.abs().max(way.y.abs()).max(way.z.abs());
-    let way = Vec3::from(way * (1.0 / largest));
+    let way = Vec3::from(way);
     let first = hull.corners[0];
     // Seen from the first corner, which keeps more digits if the hull is far from its zero.
     let [fx, fy, fz] = [first.x, first.y, first.z].map(W::all);
@@ -182,16 +181,17 @@ fn farthest_corner<W: Wide>(hull: &Hull, way: DVec3) -> u8 {
         most = more.pick(along, most);
         block = more.pick(W::all(i as f32), block);
     }
-    let (most, block) = (most.to_array(), block.to_array());
-    let mut best = 0;
-    for lane in 1..8 {
-        let earlier = most[lane] == most[best] && block[lane] < block[best];
-        if most[lane] > most[best] || earlier {
-            best = lane;
-        }
+    // Of those that are equally far the one with the lowest number.
+    let mut lanes = W::all(most.most()).at_most(most).bits();
+    let block = block.to_array();
+    let mut best = usize::MAX;
+    while lanes != 0 {
+        let lane = lanes.trailing_zeros() as usize;
+        best = best.min(block[lane] as usize * 8 + lane);
+        lanes &= lanes - 1;
     }
     // The last block is filled up with the last corner.
-    (block[best] as usize * 8 + best).min(hull.corners.len() - 1) as u8
+    best.min(hull.corners.len() - 1) as u8
 }
 
 /// Two shapes as seen from the first.
@@ -246,12 +246,8 @@ on_widest! {
 struct Corner {
     /// From the first to the second.
     w: DVec3,
-    a: DVec3,
-    b: DVec3,
     ia: u8,
     ib: u8,
-    /// How much of the closest point it is.
-    part: f64,
 }
 
 #[derive(Clone, Copy)]
@@ -272,14 +268,8 @@ pub(crate) fn cores_wide<W: Wide>(
 ) -> Cores {
     let corner = |ia: u8, ib: u8| {
         let (pa, pb) = (a.point(ia), b_in_a.point(b.point(ib)));
-        Corner {
-            w: pb - pa,
-            a: pa,
-            b: pb,
-            ia,
-            ib,
-            part: 1.0,
-        }
+        let w = pb - pa;
+        Corner { w, ia, ib }
     };
     let mut now = Simplex {
         corners: [corner(0, 0); 4],
@@ -305,21 +295,33 @@ pub(crate) fn cores_wide<W: Wide>(
     }
 
     let mut last = now;
+    // How much of the closest point each corner is, all of them times the same number.
+    let mut parts;
     let mut nearest = f64::INFINITY;
+    let mut size = 0.0f64;
+    let (mut fresh, mut rounds) = (0, 0);
     let mut overlap = false;
-    for _ in 0..MOST_ROUNDS {
-        let inside = now.reduce();
+    loop {
+        for corner in &now.corners[fresh..now.count] {
+            size = size.max(corner.w.dot(corner.w));
+        }
+        let inside;
+        (parts, inside) = now.reduce();
         let v = now.nearest();
         let square = v.dot(v);
         if square >= nearest {
             // As good as it gets with these numbers.
             now = last;
+            parts = now.reduce().0;
             break;
         }
         nearest = square;
-        let size = (now.corners[..now.count].iter()).fold(0.0, |s: f64, c| s.max(c.w.dot(c.w)));
         if inside || square <= 1e-22 * size {
             overlap = true;
+            break;
+        }
+        rounds += 1;
+        if rounds > MOST_ROUNDS {
             break;
         }
         let next = corner(a.farthest::<W>(v), b.farthest::<W>(b_in_a.way_in(-v)));
@@ -337,6 +339,7 @@ pub(crate) fn cores_wide<W: Wide>(
         }
         last = now;
         now.corners[now.count] = next;
+        fresh = now.count;
         now.count += 1;
     }
 
@@ -350,7 +353,13 @@ pub(crate) fn cores_wide<W: Wide>(
         a: kept.0,
         b: kept.1,
     };
-    let (pa, pb) = (now.sum(|c| c.a), now.sum(|c| c.b));
+    let (mut pa, mut pb, mut all) = (DVec3::ZERO, DVec3::ZERO, 0.0);
+    for (c, part) in now.corners[..now.count].iter().zip(parts) {
+        pa += a.point(c.ia) * part;
+        pb += b.point(c.ib) * part;
+        all += part;
+    }
+    let (pa, pb) = (pa * (1.0 / all), b_in_a.point(pb * (1.0 / all)));
     if overlap {
         let middle = (pa + pb) * 0.5;
         return Cores {
@@ -360,7 +369,7 @@ pub(crate) fn cores_wide<W: Wide>(
             b: middle,
         };
     }
-    let v = now.nearest();
+    let v = now.exactly();
     let gap = v.length();
     Cores {
         gap,
@@ -371,64 +380,76 @@ pub(crate) fn cores_wide<W: Wide>(
 }
 
 impl Simplex {
-    #[inline(always)]
-    fn sum(&self, of: impl Fn(&Corner) -> DVec3) -> DVec3 {
-        let mut sum = of(&self.corners[0]) * self.corners[0].part;
-        for corner in &self.corners[1..self.count] {
-            sum += of(corner) * corner.part;
-        }
-        sum
-    }
-
-    /// The point closest to zero. What it is off by along the line or the face it is on would turn the
-    /// normal if the shapes nearly touch, so that is taken away.
+    /// The point closest to zero, after [`Simplex::reduce`]: square to the line or the face that it is
+    /// on, not put together from its parts. What those are off by would turn the normal if the shapes
+    /// nearly touch.
     #[inline(always)]
     fn nearest(&self) -> DVec3 {
-        let v = self.sum(|c| c.w);
         let [a, b, c, _] = self.corners.map(|c| c.w);
-        let square = |along: DVec3| v - along * (v.dot(along) / along.dot(along));
         match self.count {
-            2 => square(b - a),
+            1 => a,
+            2 => {
+                let along = b - a;
+                a - along * (a.dot(along) / along.dot(along))
+            }
             3 => {
-                let normal = (b - a).cross(c - a);
+                let (ab, ac) = (b - a, c - a);
+                let normal = ab.cross(ac);
                 let size = normal.dot(normal);
-                if size > 1e-20 * (b - a).length_sq() * (c - a).length_sq() {
+                if size > 1e-20 * ab.length_sq() * ac.length_sq() {
                     normal * (a.dot(normal) / size)
                 } else {
-                    v
+                    let [p, q, r] = on_triangle(a, b, c);
+                    (a * p + b * q + c * r) * (1.0 / (p + q + r))
                 }
             }
-            _ => v,
+            // Zero is inside.
+            _ => DVec3::ZERO,
         }
     }
 
-    /// Keeps the corners that the point closest to zero lies between, and how much of it each is. Says
-    /// whether zero is inside of four.
+    /// [`Simplex::nearest`] without what is lost where a line begins far away.
     #[inline(always)]
-    fn reduce(&mut self) -> bool {
-        let w = self.corners.map(|c| c.w);
-        let mut parts = [0.0; 4];
-        let mut inside = false;
-        match self.count {
-            1 => parts[0] = 1.0,
-            2 => [parts[0], parts[1]] = on_line(w[0], w[1]),
-            3 => [parts[0], parts[1], parts[2]] = on_triangle(w[0], w[1], w[2]),
-            _ => (parts, inside) = in_four(w),
+    fn exactly(&self) -> DVec3 {
+        let v = self.nearest();
+        if self.count != 2 {
+            return v;
         }
-        let mut count = 0;
-        for i in 0..self.count {
-            if parts[i] > 0.0 {
+        let along = self.corners[1].w - self.corners[0].w;
+        v - along * (v.dot(along) / along.dot(along))
+    }
+
+    /// Keeps the corners that the point closest to zero lies between, and says how much of it each is,
+    /// all times the same number, and whether zero is inside of four.
+    #[inline(always)]
+    fn reduce(&mut self) -> ([f64; 4], bool) {
+        let [a, b, c, d] = self.corners.map(|c| c.w);
+        let (all, inside) = match self.count {
+            1 => return ([1.0, 0.0, 0.0, 0.0], false),
+            2 => {
+                let [p, q] = on_line(a, b);
+                ([p, q, 0.0, 0.0], false)
+            }
+            3 => {
+                let [p, q, r] = on_triangle(a, b, c);
+                ([p, q, r, 0.0], false)
+            }
+            _ => in_four([a, b, c, d]),
+        };
+        let (mut parts, mut count) = ([0.0; 4], 0);
+        for (i, part) in all.into_iter().enumerate().take(self.count) {
+            if part > 0.0 {
                 self.corners[count] = self.corners[i];
-                self.corners[count].part = parts[i];
+                parts[count] = part;
                 count += 1;
             }
         }
         self.count = count;
-        inside
+        (parts, inside)
     }
 }
 
-/// How much of `a` and `b` the point between them is that is closest to zero.
+/// How much of `a` and `b` the point between them is that is closest to zero, both times the same number.
 #[inline(always)]
 fn on_line(a: DVec3, b: DVec3) -> [f64; 2] {
     let along = b - a;
@@ -438,7 +459,7 @@ fn on_line(a: DVec3, b: DVec3) -> [f64; 2] {
     } else if t >= all {
         [0.0, 1.0]
     } else {
-        [1.0 - t / all, t / all]
+        [all - t, t]
     }
 }
 
@@ -456,8 +477,7 @@ fn on_triangle(a: DVec3, b: DVec3, c: DVec3) -> [f64; 3] {
     }
     let on_c = ab_a * ac_b - ab_b * ac_a;
     if on_c <= 0.0 && ab_a >= 0.0 && ab_b <= 0.0 {
-        let t = ab_a / (ab_a - ab_b);
-        return [1.0 - t, t, 0.0];
+        return [-ab_b, ab_a, 0.0];
     }
     let (ab_c, ac_c) = (-ab.dot(c), -ac.dot(c));
     if ac_c >= 0.0 && ab_c <= ac_c {
@@ -465,18 +485,14 @@ fn on_triangle(a: DVec3, b: DVec3, c: DVec3) -> [f64; 3] {
     }
     let on_b = ab_c * ac_a - ab_a * ac_c;
     if on_b <= 0.0 && ac_a >= 0.0 && ac_c <= 0.0 {
-        let t = ac_a / (ac_a - ac_c);
-        return [1.0 - t, 0.0, t];
+        return [-ac_c, 0.0, ac_a];
     }
     let on_a = ab_b * ac_c - ab_c * ac_b;
     let (from_b, from_c) = (ac_b - ab_b, ab_c - ac_c);
     if on_a <= 0.0 && from_b >= 0.0 && from_c >= 0.0 {
-        let t = from_b / (from_b + from_c);
-        return [0.0, 1.0 - t, t];
+        return [0.0, from_c, from_b];
     }
-    let all = 1.0 / (on_a + on_b + on_c);
-    let (on_b, on_c) = (on_b * all, on_c * all);
-    [1.0 - on_b - on_c, on_b, on_c]
+    [on_a, on_b, on_c]
 }
 
 /// The same for four, and whether zero is inside of them.
@@ -498,7 +514,8 @@ fn in_four(w: [DVec3; 4]) -> ([f64; 4], bool) {
         }
         let part = on_triangle(a, b, c);
         let v = a * part[0] + b * part[1] + c * part[2];
-        let square = v.dot(v);
+        let all = part[0] + part[1] + part[2];
+        let square = v.dot(v) / (all * all);
         if square < best.1 {
             let mut parts = [0.0; 4];
             (parts[i], parts[j], parts[k]) = (part[0], part[1], part[2]);
@@ -609,7 +626,8 @@ pub(crate) mod tests {
                             } else {
                                 on_triangle(x, y, z)
                             };
-                            best = best.min((x * part[0] + y * part[1] + z * part[2]).length());
+                            let v = x * part[0] + y * part[1] + z * part[2];
+                            best = best.min(v.length() / part.iter().sum::<f64>());
                         }
                     }
                 }
