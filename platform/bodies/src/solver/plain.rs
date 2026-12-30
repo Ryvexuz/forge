@@ -7,8 +7,9 @@
 //! − (b − a))`, where `a` and `b` point from the centres to where they touch.
 
 use super::sym::{SMALLEST, Sym};
-use super::{Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP};
+use super::{Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
 use crate::NONE;
+use crate::axle::across;
 use crate::body::{State, flag};
 use crate::contact::Contact;
 use crate::math::{Vec3, square};
@@ -19,7 +20,9 @@ use crate::tuning::{BOUNCE_SPEED, POINTS, SPECULATIVE};
 struct Point {
     a: Vec3,
     b: Vec3,
-    /// The gap less `n · (b − a)`.
+    /// The two as they were when the step began.
+    arms: [Vec3; 2],
+    /// The gap less what the two arms make of it now.
     base: f32,
     push: f32,
     total: f32,
@@ -40,6 +43,8 @@ struct Touch {
     count: usize,
     /// Where friction holds, from both centres.
     middle: [Vec3; 2],
+    /// The same when the step began.
+    begun: [Vec3; 2],
     /// Inverse of what the two weigh against friction: `xx`, `xy`, `yy`.
     friction_mass: [f32; 3],
     friction: [f32; 2],
@@ -51,6 +56,9 @@ struct Touch {
 
 #[derive(Debug, Clone, Copy)]
 struct Pair {
+    /// Of what is round, where its axle was when the step began: then its arms do not turn about that.
+    axles: [Option<Vec3>; 2],
+    dt: f32,
     contact: u32,
     /// Places of the states, or [`NONE`].
     states: [u32; 2],
@@ -120,9 +128,32 @@ impl Both {
         self.b.spin += pair.inertias[1].times(b);
     }
 
-    fn gap(&self, normal: Vec3, point: &Point) -> f32 {
-        let apart = self.b.moved - self.a.moved
-            + (self.b.turn().rotate_vec(point.b) - self.a.turn().rotate_vec(point.a));
+    /// Gives them `times` what the contact pushes.
+    fn warm(&mut self, pair: &Pair, t: &Touch, times: f32) {
+        let friction = t.along[0] * t.friction[0] + t.along[1] * t.friction[1];
+        self.push(pair, t.middle[0], t.middle[1], friction * times);
+        for p in &t.points[..t.count] {
+            self.push(pair, p.a, p.b, t.normal * (p.push * times));
+        }
+        let twist = (t.normal * t.twist + t.rolling) * times;
+        self.turn(pair, twist, twist);
+    }
+
+    /// Where the two bodies have taken the ends of these arms, from where each centre was.
+    fn went(&self, pair: &Pair, arms: [Vec3; 2]) -> [Vec3; 2] {
+        let went = |i: usize, state: &State, arm: Vec3| {
+            let turned = match pair.axles[i] {
+                None => state.turn().rotate_vec(arm) - arm,
+                Some(axle) => (state.turn().rotate_vec(axle) - axle) * axle.dot(arm),
+            };
+            state.moved + turned
+        };
+        [went(0, &self.a, arms[0]), went(1, &self.b, arms[1])]
+    }
+
+    fn gap(&self, pair: &Pair, normal: Vec3, point: &Point) -> f32 {
+        let [a, b] = self.went(pair, point.arms);
+        let apart = b - a;
         apart.dot(normal) + point.base
     }
 }
@@ -150,7 +181,13 @@ impl Plain {
             let weights = states.map(|s| bodies.weight(s));
             let masses = weights.map(|w| w.inverse_mass);
             let inertias = weights.map(|w| w.inverse_inertia);
+            let axles = [0, 1].map(|i| {
+                let round = weights[i].flags & flag::ROUND != 0;
+                round.then(|| bodies.tumbles[states[i] as usize].axle)
+            });
             let mut pair = Pair {
+                axles,
+                dt: step.dt,
                 contact: index,
                 states,
                 masses,
@@ -188,13 +225,7 @@ impl Plain {
         for pair in &self.pairs {
             let mut both = Both::read(pair, states);
             for t in &self.touches[pair.first..pair.first + pair.count] {
-                let friction = t.along[0] * t.friction[0] + t.along[1] * t.friction[1];
-                both.push(pair, t.middle[0], t.middle[1], friction);
-                for p in &t.points[..t.count] {
-                    both.push(pair, p.a, p.b, t.normal * p.push);
-                }
-                let twist = t.normal * t.twist + t.rolling;
-                both.turn(pair, twist, twist);
+                both.warm(pair, t, 1.0);
             }
             both.write(pair, states);
         }
@@ -207,7 +238,7 @@ impl Plain {
             let soft = pair.soft;
             for t in &mut self.touches[pair.first..pair.first + pair.count] {
                 for p in &mut t.points[..t.count] {
-                    let gap = both.gap(t.normal, p);
+                    let gap = both.gap(pair, t.normal, p);
                     let (bias, mass, lets_go) = if gap > 0.0 {
                         (gap * step.per_h, 1.0, 0.0)
                     } else {
@@ -226,13 +257,44 @@ impl Plain {
     }
 
     /// Takes away again the speed that came from pushing apart, and rubs.
-    pub fn hold(&mut self, states: &mut [State], step: &Step) {
-        for pair in &self.pairs {
+    pub fn hold(&mut self, states: &mut [State], weights: &[Weight], step: &Step) {
+        for pair in &mut self.pairs {
             let mut both = Both::read(pair, states);
+            if (both.a.flags | both.b.flags) & flag::TURNS != 0 {
+                let (a, b) = (both.a, both.b);
+                let far = [a, b].map(|state| state.flags & flag::TURNS != 0);
+                let faster = b.spin.length_sq() <= a.spin.length_sq();
+                let with = usize::from(!(far[0] && (faster || !far[1])));
+                let afresh = (a.flags | b.flags) & flag::AFRESH != 0;
+                for t in &mut self.touches[pair.first..pair.first + pair.count] {
+                    both.warm(pair, t, -1.0);
+                }
+                let weights = pair.states.map(|s| weights.get(s as usize));
+                pair.inertias = weights.map(|w| w.map_or(Sym::default(), |w| w.inverse_inertia));
+                pair.rolling_mass = if pair.rolling > 0.0 {
+                    pair.inertias[0].plus(&pair.inertias[1]).inverse()
+                } else {
+                    Sym::default()
+                };
+                for t in &mut self.touches[pair.first..pair.first + pair.count] {
+                    if afresh {
+                        t.forget();
+                    }
+                    renew(t, pair, &both, with);
+                    // What it has pushed is as if with the new arms, see `renew` in [`super::wide`].
+                    both.warm(pair, t, 1.0);
+                }
+                // Who turned far has already lost what this gave, see `moves::renew`.
+                for (now, then) in [(&mut both.a, a), (&mut both.b, b)] {
+                    if then.flags & flag::AFRESH != 0 {
+                        *now = then;
+                    }
+                }
+            }
             for t in &mut self.touches[pair.first..pair.first + pair.count] {
                 let (mut pushed, mut levers) = (0.0, 0.0);
                 for p in &mut t.points[..t.count] {
-                    let bias = (both.gap(t.normal, p) * step.per_h).max(0.0);
+                    let bias = (both.gap(pair, t.normal, p) * step.per_h).max(0.0);
                     let speed = both.speed(p.a, p.b).dot(t.normal);
                     let push = (p.push - p.mass * (speed + bias)).max(0.0);
                     both.push(pair, p.a, p.b, t.normal * (push - p.push));
@@ -289,7 +351,7 @@ impl Plain {
                     let bias = if flies {
                         pair.bounce * p.speed
                     } else {
-                        (both.gap(t.normal, p) * step.per_h).max(0.0)
+                        (both.gap(pair, t.normal, p) * step.per_h).max(0.0)
                     };
                     let speed = both.speed(p.a, p.b).dot(t.normal);
                     let mut more = (p.push - p.mass * (speed + bias)).max(0.0) - p.push;
@@ -337,6 +399,22 @@ fn shorter(v: Vec3, most: f32) -> Vec3 {
     }
 }
 
+/// How far a contact with something round is from where it is now when half of the step is over, see
+/// `axles` in [`super::wide`].
+fn halfway(pair: &Pair, both: &Both, arms: [Vec3; 2]) -> Vec3 {
+    let mut far = Vec3::ZERO;
+    for (i, state) in [&both.a, &both.b].into_iter().enumerate() {
+        if let Some(axle) = pair.axles[i]
+            && pair.masses[1 - i] == 0.0
+        {
+            let there = axle + state.spin.cross(axle) * (0.5 * pair.dt);
+            let there = there * one_over(there.length());
+            far += (there - axle) * axle.dot(arms[i]);
+        }
+    }
+    far
+}
+
 fn touch(
     m: &crate::manifold::Manifold,
     belt: Vec3,
@@ -360,25 +438,18 @@ fn touch(
         },
         ..Touch::default()
     };
-    let heavy = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
-        // How much a turning push `a`, `b` on the two bodies speeds up the turn `c`, `d`.
-        c.dot(pair.inertias[0].times(a)) + d.dot(pair.inertias[1].times(b))
-    };
-    let masses = pair.masses[0] + pair.masses[1];
     let mut weights = 0.0;
     for (p, from) in t.points.iter_mut().zip(m.points()) {
         let mut gap = from.gap;
         if stopped && gap > STOPPED_FROM {
             gap = gap.max(STOPPED_GAP);
         }
-        let (a, b) = (from.a.cross(normal), from.b.cross(normal));
         *p = Point {
             a: from.a,
             b: from.b,
-            base: gap - (from.b - from.a).dot(normal),
+            arms: [from.a, from.b],
+            base: gap,
             push: from.push,
-            mass: one_over(masses + heavy(a, b, a, b)),
-            speed: both.speed(from.a, from.b).dot(normal),
             ..Point::default()
         };
         // Points that are about to touch count too, the less the farther they are, so that the
@@ -389,17 +460,64 @@ fn touch(
         weights += weight;
     }
     t.middle = t.middle.map(|m| m * one_over(weights));
+    t.begun = t.middle;
+    let halfway = halfway(pair, both, t.middle);
+    t.middle = t.middle.map(|m| m + halfway);
     for p in &mut t.points[..t.count] {
-        p.lever = (p.a - t.middle[0]).length();
+        (p.a, p.b) = (p.a + halfway, p.b + halfway);
+        p.speed = both.speed(p.a, p.b).dot(normal);
+    }
+    weigh(&mut t, pair);
+    t
+}
+
+impl Touch {
+    /// Pushes nothing any more.
+    fn forget(&mut self) {
+        for p in &mut self.points {
+            p.push = 0.0;
+        }
+        (self.friction, self.twist, self.rolling) = ([0.0; 2], 0.0, Vec3::ZERO);
+    }
+}
+
+/// Moves the points to where the first or second body has taken them, see `renew` in [`super::wide`].
+fn renew(t: &mut Touch, pair: &Pair, both: &Both, with: usize) {
+    let went = |arms: [Vec3; 2]| {
+        let by = both.went(pair, arms)[with];
+        [arms[0] + by - both.a.moved, arms[1] + by - both.b.moved]
+    };
+    t.middle = went(t.begun);
+    for p in &mut t.points[..t.count] {
+        [p.a, p.b] = went(p.arms);
+    }
+    weigh(t, pair);
+}
+
+/// Works out how the two bodies answer to pushes at the points and to friction.
+fn weigh(t: &mut Touch, pair: &Pair) {
+    let (normal, [first, second]) = (t.normal, t.along);
+    let masses = pair.masses[0] + pair.masses[1];
+    let heavy = |a: Vec3, b: Vec3, c: Vec3, d: Vec3| {
+        // How much a turning push `a`, `b` on the two bodies speeds up the turn `c`, `d`.
+        c.dot(pair.inertias[0].times(a)) + d.dot(pair.inertias[1].times(b))
+    };
+    for p in &mut t.points[..t.count] {
+        let (a, b) = (p.a.cross(normal), p.b.cross(normal));
+        p.mass = one_over(masses + heavy(a, b, a, b));
+    }
+    for p in &mut t.points[..t.count] {
+        p.lever = across(p.a - t.middle[0], normal).length();
     }
     let [(a, c), (b, d)] = t.middle.map(|m| (m.cross(first), m.cross(second)));
     let xx = masses + heavy(a, b, a, b);
     let xy = heavy(a, b, c, d);
     let yy = masses + heavy(c, d, c, d);
     let det = xx * yy - xy * xy;
-    if det.abs() > SMALLEST {
-        t.friction_mass = [yy / det, -xy / det, xx / det];
-    }
+    t.friction_mass = if det.abs() > SMALLEST {
+        [yy / det, -xy / det, xx / det]
+    } else {
+        [0.0; 3]
+    };
     t.twist_mass = one_over(heavy(normal, normal, normal, normal));
-    t
 }

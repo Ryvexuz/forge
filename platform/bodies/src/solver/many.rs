@@ -1,7 +1,7 @@
 //! What bodies do by themselves in a substep, for many of them at once. What is worked out is what
 //! [`super::moves`] says for one body, which stays as the measure.
 
-use super::moves::{free, most_spin};
+use super::moves::{free, less_than_a_turn, limit, most_spins, turns};
 use super::sym::Sym;
 use super::wide::{LANES, Sym8};
 use super::{Before, Drive};
@@ -9,7 +9,7 @@ use crate::body::{Body, State, flag};
 use crate::math::Vec3;
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::step::Step;
-use crate::tuning::MOST_SPEED;
+use crate::tuning::{FAR_TURN, MOST_SPEED};
 
 /// How a body lay and how hard it is to turn when the step began, for those that tumble.
 #[derive(Debug, Clone, Copy, Default)]
@@ -18,7 +18,9 @@ pub struct Tumble {
     /// `x`, `y`, `z`, `w`.
     turn: [f32; 4],
     inertia: Sym,
-    spare: [f32; 6],
+    /// Of what is round, where its axle was when the step began, in the world. Zero for a ball.
+    pub axle: Vec3,
+    spare: [f32; 3],
 }
 
 impl Tumble {
@@ -26,7 +28,8 @@ impl Tumble {
         Self {
             turn: body.pose.turn.to_xyzw(),
             inertia: Sym::of(&body.local_inertia),
-            spare: [0.0; 6],
+            axle: (body.axle.way()).map_or(Vec3::ZERO, |way| body.pose.turn.rotate_vec(way)),
+            spare: [0.0; 3],
         }
     }
 }
@@ -148,6 +151,7 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
     let (h, two) = (W::all(h), W::all(2.0));
     // One step of Newton's is as exact as the numbers are for what turns less than this in a substep.
     let fast = W::all(1e-5).less(w.dot(w).mul(h.mul(h)));
+    let zero = W::zero();
     let mut m = w;
     for again in [false, true] {
         if again && fast.bits() == 0 {
@@ -156,7 +160,6 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
         let l = i.times(m);
         let off = i.times(m - w) * two + m.cross(l) * h;
         // How `off` changes with each component of `m`: unit × l + m × column.
-        let zero = W::zero();
         let x = Wide3::new(i.xx, i.xy, i.xz);
         let y = Wide3::new(i.xy, i.yy, i.yz);
         let z = Wide3::new(i.xz, i.yz, i.zz);
@@ -182,7 +185,12 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
             better
         };
     }
-    let spin = turn_by(turn, m * two - w);
+    // What is still missing must not add up to energy from nowhere.
+    let new = m * two - w;
+    let (had, has) = (w.dot(i.times(w)), new.dot(i.times(new)));
+    let keeps = zero.less(has).pick(had.div(has).sqrt(), W::all(1.0));
+    // Only the change goes back: `turn` is not quite one long, and there and back again that adds up.
+    let spin = Wide3::new(sx, sy, sz) + turn_by(turn, new * keeps - w);
     let columns = [vx, vy, vz, mass, spin.x, spin.y, spin.z, flags];
     let mut nobody = State::STILL;
     let nobody = std::ptr::from_mut(&mut nobody);
@@ -225,15 +233,30 @@ fn turn_by<W: Wide>(turn: Turn8<W>, v: Wide3<W>) -> Wide3<W> {
 
 on_widest! {
     /// Moves and turns bodies for one substep. What a limit or a locked axis takes from how they
-    /// move is noted in `before`, as it was not taken by contacts.
-    pub fn advance(states: &mut [State], before: &mut [Before], step: &Step) = advance_wide;
+    /// move is noted in `before`, as it was not taken by contacts. Those that turned far get
+    /// [`flag::TURNS`] and keep it until the step ends; says whether one has it.
+    pub fn advance(
+        states: &mut [State],
+        tumbles: &[Tumble],
+        before: &mut [Before],
+        step: &Step,
+    ) -> bool = advance_wide;
 }
 
 #[inline(always)]
-fn advance_wide<W: Wide>(states: &mut [State], before: &mut [Before], step: &Step) {
+fn advance_wide<W: Wide>(
+    states: &mut [State],
+    tumbles: &[Tumble],
+    before: &mut [Before],
+    step: &Step,
+) -> bool {
     let (h, half) = (W::all(step.h), W::all(0.5));
-    let most = [MOST_SPEED, most_spin(step)].map(W::all);
-    for (states, before) in states.chunks_mut(LANES).zip(before.chunks_mut(LANES)) {
+    let spins = most_spins(step);
+    let most = [MOST_SPEED, spins[0].min(spins[1])].map(|v| W::all(v * v));
+    let far = W::all(FAR_TURN * FAR_TURN);
+    let mut turn_far = 0;
+    let all = states.chunks_mut(LANES).zip(before.chunks_mut(LANES));
+    for ((states, before), tumbles) in all.zip(tumbles.chunks(LANES)) {
         for (state, before) in states.iter_mut().zip(&mut *before) {
             let locked = state.flags & flag::LOCKED;
             if locked != 0 {
@@ -246,13 +269,41 @@ fn advance_wide<W: Wide>(states: &mut [State], before: &mut [Before], step: &Ste
         }
         let all = eight(states, &State::STILL);
         // SAFETY: a state is sixteen numbers of four bytes, and they are borrowed.
-        let ([vx, vy, vz, mass, sx, sy, sz, flags], [mx, my, mz, spare, tx, ty, tz, tw]) = unsafe {
+        let ([vx, vy, vz, _, sx, sy, sz, flags], [mx, my, mz, spare, tx, ty, tz, tw]) = unsafe {
             (
                 W::read_columns(all.map(|s| halves(s)[0])),
                 W::read_columns(all.map(|s| halves(s)[1])),
             )
         };
-        let (mut velocity, mut spin) = (Wide3::new(vx, vy, vz), Wide3::new(sx, sy, sz));
+        let (mut velocity, spin) = (Wide3::new(vx, vy, vz), Wide3::new(sx, sy, sz));
+        let mut by = spin * h;
+        let over = most[0]
+            .less(velocity.dot(velocity))
+            .or(most[1].less(spin.dot(spin)))
+            .bits();
+        if over != 0 {
+            // Few are ever that fast, so these go one by one.
+            let mut columns =
+                [velocity.x, velocity.y, velocity.z, by.x, by.y, by.z].map(W::to_array);
+            for (i, (state, before)) in states.iter_mut().zip(&mut *before).enumerate() {
+                if over >> i & 1 == 0 {
+                    continue;
+                }
+                let (velocity, spin) = (state.velocity, state.spin);
+                limit(state, step, tumbles[i].axle);
+                if turns(state, step, tumbles[i].axle) & flag::AFRESH == 0 {
+                    // Otherwise it goes on from there, see `moves::renew`.
+                    before.velocity += state.velocity - velocity;
+                    before.spin += state.spin - spin;
+                }
+                let (v, by) = (state.velocity, less_than_a_turn(state.spin * step.h));
+                for (to, v) in columns.iter_mut().zip([v.x, v.y, v.z, by.x, by.y, by.z]) {
+                    to[i] = v;
+                }
+            }
+            let [vx, vy, vz, x, y, z] = columns.map(W::from_array);
+            (velocity, by) = (Wide3::new(vx, vy, vz), Wide3::new(x, y, z));
+        }
         let mut nobody = State::STILL;
         let nobody = std::ptr::from_mut(&mut nobody);
         let (start, count) = (states.as_mut_ptr(), states.len());
@@ -265,42 +316,34 @@ fn advance_wide<W: Wide>(states: &mut [State], before: &mut [Before], step: &Ste
         });
         let there = (u32::MAX >> (32 - count as u32)) as u8;
 
-        let sq = [velocity.dot(velocity), spin.dot(spin)];
-        let over = [0, 1].map(|i| most[i].mul(most[i]).less(sq[i]));
-        if over[0].or(over[1]).bits() != 0 {
-            let fits = |i: usize| over[i].pick(most[i].div(sq[i].sqrt()), W::all(1.0));
-            let slower = (velocity * fits(0), spin * fits(1));
-            // Nothing is added for those that are not too fast, not even a rounding, so that it does
-            // not matter who is next to whom.
-            let lost = (slower.0 - velocity, slower.1 - spin);
-            (velocity, spin) = slower;
-            let columns = [
-                velocity.x, velocity.y, velocity.z, mass, spin.x, spin.y, spin.z, flags,
-            ];
-            // SAFETY: the rows are those of `states`, borrowed for this alone, each once; `there` has
-            // no bit for the others.
-            unsafe { W::write_rows(columns, rows, there) };
-            let lost = [lost.0.x, lost.0.y, lost.0.z, lost.1.x, lost.1.y, lost.1.z];
-            let lost = lost.map(W::to_array);
-            for (i, before) in before.iter_mut().enumerate() {
-                let [x, y, z, sx, sy, sz] = lost.map(|v| v[i]);
-                before.velocity += Vec3::new(x, y, z);
-                before.spin += Vec3::new(sx, sy, sz);
-            }
-        }
-
         let moved = Wide3::new(mx, my, mz) + velocity * h;
         // See `math::turned`.
-        let by = (spin * h) * half;
+        let (one, by) = (W::all(1.0), by * half);
+        let sq = by.dot(by);
+        let above = one.sub(sq.mul(W::all(1.0 / 9.0).sub(sq.mul(W::all(1.0 / 945.0)))));
+        let below = one.sub(sq.mul(W::all(4.0 / 9.0).sub(sq.mul(W::all(1.0 / 63.0)))));
         let turn = (Wide3::new(tx, ty, tz), tw);
-        let change = times((by, W::zero()), turn);
-        let (v, w) = (turn.0 + change.0, turn.1.add(change.1));
+        let change = times((by * above, W::zero()), turn);
+        let (v, w) = (turn.0 * below + change.0, tw.mul(below).add(change.1));
         let s = W::all(1.0).div(w.mul(w).add(v.dot(v)).sqrt());
         let (v, w) = (v * s, w.mul(s));
         let columns = [moved.x, moved.y, moved.z, spare, v.x, v.y, v.z, w];
         // SAFETY: as above; this is the second half of each.
         unsafe { W::write_rows(columns, rows.map(|row| row.wrapping_add(1)), there) };
+
+        // Zero on those that are missing.
+        let turn = far.less(by.dot(by).mul(W::all(4.0))).bits();
+        if turn != 0 {
+            for (i, state) in states.iter_mut().enumerate() {
+                if turn >> i & 1 != 0 {
+                    state.flags |= turns(state, step, tumbles[i].axle);
+                    turn_far |= state.flags & flag::TURNS;
+                }
+            }
+        }
+        turn_far |= flags.bits();
     }
+    turn_far != 0
 }
 
 #[cfg(test)]
@@ -338,20 +381,41 @@ mod tests {
             let drives: Vec<Drive> = begun.iter().map(|b| b.2).collect();
             let tumbles: Vec<Tumble> = bodies.iter().map(Tumble::of).collect();
             let push = Vec3::new(0.25, 0.5, -0.125);
+            // Those that turned far go on from where they were before the push.
+            let renew = |i: usize, state: &mut State, before: &mut Before| {
+                if state.flags & flag::AFRESH != 0 {
+                    let mut weight = begun[i].1;
+                    let before = [&mut before.velocity, &mut before.spin];
+                    let axle = tumbles[i].axle;
+                    moves::renew(state, &mut weight, before, &bodies[i], axle, &step);
+                }
+            };
 
             let mut one = start.clone();
             for substep in 0..4 {
-                for ((state, drive), body) in one.iter_mut().zip(&drives).zip(&bodies) {
-                    moves::drive(state, drive);
+                for (i, state) in one.iter_mut().enumerate() {
+                    let body = &bodies[i];
+                    moves::drive(state, &drives[i]);
                     if state.flags & flag::GYROSCOPIC != 0 {
                         moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
                     }
+                    let mut before = Before {
+                        velocity: state.velocity,
+                        spin: state.spin,
+                        ..Before::default()
+                    };
                     // As if contacts pushed once more each time.
                     let locked = state.flags & flag::LOCKED;
-                    let push = push * (substep + 1) as f32;
+                    let times = if state.flags & flag::AFRESH != 0 {
+                        1
+                    } else {
+                        substep + 1
+                    };
+                    let push = push * times as f32;
                     state.velocity += free(push, locked);
                     state.spin += free(push, locked >> 3);
-                    moves::advance(state, &step, most_spin(&step));
+                    moves::advance(state, &step, tumbles[i].axle);
+                    renew(i, state, &mut before);
                 }
             }
 
@@ -367,7 +431,10 @@ mod tests {
                             state.velocity += free(push, locked);
                             state.spin += free(push, locked >> 3);
                         }
-                        advance(&mut many, &mut before, &step);
+                        advance(&mut many, &tumbles, &mut before, &step);
+                        for (i, (state, before)) in many.iter_mut().zip(&mut before).enumerate() {
+                            renew(i, state, before);
+                        }
                     }
                     many
                 })
@@ -383,7 +450,7 @@ mod tests {
                     drive(
                         state,
                         &drives[one.clone()],
-                        &tumbles[one],
+                        &tumbles[one.clone()],
                         note,
                         &step,
                         substep > 0,
@@ -391,7 +458,8 @@ mod tests {
                     let locked = state[0].flags & flag::LOCKED;
                     state[0].velocity += free(push, locked);
                     state[0].spin += free(push, locked >> 3);
-                    advance(state, note, &step);
+                    advance(state, &tumbles[one], note, &step);
+                    renew(i, &mut state[0], &mut note[0]);
                 }
             }
             assert_eq!(many, alone);

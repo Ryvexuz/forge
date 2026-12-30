@@ -300,11 +300,22 @@ impl Pose {
     }
 }
 
-/// `turn` after the small rotation `by` (its axis times its angle), of length one again.
+/// `turn` after the rotation `by` (its axis times its angle, at most a whole turn), of length one again.
 #[inline]
 pub fn turned(turn: Quat, by: Vec3) -> Quat {
-    let half = Quat::new(0.0, 0.5 * by.x, 0.5 * by.y, 0.5 * by.z);
-    let change = half * turn;
+    let half = by * 0.5;
+    let sq = half.length_sq();
+    // The tangent of half the angle as a fraction (Padé), right to 1e-5 up to half a turn.
+    let above = 1.0 - sq * (1.0 / 9.0 - sq * (1.0 / 945.0));
+    let below = 1.0 - sq * (4.0 / 9.0 - sq * (1.0 / 63.0));
+    let half = half * above;
+    let change = Quat::new(0.0, half.x, half.y, half.z) * turn;
+    let turn = Quat::new(
+        turn.w * below,
+        turn.x * below,
+        turn.y * below,
+        turn.z * below,
+    );
     unit(Quat::new(
         turn.w + change.w,
         turn.x + change.x,
@@ -430,6 +441,22 @@ mod tests {
         assert_eq!((ln(1.0), ln(0.0)), (0.0, f32::NEG_INFINITY));
         assert!(ln(-1.0).is_nan() && ln(f32::NAN).is_nan() && exp(f32::NAN).is_nan());
         assert!((ln(1e-44) - 1e-44f64.ln() as f32).abs() < 0.1);
+    }
+
+    #[test]
+    fn a_large_turn_goes_as_far_as_it_says() {
+        for i in 1..60 {
+            let angle = i as f32 * 0.1;
+            let axis = Vec3::new(0.6, 0.0, 0.8);
+            let (got, right) = (
+                turned(Quat::IDENTITY, axis * angle),
+                quat_from_axis_angle(axis, angle),
+            );
+            let off = (got * right.conjugate()).to_xyzw();
+            let off = 2.0 * Vec3::new(off[0], off[1], off[2]).length();
+            let most = if angle < 3.2 { 2e-5 } else { 0.03 };
+            assert!(off < most, "{angle}: {off}");
+        }
     }
 
     #[test]

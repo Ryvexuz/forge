@@ -283,6 +283,8 @@ pub fn world_body() -> Body {
         contacts: Vec::new(),
         joints: Vec::new(),
         user: 0,
+        axle: Default::default(),
+        whole_turns: 0,
     }
 }
 

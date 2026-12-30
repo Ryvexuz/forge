@@ -3,6 +3,7 @@
 //! Parts that read and write bodies from several threads, and the vector instructions, need
 //! `unsafe`; it lives in [`simd`], [`shared`] and the solver, and nowhere else.
 
+pub mod axle;
 mod bits;
 // Tests in here and in `tests/` share the scenes of the benchmark, which say `bodies`.
 #[cfg(test)]

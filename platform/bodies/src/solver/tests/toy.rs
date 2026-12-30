@@ -116,6 +116,8 @@ impl Toy {
             contacts: Vec::new(),
             joints: Vec::new(),
             user: 0,
+            axle: Default::default(),
+            whole_turns: 0,
         });
         self.forms.push(form);
         self.belts.push(Vec3::ZERO);
@@ -334,12 +336,14 @@ pub fn solve_plainly(solving: Solving) {
         ..
     } = solving;
     let (mut states, mut weights, mut drives) = (Vec::new(), Vec::new(), Vec::new());
+    let mut tumbles = Vec::new();
     let mut places = vec![NONE; bodies.len()];
     for (place, &body) in awake.iter().enumerate() {
         let (state, weight, drive) = moves::begin(&bodies[body as usize], step);
         states.push(state);
         weights.push(weight);
         drives.push(drive);
+        tumbles.push(Tumble::of(&bodies[body as usize]));
         places[body as usize] = place as u32;
     }
     let all = graph.colours();
@@ -351,6 +355,7 @@ pub fn solve_plainly(solving: Solving) {
     let known = Bodies {
         states: &states,
         weights: &weights,
+        tumbles: &tumbles,
         places: &places,
     };
     let mut colours: Vec<Plain> = std::iter::once(first)
@@ -370,18 +375,27 @@ pub fn solve_plainly(solving: Solving) {
                 moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
             }
         }
+        let mut before = states.clone();
         colours.iter().for_each(|c| c.warm(&mut states));
         colours.iter_mut().for_each(|c| c.push(&mut states, step));
-        for state in &mut states {
-            moves::advance(state, step, moves::most_spin(step));
+        for (place, state) in states.iter_mut().enumerate() {
+            moves::advance(state, step, tumbles[place].axle);
+            if state.flags & flag::AFRESH != 0 {
+                let before = &mut before[place];
+                let before = [&mut before.velocity, &mut before.spin];
+                let (axle, body) = (tumbles[place].axle, &bodies[awake[place] as usize]);
+                moves::renew(state, &mut weights[place], before, body, axle, step);
+            }
         }
-        colours.iter_mut().for_each(|c| c.hold(&mut states, step));
+        for c in &mut colours {
+            c.hold(&mut states, &weights, step);
+        }
     }
     for _ in 0..BOUNCE_ROUNDS {
         colours.iter_mut().for_each(|c| c.bounce(&mut states, step));
     }
     colours.iter().for_each(|c| c.store(contacts));
     for (state, &body) in states.iter().zip(awake) {
-        moves::end(&mut bodies[body as usize], state);
+        moves::end(&mut bodies[body as usize], state, step);
     }
 }

@@ -1,6 +1,7 @@
 //! Adding, removing and changing bodies and colliders.
 
 use super::*;
+use crate::axle::Axle;
 use crate::math::{atan2, outside, unit};
 
 impl World {
@@ -51,6 +52,8 @@ impl World {
             contacts: Vec::new(),
             joints: Vec::new(),
             user: new.user,
+            axle: Default::default(),
+            whole_turns: 0,
         };
         let index = place(&mut self.bodies, &mut self.free_bodies, body)?;
         self.enter(index);
@@ -490,6 +493,8 @@ impl World {
         if weighed.is_empty() {
             body.inner = 0.0;
         }
+        let shapes = weighed.iter().map(|&c| &self.colliders[c as usize].shape);
+        body.axle = Axle::of(shapes, body.local_centre);
         let may_turn = body.flags & TURNS != TURNS;
         let inverse = body.local_inertia.inverse().filter(|_| may_turn);
         body.local_inverse_inertia = inverse.unwrap_or(Mat3::ZERO);

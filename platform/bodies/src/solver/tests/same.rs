@@ -3,6 +3,7 @@
 
 use super::super::*;
 use super::toy::solve_plainly;
+use crate::axle::Axle;
 use crate::body::Kind;
 use crate::contact::{self, SurfaceContact};
 use crate::graph::List;
@@ -126,6 +127,26 @@ impl Tangle {
             }
         }
         new
+    }
+
+    /// Makes some of them round, and some turn far in a step.
+    fn stir(mut self, seed: u64) -> Self {
+        let mut chance = Chance(seed);
+        for body in self.bodies.iter_mut().filter(|b| b.kind == Kind::Dynamic) {
+            body.axle = match chance.below(6) {
+                0 => Axle::Ball,
+                1 => Axle::about(chance.way()),
+                _ => Axle::None,
+            };
+            let about = body.axle.way().map(|way| body.pose.turn.rotate_vec(way));
+            let about = about.unwrap_or_else(|| chance.way());
+            body.spin += match chance.below(4) {
+                0 => about * 100.0,
+                1 => about * 25.0,
+                _ => Vec3::ZERO,
+            };
+        }
+        self
     }
 
     fn step(&mut self, pool: &Pool, scratch: &mut Scratch, solve: fn(Solving)) {
@@ -285,16 +306,31 @@ fn contact(chance: &mut Chance, bodies: [u32; 2], all: &[Body]) -> Contact {
     contact
 }
 
-/// Eight at once is another way to write the same thing, so it may only differ by rounding.
 #[test]
 fn eight_at_once_do_what_one_does() {
-    let pool = Pool::one();
     for seed in 0..30 {
-        let mut one = Tangle::new(seed, 60, 20 + 8 * seed as usize, 0);
+        let one = Tangle::new(seed, 60, 20 + 8 * seed as usize, 0);
+        same(one, 1e-3);
+    }
+}
+
+#[test]
+fn eight_that_spin_do_what_one_does() {
+    for seed in 0..30 {
+        let one = Tangle::new(seed, 60, 20 + 4 * seed as usize, 0);
+        same(one.stir(seed), 1e-3);
+    }
+}
+
+/// Eight at once is another way to write the same thing, so it may only differ by rounding.
+fn same(mut one: Tangle, may: f32) {
+    let pool = Pool::one();
+    {
         let mut eight = one.clone();
         one.step(&pool, &mut Scratch::default(), solve_plainly);
         eight.step(&pool, &mut Scratch::default(), solve);
-        let far = |a: Vec3, b: Vec3| a.distance(b);
+        // What is fast has fewer digits behind the point.
+        let far = |a: Vec3, b: Vec3| a.distance(b) / (1.0 + a.length());
         let mut most = 0.0f32;
         for (a, b) in one.bodies.iter().zip(&eight.bodies) {
             most = most
@@ -316,13 +352,13 @@ fn eight_at_once_do_what_one_does() {
                 }
             }
         }
-        assert!(most < 1e-3 && pushes < 1e-3, "{seed}: {most} {pushes}");
+        assert!(most < may && pushes < may, "{most} {pushes}");
     }
 }
 
 #[test]
 fn any_number_of_threads_gives_the_same_bits() {
-    let start = Tangle::new(7, 700, 2500, 300);
+    let start = Tangle::new(7, 700, 2500, 300).stir(7);
     let last = &start.graph.colours()[OVERFLOW];
     assert!(!last.contacts.is_empty() && !last.surfaces.is_empty() && !last.joints.is_empty());
     let run = |threads: usize| {
@@ -342,7 +378,7 @@ fn any_number_of_threads_gives_the_same_bits() {
 
 #[test]
 fn any_instructions_give_the_same_bits() {
-    let start = Tangle::new(8, 200, 600, 60);
+    let start = Tangle::new(8, 200, 600, 60).stir(8);
     let run = |with: With| {
         run_with(with, || {
             let mut tangle = start.clone();

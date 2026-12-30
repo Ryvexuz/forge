@@ -82,6 +82,8 @@ fn dynamic_body(mass: f32, diag_inertia: Vec3, pos: Vec3, turn: Quat) -> Body {
         contacts: Vec::new(),
         joints: Vec::new(),
         user: 0,
+        axle: Default::default(),
+        whole_turns: 0,
     }
 }
 
@@ -140,8 +142,8 @@ fn step_joints(bodies: &mut [Body], joints: &mut [Joint], step: &Step) {
         })
         .collect();
 
-    let max_spin = if step.dt > 0.0 {
-        MOST_TURN / step.dt
+    let max_spin = if step.h > 0.0 {
+        MOST_TURN / step.h
     } else {
         MOST_SPEED
     };

@@ -31,7 +31,7 @@ use crate::step::Step;
 use crate::tuning::{SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
-pub(crate) use moves::free_to_turn;
+pub(crate) use moves::{free, free_to_turn, short_way, swing};
 use plain::Plain;
 use sym::Sym;
 use team::{Lead, Mark};
@@ -180,6 +180,8 @@ impl Clock {
 struct Bodies<'a> {
     states: &'a [State],
     weights: &'a [Weight],
+    /// Those of bodies with [`flag::ROUND`].
+    tumbles: &'a [Tumble],
     places: &'a [u32],
 }
 
@@ -399,9 +401,10 @@ impl Run<'_> {
                             let bodies = Bodies {
                                 states: self.states.all(),
                                 weights,
+                                tumbles: self.tumbles.all(),
                                 places: self.places.all(),
                             };
-                            wide::prepare(work, range, self.contacts, &bodies, states);
+                            wide::prepare(work, range, self.contacts, &bodies, states, step);
                         }
                         Stage::Warm => wide::warm(work, range, states, weights),
                         Stage::Push => wide::push(work, range, states, weights, step),
@@ -432,7 +435,7 @@ impl Run<'_> {
                         *state = new.0;
                         *self.weights.get_mut(place) = new.1;
                         *self.drives.get_mut(place) = new.2;
-                        if state.flags & flag::GYROSCOPIC != 0 {
+                        if state.flags & (flag::GYROSCOPIC | flag::ROUND) != 0 {
                             *self.tumbles.get_mut(place) = Tumble::of(body);
                         }
                         *self.places.get_mut(index) = place as u32;
@@ -447,13 +450,25 @@ impl Run<'_> {
                     stage == Stage::DriveOn,
                 ),
                 Stage::Advance => {
-                    many::advance(states, self.before.part(start, len), self.step);
+                    let (tumbles, before) =
+                        (self.tumbles.part(start, len), self.before.part(start, len));
+                    if many::advance(states, tumbles, before, self.step) {
+                        let all = range.zip(states).zip(before).zip(tumbles);
+                        for (((place, state), before), tumble) in all {
+                            if state.flags & flag::AFRESH != 0 {
+                                let weight = self.weights.get_mut(place);
+                                let body = self.bodies.get(self.awake[place] as usize);
+                                let before = [&mut before.velocity, &mut before.spin];
+                                moves::renew(state, weight, before, body, tumble.axle, self.step);
+                            }
+                        }
+                    }
                 }
                 Stage::End => {
                     for (place, state) in range.zip(states) {
                         self.fetch_body(place + 4);
                         let index = self.awake[place] as usize;
-                        moves::end(self.bodies.get_mut(index), state);
+                        moves::end(self.bodies.get_mut(index), state, self.step);
                         *self.places.get_mut(index) = NONE;
                     }
                 }
@@ -608,9 +623,9 @@ pub fn solve(solving: Solving) {
     places.resize(places.len().max(bodies.len()), NONE);
     for (place, &index) in (count..).zip(resting) {
         let (mut state, mut weight, _) = moves::begin(&bodies[index as usize], step);
-        // Nobody writes what is not dynamic.
-        state.flags &= !flag::DYNAMIC;
-        weight.flags &= !flag::DYNAMIC;
+        // Nobody writes what is not dynamic, and what stays does not spin.
+        state.flags &= !(flag::DYNAMIC | flag::ROUND);
+        weight.flags &= !(flag::DYNAMIC | flag::ROUND);
         (states[place], weights[place]) = (state, weight);
         places[index as usize] = place as u32;
     }
@@ -746,6 +761,7 @@ fn go(
         let bodies = Bodies {
             states: run.states.all(),
             weights: run.weights.all(),
+            tumbles: run.tumbles.all(),
             places: run.places.all(),
         };
         overflow.prepare(which, run.contacts.all(), &bodies, step)
@@ -773,7 +789,8 @@ fn go(
         stage(Stage::Advance, &plan.bodies);
         clock.lap(&mut times.advance);
         joints(Stage::Hold);
-        overflow.hold(states(), step);
+        // SAFETY: as above.
+        overflow.hold(states(), unsafe { run.weights.all() }, step);
         colours().for_each(|(_, all)| stage(Stage::Hold, all));
         clock.lap(&mut times.hold);
     }

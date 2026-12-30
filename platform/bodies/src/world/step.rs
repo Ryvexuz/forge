@@ -5,6 +5,7 @@ use std::time::Instant;
 use super::contacts::{NEWS, Seen, near, roused};
 use super::joints::held_apart;
 use super::*;
+use crate::axle::Axle;
 use crate::contact::flag as contact;
 use crate::hidden::{self, Around};
 use crate::refresh::refresh;
@@ -268,7 +269,8 @@ impl World {
                 (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
                 let turn = body.pose.turn * body.last_turn.conjugate();
                 let turned = 2.0 * Vec3::new(turn.x, turn.y, turn.z).length() * body.outer;
-                let way = body.centre.distance(body.last_centre) + turned;
+                let straight = body.centre.distance(body.last_centre);
+                let way = straight + turned;
                 let speed = body.velocity.length() + body.spin.length() * body.outer;
                 // An overlap that is pushed apart counts half: it is no speed that stays.
                 let restless = speed.max(0.5 * way / dt) > body.sleep_speed;
@@ -278,10 +280,16 @@ impl World {
                 } else {
                     0.0
                 };
-                let fast = sweep
+                let mut fast = sweep
                     && body.still == 0.0
                     && body.kind == Kind::Dynamic
                     && way.max(speed * dt) > 0.5 * body.inner;
+                if fast && body.axle != Axle::None {
+                    // What rolls goes nowhere by turning.
+                    let swing = body.axle.swing(body.pose.turn, body.spin).length();
+                    let speed = body.velocity.length() + swing * body.outer;
+                    fast = straight.max(speed * dt) > 0.5 * body.inner;
+                }
                 body.flags &= !(flag::FAST | flag::STOPPED | flag::NEW_BOX);
                 body.flags |= if fast { flag::FAST } else { 0 };
                 body.roam -= way;
