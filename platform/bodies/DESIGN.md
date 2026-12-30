@@ -10,7 +10,7 @@ of threads.
 | Part | Taken from | Why |
 |---|---|---|
 | Soft-step solver, substeps, push and relax, constraint graph with colours, contacts solved eight at a time | Box3D | three times as fast as the others on piles, and the calmest stacks |
-| Contacts that are kept while things barely move | Box3D | most of a pile needs no collision detection |
+| Contacts that are kept while things barely move | Box3D | most of a pile needs no collision detection, and only this makes stacks stand: with points and normals made anew in each step a column of twenty cubes buckles in ten seconds, in Box3D too |
 | Hull against hull with one point set per pair, axis remembered from the last step | Box3D | |
 | Edges inside surfaces known when a mesh is built, things rest a hair above them | Box3D, Jolt | no kicks when sliding over ground |
 | Quick rejection of far pairs, compact bodies and contacts | Jolt | a third of Rapier's memory |
@@ -86,10 +86,11 @@ The solver takes what it needs and owns the threads while it runs:
         pub bodies: &'a mut [Body],
         pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
         pub contacts: &'a mut [Contact],
-        pub joints: &'a mut [Joint],
-        pub graph: &'a mut Graph,
+        pub joints: &'a mut [Joint],   // comes with the joints
+        pub graph: &'a Graph,          // every contact and joint that is to be solved
         pub scratch: &'a mut Scratch,  // everything it keeps between steps
     }
 
 It leaves new velocities, `centre`, `pose`, `last_centre`, `last_turn` and `inverse_inertia` in the
-bodies and impulses in contacts and joints. Boxes, sweeping and sleep are the world's.
+bodies and impulses in contacts and joints. `force` and `torque` are used up. The gaps of all points,
+also of `RECYCLED` ones, must be right when it begins. Boxes, sweeping and sleep are the world's.
