@@ -8,6 +8,7 @@
 mod axis;
 mod clip;
 mod hulls;
+pub(crate) mod rolling;
 mod round;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -50,6 +51,11 @@ pub fn convex(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut 
         (Shape::Sphere(a), Shape::Sphere(b)) => {
             round::balls(a.centre, a.radius, b_in_a.point(b.centre), b.radius, out);
         }
+        (Shape::Round(a), Shape::Sphere(b)) => {
+            rolling::round_sphere(a, b_in_a.point(b.centre), b.radius, out);
+        }
+        (Shape::Round(_), Shape::Round(_) | Shape::Hull(_) | Shape::Capsule(_))
+        | (Shape::Hull(_), Shape::Round(_)) => rolling::rolling(a, b, b_in_a, cache, out),
         // The caller has mixed up the order.
         _ => {}
     }

@@ -1,0 +1,234 @@
+//! Cylinders and cones in a world: they roll as far as physics says, without steps, and come to rest.
+
+mod common;
+
+use std::sync::Arc;
+
+use bodies::body::BodyId;
+use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
+use bodies::round::Round;
+use bodies::shape::{Capsule, Shape};
+use bodies::surface::Height;
+use bodies::world::{NewBody, World};
+use common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
+
+/// With its axis along z.
+fn lying(radius: f32, half: f32) -> Shape {
+    let pose = Pose::new(
+        Vec3::ZERO,
+        quat_from_axis_angle(Vec3::X, 90f32.to_radians()),
+    );
+    Shape::Round(Arc::new(Round::cylinder(radius, half, pose).unwrap()))
+}
+
+fn upright(bottom: f32, top: f32, half: f32) -> Shape {
+    let round = Round::new(bottom, top, half, Pose::IDENTITY);
+    Shape::Round(Arc::new(round.unwrap()))
+}
+
+/// Flat ground of triangles with its top at zero.
+fn tiles(world: &mut World) -> BodyId {
+    let heights = Height::new(&[0.0; 41 * 41], 41, v(40.0, 1.0, 40.0)).unwrap();
+    let body = NewBody {
+        pose: Pose::IDENTITY,
+        ..NewBody::default()
+    };
+    add(world, &body, Shape::Height(Arc::new(heights))).0
+}
+
+fn velocity(world: &World, body: BodyId) -> Vec3 {
+    world.body(body).unwrap().velocity
+}
+
+/// Gravity leans instead of the ground, so it can be a box or triangles.
+#[test]
+fn round_things_roll_down_a_slope_as_fast_as_they_should() {
+    // How much of the pull goes into moving: the rest turns it.
+    let along_z = |half: f32, radius: f32| {
+        let (a, b) = (v(0.0, 0.0, -half), v(0.0, 0.0, half));
+        Shape::Capsule(Capsule { a, b, radius })
+    };
+    let mut wrong = 0;
+    for (on, ground) in [("box", floor as fn(&mut World) -> BodyId), ("tiles", tiles)] {
+        for radius in [0.5, 0.1] {
+            for (name, shape, part) in [
+                ("cylinder", lying(radius, 0.4), 2.0 / 3.0),
+                ("ball", ball(radius), 5.0 / 7.0),
+                ("capsule", along_z(0.4, radius), 0.0),
+            ] {
+                let mut world = world();
+                ground(&mut world);
+                let lean = 5f32.to_radians();
+                let pull = v(9.81 * lean.sin(), -9.81 * lean.cos(), 0.0);
+                world.set_gravity(pull).unwrap();
+                let part = if part > 0.0 {
+                    part
+                } else {
+                    let m = shape.mass(1.0);
+                    m.mass * radius * radius / (m.mass * radius * radius + m.inertia.cols[2].z)
+                };
+                let start = dynamic(at(-8.0, radius, 0.0));
+                let (body, _) = add(&mut world, &start, shape);
+                let mut heights = (f32::MAX, f32::MIN);
+                for i in 0..120 {
+                    steps(&mut world, 1);
+                    if i > 30 {
+                        let up = world.body(body).unwrap().pose.at.y - radius;
+                        heights = (heights.0.min(up), heights.1.max(up));
+                    }
+                }
+                let should = part * 9.81 * lean.sin() * 120.0 * DT;
+                let speed = velocity(&world, body);
+                let hops = heights.1 - heights.0;
+                println!(
+                    "{name} {radius} on {on}: {} of {should} m/s, {} aside, hops {hops}",
+                    speed.x, speed.z
+                );
+                // Half a degree aside at most.
+                let straight = speed.z.abs() < 0.01 * speed.x;
+                let right = (speed.x / should - 1.0).abs() < 0.01 && straight;
+                // A hull with 16 sides would hop by 2 % of its radius.
+                wrong += usize::from(!right || hops > 0.002);
+            }
+        }
+    }
+    assert_eq!(wrong, 0);
+}
+
+#[test]
+fn a_rolling_cylinder_keeps_its_speed() {
+    let mut world = world();
+    floor(&mut world);
+    let start = NewBody {
+        velocity: v(2.0, 0.0, 0.0),
+        spin: v(0.0, 0.0, -4.0),
+        ..dynamic(at(-10.0, 0.5, 0.0))
+    };
+    let (body, _) = add(&mut world, &start, lying(0.5, 0.4));
+    steps(&mut world, 480);
+    let speed = velocity(&world, body);
+    println!("{speed:?} after 16 m");
+    assert!(
+        (speed.x - 2.0).abs() < 0.05 && speed.z.abs() < 0.01,
+        "{speed:?}"
+    );
+}
+
+#[test]
+fn what_stands_upright_stays_and_sleeps() {
+    for ground in [floor, tiles] {
+        for (bottom, top) in [(0.3, 0.3), (0.4, 0.0), (0.2, 0.4)] {
+            let mut world = world();
+            ground(&mut world);
+            let up = Pose::new(v(0.3, 0.41, 0.2), Quat::IDENTITY);
+            let (body, _) = add(&mut world, &dynamic(up), upright(bottom, top, 0.4));
+            steps(&mut world, 300);
+            let now = world.body(body).unwrap();
+            assert!(
+                now.pose.at.approx_eq(v(0.3, 0.4, 0.2), 0.01),
+                "{:?}",
+                now.pose
+            );
+            assert!(now.pose.way(Vec3::Y).y > 0.9999, "{:?}", now.pose);
+            assert!(!now.is_awake(), "{bottom} {top}");
+        }
+    }
+}
+
+/// A cone on its side rolls around its tip.
+#[test]
+fn a_cone_rolls_in_a_circle() {
+    let mut world = world();
+    floor(&mut world);
+    // Twice as high as wide: its side leans by atan(1/2) from the axis.
+    let lean = 0.5f32.atan();
+    let turn = quat_from_axis_angle(Vec3::Z, 90f32.to_radians() + lean);
+    // The tip at zero: the axis goes from there up to the middle of its wide end.
+    let pose = Pose::new(turn.rotate_vec(v(0.0, -0.5, 0.0)), turn);
+    let start = NewBody {
+        // About the line on which it lies.
+        spin: v(3.0, 0.0, 0.0),
+        velocity: v(3.0, 0.0, 0.0).cross(pose.at),
+        ..dynamic(pose)
+    };
+    let (body, _) = add(&mut world, &start, upright(0.5, 0.0, 0.5));
+    let middle = world.body(body).unwrap().pose.at.length();
+    let (mut around, mut last) = (0.0, pose.at);
+    for _ in 0..240 {
+        steps(&mut world, 1);
+        let at = world.body(body).unwrap().pose.at;
+        around += last.cross(at).dot(Vec3::Y) / (at.x * at.x + at.z * at.z);
+        last = at;
+        assert!((at.length() - middle).abs() < 0.12, "{at:?}");
+    }
+    println!("{around} radians around");
+    assert!(around.abs() > 3.0, "{around}");
+}
+
+#[test]
+fn logs_lie_in_a_pile() {
+    let mut world = world();
+    floor(&mut world);
+    for side in [-1.0, 1.0] {
+        let wall = NewBody {
+            pose: at(side * 1.6, 1.0, 0.0),
+            ..NewBody::default()
+        };
+        add(&mut world, &wall, cube(v(0.1, 1.0, 2.0)));
+    }
+    let mut logs = Vec::new();
+    for (row, count) in [5, 4, 5, 4].into_iter().enumerate() {
+        for i in 0..count {
+            let x = 0.6 * (i as f32 - 0.5 * (count as f32 - 1.0));
+            let start = dynamic(at(x, 0.3 + 0.53 * row as f32, 0.0));
+            logs.push(add(&mut world, &start, lying(0.3, 1.0)).0);
+        }
+    }
+    steps(&mut world, 600);
+    for (i, &log) in logs.iter().enumerate() {
+        let now = world.body(log).unwrap();
+        assert!(now.velocity.length() < 0.02, "{i} {:?}", now.velocity);
+        assert!(
+            now.pose.at.y > 0.28 && now.pose.at.z.abs() < 0.05,
+            "{i} {:?}",
+            now.pose
+        );
+    }
+}
+
+#[test]
+fn whatever_round_is_thrown_together_comes_to_rest() {
+    let mut world = world();
+    floor(&mut world);
+    for (x, z) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let wall = NewBody {
+            pose: at(4.0 * x, 1.0, 4.0 * z),
+            ..NewBody::default()
+        };
+        let half = v(0.5 + 3.5 * f32::abs(z), 1.0, 0.5 + 3.5 * f32::abs(x));
+        add(&mut world, &wall, cube(half));
+    }
+    let mut all = Vec::new();
+    for i in 0..60 {
+        let f = i as f32;
+        let turn = quat_from_axis_angle(v(1.0, 0.3 * f, 2.0).normalize(), f);
+        let place = v((f * 0.7).cos() * 0.8, 1.0 + 0.5 * f, (f * 0.7).sin() * 0.8);
+        let shape = match i % 4 {
+            0 => upright(0.3, 0.3, 0.3),
+            1 => upright(0.4, 0.0, 0.3),
+            2 => upright(0.4, 0.4, 0.06),
+            _ => cube(v(0.3, 0.2, 0.25)),
+        };
+        all.push(add(&mut world, &dynamic(Pose::new(place, turn)), shape).0);
+    }
+    steps(&mut world, 1500);
+    let mut moving = 0;
+    for &body in &all {
+        let now = world.body(body).unwrap();
+        assert!(now.pose.at.y > 0.03, "{:?}", now.pose);
+        moving += usize::from(now.velocity.length() > 0.3);
+    }
+    // Some may still roll away.
+    println!("{moving} still move");
+    assert!(moving <= 6, "{moving}");
+}

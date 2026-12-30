@@ -1,12 +1,13 @@
 //! What a collider is made of, in its own space.
 //!
-//! In a contact the first shape is never simpler than the second: a surface before a hull before a
-//! capsule before a sphere. Every function that takes two shapes may rely on it.
+//! In a contact the first shape is never simpler than the second: a surface before a hull or a round
+//! thing before a capsule before a sphere. Every function that takes two shapes may rely on it.
 
 use std::sync::Arc;
 
 use crate::hull::Hull;
 use crate::math::{Aabb, Mat3, Vec3};
+use crate::round::Round;
 use crate::surface::{Height, Mesh, Surface};
 
 /// Why something cannot be a shape.
@@ -43,8 +44,10 @@ impl std::error::Error for ShapeError {}
 pub enum Shape {
     Sphere(Sphere),
     Capsule(Capsule),
-    /// Boxes and cylinders are hulls as well.
+    /// Boxes are hulls as well, and cylinders that need not roll.
     Hull(Arc<Hull>),
+    /// A cylinder or cone that rolls without steps.
+    Round(Arc<Round>),
     /// Many bodies can share a mesh, each with its own scale. A negative one mirrors it.
     ///
     /// Surfaces have no volume and no mass, so only bodies that no force moves can have them.
@@ -86,7 +89,7 @@ impl Shape {
         match self {
             Self::Sphere(_) => 0,
             Self::Capsule(_) => 1,
-            Self::Hull(_) => 2,
+            Self::Hull(_) | Self::Round(_) => 2,
             Self::Mesh { .. } | Self::Height(_) => 3,
         }
     }
@@ -103,6 +106,7 @@ impl Shape {
                 max: c.a.max(c.b) + Vec3::splat(c.radius),
             },
             Self::Hull(h) => h.bounds,
+            Self::Round(r) => r.bounds(),
             Self::Mesh { mesh, scale } => Surface::Mesh(mesh, *scale).bounds(),
             Self::Height(height) => height.bounds(),
         }
@@ -118,7 +122,7 @@ impl Shape {
                 let thinnest = scale.x.abs().min(scale.y.abs()).min(scale.z.abs());
                 (scale.is_finite(), thinnest)
             }
-            Self::Hull(_) | Self::Height(_) => return Ok(()),
+            Self::Hull(_) | Self::Round(_) | Self::Height(_) => return Ok(()),
         };
         if !finite || !radius.is_finite() {
             Err(ShapeError::NotFinite)
@@ -168,6 +172,7 @@ impl Shape {
                     cols: h.inertia.cols.map(|c| c * density),
                 },
             },
+            Self::Round(r) => r.mass(density),
             Self::Mesh { .. } | Self::Height(_) => Mass {
                 mass: 0.0,
                 centre: Vec3::ZERO,
@@ -192,6 +197,7 @@ impl Shape {
                     .fold(0f32, |m, p| m.max((*p - centre).length_sq()));
                 (h.inner, far.sqrt())
             }
+            Self::Round(r) => r.inner_and_outer(centre),
             Self::Mesh { .. } | Self::Height(_) => {
                 let area = self.bounds();
                 let far = (area.min - centre).abs().max((area.max - centre).abs());

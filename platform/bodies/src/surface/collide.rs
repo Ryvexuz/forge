@@ -261,8 +261,8 @@ fn touches_wide<W: Wide>(
                     front
                 })
             }
-            // Two surfaces never touch.
-            Shape::Mesh { .. } | Shape::Height(_) => None,
+            // Two surfaces never touch, and a hull stands in for what is round.
+            Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => None,
         };
         let Some(touch) = touch else {
             spots.truncate(first);

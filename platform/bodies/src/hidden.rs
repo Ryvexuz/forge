@@ -283,6 +283,10 @@ fn is_hidden(one: &Side, by: &Side, contact: &Contact, body: &Body, around: Arou
         Shape::Sphere(s) => below(s.centre, s.radius),
         Shape::Capsule(c) => below(c.a, c.radius) && below(c.b, c.radius),
         Shape::Hull(h) => h.corners.iter().all(|&corner| below(corner, 0.0)),
+        Shape::Round(r) => {
+            let corners = &r.hull.corners;
+            corners.iter().all(|&corner| below(corner, 0.0))
+        }
         Shape::Mesh { .. } | Shape::Height(_) => Surface::of(shape).is_some_and(|surface| {
             let triangle = contact.manifolds()[one.manifold as usize].triangle;
             surface.corners(triangle).iter().all(|&c| below(c, 0.0))

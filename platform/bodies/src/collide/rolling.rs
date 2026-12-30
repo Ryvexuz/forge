@@ -1,0 +1,555 @@
+//! Cylinders and cones against everything else.
+//!
+//! A round thing looks the same however it is turned about its axis, so a hull that stands in for it
+//! may be turned freely. Against a flat face it is one with a corner line right where the round thing
+//! is lowest. Against an edge, a corner or another round thing it is one with a side that touches the
+//! round thing from outside along exactly that line. Both are then as good as the round thing itself.
+//! Where that line has to be is known once it has been tried, so it is tried until it stays.
+
+use super::{closest_and_cross, hulls, one, round};
+use crate::contact::SurfaceContact;
+use crate::hull::Hull;
+use crate::manifold::{Cache, LocalManifold, LocalPoint};
+use crate::math::{Pose, Quat, Vec3, square};
+use crate::round::Round;
+use crate::shape::Shape;
+use crate::surface::{self, Surface};
+use crate::tuning::{SLOP, SPECULATIVE};
+
+/// How often the line is moved at most.
+const TRIES: usize = 5;
+/// Closer than this to parallel is parallel.
+const FLAT: f32 = 0.9999;
+
+/// Which hull stands in for a round thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hulls {
+    /// Its corners lie on the round thing.
+    Inner,
+    /// Its sides touch it from outside.
+    Outer,
+}
+
+/// Which hull it is and how it is turned.
+#[derive(Debug, Clone, Copy)]
+struct Look {
+    hulls: Hulls,
+    /// The cosine and sine, as `x` and `z`, of where its first side or corner line is.
+    way: [f32; 2],
+}
+
+impl Look {
+    /// Has all of the round thing inside, so nothing is missed.
+    const FIRST: Self = Self {
+        hulls: Hulls::Outer,
+        way: [1.0, 0.0],
+    };
+
+    fn turn(&self) -> Quat {
+        let [cos, sin] = [self.way[0], -self.way[1]];
+        // Whichever half is the larger one is exact.
+        if cos > 0.0 {
+            let w = (0.5 * (1.0 + cos)).sqrt();
+            Quat::new(w, 0.0, 0.5 * sin / w, 0.0)
+        } else {
+            let y = (0.5 * (1.0 - cos)).sqrt();
+            Quat::new(0.5 * sin / y, 0.0, y, 0.0)
+        }
+    }
+
+    fn differs(&self, other: &Self) -> bool {
+        let [x, z] = [self.way[0] - other.way[0], self.way[1] - other.way[1]];
+        self.hulls != other.hulls || x * x + z * z > 1e-6
+    }
+
+    /// The sine of the turn from this one to another.
+    fn to(&self, other: &Self) -> f32 {
+        self.way[0] * other.way[1] - self.way[1] * other.way[0]
+    }
+
+    /// Where the line would be right, going by how far off the last two were: along a rim that runs
+    /// almost beside an edge a small turn moves the place where they touch by a lot.
+    fn sooner(self, last: &Self, off: f32, was: &Self, was_off: f32) -> Self {
+        let change = off - was_off;
+        let same = [self.hulls, last.hulls, was.hulls] == [Hulls::Outer; 3];
+        if !same || off.abs() > 0.5 || change.abs() < 1e-6 {
+            return self;
+        }
+        let turn = (-off * was.to(last) / change).clamp(-0.4, 0.4);
+        let [x, z] = last.way;
+        let (x, z) = (x - z * turn, z + x * turn);
+        let long = (x * x + z * z).sqrt();
+        let way = [x / long, z / long];
+        Self { way, ..self }
+    }
+
+    fn hull<'a>(&self, round: &'a Round) -> (&'a Hull, Pose) {
+        let hull = match self.hulls {
+            Hulls::Inner => &round.inner,
+            Hulls::Outer => &round.outer,
+        };
+        (hull, round.pose.then(&Pose::new(Vec3::ZERO, self.turn())))
+    }
+}
+
+/// The hull that stands in for a shape, and where it is in the space of that.
+fn hull_of(shape: &Shape, look: Look) -> Option<(&Hull, Pose)> {
+    match shape {
+        Shape::Round(round) => Some(look.hull(round)),
+        Shape::Hull(hull) => Some((hull, Pose::IDENTITY)),
+        _ => None,
+    }
+}
+
+/// Two of which at least one is round; neither is a sphere or a surface.
+pub fn rolling(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut LocalManifold) {
+    let mut looks = [Look::FIRST; 2];
+    // Only the first try can go on from the last step, because it always looks the same way.
+    touch(a, b, b_in_a, looks, cache, out);
+    if out.count == 0 {
+        return;
+    }
+    let a_in_b = b_in_a.seen(&Pose::IDENTITY);
+    // Now and then two ways out are about as good, and each is the better one with the line at the
+    // other. So keep the best, by what the shapes themselves say.
+    let mut best = (f32::NEG_INFINITY, *out);
+    // The last look of each and how far off it was.
+    let mut before: [Option<(Look, f32)>; 2] = [None; 2];
+    for _ in 0..TRIES {
+        if out.count == 0 {
+            break;
+        }
+        let mut next = [
+            look(a, b, &Pose::IDENTITY, b_in_a, out.normal, looks[0], out),
+            look(b, a, &a_in_b, &a_in_b, -out.normal, looks[1], out),
+        ];
+        if !next[0].differs(&looks[0]) && !next[1].differs(&looks[1]) {
+            break;
+        }
+        for i in 0..2 {
+            let off = looks[i].to(&next[i]);
+            if let Some((was, was_off)) = before[i] {
+                next[i] = next[i].sooner(&looks[i], off, &was, was_off);
+            }
+            before[i] = Some((looks[i], off));
+        }
+        looks = next;
+        touch(a, b, b_in_a, looks, &mut Cache::Nothing, out);
+        let mut this = *out;
+        round_off(a, b, b_in_a, looks, &mut this);
+        let (good, _) = judge(a, b, b_in_a, &this);
+        if good > best.0 {
+            best = (good, this);
+        }
+    }
+    *out = best.1;
+    let (_, off) = judge(a, b, b_in_a, out);
+    let sure = off.abs() < 0.1 * SLOP;
+    let known = if sure { best.0 + 0.1 * SLOP } else { best.0 };
+    // Two rims across each other have more than one way out that is better than all that are near it.
+    let rims = match (a, b) {
+        (Shape::Round(a), Shape::Round(b)) => {
+            let flat = looks.iter().any(|l| l.hulls == Hulls::Inner);
+            (!flat && between_cylinders(a, b, b_in_a).is_none())
+                .then(|| b_in_a.point(b.hull.centre) - a.hull.centre)
+        }
+        _ => None,
+    };
+    // Or a corner is beside a face.
+    if !sure || rims.is_some() {
+        look_closer(a, b, b_in_a, known, rims, out);
+    }
+}
+
+/// Looks for the best way out by what the shapes themselves say, around the normal and around `other`,
+/// and takes it if it is better than `known`.
+fn look_closer(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    known: f32,
+    other: Option<Vec3>,
+    out: &mut LocalManifold,
+) {
+    let mut normal = climb(a, b, b_in_a, out.normal);
+    if let Some(other) = other.and_then(|v| v.try_normalize(1e-6)) {
+        let other = climb(a, b, b_in_a, other);
+        if apart(a, b, b_in_a, other).0 > apart(a, b, b_in_a, normal).0 {
+            normal = other;
+        }
+    }
+    let (gap, on_a, on_b) = apart(a, b, b_in_a, normal);
+    let beside = (on_b - on_a - normal * gap).length_sq();
+    if gap <= known {
+        return;
+    }
+    if beside < SPECULATIVE * SPECULATIVE {
+        one(out, normal, (on_a + on_b) * 0.5, gap, 3);
+        return;
+    }
+    // Along a line of one of them, so these are not the points where it is. Those from before are near
+    // it, only not as deep as they should be.
+    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    out.normal = normal;
+    for p in &mut out.points[..out.count] {
+        p.gap += gap - least;
+    }
+}
+
+/// From `normal` to the best way out nearby, in ever smaller steps.
+fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3) -> Vec3 {
+    let mut most = apart(a, b, b_in_a, normal).0;
+    let mut size = 0.1;
+    while size > 1e-4 {
+        let (x, y) = square(normal);
+        let mut better = normal;
+        for (i, j) in [
+            (1.0, 0.0),
+            (0.7, 0.7),
+            (0.0, 1.0),
+            (-0.7, 0.7),
+            (-1.0, 0.0),
+            (-0.7, -0.7),
+            (0.0, -1.0),
+            (0.7, -0.7),
+        ] {
+            let way = (normal + (x * i + y * j) * size).normalize();
+            let gap = apart(a, b, b_in_a, way).0;
+            if gap > most {
+                (better, most) = (way, gap);
+            }
+        }
+        if better == normal {
+            size *= 0.5;
+        }
+        normal = better;
+    }
+    normal
+}
+
+/// How good a way out is, by what the shapes themselves say, and how much farther they are apart along
+/// it than the points say.
+fn judge(a: &Shape, b: &Shape, b_in_a: &Pose, out: &LocalManifold) -> (f32, f32) {
+    if out.count == 0 {
+        return (f32::NEG_INFINITY, f32::INFINITY);
+    }
+    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    let (gap, ..) = apart(a, b, b_in_a, out.normal);
+    (gap - (gap - least).abs(), gap - least)
+}
+
+/// How far they are apart along `way`, which leads from the first to the second, and which points of
+/// both say so.
+fn apart(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> (f32, Vec3, Vec3) {
+    let farthest = |shape: &Shape, way: Vec3| match shape {
+        Shape::Round(r) => r.support(way),
+        Shape::Hull(h) => h.corners[h.support(way)],
+        Shape::Capsule(c) => {
+            let end = if c.a.dot(way) > c.b.dot(way) {
+                c.a
+            } else {
+                c.b
+            };
+            end + way * c.radius
+        }
+        _ => Vec3::ZERO,
+    };
+    let on_a = farthest(a, way);
+    let on_b = b_in_a.point(farthest(b, b_in_a.way_in(-way)));
+    ((on_b - on_a).dot(way), on_a, on_b)
+}
+
+/// Where the hulls that stand in for them touch, in the space of `a`.
+fn touch(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    looks: [Look; 2],
+    cache: &mut Cache,
+    out: &mut LocalManifold,
+) {
+    out.count = 0;
+    let Some((hull, pose)) = hull_of(a, looks[0]) else {
+        return;
+    };
+    let b_in_hull = pose.seen(b_in_a);
+    if let Shape::Capsule(b) = b {
+        let ends = [b_in_hull.point(b.a), b_in_hull.point(b.b)];
+        round::hull_capsule(hull, ends, b.radius, out);
+    } else if let Some((other, place)) = hull_of(b, looks[1]) {
+        hulls::hull_hull(hull, other, &b_in_hull.then(&place), cache, out);
+    }
+    out.normal = pose.way(out.normal);
+    for p in &mut out.points[..out.count] {
+        p.at = pose.point(p.at);
+    }
+}
+
+/// How `shape` should be turned, going by where `out` says that it touches `other`. `a_in_shape` leads
+/// there from the space of `out`, and `other_in_shape` from that of the other. `normal` points out of
+/// `shape`.
+fn look(
+    shape: &Shape,
+    other: &Shape,
+    a_in_shape: &Pose,
+    other_in_shape: &Pose,
+    normal: Vec3,
+    was: Look,
+    out: &LocalManifold,
+) -> Look {
+    let Shape::Round(this) = shape else {
+        return was;
+    };
+    let normal = a_in_shape.way(normal);
+    let out_of = this.pose.way_in(normal);
+    let lies_on = match other {
+        Shape::Hull(hull) => {
+            let back = other_in_shape.way_in(-normal);
+            let face = hull.support_face(back);
+            hull.planes[face].normal.dot(back) > FLAT
+        }
+        // On one of its ends.
+        Shape::Round(round) => {
+            let up = other_in_shape.way(round.pose.way(Vec3::Y));
+            up.dot(normal).abs() > FLAT
+        }
+        _ => false,
+    };
+    if lies_on || out_of.y.abs() > FLAT {
+        return on_a_face(out_of);
+    }
+    if let Shape::Round(round) = other
+        && let Some(way) = between_cylinders(this, round, other_in_shape)
+    {
+        return Look {
+            hulls: Hulls::Outer,
+            way,
+        };
+    }
+    // The line is right below where the normal leads. Out of the side or across the rim that is there
+    // already, the normal says no more, and it is where they touch: at more than one point only along a
+    // line.
+    if let Some(way) = aside(out_of, 0.0) {
+        let look = Look {
+            hulls: Hulls::Outer,
+            way,
+        };
+        if look.differs(&was) {
+            return look;
+        }
+    }
+    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    let (mut middle, mut count) = (Vec3::ZERO, 0.0);
+    for p in out.points().iter().filter(|p| p.gap < least + 0.1 * SLOP) {
+        middle += p.at;
+        count += 1.0;
+    }
+    let middle = this.pose.point_in(a_in_shape.point(middle * (1.0 / count)));
+    let tip = 1e-3 * this.bottom.max(this.top);
+    let way = aside(middle, tip).or_else(|| aside(out_of, 0.0));
+    Look {
+        hulls: Hulls::Outer,
+        way: way.unwrap_or(was.way),
+    }
+}
+
+/// With a corner line towards `out_of`, or resting on an end.
+fn on_a_face(out_of: Vec3) -> Look {
+    // This near to upright it does not matter where the lowest corner is, only that it stays there.
+    let way = aside(out_of, 0.01).unwrap_or([1.0, 0.0]);
+    Look {
+        hulls: Hulls::Inner,
+        way,
+    }
+}
+
+/// The way from the axis to `p`, unless it is no farther than `least` from it.
+fn aside(p: Vec3, least: f32) -> Option<[f32; 2]> {
+    let length = (p.x * p.x + p.z * p.z).sqrt();
+    (length > least).then(|| [p.x / length, p.z / length])
+}
+
+/// Two cylinders side by side or across each other touch where their axes are closest.
+fn between_cylinders(this: &Round, other: &Round, other_in_shape: &Pose) -> Option<[f32; 2]> {
+    if this.top != this.bottom || other.top != other.bottom {
+        return None;
+    }
+    let place = this.pose.seen(&other_in_shape.then(&other.pose));
+    let ends = |half: f32| [Vec3::Y * -half, Vec3::Y * half];
+    let own = ends(this.half_height);
+    let far = ends(other.half_height).map(|p| place.point(p));
+    let ((s, t), _) = closest_and_cross(own, far);
+    let up = place.way(Vec3::Y).y.abs();
+    let within = |v: f32| v > 0.0 && v < 1.0;
+    // At their ends the rims touch, not the sides.
+    if up < FLAT && !(within(s) && within(t)) {
+        return None;
+    }
+    let between = far[0] + (far[1] - far[0]) * t - (own[0] + (own[1] - own[0]) * s);
+    aside(between, 1e-3 * this.bottom)
+}
+
+/// An outer hull and the round thing itself have only the line in common where they touch, so what
+/// lies on both sides of it touches on it, and what lies beside it is farther away than it seems.
+fn round_off(a: &Shape, b: &Shape, b_in_a: &Pose, looks: [Look; 2], out: &mut LocalManifold) {
+    let to_b = b_in_a.seen(&Pose::IDENTITY);
+    for (shape, look, place, sign) in [
+        (a, looks[0], Pose::IDENTITY, 1.0),
+        (b, looks[1], to_b, -1.0),
+    ] {
+        let Shape::Round(round) = shape else { continue };
+        if look.hulls == Hulls::Inner {
+            only_the_line(round, look, &place, sign, out);
+            continue;
+        }
+        if out.count == 0 {
+            continue;
+        }
+        let normal = out.normal * sign;
+        let out_of = round.pose.way_in(place.way(normal));
+        let across = |v: Vec3| (v.x * v.x + v.z * v.z).sqrt();
+        // The points on the other shape, and how far each is on one side of the line.
+        let seen = |p: &LocalPoint| {
+            let on = p.at + normal * (0.5 * p.gap);
+            let on = round.pose.point_in(place.point(on));
+            (on, look.way[0] * on.z - look.way[1] * on.x)
+        };
+        let near = 1e-3 * round.bottom.max(round.top);
+        let count = out.count;
+        let mut line: [Option<(f32, LocalPoint)>; 2] = [None; 2];
+        let mut both = false;
+        for i in 0..count {
+            let (on, side) = seen(&out.points[i]);
+            for j in i..count {
+                let (other, far) = seen(&out.points[j]);
+                let crosses = side.min(far) < -near && side.max(far) > near;
+                if !crosses && (i != j || side.abs() > near) {
+                    continue;
+                }
+                both |= crosses;
+                let part = if crosses { side / (side - far) } else { 0.0 };
+                let (p, q) = (out.points[i], out.points[j]);
+                let up = on.y + (other.y - on.y) * part;
+                let point = LocalPoint {
+                    at: p.at + (q.at - p.at) * part,
+                    gap: p.gap + (q.gap - p.gap) * part,
+                    feature: 0,
+                };
+                // The lowest and the highest place on the line.
+                if line[0].is_none_or(|(low, _)| up < low) {
+                    line[0] = Some((up, point));
+                }
+                if line[1].is_none_or(|(high, _)| up > high) {
+                    line[1] = Some((up, point));
+                }
+            }
+        }
+        if both && let [Some((low, first)), Some((high, last))] = line {
+            out.points[0] = LocalPoint {
+                feature: 1,
+                ..first
+            };
+            out.points[1] = LocalPoint { feature: 2, ..last };
+            out.count = if high - low > SLOP { 2 } else { 1 };
+            continue;
+        }
+        for point in &mut out.points[..count] {
+            let (on, _) = seen(point);
+            let beside = across(on) - (on.x * look.way[0] + on.z * look.way[1]);
+            let farther = beside.max(0.0) * across(out_of);
+            point.gap += farther;
+            point.at -= normal * (0.5 * farther);
+        }
+    }
+    let mut kept = 0;
+    for i in 0..out.count {
+        if out.points[i].gap < SPECULATIVE {
+            out.points[kept] = out.points[i];
+            kept += 1;
+        }
+    }
+    out.count = kept;
+}
+
+/// Leaves out what a hull with corners on the round thing has beside the line on which that rolls: the
+/// next corners would brake it, though it never comes down on them. Standing on an end it needs them.
+fn only_the_line(round: &Round, look: Look, place: &Pose, sign: f32, out: &mut LocalManifold) {
+    let out_of = round.pose.way_in(place.way(out.normal * sign));
+    if out_of.y.abs() > 0.97 {
+        return;
+    }
+    let near = 0.01 * round.bottom.max(round.top);
+    // How far up a point on the line is.
+    let place_of = |p: &LocalPoint| {
+        let on = round.pose.point_in(place.point(p.at));
+        let beside = look.way[0] * on.z - look.way[1] * on.x;
+        (beside.abs() < near).then_some(on.y)
+    };
+    if out.points().iter().all(|p| place_of(p).is_none()) {
+        return;
+    }
+    let mut kept = 0;
+    for i in 0..out.count {
+        if let Some(up) = place_of(&out.points[i]) {
+            // Either side next to the line may have been the one it lies on, but the ends of the line
+            // are the same.
+            let feature = 1 + u32::from(up > 0.0);
+            out.points[kept] = LocalPoint {
+                feature,
+                ..out.points[i]
+            };
+            kept += 1;
+        }
+    }
+    out.count = kept;
+    if kept == 2 && out.points[0].feature == out.points[1].feature {
+        out.points[1].feature = 3;
+    }
+}
+
+/// A round thing and a sphere.
+pub fn round_sphere(round: &Round, centre: Vec3, radius: f32, out: &mut LocalManifold) {
+    let (on, normal, far) = round.closest(centre);
+    let gap = far - radius;
+    if gap < SPECULATIVE {
+        one(out, normal, on + normal * (0.5 * gap), gap, 0);
+    }
+}
+
+/// See [`surface::collide`]. Where the ground is not flat, the line is right for the deepest place and
+/// a little too high for the others.
+pub fn on_surface(
+    surface: &Surface,
+    round: &Round,
+    b_in_a: &Pose,
+    seen: &mut SurfaceContact,
+    out: &mut Vec<LocalManifold>,
+) {
+    let mut look = Look::FIRST;
+    for _ in 0..2 {
+        let last = look.hulls == Hulls::Inner;
+        let hull = if last { &round.inner } else { &round.outer };
+        let place = round.pose.then(&Pose::new(Vec3::ZERO, look.turn()));
+        let shape = Shape::Hull(hull.clone());
+        surface::collide(surface, &shape, &b_in_a.then(&place), seen, out);
+        if last {
+            let a_in_b = b_in_a.seen(&Pose::IDENTITY);
+            for one in out.iter_mut() {
+                only_the_line(round, look, &a_in_b, -1.0, one);
+            }
+            return;
+        }
+        let mut deepest = (Vec3::ZERO, f32::MAX);
+        for one in out.iter() {
+            for p in one.points() {
+                if p.gap < deepest.1 {
+                    deepest = (one.normal, p.gap);
+                }
+            }
+        }
+        if deepest.1 == f32::MAX {
+            return;
+        }
+        look = on_a_face(round.pose.way_in(b_in_a.way_in(-deepest.0)));
+    }
+}

@@ -606,6 +606,7 @@ fn middle_of(shape: &Shape) -> Vec3 {
         Shape::Sphere(s) => s.centre,
         Shape::Capsule(c) => (c.a + c.b) * 0.5,
         Shape::Hull(h) => h.centre,
+        Shape::Round(r) => r.hull.centre,
         Shape::Mesh { .. } | Shape::Height(_) => shape.bounds().center(),
     }
 }

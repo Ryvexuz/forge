@@ -120,6 +120,7 @@ impl<'a> Cloud<'a> {
             Shape::Sphere(s) => Some(Self::ball(s.centre, s.radius)),
             Shape::Capsule(c) => Some(Self::line(c.a, c.b, c.radius)),
             Shape::Hull(h) => Some(Self::hull(h)),
+            Shape::Round(r) => Some(Self::hull(&r.hull)),
             Shape::Mesh { .. } | Shape::Height(_) => None,
         }
     }

@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 
 use crate::body::{Body, Kind, flag as body_flag};
-use crate::collide::convex;
+use crate::collide::{convex, rolling};
 use crate::collider::Collider;
 use crate::contact::{Contact, flag};
 use crate::manifold::{LocalManifold, Manifold, Point};
@@ -104,7 +104,10 @@ fn on_surface(
     }
     let seen = contact.surface.get_or_insert_default();
     LISTS.with_borrow_mut(|(found, old)| {
-        surface::collide(surface, shape, b_in_a, seen, found);
+        match shape {
+            Shape::Round(round) => rolling::on_surface(surface, round, b_in_a, seen, found),
+            _ => surface::collide(surface, shape, b_in_a, seen, found),
+        }
         old.clear();
         old.extend_from_slice(&seen.manifolds);
         seen.manifolds.clear();
@@ -287,6 +290,7 @@ fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
         let radius = |c: &Collider| match &c.shape {
             Shape::Sphere(s) => s.radius,
             Shape::Capsule(s) => s.radius,
+            Shape::Round(r) => r.bottom.max(r.top),
             // They roll little by themselves.
             Shape::Hull(h) => 0.25 * h.inner,
             Shape::Mesh { .. } | Shape::Height(_) => 0.0,

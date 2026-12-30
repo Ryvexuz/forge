@@ -25,6 +25,7 @@ pub mod manifold;
 pub mod math;
 pub mod query;
 pub mod refresh;
+pub mod round;
 pub mod shape;
 pub mod shared;
 pub mod simd;

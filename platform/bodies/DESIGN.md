@@ -78,7 +78,7 @@ a commit of its own.
 | Part | Files | Offers |
 |---|---|---|
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
-| hulls | `hull.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies)` |
+| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
 | search | `tree.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |

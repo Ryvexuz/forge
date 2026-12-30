@@ -14,6 +14,7 @@ use bodies::collide::convex;
 use bodies::hull::Hull;
 use bodies::manifold::{Cache, LocalManifold};
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle, turned, unit};
+use bodies::round::Round;
 use bodies::shape::{Capsule, Shape, Sphere};
 
 struct Dice(u64);
@@ -136,6 +137,28 @@ fn kinds() -> Vec<Kind> {
     add("capsule by capsule", &capsule, &capsule, -0.003, &any);
     add("ball by capsule", &capsule, &ball, -0.003, &any);
     add("ball by ball", &ball, &ball, -0.003, &any);
+    // Box3D has none of these.
+    let round = |r: Result<Round, _>| Shape::Round(Arc::new(r.unwrap()));
+    let drum = round(Round::cylinder(0.5, 0.5, Pose::IDENTITY));
+    let cone = round(Round::cone(0.5, 0.5, Pose::IDENTITY));
+    let lying = |d: &mut Dice| {
+        (
+            Vec3::Y,
+            about(Vec3::X, 90.0) * about(Vec3::Y, 180.0 * d.one()),
+        )
+    };
+    add("cylinder on ground, lying", &ground, &drum, -0.003, &lying);
+    add("cylinder on ground, up", &ground, &drum, -0.003, &flat);
+    add("cylinder on cylinder, lying", &drum, &drum, -0.003, &|d| {
+        (
+            Vec3::new(1.0, 0.1 * d.one(), 0.3 * d.one()),
+            about(Vec3::Y, 180.0 * d.one()),
+        )
+    });
+    add("cylinder by box", &one, &drum, -0.003, &any);
+    add("cylinder by cylinder", &drum, &drum, -0.003, &any);
+    add("cone by box", &one, &cone, -0.003, &any);
+    add("ball by cylinder", &drum, &ball, -0.003, &any);
     out
 }
 
@@ -230,7 +253,8 @@ fn text() -> String {
         },
         _ => unreachable!("not in the list"),
     };
-    for kind in kinds() {
+    let known = |s: &Shape| !matches!(s, Shape::Round(_));
+    for kind in kinds().iter().filter(|k| known(&k.a) && known(&k.b)) {
         let _ = writeln!(out, "kind {}", kind.name.replace(' ', "_"));
         let _ = writeln!(out, "{}\n{}", shape(&kind.a), shape(&kind.b));
         for pose in kind.poses.iter().flatten() {

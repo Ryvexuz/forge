@@ -56,8 +56,15 @@ pub fn hull_hull_wide<W: Wide>(
     if let Some(gap) = least {
         remember(cache, &face, gap);
     }
+    // Points on a face are better than one between two edges as long as they are about as deep. If the
+    // corner that is deepest along the normal of the face lies beside it, they say too little.
+    let enough = match least {
+        Some(least) if least < face.gap + SLOP => least + SLOP,
+        Some(_) => face.gap + SLOP,
+        None => face.gap,
+    };
     if let Some(edges) = edges
-        && edges.gap > least.map_or(face.gap, |least| least + SLOP)
+        && edges.gap > enough
         && let Some(gap) = edge_point(a, b, &between, &edges, out)
     {
         remember(cache, &edges, gap);

@@ -275,7 +275,7 @@ impl Hull {
     }
 
     /// From the corners of each face, against the clock seen from outside.
-    fn from_faces(corners: Vec<Vec3>, faces: &[Vec<u8>]) -> Result<Self, ShapeError> {
+    pub(crate) fn from_faces(corners: Vec<Vec3>, faces: &[Vec<u8>]) -> Result<Self, ShapeError> {
         if corners.iter().any(|p| !p.is_finite()) {
             return Err(ShapeError::NotFinite);
         }
@@ -470,7 +470,7 @@ impl Hull {
 }
 
 /// Thinner than this cannot be simulated: half a side, in metres.
-const LEAST_THICKNESS: f32 = 0.2 * crate::tuning::SLOP;
+pub(crate) const LEAST_THICKNESS: f32 = 0.2 * crate::tuning::SLOP;
 
 /// Half of the sides if these are the corners of a box around zero with its sides along the axes.
 fn centred_box(corners: &[Vec3]) -> Option<Vec3> {

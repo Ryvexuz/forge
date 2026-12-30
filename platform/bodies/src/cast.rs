@@ -96,6 +96,7 @@ impl Shape {
             Self::Sphere(s) => ray_sphere(s, start, along)?,
             Self::Capsule(c) => ray_capsule(c, start, along)?,
             Self::Hull(h) => ray_hull(h, start, along)?,
+            Self::Round(r) => r.ray(start, along)?,
             Self::Mesh { .. } | Self::Height(_) => {
                 let hit = Surface::of(self)?.ray(from, way, most)?;
                 return Some(Hit {
