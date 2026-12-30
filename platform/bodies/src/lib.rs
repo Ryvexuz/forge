@@ -8,6 +8,7 @@ pub mod broad;
 pub mod collide;
 pub mod collider;
 pub mod contact;
+pub mod distance;
 pub mod graph;
 pub mod hull;
 pub mod joint;
@@ -18,6 +19,7 @@ pub mod shared;
 pub mod simd;
 pub mod solver;
 pub mod step;
+pub mod sweep;
 pub mod tree;
 pub mod tuning;
 
