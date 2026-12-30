@@ -176,12 +176,14 @@ pub enum JointKind {
 /// `frames[0]` and `frames[1]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Joint {
+    /// Hot per-step data read by `warm` and `solve`, kept contiguous with `kind`.
+    pub(crate) common: Common,
+    /// Constraint kind, settings, and accumulated impulses.
+    pub kind: JointKind,
     /// Indices of the two bodies (`NONE` stands for the immobile world at [`Pose::IDENTITY`]).
     pub bodies: [u32; 2],
     /// Anchor and orientation in each body's local space (or world space when the body is `NONE`).
     pub frames: [Pose; 2],
-    /// Constraint kind, settings, and accumulated impulses.
-    pub kind: JointKind,
     /// Whether the two bodies may collide with each other.
     pub collide: bool,
     /// Reaction force in newtons above which the joint breaks (`f32::INFINITY` never breaks).
@@ -198,7 +200,6 @@ pub struct Joint {
     pub generation: u32,
     /// Caller's own tag.
     pub user: u64,
-    pub(crate) common: Common,
 }
 
 /// Per-step quantities computed in [`Joint::prepare`] and read in `warm` and `solve`.
@@ -210,20 +211,22 @@ pub(crate) struct Common {
     /// Effective world-space inverse inertia (zero on static, kinematic, or locked axes).
     pub inv_i_a: Mat3,
     pub inv_i_b: Mat3,
-    /// True when neither body can rotate about any axis.
-    pub fixed_rotation: bool,
-    /// Initial frame orientation in world space (`body.pose.turn * local_frame.turn`).
-    pub q_a: Quat,
-    pub q_b: Quat,
     /// Initial anchor offset from each body's centre of mass, in world space.
     pub r_a: Vec3,
     pub r_b: Vec3,
     /// `body_b.centre - body_a.centre` at the start of the step.
     pub delta_centre: Vec3,
+    /// Initial frame orientation in world space (`body.pose.turn * local_frame.turn`).
+    pub q_a: Quat,
+    pub q_b: Quat,
     /// Softness for hard constraint rows during this step.
     pub soft: Soft,
     /// Last measured joint coordinate (hinge angle, slider travel, distance length).
     pub position: f32,
+    /// True when neither body can rotate about any axis.
+    pub fixed_rotation: bool,
+    /// True when either dynamic body has at least one locked linear axis.
+    pub linear_locked: bool,
 }
 
 impl Default for Common {
@@ -233,14 +236,15 @@ impl Default for Common {
             inv_m_b: Vec3::ZERO,
             inv_i_a: Mat3::ZERO,
             inv_i_b: Mat3::ZERO,
-            fixed_rotation: true,
-            q_a: Quat::IDENTITY,
-            q_b: Quat::IDENTITY,
             r_a: Vec3::ZERO,
             r_b: Vec3::ZERO,
             delta_centre: Vec3::ZERO,
+            q_a: Quat::IDENTITY,
+            q_b: Quat::IDENTITY,
             soft: Soft::RIGID,
             position: 0.0,
+            fixed_rotation: true,
+            linear_locked: false,
         }
     }
 }
@@ -323,9 +327,9 @@ impl Joint {
         match &mut self.kind {
             JointKind::Fixed(j) => j.prepare(&self.common, step),
             JointKind::Ball(j) => j.prepare(&self.common, step),
-            JointKind::Hinge(j) => j.prepare(&mut self.common, step),
-            JointKind::Slider(j) => j.prepare(&mut self.common, step),
-            JointKind::Distance(j) => j.prepare(&mut self.common, step),
+            JointKind::Hinge(j) => j.prepare(&mut self.common, a, b, step),
+            JointKind::Slider(j) => j.prepare(&mut self.common, a, b, step),
+            JointKind::Distance(j) => j.prepare(&mut self.common, a, b, step),
             JointKind::SwingTwist(j) => j.prepare(&self.common, step),
             JointKind::Free(j) => j.prepare(&self.common, step),
             JointKind::Gear(j) => j.prepare(&self.common, step),
@@ -533,6 +537,8 @@ impl Common {
         let fixed_rotation = (a.flags & flag::DYNAMIC == 0
             || a.flags & (8 | 16 | 32) == (8 | 16 | 32))
             && (b.flags & flag::DYNAMIC == 0 || b.flags & (8 | 16 | 32) == (8 | 16 | 32));
+        let linear_locked = ((a.flags & flag::DYNAMIC != 0) && (a.flags & 7 != 0))
+            || ((b.flags & flag::DYNAMIC != 0) && (b.flags & 7 != 0));
 
         let q_a = a.pose.turn * frames[0].turn;
         let q_b = b.pose.turn * frames[1].turn;
@@ -552,14 +558,15 @@ impl Common {
             inv_m_b,
             inv_i_a,
             inv_i_b,
-            fixed_rotation,
-            q_a,
-            q_b,
             r_a,
             r_b,
             delta_centre,
+            q_a,
+            q_b,
             soft,
             position: 0.0,
+            fixed_rotation,
+            linear_locked,
         }
     }
 
@@ -728,6 +735,46 @@ fn solve_singular_3x3(k: [[f32; 3]; 3], rhs: Vec3) -> Vec3 {
         out[j] = s[1];
     }
     Vec3::from_array(out)
+}
+
+/// Inverts a symmetric 3×3 angular inertia sum, or computes the pseudoinverse on the active
+/// diagonal axes when some rotation axes are locked.
+#[inline]
+pub(crate) fn invert_angular_block(inv_i_sum: &Mat3) -> Mat3 {
+    let inv = invert_or_zero(inv_i_sum);
+    if inv != Mat3::ZERO {
+        return inv;
+    }
+    invert_singular_sym(inv_i_sum.to_rows())
+}
+
+#[cold]
+#[inline(never)]
+fn invert_singular_sym(k: [[f32; 3]; 3]) -> Mat3 {
+    let mut out = [[0.0f32; 3]; 3];
+    let mut active = [0usize; 3];
+    let mut n = 0;
+    for (i, row) in k.iter().enumerate() {
+        if row[i] > 1000.0 * f32::MIN_POSITIVE {
+            active[n] = i;
+            n += 1;
+        }
+    }
+    if n == 1 {
+        let i = active[0];
+        out[i][i] = 1.0 / k[i][i];
+    } else if n == 2 {
+        let (i, j) = (active[0], active[1]);
+        let det = k[i][i] * k[j][j] - k[i][j] * k[i][j];
+        if det > 1000.0 * f32::MIN_POSITIVE {
+            let inv = 1.0 / det;
+            out[i][i] = k[j][j] * inv;
+            out[j][j] = k[i][i] * inv;
+            out[i][j] = -k[i][j] * inv;
+            out[j][i] = -k[i][j] * inv;
+        }
+    }
+    Mat3::from_rows(out)
 }
 
 /// Solves a 3D symmetric angular block `(i_a + i_b) * x = rhs`, handling locked rotation axes

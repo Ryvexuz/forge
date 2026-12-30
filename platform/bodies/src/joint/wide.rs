@@ -488,6 +488,7 @@ fn not_fixed_rotation(a: &Body, b: &Body) -> bool {
 
 /// Prepared SoA block of up to 8 [`Ball`] joints (without muscle/motor or per-axis linear locks).
 #[derive(Debug, Clone)]
+#[repr(C, align(64))]
 pub struct BallWide8 {
     pub body_a: [u32; 8],
     pub body_b: [u32; 8],
@@ -779,6 +780,7 @@ on_widest! {
 /// Prepared SoA block of up to 8 [`Hinge`] joints (limits supported; joints with drive/muscle or
 /// per-axis linear locks stay on scalar).
 #[derive(Debug, Clone)]
+#[repr(C, align(64))]
 pub struct HingeWide8 {
     pub body_a: [u32; 8],
     pub body_b: [u32; 8],
@@ -794,9 +796,14 @@ pub struct HingeWide8 {
     soft_bias: [f32; 8],
     soft_mass: [f32; 8],
     soft_impulse: [f32; 8],
-    has_limits: [f32; 8],
+    has_low: [f32; 8],
+    has_high: [f32; 8],
     lower: [f32; 8],
     upper: [f32; 8],
+    axial_k: [f32; 8],
+    axial_mass: [f32; 8],
+    g_a: [[f32; 8]; 3],
+    g_b: [[f32; 8]; 3],
     pub linear_impulse: [[f32; 8]; 3],
     pub perp_impulse: [[f32; 8]; 2],
     pub lower_impulse: [f32; 8],
@@ -824,9 +831,14 @@ impl Default for HingeWide8 {
             soft_bias: [0.0; 8],
             soft_mass: [0.0; 8],
             soft_impulse: [0.0; 8],
-            has_limits: [0.0; 8],
+            has_low: [0.0; 8],
+            has_high: [0.0; 8],
             lower: [-PI; 8],
             upper: [PI; 8],
+            axial_k: [0.0; 8],
+            axial_mass: [0.0; 8],
+            g_a: [[0.0; 8]; 3],
+            g_b: [[0.0; 8]; 3],
             linear_impulse: [[0.0; 8]; 3],
             perp_impulse: [[0.0; 8]; 2],
             lower_impulse: [0.0; 8],
@@ -913,18 +925,61 @@ impl HingeWide8 {
             self.soft_impulse[lane] = c.soft.impulse;
 
             if let JointKind::Hinge(h) = &joint.kind {
-                if let Some([low, high]) = h.limits {
-                    self.has_limits[lane] = f32::from_bits(u32::MAX);
-                    self.lower[lane] = low.clamp(-cap, cap);
-                    self.upper[lane] = high.clamp(-cap, cap);
-                    self.lower_impulse[lane] = h.lower_impulse;
-                    self.upper_impulse[lane] = h.upper_impulse;
+                let ax = crate::joint::quat_axis_x(c.q_a);
+                let ga = c.inv_i_a * ax;
+                let gb = c.inv_i_b * ax;
+                let k = ax.dot(ga + gb);
+                self.axial_k[lane] = k;
+                self.axial_mass[lane] = if k > 0.0 { 1.0 / k } else { 0.0 };
+                let mut q_b_pol = c.q_b;
+                if c.q_a.dot(q_b_pol) < 0.0 {
+                    q_b_pol = -q_b_pol;
+                }
+                let rel_q = c.q_a.conjugate() * q_b_pol;
+                let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
+                for k in 0..3 {
+                    self.axis[k][lane] = ax.to_array()[k];
+                    self.g_a[k][lane] = ga.to_array()[k];
+                    self.g_b[k][lane] = gb.to_array()[k];
+                    self.perp_y[k][lane] = py.to_array()[k];
+                    self.perp_z[k][lane] = pz.to_array()[k];
+                }
+                if let Some([low_raw, high_raw]) = h.limits {
+                    let low = low_raw.clamp(-cap, cap);
+                    let high = high_raw.clamp(-cap, cap);
+                    self.lower[lane] = low;
+                    self.upper[lane] = high;
+                    let angle = crate::joint::twist_angle_x(rel_q);
+                    self.position[lane] = angle;
+                    let (near_low, near_high) = crate::joint::hinge::hinge_limit_mask(
+                        angle,
+                        [low, high],
+                        a,
+                        b,
+                        ax,
+                        0.0,
+                        step.dt,
+                    );
+                    self.has_low[lane] = if near_low {
+                        f32::from_bits(u32::MAX)
+                    } else {
+                        0.0
+                    };
+                    self.has_high[lane] = if near_high {
+                        f32::from_bits(u32::MAX)
+                    } else {
+                        0.0
+                    };
+                    self.lower_impulse[lane] = if near_low { h.lower_impulse } else { 0.0 };
+                    self.upper_impulse[lane] = if near_high { h.upper_impulse } else { 0.0 };
                 } else {
-                    self.has_limits[lane] = 0.0;
+                    self.has_low[lane] = 0.0;
+                    self.has_high[lane] = 0.0;
                     self.lower[lane] = -cap;
                     self.upper[lane] = cap;
                     self.lower_impulse[lane] = 0.0;
                     self.upper_impulse[lane] = 0.0;
+                    self.position[lane] = joint.common.position;
                 }
                 let lin = h.linear_impulse.to_array();
                 for (dst, &val) in self.linear_impulse.iter_mut().zip(&lin) {
@@ -932,19 +987,6 @@ impl HingeWide8 {
                 }
                 self.perp_impulse[0][lane] = h.perp_impulse[0];
                 self.perp_impulse[1][lane] = h.perp_impulse[1];
-                let ax = crate::joint::quat_axis_x(c.q_a);
-                let mut q_b_pol = c.q_b;
-                if c.q_a.dot(q_b_pol) < 0.0 {
-                    q_b_pol = -q_b_pol;
-                }
-                let rel_q = c.q_a.conjugate() * q_b_pol;
-                self.position[lane] = crate::joint::twist_angle_x(rel_q);
-                let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
-                for k in 0..3 {
-                    self.axis[k][lane] = ax.to_array()[k];
-                    self.perp_y[k][lane] = py.to_array()[k];
-                    self.perp_z[k][lane] = pz.to_array()[k];
-                }
             }
         }
     }
@@ -1041,26 +1083,25 @@ impl HingeWide8 {
         let flip = quat_a.dot(quat_b_raw).less(zero);
         let quat_b = QuatW::pick(flip, quat_b_raw.neg(), quat_b_raw);
         let rel_q = quat_a.conj().mul(quat_b);
-        let angle = twist_angle_x_w(rel_q);
-        self.position = angle.to_array();
 
-        // 1. Hinge limits about local +X.
-        let has_lim = W::from_array(self.has_limits);
-        if has_lim.bits() != 0 {
-            let axis = quat_a.axis_x();
-            let prev_axis = load3::<W>(&self.axis);
-            store3(&mut self.axis, Wide3::pick(has_lim, axis, prev_axis));
-            let g_a = i_a.mul_vec(axis);
-            let g_b = i_b.mul_vec(axis);
-            let k = axis.dot(g_a + g_b);
-            let k_ok = zero.less(k);
-            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+        // 1. Hinge limits about local +X (only evaluated if any lane is near a limit).
+        let has_low = W::from_array(self.has_low);
+        let has_high = W::from_array(self.has_high);
+        let has_any = has_low.or(has_high);
+        if has_any.bits() != 0 {
+            let axis = load3::<W>(&self.axis);
+            let g_a = load3::<W>(&self.g_a);
+            let g_b = load3::<W>(&self.g_b);
+            let k = W::from_array(self.axial_k);
+            let eff = W::from_array(self.axial_mass);
 
+            let angle = twist_angle_x_w(rel_q);
+            self.position = has_any.pick(angle, W::from_array(self.position)).to_array();
             let mut axial_cdot = (w_b - w_a).dot(axis);
             let mut axial_imp = zero;
 
             // Lower limit.
-            {
+            if has_low.bits() != 0 {
                 let c = angle.sub(W::from_array(self.lower));
                 let pos = zero.less(c);
                 let (bias, ms, is) = if push {
@@ -1079,14 +1120,14 @@ impl HingeWide8 {
                     .mul(axial_cdot.add(bias))
                     .sub(is.mul(old))
                     .max(old.neg());
-                let next = has_lim.pick(old.add(delta), old);
-                self.lower_impulse = next.to_array();
-                axial_cdot = axial_cdot.add(k.mul(delta));
-                axial_imp = axial_imp.add(delta);
+                let step_d = has_low.pick(delta, zero);
+                self.lower_impulse = has_low.pick(old.add(delta), old).to_array();
+                axial_cdot = axial_cdot.add(k.mul(step_d));
+                axial_imp = axial_imp.add(step_d);
             }
 
             // Upper limit.
-            {
+            if has_high.bits() != 0 {
                 let c = W::from_array(self.upper).sub(angle);
                 let pos = zero.less(c);
                 let (bias, ms, is) = if push {
@@ -1105,13 +1146,13 @@ impl HingeWide8 {
                     .mul(axial_cdot.neg().add(bias))
                     .sub(is.mul(old))
                     .max(old.neg());
-                let next = has_lim.pick(old.add(delta), old);
-                self.upper_impulse = next.to_array();
-                axial_imp = axial_imp.sub(delta);
+                let step_d = has_high.pick(delta, zero);
+                self.upper_impulse = has_high.pick(old.add(delta), old).to_array();
+                axial_imp = axial_imp.sub(step_d);
             }
 
-            w_a = Wide3::pick(has_lim, w_a - g_a * axial_imp, w_a);
-            w_b = Wide3::pick(has_lim, w_b + g_b * axial_imp, w_b);
+            w_a = Wide3::pick(has_any, w_a - g_a * axial_imp, w_a);
+            w_b = Wide3::pick(has_any, w_b + g_b * axial_imp, w_b);
         }
 
         // 2. Collinearity constraint (2x2 block keeping local +X axes aligned).
@@ -1224,20 +1265,12 @@ impl HingeWide8 {
             block.soft_impulse[lane] = c.soft.impulse;
 
             if let JointKind::Hinge(h) = &joint.kind {
-                if let Some([low, high]) = h.limits {
-                    block.has_limits[lane] = f32::from_bits(u32::MAX);
-                    block.lower[lane] = low.clamp(-cap, cap);
-                    block.upper[lane] = high.clamp(-cap, cap);
-                }
-                let lin = h.linear_impulse.to_array();
-                for (dst, &val) in block.linear_impulse.iter_mut().zip(&lin) {
-                    dst[lane] = val;
-                }
-                block.perp_impulse[0][lane] = h.perp_impulse[0];
-                block.perp_impulse[1][lane] = h.perp_impulse[1];
-                block.lower_impulse[lane] = h.lower_impulse;
-                block.upper_impulse[lane] = h.upper_impulse;
-                let ax = c.q_a.rotate_vec(Vec3::X);
+                let ax = crate::joint::quat_axis_x(c.q_a);
+                let ga = c.inv_i_a * ax;
+                let gb = c.inv_i_b * ax;
+                let k = ax.dot(ga + gb);
+                block.axial_k[lane] = k;
+                block.axial_mass[lane] = if k > 0.0 { 1.0 / k } else { 0.0 };
                 let mut q_b_pol = c.q_b;
                 if c.q_a.dot(q_b_pol) < 0.0 {
                     q_b_pol = -q_b_pol;
@@ -1246,9 +1279,46 @@ impl HingeWide8 {
                 let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
                 for k in 0..3 {
                     block.axis[k][lane] = ax.to_array()[k];
+                    block.g_a[k][lane] = ga.to_array()[k];
+                    block.g_b[k][lane] = gb.to_array()[k];
                     block.perp_y[k][lane] = py.to_array()[k];
                     block.perp_z[k][lane] = pz.to_array()[k];
                 }
+                if let Some([low_raw, high_raw]) = h.limits {
+                    let low = low_raw.clamp(-cap, cap);
+                    let high = high_raw.clamp(-cap, cap);
+                    block.lower[lane] = low;
+                    block.upper[lane] = high;
+                    let angle = crate::joint::twist_angle_x(rel_q);
+                    block.position[lane] = angle;
+                    let (near_low, near_high) = crate::joint::hinge::hinge_limit_mask(
+                        angle,
+                        [low, high],
+                        a,
+                        b,
+                        ax,
+                        0.0,
+                        step.dt,
+                    );
+                    block.has_low[lane] = if near_low {
+                        f32::from_bits(u32::MAX)
+                    } else {
+                        0.0
+                    };
+                    block.has_high[lane] = if near_high {
+                        f32::from_bits(u32::MAX)
+                    } else {
+                        0.0
+                    };
+                    block.lower_impulse[lane] = if near_low { h.lower_impulse } else { 0.0 };
+                    block.upper_impulse[lane] = if near_high { h.upper_impulse } else { 0.0 };
+                }
+                let lin = h.linear_impulse.to_array();
+                for (dst, &val) in block.linear_impulse.iter_mut().zip(&lin) {
+                    dst[lane] = val;
+                }
+                block.perp_impulse[0][lane] = h.perp_impulse[0];
+                block.perp_impulse[1][lane] = h.perp_impulse[1];
             }
         }
         block
@@ -1330,6 +1400,7 @@ on_widest! {
 /// Prepared SoA block of up to 8 [`SwingTwist`] joints (elliptical cone + twist limits, no muscle
 /// or motor, non-degenerate swing cone).
 #[derive(Debug, Clone)]
+#[repr(C, align(64))]
 pub struct SwingTwistWide8 {
     pub body_a: [u32; 8],
     pub body_b: [u32; 8],

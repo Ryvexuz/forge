@@ -409,18 +409,18 @@ unsafe fn scatter_vw_before<W: Wide>(
 }
 
 #[inline(always)]
-unsafe fn warm_kernel<W: Wide>(
-    work: Work<'_>,
+unsafe fn warm_balls_k<W: Wide>(
+    balls: Shared<'_, BallWide8>,
+    meta: Shared<'_, Meta>,
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
 ) {
-    let (balls, hinges, swings) = split_range(&work, range);
-    for i in balls {
+    for i in range {
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let b = work.balls.get(i);
-            let m = *work.ball_meta.get(i);
+            let b = balls.get(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -430,11 +430,21 @@ unsafe fn warm_kernel<W: Wide>(
             scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
-    for i in hinges {
-        // SAFETY: as above.
+}
+
+#[inline(always)]
+unsafe fn warm_hinges_k<W: Wide>(
+    hinges: Shared<'_, HingeWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let h = work.hinges.get(i);
-            let m = *work.hinge_meta.get(i);
+            let h = hinges.get(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -444,11 +454,21 @@ unsafe fn warm_kernel<W: Wide>(
             scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
-    for i in swings {
-        // SAFETY: as above.
+}
+
+#[inline(always)]
+unsafe fn warm_swings_k<W: Wide>(
+    swings: Shared<'_, SwingTwistWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let s = work.swing_twists.get(i);
-            let m = *work.swing_twist_meta.get(i);
+            let s = swings.get(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -461,20 +481,19 @@ unsafe fn warm_kernel<W: Wide>(
 }
 
 #[inline(always)]
-unsafe fn solve_kernel<W: Wide>(
-    work: Work<'_>,
+unsafe fn solve_balls_k<W: Wide>(
+    balls: Shared<'_, BallWide8>,
+    meta: Shared<'_, Meta>,
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
-    per_h: f32,
     push: bool,
 ) {
-    let (balls, hinges, swings) = split_range(&work, range);
-    for i in balls {
+    for i in range {
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let b = work.balls.get_mut(i);
-            let m = *work.ball_meta.get(i);
+            let b = balls.get_mut(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -484,11 +503,23 @@ unsafe fn solve_kernel<W: Wide>(
             scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
-    for i in hinges {
-        // SAFETY: as above.
+}
+
+#[inline(always)]
+unsafe fn solve_hinges_k<W: Wide>(
+    hinges: Shared<'_, HingeWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let h = work.hinges.get_mut(i);
-            let m = *work.hinge_meta.get(i);
+            let h = hinges.get_mut(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -499,11 +530,23 @@ unsafe fn solve_kernel<W: Wide>(
             scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
-    for i in swings {
-        // SAFETY: as above.
+}
+
+#[inline(always)]
+unsafe fn solve_swings_k<W: Wide>(
+    swings: Shared<'_, SwingTwistWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let s = work.swing_twists.get_mut(i);
-            let m = *work.swing_twist_meta.get(i);
+            let s = swings.get_mut(i);
+            let m = *meta.get(i);
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -517,31 +560,142 @@ unsafe fn solve_kernel<W: Wide>(
 }
 
 on_widest! {
-    /// Warm-starts the wide joint packs in `range`.
-    ///
-    /// # Safety
-    /// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
-    pub(super) unsafe fn warm(
-        work: Work<'_>,
+    unsafe fn warm_balls(
+        balls: Shared<'_, BallWide8>,
+        meta: Shared<'_, Meta>,
         range: Range<usize>,
         states: Shared<'_, State>,
         before: Shared<'_, Before>,
-    ) = warm_kernel;
+    ) = warm_balls_k;
 }
 
 on_widest! {
-    /// Solves the wide joint packs in `range` (with position bias when `push` is true).
-    ///
-    /// # Safety
-    /// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
-    pub(super) unsafe fn solve(
-        work: Work<'_>,
+    unsafe fn warm_hinges(
+        hinges: Shared<'_, HingeWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+    ) = warm_hinges_k;
+}
+
+on_widest! {
+    unsafe fn warm_swings(
+        swings: Shared<'_, SwingTwistWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+    ) = warm_swings_k;
+}
+
+on_widest! {
+    unsafe fn solve_balls(
+        balls: Shared<'_, BallWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+        push: bool,
+    ) = solve_balls_k;
+}
+
+on_widest! {
+    unsafe fn solve_hinges(
+        hinges: Shared<'_, HingeWide8>,
+        meta: Shared<'_, Meta>,
         range: Range<usize>,
         states: Shared<'_, State>,
         before: Shared<'_, Before>,
         per_h: f32,
         push: bool,
-    ) = solve_kernel;
+    ) = solve_hinges_k;
+}
+
+on_widest! {
+    unsafe fn solve_swings(
+        swings: Shared<'_, SwingTwistWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+        per_h: f32,
+        push: bool,
+    ) = solve_swings_k;
+}
+
+/// Warm-starts the wide joint packs in `range`.
+///
+/// # Safety
+/// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
+pub(super) unsafe fn warm(
+    work: Work<'_>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+) {
+    let (balls, hinges, swings) = split_range(&work, range);
+    // SAFETY: caller guarantees disjoint access to each sub-range and its dynamic bodies.
+    unsafe {
+        if !balls.is_empty() {
+            warm_balls(work.balls, work.ball_meta, balls, states, before);
+        }
+        if !hinges.is_empty() {
+            warm_hinges(work.hinges, work.hinge_meta, hinges, states, before);
+        }
+        if !swings.is_empty() {
+            warm_swings(
+                work.swing_twists,
+                work.swing_twist_meta,
+                swings,
+                states,
+                before,
+            );
+        }
+    }
+}
+
+/// Solves the wide joint packs in `range` (with position bias when `push` is true).
+///
+/// # Safety
+/// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
+pub(super) unsafe fn solve(
+    work: Work<'_>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    let (balls, hinges, swings) = split_range(&work, range);
+    // SAFETY: caller guarantees disjoint access to each sub-range and its dynamic bodies.
+    unsafe {
+        if !balls.is_empty() {
+            solve_balls(work.balls, work.ball_meta, balls, states, before, push);
+        }
+        if !hinges.is_empty() {
+            solve_hinges(
+                work.hinges,
+                work.hinge_meta,
+                hinges,
+                states,
+                before,
+                per_h,
+                push,
+            );
+        }
+        if !swings.is_empty() {
+            solve_swings(
+                work.swing_twists,
+                work.swing_twist_meta,
+                swings,
+                states,
+                before,
+                per_h,
+                push,
+            );
+        }
+    }
 }
 
 #[cfg(test)]

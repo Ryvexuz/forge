@@ -4,24 +4,25 @@
 
 use core::f32::consts::PI;
 
-use crate::body::State;
+use crate::body::{Body, State};
 use crate::joint::{
     Common, Drive, JointError, Muscle, add_mat3, quat_axis_x, solve_point_constraint,
     twist_angle_x, write_back,
 };
-use crate::math::{Quat, Vec3, solve2, unwind};
+use crate::math::{Mat3, Quat, Vec3, solve2, unwind};
 use crate::step::{Soft, Step};
+
+const ROW_LIMIT_LOW: u8 = 1 << 0;
+const ROW_LIMIT_HIGH: u8 = 1 << 1;
+const ROW_MOTOR: u8 = 1 << 2;
+const ROW_SPRING: u8 = 1 << 3;
+const ROW_MUSCLE: u8 = 1 << 4;
+const ROW_NEEDS_ANGLE: u8 = ROW_LIMIT_LOW | ROW_LIMIT_HIGH | ROW_SPRING | ROW_MUSCLE;
 
 /// Hinge joint about local `+X`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Hinge {
-    /// Optional `[lower, upper]` angle limits in radians (within `[-0.99π, 0.99π]`).
-    pub limits: Option<[f32; 2]>,
-    /// Optional velocity motor or frequency-based spring drive.
-    pub drive: Option<Drive>,
-    /// Optional force-based pose muscle (used instead of `drive` when set).
-    pub muscle: Option<Muscle>,
-
+    // Hot solve/warm fields kept contiguous.
     pub(crate) linear_impulse: Vec3,
     pub(crate) perp_impulse: [f32; 2],
     pub(crate) drive_impulse: f32,
@@ -29,10 +30,25 @@ pub struct Hinge {
     pub(crate) upper_impulse: f32,
 
     pub(crate) axis: Vec3,
+    pub(crate) g_a: Vec3,
+    pub(crate) g_b: Vec3,
     pub(crate) perp_y: Vec3,
     pub(crate) perp_z: Vec3,
-    axial_mass: f32,
+    inv_i_sum: Mat3,
+    pub(crate) axial_k: f32,
+    pub(crate) axial_mass: f32,
+    lower_clamped: f32,
+    upper_clamped: f32,
+    rows: u8,
+
+    // Cold/configuration fields.
     spring_soft: Soft,
+    /// Optional `[lower, upper]` angle limits in radians (within `[-0.99π, 0.99π]`).
+    pub limits: Option<[f32; 2]>,
+    /// Optional velocity motor or frequency-based spring drive.
+    pub drive: Option<Drive>,
+    /// Optional force-based pose muscle (used instead of `drive` when set).
+    pub muscle: Option<Muscle>,
 }
 
 impl Default for Hinge {
@@ -41,22 +57,45 @@ impl Default for Hinge {
     }
 }
 
+/// Computes which limit rows are near enough to activate during this step.
+#[inline]
+pub(crate) fn hinge_limit_mask(
+    angle: f32,
+    limits: [f32; 2],
+    a: &Body,
+    b: &Body,
+    axis: Vec3,
+    extra_speed: f32,
+    dt: f32,
+) -> (bool, bool) {
+    let w_rel = (b.spin - a.spin).dot(axis).abs();
+    let margin = 0.4 + (w_rel + extra_speed) * dt * 2.0;
+    (angle - limits[0] < margin, limits[1] - angle < margin)
+}
+
 impl Hinge {
     pub fn new() -> Self {
         Self {
-            limits: None,
-            drive: None,
-            muscle: None,
             linear_impulse: Vec3::ZERO,
             perp_impulse: [0.0; 2],
             drive_impulse: 0.0,
             lower_impulse: 0.0,
             upper_impulse: 0.0,
             axis: Vec3::X,
+            g_a: Vec3::ZERO,
+            g_b: Vec3::ZERO,
             perp_y: Vec3::Y,
             perp_z: Vec3::Z,
+            inv_i_sum: Mat3::ZERO,
+            axial_k: 0.0,
             axial_mass: 0.0,
+            lower_clamped: -0.99 * PI,
+            upper_clamped: 0.99 * PI,
+            rows: 0,
             spring_soft: Soft::default(),
+            limits: None,
+            drive: None,
+            muscle: None,
         }
     }
 
@@ -83,10 +122,16 @@ impl Hinge {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
-        let inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
-        self.axis = quat_axis_x(common.q_a);
-        let k = self.axis.dot(inv_i_sum * self.axis);
+    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
+        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        let axis = quat_axis_x(common.q_a);
+        self.axis = axis;
+        let g_a = common.inv_i_a * axis;
+        let g_b = common.inv_i_b * axis;
+        self.g_a = g_a;
+        self.g_b = g_b;
+        let k = axis.dot(g_a + g_b);
+        self.axial_k = k;
         self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
 
         let mut qb = common.q_b;
@@ -94,28 +139,65 @@ impl Hinge {
             qb = -qb;
         }
         let rel_q = common.q_a.conjugate() * qb;
-        common.position = twist_angle_x(rel_q);
         (self.perp_y, self.perp_z) = hinge_perp_axes(common.q_a, rel_q);
 
-        self.spring_soft = match self.drive {
-            Some(Drive::Spring { hertz, damping, .. }) => Soft::new(hertz, damping, step.h),
-            _ => Soft::default(),
-        };
-
         if common.fixed_rotation {
+            self.rows = 0;
             self.perp_impulse = [0.0; 2];
             self.drive_impulse = 0.0;
             self.lower_impulse = 0.0;
             self.upper_impulse = 0.0;
+            common.position = 0.0;
+            return;
+        }
+
+        let mut rows = 0u8;
+        let mut extra_speed = 0.0;
+        if self.muscle.is_some() {
+            rows |= ROW_MUSCLE;
+        } else if let Some(drive) = self.drive {
+            match drive {
+                Drive::Motor { speed, .. } => {
+                    rows |= ROW_MOTOR;
+                    extra_speed = speed.abs();
+                }
+                Drive::Spring { hertz, damping, .. } => {
+                    rows |= ROW_SPRING;
+                    self.spring_soft = Soft::new(hertz, damping, step.h);
+                }
+            }
         } else {
-            if self.limits.is_none() {
+            self.drive_impulse = 0.0;
+        }
+
+        if let Some([low_raw, high_raw]) = self.limits {
+            let cap = 0.99 * PI;
+            let low = low_raw.clamp(-cap, cap);
+            let high = high_raw.clamp(-cap, cap);
+            self.lower_clamped = low;
+            self.upper_clamped = high;
+            let angle = twist_angle_x(rel_q);
+            common.position = angle;
+            let (near_low, near_high) =
+                hinge_limit_mask(angle, [low, high], a, b, axis, extra_speed, step.dt);
+            if near_low {
+                rows |= ROW_LIMIT_LOW;
+            } else {
                 self.lower_impulse = 0.0;
+            }
+            if near_high {
+                rows |= ROW_LIMIT_HIGH;
+            } else {
                 self.upper_impulse = 0.0;
             }
-            if self.drive.is_none() && self.muscle.is_none() {
-                self.drive_impulse = 0.0;
+        } else {
+            self.lower_impulse = 0.0;
+            self.upper_impulse = 0.0;
+            if rows != 0 {
+                common.position = twist_angle_x(rel_q);
             }
         }
+        self.rows = rows;
     }
 
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
@@ -148,52 +230,54 @@ impl Hinge {
         let mut v_b = b.velocity;
         let mut w_b = b.spin;
 
-        let (quat_a, mut quat_b) = common.rotations(a, b);
-        if quat_a.dot(quat_b) < 0.0 {
-            quat_b = -quat_b;
-        }
-        let rel_q = quat_a.conjugate() * quat_b;
-        let angle = twist_angle_x(rel_q);
-        common.position = angle;
+        if !common.fixed_rotation {
+            let (quat_a, mut quat_b) = common.rotations(a, b);
+            if quat_a.dot(quat_b) < 0.0 {
+                quat_b = -quat_b;
+            }
+            let rel_q = quat_a.conjugate() * quat_b;
 
-        // Axial drive, muscle, and limits about local +X.
-        if !common.fixed_rotation
-            && (self.drive.is_some() || self.muscle.is_some() || self.limits.is_some())
-        {
-            let axis = quat_axis_x(quat_a);
-            self.axis = axis;
-            let g_a = common.inv_i_a * axis;
-            let g_b = common.inv_i_b * axis;
-            let k = axis.dot(g_a + g_b);
-            let axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
-            self.axial_mass = axial_mass;
+            // 1. Axial drive, muscle, and near limits about local +X (single bitmask check).
+            let rows = self.rows;
+            if rows != 0 {
+                let axis = self.axis;
+                let k = self.axial_k;
+                let axial_mass = self.axial_mass;
+                let angle = if rows & ROW_NEEDS_ANGLE != 0 {
+                    let ang = twist_angle_x(rel_q);
+                    common.position = ang;
+                    ang
+                } else {
+                    0.0
+                };
 
-            let mut axial_cdot = (w_b - w_a).dot(axis);
-            let mut axial_impulse = 0.0;
+                let mut axial_cdot = (w_b - w_a).dot(axis);
+                let mut axial_impulse = 0.0;
 
-            if let Some(muscle) = &self.muscle {
-                let denom = muscle.stiffness * step.h + muscle.damping;
-                if denom > 0.0 && muscle.max_torque > 0.0 {
-                    let mut target = twist_angle_x(muscle.target);
-                    if let Some([low, high]) = self.limits {
-                        target = target.clamp(low, high);
+                if rows & ROW_MUSCLE != 0 {
+                    if let Some(muscle) = &self.muscle {
+                        let denom = muscle.stiffness * step.h + muscle.damping;
+                        if denom > 0.0 && muscle.max_torque > 0.0 {
+                            let mut target = twist_angle_x(muscle.target);
+                            if self.limits.is_some() {
+                                target = target.clamp(self.lower_clamped, self.upper_clamped);
+                            }
+                            let c = unwind(angle - target);
+                            let gamma = 1.0 / (step.h * denom);
+                            let beta = muscle.stiffness / denom;
+                            let eff = 1.0 / (k + gamma);
+                            let old = self.drive_impulse;
+                            let delta = -eff * (axial_cdot + beta * c + gamma * old);
+                            let max_imp = muscle.max_torque * step.h;
+                            let next = (old + delta).clamp(-max_imp, max_imp);
+                            let applied = next - old;
+                            self.drive_impulse = next;
+                            axial_cdot += k * applied;
+                            axial_impulse += applied;
+                        }
                     }
-                    let c = unwind(angle - target);
-                    let gamma = 1.0 / (step.h * denom);
-                    let beta = muscle.stiffness / denom;
-                    let eff = 1.0 / (k + gamma);
-                    let old = self.drive_impulse;
-                    let delta = -eff * (axial_cdot + beta * c + gamma * old);
-                    let max_imp = muscle.max_torque * step.h;
-                    let next = (old + delta).clamp(-max_imp, max_imp);
-                    let applied = next - old;
-                    self.drive_impulse = next;
-                    axial_cdot += k * applied;
-                    axial_impulse += applied;
-                }
-            } else if let Some(drive) = self.drive {
-                match drive {
-                    Drive::Motor { speed, max_force } => {
+                } else if rows & ROW_MOTOR != 0 {
+                    if let Some(Drive::Motor { speed, max_force }) = self.drive {
                         let cdot = axial_cdot - speed;
                         let old = self.drive_impulse;
                         let max_imp = max_force * step.h;
@@ -203,36 +287,30 @@ impl Hinge {
                         axial_cdot += k * applied;
                         axial_impulse += applied;
                     }
-                    Drive::Spring {
+                } else if rows & ROW_SPRING != 0
+                    && push
+                    && let Some(Drive::Spring {
                         target, max_force, ..
-                    } if push => {
-                        let c = unwind(angle - target);
-                        let bias = self.spring_soft.bias * c;
-                        let old = self.drive_impulse;
-                        let mut delta = -self.spring_soft.mass * axial_mass * (axial_cdot + bias)
-                            - self.spring_soft.impulse * old;
-                        let mut next = old + delta;
-                        if let Some(max_f) = max_force {
-                            let max_imp = max_f * step.h;
-                            next = next.clamp(-max_imp, max_imp);
-                            delta = next - old;
-                        }
-                        self.drive_impulse = next;
-                        axial_cdot += k * delta;
-                        axial_impulse += delta;
-                    }
-                    Drive::Spring { .. } => {}
-                }
-            }
-
-            if let Some([low_raw, high_raw]) = self.limits {
-                let cap = 0.99 * PI;
-                let low = low_raw.clamp(-cap, cap);
-                let high = high_raw.clamp(-cap, cap);
-
-                // Lower limit: angle >= low.
+                    }) = self.drive
                 {
-                    let c = angle - low;
+                    let c = unwind(angle - target);
+                    let bias = self.spring_soft.bias * c;
+                    let old = self.drive_impulse;
+                    let mut delta = -self.spring_soft.mass * axial_mass * (axial_cdot + bias)
+                        - self.spring_soft.impulse * old;
+                    let mut next = old + delta;
+                    if let Some(max_f) = max_force {
+                        let max_imp = max_f * step.h;
+                        next = next.clamp(-max_imp, max_imp);
+                        delta = next - old;
+                    }
+                    self.drive_impulse = next;
+                    axial_cdot += k * delta;
+                    axial_impulse += delta;
+                }
+
+                if rows & ROW_LIMIT_LOW != 0 {
+                    let c = angle - self.lower_clamped;
                     let (bias, mass_scale, impulse_scale) = if c > 0.0 {
                         (c * step.per_h, 1.0, 0.0)
                     } else if push {
@@ -249,9 +327,8 @@ impl Hinge {
                     axial_impulse += delta;
                 }
 
-                // Upper limit: angle <= high.
-                {
-                    let c = high - angle;
+                if rows & ROW_LIMIT_HIGH != 0 {
+                    let c = self.upper_clamped - angle;
                     let (bias, mass_scale, impulse_scale) = if c > 0.0 {
                         (c * step.per_h, 1.0, 0.0)
                     } else if push {
@@ -266,14 +343,12 @@ impl Hinge {
                     self.upper_impulse = old + delta;
                     axial_impulse -= delta;
                 }
+
+                w_a -= self.g_a * axial_impulse;
+                w_b += self.g_b * axial_impulse;
             }
 
-            w_a -= g_a * axial_impulse;
-            w_b += g_b * axial_impulse;
-        }
-
-        // Collinearity constraint (2x2 block keeping local +X axes aligned).
-        if !common.fixed_rotation {
+            // 2. Collinearity constraint (2x2 block keeping local +X axes aligned).
             let (bias, mass_scale, impulse_scale) = if push {
                 (
                     [common.soft.bias * rel_q.y, common.soft.bias * rel_q.z],
@@ -288,9 +363,8 @@ impl Hinge {
             self.perp_y = perp_y;
             self.perp_z = perp_z;
 
-            let inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
-            let ky = inv_i_sum * perp_y;
-            let kz = inv_i_sum * perp_z;
+            let ky = self.inv_i_sum * perp_y;
+            let kz = self.inv_i_sum * perp_z;
             let kyy = perp_y.dot(ky);
             let kyz = perp_y.dot(kz);
             let kzz = perp_z.dot(kz);
@@ -310,7 +384,7 @@ impl Hinge {
             w_b += common.inv_i_b * ang;
         }
 
-        // Point-to-point linear constraint.
+        // 3. Point-to-point linear constraint.
         {
             let (r_a, r_b) = common.anchors(a, b);
             let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));

@@ -2,21 +2,22 @@
 //! and motor or spring drive.
 //! Follows Box3D's `prismatic_joint.c` (MIT, © Erin Catto).
 
-use crate::body::State;
+use crate::body::{Body, State};
 use crate::joint::{
-    Common, Drive, JointError, add_mat3, delta_quat_to_rotation, solve_angular_block, write_back,
+    Common, Drive, JointError, add_mat3, delta_quat_to_rotation, invert_angular_block, write_back,
 };
 use crate::math::{Mat3, Quat, Vec3, solve2};
 use crate::step::{Soft, Step};
 
+const ROW_LIMIT_LOW: u8 = 1 << 0;
+const ROW_LIMIT_HIGH: u8 = 1 << 1;
+const ROW_MOTOR: u8 = 1 << 2;
+const ROW_SPRING: u8 = 1 << 3;
+
 /// Slider joint along local `+X`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Slider {
-    /// Optional `[lower, upper]` travel limits in metres.
-    pub limits: Option<[f32; 2]>,
-    /// Optional velocity motor or frequency-based spring drive.
-    pub drive: Option<Drive>,
-
+    // Hot solve/warm fields kept contiguous.
     pub(crate) perp_impulse: [f32; 2],
     pub(crate) angular_impulse: Vec3,
     pub(crate) drive_impulse: f32,
@@ -26,11 +27,21 @@ pub struct Slider {
     axis: Vec3,
     perp_y: Vec3,
     perp_z: Vec3,
+    rotation_mass: Mat3,
+    lower: f32,
+    upper: f32,
+    spec_dist: f32,
+    rows: u8,
+
+    // Cold/load/configuration fields.
     last_axis: Vec3,
     last_perp_y: Vec3,
     last_perp_z: Vec3,
-    inv_i_sum: Mat3,
     spring_soft: Soft,
+    /// Optional `[lower, upper]` travel limits in metres.
+    pub limits: Option<[f32; 2]>,
+    /// Optional velocity motor or frequency-based spring drive.
+    pub drive: Option<Drive>,
 }
 
 impl Default for Slider {
@@ -42,8 +53,6 @@ impl Default for Slider {
 impl Slider {
     pub fn new() -> Self {
         Self {
-            limits: None,
-            drive: None,
             perp_impulse: [0.0; 2],
             angular_impulse: Vec3::ZERO,
             drive_impulse: 0.0,
@@ -52,11 +61,17 @@ impl Slider {
             axis: Vec3::X,
             perp_y: Vec3::Y,
             perp_z: Vec3::Z,
+            rotation_mass: Mat3::ZERO,
+            lower: 0.0,
+            upper: 0.0,
+            spec_dist: 0.0,
+            rows: 0,
             last_axis: Vec3::X,
             last_perp_y: Vec3::Y,
             last_perp_z: Vec3::Z,
-            inv_i_sum: Mat3::ZERO,
             spring_soft: Soft::default(),
+            limits: None,
+            drive: None,
         }
     }
 
@@ -80,8 +95,15 @@ impl Slider {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
-        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
+        let inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        self.rotation_mass = if common.fixed_rotation {
+            self.angular_impulse = Vec3::ZERO;
+            Mat3::ZERO
+        } else {
+            invert_angular_block(&inv_i_sum)
+        };
+
         let rot = common.q_a.to_mat3();
         self.axis = rot.cols[0];
         self.perp_y = rot.cols[1];
@@ -91,23 +113,50 @@ impl Slider {
         self.last_perp_z = self.perp_z;
 
         let d = (common.r_b - common.r_a) + common.delta_centre;
-        common.position = d.dot(self.axis);
+        let translation = d.dot(self.axis);
+        common.position = translation;
 
-        self.spring_soft = match self.drive {
-            Some(Drive::Spring { hertz, damping, .. }) => Soft::new(hertz, damping, step.h),
-            _ => Soft::default(),
-        };
-
-        if common.fixed_rotation {
-            self.angular_impulse = Vec3::ZERO;
+        let mut rows = 0u8;
+        let mut extra_speed = 0.0;
+        if let Some(drive) = self.drive {
+            match drive {
+                Drive::Motor { speed, .. } => {
+                    rows |= ROW_MOTOR;
+                    extra_speed = speed.abs();
+                }
+                Drive::Spring { hertz, damping, .. } => {
+                    rows |= ROW_SPRING;
+                    self.spring_soft = Soft::new(hertz, damping, step.h);
+                }
+            }
+        } else {
+            self.drive_impulse = 0.0;
         }
-        if self.limits.is_none() {
+
+        if let Some([low, high]) = self.limits {
+            self.lower = low;
+            self.upper = high;
+            let spec_dist = 0.25 * (high - low).max(0.04);
+            self.spec_dist = spec_dist;
+            let v_rel = (b.velocity - a.velocity).dot(self.axis).abs()
+                + a.spin.length() * (common.r_a.length() + d.length())
+                + b.spin.length() * common.r_b.length();
+            let margin = spec_dist + 0.15 + (v_rel + extra_speed + 10.0 * step.dt) * step.dt * 2.0;
+            if translation - low < margin {
+                rows |= ROW_LIMIT_LOW;
+            } else {
+                self.lower_impulse = 0.0;
+            }
+            if high - translation < margin {
+                rows |= ROW_LIMIT_HIGH;
+            } else {
+                self.upper_impulse = 0.0;
+            }
+        } else {
             self.lower_impulse = 0.0;
             self.upper_impulse = 0.0;
         }
-        if self.drive.is_none() {
-            self.drive_impulse = 0.0;
-        }
+        self.rows = rows;
     }
 
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
@@ -116,12 +165,11 @@ impl Slider {
         let r_ad = r_a + d;
         let turn_a = a.turn();
 
-        let axis = turn_a.rotate_vec(self.axis);
-        let perp_y = turn_a.rotate_vec(self.perp_y);
-        let perp_z = turn_a.rotate_vec(self.perp_z);
-
         let axial = self.drive_impulse + self.lower_impulse - self.upper_impulse;
-        let p = axis * axial + perp_y * self.perp_impulse[0] + perp_z * self.perp_impulse[1];
+        let p_local = self.axis * axial
+            + self.perp_y * self.perp_impulse[0]
+            + self.perp_z * self.perp_impulse[1];
+        let p = turn_a.rotate_vec(p_local);
 
         let l_a = r_ad.cross(p) + self.angular_impulse;
         let l_b = r_b.cross(p) + self.angular_impulse;
@@ -153,32 +201,36 @@ impl Slider {
         let r_ad = r_a + d;
         let turn_a = a.turn();
 
-        let axis = turn_a.rotate_vec(self.axis);
-        self.last_axis = axis;
-        let s_ax = r_ad.cross(axis);
-        let s_bx = r_b.cross(axis);
-        let translation = d.dot(axis);
-        common.position = translation;
+        // 1. Axial drive and near limits along local +X (single bitmask check).
+        let rows = self.rows;
+        if rows != 0 {
+            let axis = turn_a.rotate_vec(self.axis);
+            self.last_axis = axis;
+            let s_ax = r_ad.cross(axis);
+            let s_bx = r_b.cross(axis);
+            let translation = d.dot(axis);
+            common.position = translation;
 
-        let m_axis = axis.dot((common.inv_m_a + common.inv_m_b) * axis);
-        let ka = m_axis + s_ax.dot(common.inv_i_a * s_ax) + s_bx.dot(common.inv_i_b * s_bx);
-        let axial_mass = if ka > 0.0 { 1.0 / ka } else { 0.0 };
+            let m_axis = if common.linear_locked {
+                axis.dot((common.inv_m_a + common.inv_m_b) * axis)
+            } else {
+                common.inv_m_a.x + common.inv_m_b.x
+            };
+            let ga_x = common.inv_i_a * s_ax;
+            let gb_x = common.inv_i_b * s_bx;
+            let ka = m_axis + s_ax.dot(ga_x) + s_bx.dot(gb_x);
+            let axial_mass = if ka > 0.0 { 1.0 / ka } else { 0.0 };
 
-        // Drive (spring or motor) along axis.
-        if let Some(drive) = self.drive {
             let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
-            let cdot = v_rel.dot(axis);
-            let delta = match drive {
-                Drive::Motor { speed, max_force } => {
-                    let old = self.drive_impulse;
-                    let max_imp = max_force * step.h;
-                    let next = (old - axial_mass * (cdot - speed)).clamp(-max_imp, max_imp);
-                    self.drive_impulse = next;
-                    next - old
-                }
-                Drive::Spring {
-                    target, max_force, ..
-                } if push => {
+            let mut cdot = v_rel.dot(axis);
+            let mut total_delta = 0.0;
+
+            if rows & ROW_SPRING != 0 {
+                if push
+                    && let Some(Drive::Spring {
+                        target, max_force, ..
+                    }) = self.drive
+                {
                     let c = translation - target;
                     let bias = self.spring_soft.bias * c;
                     let old = self.drive_impulse;
@@ -191,27 +243,24 @@ impl Slider {
                         delta = next - old;
                     }
                     self.drive_impulse = next;
-                    delta
+                    cdot += ka * delta;
+                    total_delta += delta;
                 }
-                Drive::Spring { .. } => 0.0,
-            };
-            if delta != 0.0 {
-                let p = axis * delta;
-                v_a -= common.inv_m_a * p;
-                w_a -= common.inv_i_a * (s_ax * delta);
-                v_b += common.inv_m_b * p;
-                w_b += common.inv_i_b * (s_bx * delta);
-            }
-        }
-
-        // Travel limits along axis.
-        if let Some([low, high]) = self.limits {
-            let spec_dist = 0.25 * (high - low).max(0.04);
-
-            // Lower limit: translation >= low.
+            } else if rows & ROW_MOTOR != 0
+                && let Some(Drive::Motor { speed, max_force }) = self.drive
             {
-                let c = translation - low;
-                if c < spec_dist {
+                let old = self.drive_impulse;
+                let max_imp = max_force * step.h;
+                let next = (old - axial_mass * (cdot - speed)).clamp(-max_imp, max_imp);
+                let delta = next - old;
+                self.drive_impulse = next;
+                cdot += ka * delta;
+                total_delta += delta;
+            }
+
+            if rows & ROW_LIMIT_LOW != 0 {
+                let c = translation - self.lower;
+                if c < self.spec_dist {
                     let (bias, mass_scale, impulse_scale) = if c > 0.0 {
                         (c * step.per_h, 1.0, 0.0)
                     } else if push {
@@ -219,29 +268,22 @@ impl Slider {
                     } else {
                         (0.0, 1.0, 0.0)
                     };
-                    let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
-                    let cdot = v_rel.dot(axis);
                     let old = self.lower_impulse;
                     let next =
                         (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old)
                             .max(0.0);
                     let delta = next - old;
                     self.lower_impulse = next;
-
-                    let p = axis * delta;
-                    v_a -= common.inv_m_a * p;
-                    w_a -= common.inv_i_a * (s_ax * delta);
-                    v_b += common.inv_m_b * p;
-                    w_b += common.inv_i_b * (s_bx * delta);
+                    cdot += ka * delta;
+                    total_delta += delta;
                 } else {
                     self.lower_impulse = 0.0;
                 }
             }
 
-            // Upper limit: translation <= high.
-            {
-                let c = high - translation;
-                if c < spec_dist {
+            if rows & ROW_LIMIT_HIGH != 0 {
+                let c = self.upper - translation;
+                if c < self.spec_dist {
                     let (bias, mass_scale, impulse_scale) = if c > 0.0 {
                         (c * step.per_h, 1.0, 0.0)
                     } else if push {
@@ -249,27 +291,28 @@ impl Slider {
                     } else {
                         (0.0, 1.0, 0.0)
                     };
-                    let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
-                    let cdot = -v_rel.dot(axis);
                     let old = self.upper_impulse;
                     let next =
-                        (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old)
+                        (old - mass_scale * axial_mass * (-cdot + bias) - impulse_scale * old)
                             .max(0.0);
                     let neg_delta = old - next;
                     self.upper_impulse = next;
-
-                    let p = axis * neg_delta;
-                    v_a -= common.inv_m_a * p;
-                    w_a -= common.inv_i_a * (s_ax * neg_delta);
-                    v_b += common.inv_m_b * p;
-                    w_b += common.inv_i_b * (s_bx * neg_delta);
+                    total_delta += neg_delta;
                 } else {
                     self.upper_impulse = 0.0;
                 }
             }
+
+            if total_delta != 0.0 {
+                let p = axis * total_delta;
+                v_a -= common.inv_m_a * p;
+                w_a -= ga_x * total_delta;
+                v_b += common.inv_m_b * p;
+                w_b += gb_x * total_delta;
+            }
         }
 
-        // Rotation lock (3D).
+        // 2. Rotation lock (3D, using pre-inverted mass matrix).
         if !common.fixed_rotation {
             let (bias, mass_scale, impulse_scale) = if push {
                 let (quat_a, mut quat_b) = common.rotations(a, b);
@@ -285,7 +328,7 @@ impl Slider {
             };
 
             let cdot = w_b - w_a;
-            let sol = solve_angular_block(&self.inv_i_sum, cdot + bias);
+            let sol = self.rotation_mass * (cdot + bias);
             let impulse = sol * (-mass_scale) - self.angular_impulse * impulse_scale;
             self.angular_impulse += impulse;
 
@@ -293,7 +336,7 @@ impl Slider {
             w_b += common.inv_i_b * impulse;
         }
 
-        // Point-to-line constraint (2x2 block perpendicular to axis).
+        // 3. Point-to-line constraint (2x2 block perpendicular to axis).
         {
             let perp_y = turn_a.rotate_vec(self.perp_y);
             let perp_z = turn_a.rotate_vec(self.perp_z);
@@ -321,16 +364,25 @@ impl Slider {
             let s_az = r_ad.cross(perp_z);
             let s_bz = r_b.cross(perp_z);
 
-            let m = common.inv_m_a + common.inv_m_b;
-            let kyy = perp_y.dot(m * perp_y)
-                + s_ay.dot(common.inv_i_a * s_ay)
-                + s_by.dot(common.inv_i_b * s_by);
-            let kyz = perp_y.dot(m * perp_z)
-                + s_ay.dot(common.inv_i_a * s_az)
-                + s_by.dot(common.inv_i_b * s_bz);
-            let kzz = perp_z.dot(m * perp_z)
-                + s_az.dot(common.inv_i_a * s_az)
-                + s_bz.dot(common.inv_i_b * s_bz);
+            let ga_y = common.inv_i_a * s_ay;
+            let ga_z = common.inv_i_a * s_az;
+            let gb_y = common.inv_i_b * s_by;
+            let gb_z = common.inv_i_b * s_bz;
+
+            let (myy, myz, mzz) = if common.linear_locked {
+                let m = common.inv_m_a + common.inv_m_b;
+                (
+                    perp_y.dot(m * perp_y),
+                    perp_y.dot(m * perp_z),
+                    perp_z.dot(m * perp_z),
+                )
+            } else {
+                let m = common.inv_m_a.x + common.inv_m_b.x;
+                (m, 0.0, m)
+            };
+            let kyy = myy + s_ay.dot(ga_y) + s_by.dot(gb_y);
+            let kyz = myz + s_ay.dot(ga_z) + s_by.dot(gb_z);
+            let kzz = mzz + s_az.dot(ga_z) + s_bz.dot(gb_z);
 
             let sol = solve2(kyy, kyz, kzz, [cdot[0] + bias[0], cdot[1] + bias[1]]);
             let delta = [
@@ -342,9 +394,9 @@ impl Slider {
 
             let p = perp_y * delta[0] + perp_z * delta[1];
             v_a -= common.inv_m_a * p;
-            w_a -= common.inv_i_a * (s_ay * delta[0] + s_az * delta[1]);
+            w_a -= ga_y * delta[0] + ga_z * delta[1];
             v_b += common.inv_m_b * p;
-            w_b += common.inv_i_b * (s_by * delta[0] + s_bz * delta[1]);
+            w_b += gb_y * delta[0] + gb_z * delta[1];
         }
 
         write_back(a, v_a, w_a);
