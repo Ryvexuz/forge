@@ -669,6 +669,7 @@ mod tests {
                     pool: &pool,
                     bodies: &mut bodies,
                     awake: &awake,
+                    resting: &[],
                     contacts: &mut [],
                     joints: &mut joints,
                     graph: &graph,
