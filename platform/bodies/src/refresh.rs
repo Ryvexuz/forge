@@ -211,10 +211,16 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
     });
     let centres = bodies[1].centre - bodies[0].centre;
     for manifold in contact.manifolds_mut() {
-        let normal = manifold.normal;
-        for p in manifold.points_mut() {
-            let apart = centres + (turns[1].mul_vec3(p.b) - turns[0].mul_vec3(p.a));
-            p.gap = p.base + apart.dot(normal);
+        let Manifold {
+            normal,
+            between,
+            bases,
+            ..
+        } = *manifold;
+        for (p, base) in manifold.points_mut().iter_mut().zip(bases) {
+            let b = p.a + between;
+            let apart = centres + (turns[1].mul_vec3(b) - turns[0].mul_vec3(p.a));
+            p.gap = base + apart.dot(normal);
         }
     }
 }
@@ -222,8 +228,8 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
 /// How far the push of the last step would turn the lighter one within a step, in radians, if it all
 /// went into turning it. About 0.015 for something that lies on the ground.
 fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
-    let points = contact.manifolds().iter().flat_map(|m| m.points());
-    let push: f32 = points.map(|p| p.total).sum();
+    let pushes = contact.manifolds().iter().flat_map(|m| m.pushes.total);
+    let push: f32 = pushes.sum();
     // The inertia of most things is about that of their mass at 0.6 of their size.
     let [a, b] = bodies.map(|b| b.inverse_mass / (0.4 * b.outer.max(LEAST_THICKNESS)));
     push * a.max(b) * dt
@@ -310,35 +316,29 @@ fn in_world(found: &LocalManifold, soon: &Soon, old: Option<&Manifold>) -> Manif
     let normal = turn.mul_vec3(found.normal);
     let mut out = Manifold {
         normal,
+        between: soon.centres[0] - soon.centres[1],
         count: found.count as u32,
         triangle: found.triangle,
         ..Manifold::default()
     };
     // Differences first, so that nothing is lost far from the middle of the world.
     let from_centre = soon.poses[0].at - soon.centres[0];
-    let centres = soon.centres[0] - soon.centres[1];
-    for (p, new) in out.points.iter_mut().zip(found.points()) {
+    for (i, new) in found.points().iter().enumerate() {
         let a = turn.mul_vec3(new.at) + from_centre;
-        let b = a + centres;
         // The gap of now is what leads to the one found.
-        let gap = new.gap - soon.parts(a, b).dot(normal);
-        *p = Point {
-            a,
-            b,
-            gap,
-            base: gap + soon.apart.dot(normal),
-            feature: new.feature,
-            ..Point::default()
-        };
+        let gap = new.gap - soon.parts(a, a + out.between).dot(normal);
+        out.points[i] = Point { a, gap };
+        out.bases[i] = gap + soon.apart.dot(normal);
+        out.features[i] = new.feature;
     }
     // Rubbing goes on unless it is another side that touches.
     if let Some(old) = old
         && old.count > 0
         && old.normal.dot(normal) > 0.9
     {
-        out.friction = old.friction;
-        out.twist = old.twist;
-        out.rolling = old.rolling;
+        out.pushes.friction = old.pushes.friction;
+        out.pushes.twist = old.pushes.twist;
+        out.pushes.rolling = old.pushes.rolling;
         inherit(&mut out, old);
     }
     out
@@ -348,40 +348,33 @@ fn in_world(found: &LocalManifold, soon: &Soon, old: Option<&Manifold>) -> Manif
 /// nearest one that is left: where edges lie exactly on each other rounding decides which of them a
 /// corner belongs to.
 fn inherit(new: &mut Manifold, old: &Manifold) {
-    let mut left = old.points;
+    // What is given away is less than nothing from then on.
+    let mut left = old.pushes.last;
     let left = &mut left[..old.count as usize];
     let mut lost = 0u32;
-    for (i, p) in new.points_mut().iter_mut().enumerate() {
-        match left
-            .iter_mut()
-            .find(|o| o.push >= 0.0 && o.feature == p.feature)
-        {
-            Some(o) => {
-                p.push = o.push;
-                o.push = -1.0;
-            }
+    for i in 0..new.count as usize {
+        let feature = new.features[i];
+        match (0..left.len()).find(|&j| left[j] >= 0.0 && old.features[j] == feature) {
+            Some(j) => new.pushes.last[i] = std::mem::replace(&mut left[j], -1.0),
             None => lost |= 1 << i,
         }
     }
     if lost == 0 {
         return;
     }
-    for (i, p) in new.points_mut().iter_mut().enumerate() {
-        if lost >> i & 1 == 0 {
-            continue;
-        }
+    for i in (0..new.count as usize).filter(|i| lost >> i & 1 != 0) {
         let mut nearest = None;
         let mut least = SPECULATIVE * SPECULATIVE;
-        for (j, o) in left.iter().enumerate() {
+        for (j, &push) in left.iter().enumerate() {
             // A point that slides stays near on one of the two.
-            let far = (o.a - p.a).length_sq().min((o.b - p.b).length_sq());
-            if o.push >= 0.0 && far < least {
+            let on_first = (old.points[j].a - new.points[i].a).length_sq();
+            let far = on_first.min((old.from_second(j) - new.from_second(i)).length_sq());
+            if push >= 0.0 && far < least {
                 (nearest, least) = (Some(j), far);
             }
         }
         if let Some(j) = nearest {
-            p.push = left[j].push;
-            left[j].push = -1.0;
+            new.pushes.last[i] = std::mem::replace(&mut left[j], -1.0);
         }
     }
 }

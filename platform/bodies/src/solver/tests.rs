@@ -73,12 +73,7 @@ fn a_block_lies_still_for_a_minute() {
     assert!(after.at.distance(before.at) < 1e-4, "{before:?} {after:?}");
     assert!((after.at.y - 0.5).abs() < 0.006);
     // It carries its own weight: mass times gravity times the length of the step.
-    let load: f32 = toy.contacts[0]
-        .manifold
-        .points()
-        .iter()
-        .map(|p| p.total)
-        .sum();
+    let load: f32 = toy.contacts[0].manifold.pushes.total.iter().sum();
     let load = load / 4.0; // The sum over the four substeps, each a quarter of a step.
     assert!((load - G / 60.0 / 4.0).abs() < 1e-3, "{load}");
 }

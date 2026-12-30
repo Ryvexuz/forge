@@ -8,7 +8,7 @@ use crate::body::Kind;
 use crate::contact::{self, SurfaceContact};
 use crate::graph::List;
 use crate::joint::{Ball, Fixed, Hinge, JointKind};
-use crate::manifold::{Cache, Manifold, Point};
+use crate::manifold::{Cache, Manifold, Point, Pushes};
 use crate::math::{Mat3, Pose, Quat, square, unit};
 use crate::simd::{With, run_with};
 use crate::tuning::{MOST_MANIFOLDS, POINTS};
@@ -180,12 +180,12 @@ impl Tangle {
             all(Vec3::new(q.x, q.y, q.z));
         }
         for m in self.contacts.iter().flat_map(Contact::manifolds) {
-            all(m.friction);
-            all(m.rolling);
-            all(Vec3::new(m.twist, 0.0, 0.0));
-            m.points()
-                .iter()
-                .for_each(|p| all(Vec3::new(p.push, p.total, p.speed)));
+            all(m.pushes.friction);
+            all(m.pushes.rolling);
+            all(Vec3::new(m.pushes.twist, m.pushes.met, 0.0));
+            for (&last, &total) in m.pushes.last.iter().zip(&m.pushes.total) {
+                all(Vec3::new(last, total, 0.0));
+            }
         }
         let step = Step::new(1.0 / 60.0, 4, Vec3::ZERO);
         for joint in &self.joints {
@@ -244,23 +244,21 @@ fn manifold(chance: &mut Chance, [a, b]: [Vec3; 2]) -> Manifold {
     let middle = (a + b) * 0.5 + chance.vec(0.3);
     let mut m = Manifold {
         normal,
-        twist: chance.between(-0.01, 0.01),
-        friction: first * chance.between(-0.02, 0.02),
+        between: b - a,
+        pushes: Pushes {
+            twist: chance.between(-0.01, 0.01),
+            friction: first * chance.between(-0.02, 0.02),
+            ..Pushes::default()
+        },
         count: 1 + chance.below(POINTS) as u32,
         ..Manifold::default()
     };
-    for (i, p) in m.points_mut().iter_mut().enumerate() {
+    for i in 0..m.count as usize {
         let at = middle + first * chance.between(-0.5, 0.5) + second * chance.between(-0.5, 0.5);
         let gap = chance.between(-0.01, 0.02);
-        *p = Point {
-            a: at - a,
-            b: at - b,
-            gap,
-            base: gap,
-            push: chance.between(0.0, 0.05),
-            feature: i as u32,
-            ..Point::default()
-        };
+        m.points[i] = Point { a: at - a, gap };
+        (m.bases[i], m.features[i]) = (gap, i as u32);
+        m.pushes.last[i] = chance.between(0.0, 0.05);
     }
     m
 }
@@ -342,14 +340,15 @@ fn same(mut one: Tangle, may: f32) {
         let mut pushes = 0.0f32;
         for (a, b) in one.contacts.iter().zip(&eight.contacts) {
             for (a, b) in a.manifolds().iter().zip(b.manifolds()) {
+                let (a, b) = (&a.pushes, &b.pushes);
                 pushes = pushes
                     .max(far(a.friction, b.friction))
                     .max((a.twist - b.twist).abs());
                 pushes = pushes.max(far(a.rolling, b.rolling));
-                for (a, b) in a.points().iter().zip(b.points()) {
-                    pushes = pushes.max((a.total - b.total).abs());
-                    assert!((a.speed - b.speed).abs() < 1e-4);
+                for (a, b) in a.total.iter().zip(&b.total) {
+                    pushes = pushes.max((a - b).abs());
                 }
+                assert!((a.met - b.met).abs() < 1e-4);
             }
         }
         assert!(most < may && pushes < may, "{most} {pushes}");

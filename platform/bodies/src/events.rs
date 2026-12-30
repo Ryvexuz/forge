@@ -52,12 +52,12 @@ impl Blow {
         let (mut nearest, mut middle) = (Vec3::ZERO, Vec3::ZERO);
         let centre = bodies[contact.bodies[0] as usize].last_centre;
         for manifold in contact.manifolds() {
-            for point in manifold.points() {
-                blow.impulse += point.total;
-                blow.speed = blow.speed.max(-point.speed);
-                middle += point.a * point.total;
-                if point.total > most {
-                    most = point.total;
+            blow.speed = blow.speed.max(manifold.pushes.met);
+            for (point, &total) in manifold.points().iter().zip(&manifold.pushes.total) {
+                blow.impulse += total;
+                middle += point.a * total;
+                if total > most {
+                    most = total;
                     nearest = point.a;
                     blow.normal = manifold.normal;
                 }

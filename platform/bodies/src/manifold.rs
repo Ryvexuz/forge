@@ -33,44 +33,59 @@ impl LocalManifold {
     }
 }
 
-/// One point of a contact that lasts. `a` and `b` name the same place, so `b - a` is the same for all
-/// points of a manifold. The solver reads the first eight numbers of eight points at once.
+/// One point of a contact that lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
 pub struct Point {
     /// From the centre of mass of the first body, with the axes of the world.
     pub a: Vec3,
     pub gap: f32,
-    /// From the centre of mass of the second body.
-    pub b: Vec3,
-    /// Newton seconds of the last substep: what the next step starts from.
-    pub push: f32,
-    /// `gap` less what `a` and `b` contribute, for contacts that are not worked out anew.
-    pub base: f32,
-    /// Newton seconds of all substeps together.
-    pub total: f32,
-    /// How fast the two parted along the normal before the step; negative when they met.
-    pub speed: f32,
-    pub feature: Feature,
 }
 
-/// Up to [`POINTS`] points with one normal, in the world. The solver reads the first eight numbers of
-/// eight manifolds at once.
+/// Up to [`POINTS`] points with one normal, in the world.
+///
+/// It has three lines of the cache: what stays while the two hardly move, the points, and what the
+/// solver pushed. The solver reads all of it for eight at once, eight numbers at a time, and writes
+/// only the last line.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct Manifold {
     /// Of length one, from the first body to the second.
     pub normal: Vec3,
-    /// Friction about the normal of the last substep, in newton metre seconds.
-    pub twist: f32,
+    pub count: u32,
+    /// From the centre of mass of the second body to that of the first when the points were found.
+    pub between: Vec3,
+    pub triangle: u32,
+    /// The gaps less what the arms of both bodies contribute, for contacts that are not worked out
+    /// anew.
+    pub bases: [f32; POINTS],
+    pub features: [Feature; POINTS],
+    pub points: [Point; POINTS],
+    pub pushes: Pushes,
+}
+
+/// What the solver did to a manifold, and what the next step starts from. All of it is zero for
+/// points that there are not.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C, align(64))]
+pub struct Pushes {
     /// Friction of the last substep, in newton seconds.
     pub friction: Vec3,
-    pub count: u32,
+    /// Friction about the normal of the last substep, in newton metre seconds.
+    pub twist: f32,
     /// What slowed the rolling.
     pub rolling: Vec3,
-    pub triangle: u32,
-    pub points: [Point; POINTS],
+    /// How fast the two met along the normal before the step, at the point where they did so fastest.
+    /// Zero if they parted.
+    pub met: f32,
+    /// Newton seconds of the last substep at each point.
+    pub last: [f32; POINTS],
+    /// Newton seconds of all substeps together.
+    pub total: [f32; POINTS],
 }
+
+const _: () = assert!(size_of::<Manifold>() == 3 * 64);
+const _: () = assert!(size_of::<Pushes>() == 64);
 
 impl Manifold {
     pub fn points(&self) -> &[Point] {
@@ -79,6 +94,11 @@ impl Manifold {
 
     pub fn points_mut(&mut self) -> &mut [Point] {
         &mut self.points[..self.count as usize]
+    }
+
+    /// Where a point is from the centre of mass of the second body.
+    pub fn from_second(&self, point: usize) -> Vec3 {
+        self.points[point].a + self.between
     }
 }
 

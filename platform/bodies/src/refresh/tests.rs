@@ -301,11 +301,6 @@ fn beginning_and_end_are_told_once() {
     assert!(began > 1 && began - ended <= 1, "{began} {ended}");
 }
 
-/// The place on a body where a point is held.
-fn point(small: &Small, i: usize) -> Point {
-    small.contacts[0].manifold.points[i]
-}
-
 #[test]
 fn a_box_on_the_ground_keeps_what_was_pushed_while_it_slides() {
     let mut small = Small::new();
@@ -319,7 +314,7 @@ fn a_box_on_the_ground_keeps_what_was_pushed_while_it_slides() {
     for _ in 0..120 {
         small.step();
         // Weight times the length of a substep.
-        let all: f32 = (0..4).map(|i| point(&small, i).push).sum();
+        let all: f32 = small.contacts[0].manifold.pushes.last.iter().sum();
         assert!((all - 1000.0 / 240.0).abs() < 0.05, "{all}");
     }
     assert!(small.bodies[b].centre.x > 9.0);
@@ -354,10 +349,11 @@ fn points_far_from_the_middle_of_the_world_are_as_exact_as_poses_are() {
     );
     assert!(body.velocity.length() < 0.02);
     for i in 0..4 {
-        let p = point(&small, i);
+        let m = &small.contacts[0].manifold;
+        let (a, b) = (m.points[i].a, m.from_second(i));
         assert!(
-            (p.a.y - 0.5).abs() < 0.02 && (p.b.y + 0.5).abs() < 0.02,
-            "{p:?}"
+            (a.y - 0.5).abs() < 0.02 && (b.y + 0.5).abs() < 0.02,
+            "{a:?} {b:?}"
         );
     }
 }
