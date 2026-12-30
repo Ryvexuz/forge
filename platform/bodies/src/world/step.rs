@@ -3,12 +3,14 @@
 use std::time::Instant;
 
 use super::contacts::near;
+use super::joints::held_apart;
 use super::*;
 use crate::contact::flag as contact;
 use crate::refresh::refresh;
 use crate::shared::each_of;
 use crate::solver::{self, Solving};
 use crate::step::Step;
+use crate::sweep::{self, Stopping, stop_fast};
 
 /// Contacts and bodies that go to a thread at once.
 const CONTACTS: usize = 32;
@@ -29,6 +31,8 @@ pub(super) struct Scratch {
     islands: Vec<Resting>,
     could_split: Vec<(f32, u32)>,
     solver: solver::Scratch,
+    fast: Vec<u32>,
+    sweep: sweep::Scratch,
 }
 
 /// None of it matters to the result.
@@ -143,8 +147,15 @@ impl World {
         self.times.solve = clock.lap();
         self.finish(dt, &mut scratch);
         self.times.finish = clock.lap();
+        // Bullets are stopped by what moves as well, so all others have to be where they end first.
+        self.stop_fast(&step, false, &mut scratch);
+        self.times.sweep = clock.lap();
         self.move_boxes(&mut scratch);
         self.times.boxes = clock.lap();
+        if self.stop_fast(&step, true, &mut scratch) {
+            self.move_boxes(&mut scratch);
+        }
+        self.times.sweep += clock.lap();
         self.fall_asleep(&mut scratch);
         self.times.sleep = clock.lap();
         self.scratch = scratch;
@@ -204,20 +215,48 @@ impl World {
                 Finished {
                     still: if enough { body.still } else { -1.0 },
                     island: body.island,
-                    left: body.colliders.iter().any(|&c| {
-                        let collider = &colliders[c as usize];
-                        !holds(&collider.fat, &near(&collider.shape, &body.pose))
-                    }),
+                    left: left_boxes(body, colliders),
                 }
             },
         );
     }
 
+    /// Puts back what would have gone through something: bullets, or all others. Says whether it did.
+    fn stop_fast(&mut self, step: &Step, bullets: bool, scratch: &mut Scratch) -> bool {
+        scratch.fast.clear();
+        scratch.fast.extend(self.awake.iter().filter(|&&index| {
+            let flags = self.bodies[index as usize].flags;
+            flags & flag::FAST != 0 && (flags & flag::BULLET != 0) == bullets
+        }));
+        if scratch.fast.is_empty() {
+            return false;
+        }
+        let (colliders, joints) = (&self.colliders, &self.joints);
+        let stopping = Stopping {
+            pool: &self.config.pool,
+            step,
+            bodies: &mut self.bodies,
+            fast: &scratch.fast,
+            colliders,
+            broad: &self.broad,
+        };
+        let keep = |bodies: &[Body], a: u32, b: u32| {
+            let [a, b] = [a, b].map(|c| colliders[c as usize].body);
+            !held_apart(a, b, bodies, joints)
+        };
+        let stops = stop_fast(stopping, keep, &mut scratch.sweep);
+        for stop in stops {
+            let body = &self.bodies[stop.body as usize];
+            scratch.bodies[body.awake as usize].left = left_boxes(body, colliders);
+        }
+        !stops.is_empty()
+    }
+
     /// New boxes for all that left theirs.
     fn move_boxes(&mut self, scratch: &mut Scratch) {
         scratch.left.clear();
-        for (&body, finished) in self.awake.iter().zip(&scratch.bodies) {
-            if finished.left {
+        for (&body, finished) in self.awake.iter().zip(&mut scratch.bodies) {
+            if std::mem::take(&mut finished.left) {
                 let body = &self.bodies[body as usize];
                 scratch.left.extend(&body.colliders);
             }
@@ -354,6 +393,14 @@ impl World {
             keep(self.joints[joint as usize].bodies);
         }
     }
+}
+
+/// Whether one of its colliders is no longer inside the box that the tree has of it.
+fn left_boxes(body: &Body, colliders: &[Collider]) -> bool {
+    body.colliders.iter().any(|&c| {
+        let collider = &colliders[c as usize];
+        !holds(&collider.fat, &near(&collider.shape, &body.pose))
+    })
 }
 
 /// Whether `inner` is all inside.

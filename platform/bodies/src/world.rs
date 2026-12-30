@@ -24,6 +24,7 @@ use crate::graph::Graph;
 use crate::island::Islands;
 use crate::joint::{Joint, JointError};
 use crate::math::{Aabb, Mat3, Pose, Vec3};
+use crate::query::Space;
 use crate::shape::{Mass, Shape, ShapeError};
 use crate::tuning;
 
@@ -294,7 +295,17 @@ impl World {
         BodyId { index, generation }
     }
 
-    pub(crate) fn collider_id(&self, index: u32) -> ColliderId {
+    /// To ask what is where. It knows colliders by number; [`World::collider_id`] has their ids.
+    pub fn space(&self) -> Space<'_> {
+        Space {
+            colliders: &self.colliders,
+            bodies: &self.bodies,
+            broad: &self.broad,
+        }
+    }
+
+    /// The id of the collider with this number.
+    pub fn collider_id(&self, index: u32) -> ColliderId {
         let generation = self.colliders[index as usize].generation;
         ColliderId { index, generation }
     }

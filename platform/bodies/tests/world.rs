@@ -6,7 +6,8 @@ use bodies::body::{BodyId, Kind, flag};
 use bodies::collider::Filter;
 use bodies::events::Event;
 use bodies::math::{Pose, Vec3};
-use bodies::world::{Error, NewBody, NewCollider, Weight, World};
+use bodies::shape::Shape;
+use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
 use common::*;
 
 fn asleep(world: &World, body: BodyId) -> bool {
@@ -309,4 +310,93 @@ fn locked_axes_stay() {
     assert_eq!((body.flags & flag::LOCKED, body.pose.at.x), (57, 0.0));
     assert!(body.pose.at.z > 0.1);
     assert!((body.pose.turn.w.abs() - 1.0).abs() < 1e-5);
+}
+
+/// A wall a centimetre thick, at x = 0.
+fn thin_wall(world: &mut World, kind: Kind) -> BodyId {
+    let wall = NewBody {
+        kind,
+        pose: at(0.0, 2.0, 0.0),
+        gravity_scale: 0.0,
+        ..NewBody::default()
+    };
+    add(world, &wall, cube(v(0.005, 2.0, 2.0))).0
+}
+
+/// Throws something at the wall and says how far it got, and whether it was told of.
+fn thrown(world: &mut World, shape: Shape, bullet: bool) -> (f32, bool) {
+    let mut fast = dynamic(at(-3.0, 2.0, 0.0));
+    (fast.velocity, fast.bullet) = (v(300.0, 0.0, 0.0), bullet);
+    let (id, _) = add(world, &fast, shape);
+    let (mut farthest, mut told) = (f32::MIN, false);
+    for _ in 0..20 {
+        steps(world, 1);
+        world.check();
+        farthest = farthest.max(world.body(id).expect("it is there").pose.at.x);
+        told |= world
+            .events()
+            .iter()
+            .any(|event| matches!(event, Event::Began { blow, .. } if blow.impulse > 0.0));
+    }
+    (farthest, told)
+}
+
+#[test]
+fn what_is_fast_does_not_go_through_a_wall() {
+    for shape in [ball(0.05), capsule(0.1, 0.04), cube(Vec3::splat(0.05))] {
+        let mut world = world();
+        thin_wall(&mut world, Kind::Static);
+        let (farthest, told) = thrown(&mut world, shape.clone(), false);
+        assert!(farthest < 0.0, "{shape:?} got to {farthest}");
+        assert!(told, "{shape:?} hit nothing");
+    }
+    let config = Config {
+        sweep: false,
+        ..Config::default()
+    };
+    let mut world = World::new(config).expect("a world");
+    thin_wall(&mut world, Kind::Static);
+    assert!(
+        thrown(&mut world, ball(0.05), false).0 > 10.0,
+        "it was not fast enough to show anything"
+    );
+}
+
+#[test]
+fn a_bullet_does_not_go_through_what_moves() {
+    let hit = |bullet| {
+        let mut world = world();
+        let wall = thin_wall(&mut world, Kind::Dynamic);
+        world.push(wall, v(0.0, 0.0, 0.01), None).expect("a push");
+        let (_, told) = thrown(&mut world, ball(0.05), bullet);
+        (told, world.body(wall).expect("it is there").velocity.x)
+    };
+    let (told, speed) = hit(true);
+    assert!(
+        told && speed > 0.1,
+        "told {told}, the wall moves at {speed}"
+    );
+    assert!(!hit(false).0, "it was not fast enough to show anything");
+}
+
+#[test]
+fn a_ray_finds_what_was_moved_a_moment_ago() {
+    let mut world = world();
+    let (box_, collider) = add(
+        &mut world,
+        &dynamic(at(0.0, 5.0, 0.0)),
+        cube(Vec3::splat(0.5)),
+    );
+    let down = |world: &World, x: f32| {
+        let found = (world.space()).ray(v(x, 20.0, 0.0), v(0.0, -1.0, 0.0), 100.0, |_, _| true);
+        found.map(|found| world.collider_id(found.collider))
+    };
+    assert_eq!(down(&world, 0.0), Some(collider));
+    world.set_pose(box_, at(3.0, 5.0, 0.0)).expect("a pose");
+    assert_eq!(
+        (down(&world, 0.0), down(&world, 3.0)),
+        (None, Some(collider))
+    );
+    world.remove_body(box_).expect("it is there");
+    assert_eq!(down(&world, 3.0), None);
 }
