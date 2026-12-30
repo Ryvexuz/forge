@@ -97,7 +97,7 @@ fn main() -> Any<()> {
     write_poses(&mut out, &sim.poses())?;
 
     let mut times = Vec::with_capacity(scene.steps as usize);
-    let mut parts = [0.0f64; 8];
+    let (mut parts, mut inside) = ([0.0f64; 8], [0.0f64; 10]);
     let mut awake_at_blow = 0;
     let budget = Instant::now();
     for step in 1..=scene.steps {
@@ -109,6 +109,9 @@ fn main() -> Any<()> {
         sim.world.step(scene.dt)?;
         times.push(start.elapsed().as_secs_f64() * 1000.0);
         for (sum, (_, ms)) in parts.iter_mut().zip(sim.world.times().all()) {
+            *sum += f64::from(ms);
+        }
+        for (sum, (_, ms)) in inside.iter_mut().zip(sim.world.solver_times().all()) {
             *sum += f64::from(ms);
         }
         if step % scene.sample_every == 0 {
@@ -127,11 +130,15 @@ fn main() -> Any<()> {
         println!("{line} awake_at_blow={awake_at_blow} awake_at_end={awake}");
     }
     let done = times.len();
+    let show = |names: &[&str], sums: &[f64]| {
+        let parts = names.iter().zip(sums);
+        let parts = parts.map(|(name, sum)| format!("{name}={:.3}", sum / done as f64));
+        parts.collect::<Vec<_>>().join(" ")
+    };
     let names = sim.world.times().all().map(|(name, _)| name);
-    let parts: Vec<String> = (names.iter().zip(parts))
-        .map(|(name, sum)| format!("{name}={:.3}", sum / done as f64))
-        .collect();
-    println!("parts of the mean step in ms: {}", parts.join(" "));
+    println!("parts of the mean step in ms: {}", show(&names, &parts));
+    let names = sim.world.solver_times().all().map(|(name, _)| name);
+    println!("parts of solve in ms: {}", show(&names, &inside));
     times.sort_by(f64::total_cmp);
     println!(
         "engine=ours scene={} threads={threads} substeps={substeps} steps={done}/{} median_ms={:.3} p99_ms={:.3} worst_ms={:.3} mean_ms={:.3} mem_mb={:.1}",
