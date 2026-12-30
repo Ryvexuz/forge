@@ -1,7 +1,7 @@
 //! Adding, removing and changing bodies and colliders.
 
 use super::*;
-use crate::math::{outside, unit};
+use crate::math::{atan2, outside, unit};
 
 impl World {
     pub fn add_body(&mut self, new: &NewBody) -> Result<BodyId, Error> {
@@ -11,7 +11,7 @@ impl World {
         none_below_zero([new.linear_damping, new.angular_damping], "damping")?;
         none_below_zero([new.sleep_speed, new.sleep_after], "sleep")?;
         need(new.locked & !flag::LOCKED == 0, "locked axes")?;
-        let pose = Pose::new(new.pose.at, unit(new.pose.turn));
+        let pose = whole(&new.pose);
         let mut flags = new.locked;
         set(&mut flags, flag::DYNAMIC, new.kind == Kind::Dynamic);
         set(&mut flags, flag::MAY_SLEEP, new.may_sleep);
@@ -76,12 +76,38 @@ impl World {
 
     pub fn add_collider(&mut self, body: BodyId, new: &NewCollider) -> Result<ColliderId, Error> {
         let owner = self.find_body(body)?;
+        let mass = self.look_at(owner, new)?;
+        let id = self.put(owner, new, mass)?;
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        Ok(id)
+    }
+
+    /// Adds the parts of a body at once, which is less work than one after the other. If one of them
+    /// cannot be used, none is added.
+    pub fn add_colliders(&mut self, body: BodyId, parts: &[NewCollider]) -> Result<(), Error> {
+        let owner = self.find_body(body)?;
+        let masses = parts.iter().map(|part| self.look_at(owner, part));
+        let masses: Vec<Mass> = masses.collect::<Result<_, _>>()?;
+        for (part, mass) in parts.iter().zip(masses) {
+            self.put(owner, part, mass)?;
+        }
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        Ok(())
+    }
+
+    /// Whether a collider can be put on a body, and what it weighs.
+    fn look_at(&self, owner: u32, new: &NewCollider) -> Result<Mass, Error> {
         new.shape.check()?;
         check_material(&new.material)?;
         new.materials.iter().try_for_each(check_material)?;
         let dynamic = self.bodies[owner as usize].kind == Kind::Dynamic;
         need(!(dynamic && is_surface(&new.shape)), SURFACE_MOVES)?;
-        let mass = weigh(&new.shape, new.weight)?;
+        weigh(&new.shape, new.weight)
+    }
+
+    fn put(&mut self, owner: u32, new: &NewCollider, mass: Mass) -> Result<ColliderId, Error> {
         let old = self.free_colliders.last();
         let generation = old.map_or(1, |&i| self.colliders[i as usize].generation + 1);
         let collider = Collider {
@@ -100,8 +126,6 @@ impl World {
         };
         let index = place(&mut self.colliders, &mut self.free_colliders, collider)?;
         self.bodies[owner as usize].colliders.push(index);
-        self.weigh_body(owner);
-        self.wake_body(owner);
         self.show(index);
         Ok(self.collider_id(index))
     }
@@ -137,7 +161,8 @@ impl World {
         self.wake_touching(index);
         self.wake_body(index);
         let body = &mut self.bodies[index as usize];
-        body.pose = Pose::new(pose.at, unit(pose.turn));
+        body.flags &= !flag::CARRIED;
+        body.pose = whole(&pose);
         body.centre = body.pose.point(body.local_centre);
         body.last_centre = body.centre;
         body.last_turn = body.pose.turn;
@@ -157,8 +182,71 @@ impl World {
         }
         self.wake_body(index);
         let body = &mut self.bodies[index as usize];
+        body.flags &= !(flag::CARRIED | flag::WENT);
         (body.velocity, body.spin) = (velocity, spin);
         Ok(())
+    }
+
+    /// Lets a kinematic body go somewhere in the next step, pushing and taking along what it meets. It
+    /// is exactly there afterwards, and stands still unless it is told to go on.
+    pub fn carry(&mut self, id: BodyId, to: Pose) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        check_pose(&to)?;
+        let body = &mut self.bodies[index as usize];
+        need(
+            body.kind == Kind::Kinematic,
+            "way of something that is not kinematic",
+        )?;
+        body.flags |= flag::CARRIED;
+        self.going.push((id, whole(&to)));
+        Ok(())
+    }
+
+    /// Gives those that are carried in this step of `dt` seconds the speed they need.
+    pub(super) fn set_off(&mut self, dt: f32) {
+        // Whoever arrived stops, unless it goes on.
+        for i in 0..self.went.len() {
+            let index = self.went[i].index;
+            let told = |body: &&Body| body.flags & (flag::CARRIED | flag::WENT) == flag::WENT;
+            if self.body(self.went[i]).filter(told).is_some() {
+                self.drift(index, Vec3::ZERO, Vec3::ZERO);
+            }
+        }
+        self.went.clear();
+        let bodies = &self.bodies;
+        self.going.retain(|(id, _)| {
+            let body = &bodies[id.index()];
+            let there = body.generation == id.generation && body.kind == Kind::Kinematic;
+            there && body.flags & flag::CARRIED != 0
+        });
+        for i in 0..self.going.len() {
+            let (id, to) = self.going[i];
+            let from = self.bodies[id.index()].pose;
+            let velocity = (to.at - from.at) * (1.0 / dt);
+            self.drift(id.index, velocity, rate(from.turn, to.turn, dt));
+        }
+    }
+
+    /// Changes how a kinematic body moves. One that rests and goes nowhere is left alone.
+    fn drift(&mut self, index: u32, velocity: Vec3, spin: Vec3) {
+        let body = &self.bodies[index as usize];
+        if (velocity, spin) != (body.velocity, body.spin) {
+            self.wake_touching(index);
+            self.wake_body(index);
+            let body = &mut self.bodies[index as usize];
+            (body.velocity, body.spin) = (velocity, spin);
+        }
+    }
+
+    /// Puts those that were carried exactly where they had to go.
+    pub(super) fn arrive(&mut self) {
+        for (id, to) in self.going.drain(..) {
+            let body = &mut self.bodies[id.index()];
+            body.pose = to;
+            body.centre = to.point(body.local_centre);
+            body.flags = body.flags & !flag::CARRIED | flag::WENT;
+            self.went.push(id);
+        }
     }
 
     pub fn set_kind(&mut self, id: BodyId, kind: Kind) -> Result<(), Error> {
@@ -315,6 +403,22 @@ impl World {
         Ok(())
     }
 
+    /// Pushes a dynamic body at its centre of mass and turns it, all through the next step, by
+    /// something that always does so, such as water or the springs of a wheel. Unlike
+    /// [`World::add_force`] it neither wakes it nor keeps it awake.
+    pub fn press(&mut self, id: BodyId, force: Vec3, torque: Vec3) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        need(force.is_finite() && torque.is_finite(), "push")?;
+        let body = &mut self.bodies[index as usize];
+        let dynamic = body.kind == Kind::Dynamic;
+        need(dynamic, "push of something that is not dynamic")?;
+        if body.is_awake() {
+            body.force += force;
+            body.torque += torque;
+        }
+        Ok(())
+    }
+
     /// Turns a dynamic body all through the next step, in newton metres.
     pub fn add_torque(&mut self, id: BodyId, torque: Vec3) -> Result<(), Error> {
         self.pushed(id, torque, None)?.torque += torque;
@@ -415,6 +519,25 @@ fn check_pose(pose: &Pose) -> Result<(), Error> {
     let turn = pose.turn.norm_sq();
     need(pose.at.is_finite(), "position")?;
     need(turn.is_finite() && turn > 1e-12, "rotation")
+}
+
+/// With a turn of length one. One that came out of a world goes back in bit for bit.
+fn whole(pose: &Pose) -> Pose {
+    let is_one = (pose.turn.norm_sq() - 1.0).abs() < 1e-6;
+    let turn = if is_one { pose.turn } else { unit(pose.turn) };
+    Pose::new(pose.at, turn)
+}
+
+/// How fast something turns that gets from one turn to another in `dt` seconds.
+fn rate(from: Quat, to: Quat, dt: f32) -> Vec3 {
+    let turn = to * from.conjugate();
+    let side = if turn.w < 0.0 { -1.0 } else { 1.0 };
+    let axis = Vec3::new(turn.x, turn.y, turn.z) * side;
+    let sine = axis.length();
+    if from == to || sine == 0.0 {
+        return Vec3::ZERO;
+    }
+    axis * (2.0 * atan2(sine, turn.w * side) / (sine * dt))
 }
 
 fn none_below_zero(all: [f32; 2], what: &'static str) -> Result<(), Error> {

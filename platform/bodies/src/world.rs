@@ -25,7 +25,7 @@ use crate::events::{Event, Pair};
 use crate::graph::Graph;
 use crate::island::Islands;
 use crate::joint::{Joint, JointError};
-use crate::math::{Aabb, Mat3, Pose, Vec3};
+use crate::math::{Aabb, Mat3, Pose, Quat, Vec3};
 use crate::query::Space;
 use crate::shape::{Mass, Shape, ShapeError};
 use crate::tuning;
@@ -212,6 +212,10 @@ pub struct World {
     waiting: Vec<Event>,
     /// Which events tell of contacts that began in this step, and which contacts.
     begun: Vec<(u32, u32)>,
+    /// Where kinematic bodies have to be at the end of the next step, and those that were carried in
+    /// the last one.
+    going: Vec<(BodyId, Pose)>,
+    went: Vec<BodyId>,
     /// Bodies that get up, while [`World::rouse`] is at it.
     rising: Vec<u32>,
     /// Joints that gave way in this step, with the force and torque that they held.
@@ -249,6 +253,8 @@ impl World {
             events: Vec::new(),
             waiting: Vec::new(),
             begun: Vec::new(),
+            going: Vec::new(),
+            went: Vec::new(),
             rising: Vec::new(),
             broken: Vec::new(),
             dt: 0.0,

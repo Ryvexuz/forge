@@ -33,7 +33,7 @@ pub enum Event {
 /// How two met. All zero for sensors.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Blow {
-    /// Where they pushed most, in the world.
+    /// The middle of where they pushed, in the world.
     pub at: Vec3,
     /// Of length one, from the first to the second.
     pub normal: Vec3,
@@ -49,18 +49,27 @@ impl Blow {
     pub fn of(contact: &Contact, bodies: &[Body]) -> Self {
         let mut blow = Self::default();
         let mut most = -1.0;
+        let (mut nearest, mut middle) = (Vec3::ZERO, Vec3::ZERO);
         let centre = bodies[contact.bodies[0] as usize].last_centre;
         for manifold in contact.manifolds() {
             for point in manifold.points() {
                 blow.impulse += point.total;
                 blow.speed = blow.speed.max(-point.speed);
+                middle += point.a * point.total;
                 if point.total > most {
                     most = point.total;
-                    blow.at = centre + point.a;
+                    nearest = point.a;
                     blow.normal = manifold.normal;
                 }
             }
         }
+        // A box that lands flat hits with the middle of its side, not with one of its corners.
+        let at = if blow.impulse > 0.0 {
+            middle * (1.0 / blow.impulse)
+        } else {
+            nearest
+        };
+        blow.at = centre + at;
         blow
     }
 }

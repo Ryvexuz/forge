@@ -43,6 +43,10 @@ pub mod flag {
     pub const GYROSCOPIC: u32 = 1 << 11;
     /// Its boxes in the tree are others than in the step before, so some may no longer overlap.
     pub const NEW_BOX: u32 = 1 << 12;
+    /// Kinematic, and has to be somewhere at the end of the next step.
+    pub const CARRIED: u32 = 1 << 13;
+    /// Was carried like that in the last step.
+    pub const WENT: u32 = 1 << 14;
 }
 
 /// A body as it is kept between steps. All of them lie in one array at the index of their id, the

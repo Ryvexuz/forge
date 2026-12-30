@@ -5,7 +5,7 @@ mod common;
 use bodies::body::{BodyId, Kind, flag};
 use bodies::collider::Filter;
 use bodies::events::Event;
-use bodies::math::{Pose, Vec3};
+use bodies::math::{Pose, Vec3, quat_from_axis_angle};
 use bodies::shape::Shape;
 use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
 use common::*;
@@ -104,7 +104,7 @@ fn a_box_falls_lands_and_sleeps() {
                 assert!(!pair.sensor);
                 // It fell 1.5 m.
                 assert!((blow.speed - 5.4).abs() < 0.4, "{}", blow.speed);
-                assert!(blow.normal.y.abs() > 0.99 && blow.at.y.abs() < 0.05);
+                assert!(blow.normal.y.abs() > 0.99 && blow.at.length() < 0.05);
                 assert!(blow.impulse > 1000.0, "{}", blow.impulse);
             }
         }
@@ -224,6 +224,96 @@ fn a_moving_platform_carries_and_keeps_awake() {
         "{}",
         height(&world, rider)
     );
+}
+
+#[test]
+fn what_is_carried_arrives_exactly_and_then_stands() {
+    let mut world = world();
+    let mut lift = NewBody {
+        kind: Kind::Kinematic,
+        ..NewBody::default()
+    };
+    lift.pose.at = v(100.0, 0.0, 0.0);
+    let (lift, _) = add(&mut world, &lift, cube(v(2.0, 0.5, 2.0)));
+    let rider = dynamic(at(101.0, 1.0, 0.0));
+    let (rider, _) = add(&mut world, &rider, cube(Vec3::splat(0.5)));
+    let mut place = at(100.0, 0.0, 0.0);
+    for i in 1..=60 {
+        let angle = 0.01 * i as f32;
+        place.at.y = 0.02 * i as f32;
+        place.turn = quat_from_axis_angle(Vec3::Y, angle);
+        world.carry(lift, place).unwrap();
+        world.step(DT).unwrap();
+        world.check();
+        assert_eq!(world.body(lift).unwrap().pose, place);
+    }
+    let body = world.body(lift).unwrap();
+    assert!(body.velocity.approx_eq(v(0.0, 1.2, 0.0), 1e-3));
+    assert!(body.spin.approx_eq(v(0.0, 0.6, 0.0), 1e-3));
+    assert!((height(&world, rider) - 2.2).abs() < 0.02);
+    // Nobody tells it to go on, and both come to rest.
+    steps(&mut world, 120);
+    assert_eq!(world.body(lift).unwrap().pose, place);
+    assert!(asleep(&world, lift) && asleep(&world, rider));
+    // To be where it is wakes nobody.
+    world.carry(lift, place).unwrap();
+    steps(&mut world, 2);
+    assert!(asleep(&world, rider));
+    // The last word counts.
+    world.carry(lift, at(0.0, 9.0, 0.0)).unwrap();
+    world.set_velocity(lift, Vec3::X, Vec3::ZERO).unwrap();
+    steps(&mut world, 60);
+    let x = world.body(lift).unwrap().pose.at.x;
+    assert!((x - 101.0).abs() < 1e-3, "{x}");
+    assert!(world.carry(rider, place).is_err());
+}
+
+#[test]
+fn what_is_pressed_all_the_time_still_falls_asleep() {
+    let mut world = world();
+    let (body, _) = add(&mut world, &dynamic(Pose::IDENTITY), ball(0.5));
+    let weight = 9.81 / world.body(body).unwrap().inverse_mass;
+    for _ in 0..60 {
+        world.press(body, Vec3::Y * weight, Vec3::ZERO).unwrap();
+        world.step(DT).unwrap();
+    }
+    assert!(asleep(&world, body));
+    assert!(height(&world, body).abs() < 1e-4);
+    world.press(body, Vec3::Y * weight, Vec3::ZERO).unwrap();
+    assert!(asleep(&world, body));
+}
+
+#[test]
+fn a_turn_goes_back_in_bit_for_bit_and_parts_come_at_once() {
+    let mut world = world();
+    let part = |x: f32| {
+        let centre = v(x, 0.0, 0.0);
+        NewCollider::new(Shape::Sphere(bodies::shape::Sphere {
+            centre,
+            radius: 0.5,
+        }))
+    };
+    let body = world.add_body(&dynamic(Pose::IDENTITY)).unwrap();
+    world.add_colliders(body, &[part(0.0), part(4.0)]).unwrap();
+    assert_eq!(world.colliders_of(body).count(), 2);
+    let centre = world.body(body).unwrap().local_centre;
+    assert!(centre.approx_eq(v(2.0, 0.0, 0.0), 1e-5));
+    assert!(
+        world
+            .add_colliders(body, &[part(1.0), part(f32::NAN)])
+            .is_err()
+    );
+    assert_eq!(world.colliders_of(body).count(), 2);
+
+    world
+        .set_velocity(body, Vec3::ZERO, v(1.0, 2.0, 3.0))
+        .unwrap();
+    for _ in 0..100 {
+        world.step(DT).unwrap();
+        let pose = world.body(body).unwrap().pose;
+        world.set_pose(body, pose).unwrap();
+        assert_eq!(world.body(body).unwrap().pose, pose);
+    }
 }
 
 #[test]

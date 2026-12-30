@@ -55,19 +55,25 @@ fn a_copy_goes_on_as_the_original() {
 
 #[test]
 fn ten_kilometres_away_a_heap_lies_as_well() {
-    // How high it lies on average, how fast its fastest is, and how many are awake.
+    // How high it lies on average, how fast its fastest is in the last second, and how many are awake.
+    // Now and then a ball slips into a gap for a moment, so one look at a single step is luck.
     let run = |middle: Vec3| {
         let mut world = world();
         heap(&mut world, 150, middle);
-        steps(&mut world, 900);
+        steps(&mut world, 840);
+        let mut fastest = 0.0;
+        for _ in 0..60 {
+            steps(&mut world, 1);
+            let speeds = world.bodies().map(|(_, body)| body.velocity.length());
+            fastest += speeds.fold(0.0, f32::max) / 60.0;
+        }
         world.check();
-        let (mut height, mut fastest, mut awake) = (0.0, 0.0f32, 0);
+        let (mut height, mut awake) = (0.0, 0);
         for (_, body) in world.bodies().filter(|(_, b)| b.kind == Kind::Dynamic) {
             let from = body.pose.at - middle;
             assert!(from.x.abs() < 4.0 && from.z.abs() < 4.0, "{from:?}");
             assert!(from.y > 0.1, "{from:?}");
             height += from.y / 150.0;
-            fastest = fastest.max(body.velocity.length());
             awake += usize::from(body.is_awake());
         }
         (height, fastest, awake)

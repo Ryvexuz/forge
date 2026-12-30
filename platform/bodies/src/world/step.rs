@@ -138,6 +138,7 @@ impl World {
         self.events.clear();
         self.events.append(&mut self.waiting);
 
+        self.set_off(dt);
         self.find_pairs();
         self.times.pairs = clock.lap();
         self.collide(&mut scratch);
@@ -160,6 +161,7 @@ impl World {
             graph: &self.graph,
             scratch: &mut scratch.solver,
         });
+        self.arrive();
         self.tell_blows();
         self.break_joints(&step);
         self.times.solve = clock.lap();
