@@ -953,12 +953,16 @@ pub(crate) mod tests {
         Shape::Hull(Hull::cube(half).expect("a box").into())
     }
 
+    fn disc(radius: f32, half: f32) -> Shape {
+        Shape::Hull(Hull::cylinder(radius, half, 24).expect("a disc").into())
+    }
+
     fn at(x: f32, y: f32, z: f32) -> Pose {
         Pose::new(Vec3::new(x, y, z), Quat::IDENTITY)
     }
 
     /// A closed room of 8 by 8 by 8 metres with walls of 1 cm, and everything in it at 1,000 m/s, again
-    /// and again, with nobody who solves contacts and turns it back: plates, needles, crumbs, balls.
+    /// and again, with nobody who solves contacts and turns it back: plates, needles, crumbs, balls, coins.
     #[test]
     fn nothing_leaves_a_closed_room() {
         let mut scene = Scene::new();
@@ -1028,7 +1032,7 @@ pub(crate) mod tests {
     fn stays_inside(mut scene: Scene, count: usize, dice: &mut Dice) {
         let walls = scene.bodies.len();
         for i in 0..count {
-            let shape = match i % 8 {
+            let shape = match i % 10 {
                 0 => cube(Vec3::new(1.0, 0.005, 1.0)),
                 1 => cube(Vec3::new(0.005, 1.5, 0.005)),
                 2 => cube(Vec3::splat(0.01)),
@@ -1043,6 +1047,8 @@ pub(crate) mod tests {
                     radius: 0.02,
                 }),
                 6 => cube(Vec3::new(1.0, 0.3, 0.002)),
+                7 => disc(0.012, 0.001),
+                8 => disc(0.4, 0.004),
                 _ => cube(Vec3::new(0.3, 0.3, 0.003)),
             };
             let pose = Pose::new(dice.vec(2.0), turn(dice));
