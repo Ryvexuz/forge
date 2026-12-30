@@ -138,17 +138,18 @@ impl Hinge {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        let turned = [&common.inv_i_a, &common.inv_i_b].map(|inverse| *inverse * self.axis);
+        [self.g_a, self.g_b] = turned;
+        (self.axial_k, self.axial_mass) = axial(self.axis, turned);
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
         let axis = quat_axis_x(common.q_a);
         self.axis = axis;
-        let g_a = common.inv_i_a * axis;
-        let g_b = common.inv_i_b * axis;
-        self.g_a = g_a;
-        self.g_b = g_b;
-        let k = axis.dot(g_a + g_b);
-        self.axial_k = k;
-        self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+        self.weigh(common);
 
         let mut qb = common.q_b;
         if common.q_a.dot(qb) < 0.0 {
@@ -476,6 +477,14 @@ impl Hinge {
             + self.axis * axial;
         (self.linear_impulse * inv_h, angular * inv_h)
     }
+}
+
+/// How easily two turn against each other about `axis`, with what a turn about it does to each, and how
+/// hard it is.
+#[inline]
+pub(crate) fn axial(axis: Vec3, turned: [Vec3; 2]) -> (f32, f32) {
+    let k = axis.dot(turned[0] + turned[1]);
+    (k, if k > 0.0 { 1.0 / k } else { 0.0 })
 }
 
 /// Jacobian directions for `[rel_q.y, rel_q.z] = 0` (collinearity of local `+X` axes).

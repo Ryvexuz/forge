@@ -142,8 +142,13 @@ impl SwingTwist {
         self.twist_lock_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    }
+
+    pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
+        self.weigh(common);
         self.sin_half_y = sin(0.5 * self.swing_y.clamp(0.0, PI));
         self.sin_half_z = sin(0.5 * self.swing_z.clamp(0.0, PI));
 

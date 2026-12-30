@@ -211,12 +211,9 @@ pub fn turns(state: &State, step: &Step, axle: Vec3) -> u32 {
         rolls = (state.spin - swing).length_sq() > most * most;
     }
     let far = FAR_TURN * step.per_h;
-    let swings = swing.length_sq() > far * far;
-    // What a limb was given came through its joints too, which do not begin again. Taking away only
-    // what contacts gave would pull it out of them.
-    if swings && state.flags & flag::JOINTED == 0 {
+    if swing.length_sq() > far * far {
         flag::TURNS | flag::AFRESH
-    } else if swings || rolls {
+    } else if rolls {
         flag::TURNS
     } else {
         0

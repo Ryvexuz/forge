@@ -8,7 +8,7 @@ use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::joint::{Ball, Common, Hinge, Joint, JointKind, world_body};
-use crate::math::{Mat3, Vec3, sin};
+use crate::math::{Mat3, Quat, Vec3, sin};
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::step::Step;
 
@@ -182,6 +182,16 @@ fn pack_sym(m: &Mat3, dst: &mut [[f32; 8]; 6], lane: usize) {
     dst[3][lane] = m.cols[0].y;
     dst[4][lane] = m.cols[0].z;
     dst[5][lane] = m.cols[1].z;
+}
+
+/// The other way round.
+fn unpack_sym(src: &[[f32; 8]; 6], lane: usize) -> Mat3 {
+    let [xx, yy, zz, xy, xz, yz] = src.map(|all| all[lane]);
+    Mat3::from_cols(
+        Vec3::new(xx, xy, xz),
+        Vec3::new(xy, yy, yz),
+        Vec3::new(xz, yz, zz),
+    )
 }
 
 /// Deterministic 8-wide `atan2`, matching [`crate::math::atan2`] bit-for-bit.
@@ -607,6 +617,15 @@ impl BallWide8 {
         }
     }
 
+    /// See [`Joint::weigh`].
+    pub(crate) fn weigh(&mut self, lane: usize, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
+            }
+        }
+    }
+
     /// Writes one lane's accumulated impulses back to `joint`.
     pub(crate) fn store_lane(&self, lane: usize, joint: &mut Joint) {
         if let JointKind::Ball(ball) = &mut joint.kind {
@@ -938,11 +957,7 @@ impl HingeWide8 {
 
             if let JointKind::Hinge(h) = &joint.kind {
                 let ax = crate::joint::quat_axis_x(c.q_a);
-                let ga = c.inv_i_a * ax;
-                let gb = c.inv_i_b * ax;
-                let k = ax.dot(ga + gb);
-                self.axial_k[lane] = k;
-                self.axial_mass[lane] = if k > 0.0 { 1.0 / k } else { 0.0 };
+                self.set_axis(lane, ax, [c.inv_i_a, c.inv_i_b]);
                 let mut q_b_pol = c.q_b;
                 if c.q_a.dot(q_b_pol) < 0.0 {
                     q_b_pol = -q_b_pol;
@@ -950,9 +965,6 @@ impl HingeWide8 {
                 let rel_q = c.q_a.conjugate() * q_b_pol;
                 let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
                 for k in 0..3 {
-                    self.axis[k][lane] = ax.to_array()[k];
-                    self.g_a[k][lane] = ga.to_array()[k];
-                    self.g_b[k][lane] = gb.to_array()[k];
                     self.perp_y[k][lane] = py.to_array()[k];
                     self.perp_z[k][lane] = pz.to_array()[k];
                 }
@@ -1006,6 +1018,30 @@ impl HingeWide8 {
                 self.perp_impulse[0][lane] = h.perp_impulse[0];
                 self.perp_impulse[1][lane] = h.perp_impulse[1];
             }
+        }
+    }
+
+    /// See [`Joint::weigh`]. `turn_a` is how the first body has turned since the step began.
+    pub(crate) fn weigh(&mut self, lane: usize, turn_a: Quat, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
+            }
+        }
+        let [x, y, z, w] = self.q_a.map(|all| all[lane]);
+        let axis = crate::joint::quat_axis_x(turn_a * Quat::new(w, x, y, z));
+        let both = [&self.inv_i_a, &self.inv_i_b].map(|from| unpack_sym(from, lane));
+        self.set_axis(lane, axis, both);
+    }
+
+    fn set_axis(&mut self, lane: usize, axis: Vec3, inverses: [Mat3; 2]) {
+        let turned = inverses.map(|inverse| inverse * axis);
+        (self.axial_k[lane], self.axial_mass[lane]) = crate::joint::hinge::axial(axis, turned);
+        let [g_a, g_b] = turned.map(Vec3::to_array);
+        for (k, along) in axis.to_array().into_iter().enumerate() {
+            self.axis[k][lane] = along;
+            self.g_a[k][lane] = g_a[k];
+            self.g_b[k][lane] = g_b[k];
         }
     }
 
@@ -1631,6 +1667,15 @@ impl SwingTwistWide8 {
                 };
                 self.twist_lower_impulse[lane] = st.twist_lower_impulse;
                 self.twist_upper_impulse[lane] = st.twist_upper_impulse;
+            }
+        }
+    }
+
+    /// See [`Joint::weigh`].
+    pub(crate) fn weigh(&mut self, lane: usize, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
             }
         }
     }

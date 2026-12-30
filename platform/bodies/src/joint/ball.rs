@@ -75,6 +75,11 @@ impl Ball {
         self.friction_impulse = Vec3::ZERO;
     }
 
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
+        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    }
+
     pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
         if common.fixed_rotation {
             self.muscle_impulse = Vec3::ZERO;
@@ -93,7 +98,7 @@ impl Ball {
                 self.friction_impulse = Vec3::ZERO;
             }
             if self.max_motor_torque > 0.0 || has_fric {
-                self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+                self.weigh(common);
             }
         }
     }

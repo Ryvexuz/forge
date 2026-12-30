@@ -140,6 +140,19 @@ impl Distance {
         self.spring.is_none() && self.limits.is_none() && self.motor.is_none()
     }
 
+    /// How hard the two are to push apart along `axis`, at the ends of their arms.
+    pub(crate) fn weigh(&mut self, common: &Common, arms: [Vec3; 2], axis: Vec3) {
+        let [cr_a, cr_b] = arms.map(|arm| arm.cross(axis));
+        let m_axis = if common.linear_locked {
+            axis.dot((common.inv_m_a + common.inv_m_b) * axis)
+        } else {
+            common.inv_m_a.x + common.inv_m_b.x
+        };
+        let k = m_axis + cr_a.dot(common.inv_i_a * cr_a) + cr_b.dot(common.inv_i_b * cr_b);
+        self.axial_k = k;
+        self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+    }
+
     pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
         let sep = (common.r_b - common.r_a) + common.delta_centre;
         let len_sq = sep.length_sq();
@@ -154,17 +167,8 @@ impl Distance {
             self.last_axis = axis;
         }
 
-        // Precompute effective axial mass once per step (as in Box3D's `distance_joint.c`).
-        let cr_a = common.r_a.cross(axis);
-        let cr_b = common.r_b.cross(axis);
-        let m_axis = if common.linear_locked {
-            axis.dot((common.inv_m_a + common.inv_m_b) * axis)
-        } else {
-            common.inv_m_a.x + common.inv_m_b.x
-        };
-        let k = m_axis + cr_a.dot(common.inv_i_a * cr_a) + cr_b.dot(common.inv_i_b * cr_b);
-        self.axial_k = k;
-        self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+        // Once per step (as in Box3D's `distance_joint.c`), unless one turns far.
+        self.weigh(common, [common.r_a, common.r_b], axis);
 
         if self.is_rigid() {
             self.rows = ROW_RIGID;

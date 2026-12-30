@@ -28,6 +28,15 @@ impl Sym {
     }
 
     #[inline]
+    pub fn whole(&self) -> Mat3 {
+        Mat3::from_cols(
+            Vec3::new(self.xx, self.xy, self.xz),
+            Vec3::new(self.xy, self.yy, self.yz),
+            Vec3::new(self.xz, self.yz, self.zz),
+        )
+    }
+
+    #[inline]
     pub fn times(&self, v: Vec3) -> Vec3 {
         Vec3::new(
             self.xx * v.x + self.xy * v.y + self.xz * v.z,
