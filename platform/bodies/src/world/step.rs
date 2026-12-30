@@ -144,6 +144,7 @@ impl World {
         self.collide(&mut scratch);
         self.times.collide = clock.lap();
         self.settle(&scratch.contacts, &scratch.changed);
+        self.looked();
         self.sort_awake();
         self.find_resting(&mut scratch.resting);
         self.times.settle = clock.lap();

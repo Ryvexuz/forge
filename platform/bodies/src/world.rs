@@ -202,6 +202,8 @@ pub struct World {
     awake_sorted: bool,
     /// Contacts with a body that is awake.
     awake_contacts: Bits,
+    /// Contacts to look at once although both bodies may sleep, because somebody moved one of them.
+    looked_at: Vec<u32>,
     /// Contacts of which it is known what they carried when one of their bodies began to rest alone.
     rested: Bits,
     islands: Islands,
@@ -246,6 +248,7 @@ impl World {
             awake: Vec::with_capacity(room),
             awake_sorted: true,
             awake_contacts: Bits::default(),
+            looked_at: Vec::new(),
             rested: Bits::default(),
             islands: Islands::default(),
             broad: Broad::new(),

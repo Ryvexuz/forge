@@ -135,6 +135,23 @@ impl World {
             }
             if awake {
                 self.awake_contacts.add(index);
+            } else {
+                self.looked_at.push(index);
+            }
+        }
+        for &index in &self.looked_at {
+            if self.contacts[index as usize].colliders[0] != NONE {
+                self.awake_contacts.add(index);
+            }
+        }
+    }
+
+    /// Those that only had to be looked at once are left alone again if they woke nobody.
+    pub(super) fn looked(&mut self) {
+        while let Some(index) = self.looked_at.pop() {
+            let bodies = self.contacts[index as usize].bodies;
+            if !bodies.iter().any(|&b| self.bodies[b as usize].is_awake()) {
+                self.awake_contacts.remove(index);
             }
         }
     }

@@ -118,6 +118,9 @@ impl World {
 
     /// The newtons and newton metres with which a joint held the second body in the last step.
     pub fn joint_load(&self, id: JointId) -> Option<(Vec3, Vec3)> {
+        if self.dt == 0.0 {
+            return self.joint(id).map(|_| (Vec3::ZERO, Vec3::ZERO));
+        }
         let step = Step::new(self.dt, self.config.substeps, self.config.gravity);
         self.joint(id).map(|joint| joint.load(&step))
     }

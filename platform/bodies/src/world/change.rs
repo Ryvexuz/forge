@@ -167,6 +167,7 @@ impl World {
         body.last_centre = body.centre;
         body.last_turn = body.pose.turn;
         body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
+        self.looked_at.extend(&body.contacts);
         self.show_again(index);
         Ok(())
     }

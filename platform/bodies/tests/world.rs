@@ -358,6 +358,52 @@ fn a_sensor_notices_and_blocks_nothing() {
     assert!((height(&world, body) - 0.25).abs() < 0.01);
 }
 
+/// What sleeps is noticed by a sensor that is put over it, and does not wake for that. Something solid
+/// wakes it.
+#[test]
+fn what_is_moved_by_hand_finds_those_that_sleep() {
+    let mut world = world();
+    floor(&mut world);
+    let (body, _) = add(
+        &mut world,
+        &dynamic(at(0.0, 0.5, 0.0)),
+        cube(Vec3::splat(0.5)),
+    );
+    let far = |x| NewBody {
+        pose: at(x, 0.5, 0.0),
+        ..NewBody::default()
+    };
+    let zone = world.add_body(&far(50.0)).unwrap();
+    let mut sensor = NewCollider::new(cube(Vec3::splat(1.0)));
+    sensor.sensor = true;
+    world.add_collider(zone, &sensor).unwrap();
+    let (wall, _) = add(&mut world, &far(-50.0), cube(Vec3::splat(0.5)));
+    for _ in 0..90 {
+        world.step(DT).unwrap();
+    }
+    assert!(asleep(&world, body));
+    // What the sensor says of it, and whether it sleeps on.
+    let told = |world: &mut World, moved: BodyId, x: f32| {
+        world.set_pose(moved, at(x, 0.5, 0.0)).unwrap();
+        world.step(DT).unwrap();
+        world.check();
+        let sensors = world.events().iter().filter_map(|event| match event {
+            Event::Began { pair, .. } if pair.sensor => Some(true),
+            Event::Ended { pair } if pair.sensor => Some(false),
+            _ => None,
+        });
+        (sensors.collect::<Vec<_>>(), asleep(world, body))
+    };
+    // First so near that the two are a pair but do not touch.
+    for near in [50.0, 1.51] {
+        assert_eq!(told(&mut world, zone, near), (vec![], true));
+        assert_eq!(told(&mut world, zone, 0.0), (vec![true], true));
+        assert_eq!(told(&mut world, zone, near), (vec![false], true));
+    }
+    assert_eq!(told(&mut world, wall, 1.05), (vec![], true));
+    assert_eq!(told(&mut world, wall, 0.99), (vec![], false));
+}
+
 #[test]
 fn a_filter_lets_through_and_takes_effect_at_once() {
     let mut world = world();
