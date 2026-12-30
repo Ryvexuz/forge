@@ -87,6 +87,21 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a
   step into parts of an eighth turn at most.
 
+## On meshes and ground from heights
+
+- Every triangle finds its own way to push. `surface/seams.rs` then asks the triangles around it
+  whether a body can come from there at all: an edge inside a flat floor says nothing, the edge of a
+  step does. Where one may not, the front of the triangle speaks or a neighbour does.
+- What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept, those that
+  are deepest and farthest apart.
+- `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is
+  going. As long as the shape stays inside, nothing is looked up again. The box in which triangles are
+  looked up has to be larger still by `SPECULATIVE`, or a body sinks in before anyone tells.
+- `hidden.rs` does between bodies what the seams do inside a mesh, for tiles laid side by side. It only
+  hides from what slides along them, never from what comes down on them.
+- `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
+  stopped where it meets the ground, or it would come out on the wrong side of a thin triangle.
+
 ## Parts and what they offer each other
 
 Files belong to one part. Whoever needs something else from another's file asks for it, or adds it in
