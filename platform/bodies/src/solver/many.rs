@@ -146,8 +146,13 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
     let turn = times((Wide3::new(tx, ty, tz), tw), (Wide3::new(qx, qy, qz), qw));
     let w = turn_by((turn.0 * W::all(-1.0), turn.1), Wide3::new(sx, sy, sz));
     let (h, two) = (W::all(h), W::all(2.0));
+    // One step of Newton's is as exact as the numbers are for what turns less than this in a substep.
+    let fast = W::all(1e-5).less(w.dot(w).mul(h.mul(h)));
     let mut m = w;
-    for _ in 0..2 {
+    for again in [false, true] {
+        if again && fast.bits() == 0 {
+            break;
+        }
         let l = i.times(m);
         let off = i.times(m - w) * two + m.cross(l) * h;
         // How `off` changes with each component of `m`: unit × l + m × column.
@@ -169,7 +174,13 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
         let det = a.dot(bc);
         let s = zero.less(det.abs()).pick(W::all(1.0).div(det), zero);
         let change = Wide3::new(off.dot(bc), a.dot(off.cross(c)), a.dot(b.cross(off)));
-        m = m - change * s;
+        // Each body goes by itself, whoever is in the same eight.
+        let better = m - change * s;
+        m = if again {
+            Wide3::pick(fast, better, m)
+        } else {
+            better
+        };
     }
     let spin = turn_by(turn, m * two - w);
     let columns = [vx, vy, vz, mass, spin.x, spin.y, spin.z, flags];
