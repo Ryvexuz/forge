@@ -5,7 +5,8 @@
 <folder> has `bin/` with parity_bench (Rapier and the judge), box3d_bench, jolt_bench and
 parity_bodies (ours), whichever are asked for, and `scenes/` as `parity_bench dump` writes them. A round
 takes each engine once, every second one in the reverse order. Each number is the middle of the rounds,
-and the worst step is the best of them: what the machine did meanwhile is in the others. An engine
+with the best of them in brackets, and the worst step is the best of them: what the machine did meanwhile is
+in the others. An engine
 `ours:name` is `bin/parity_bodies-name`, for before and after, and with `+alone` after it single bodies may
 rest in a heap that moves.
 """
@@ -85,13 +86,14 @@ def main():
                     continue
                 middle = lambda key: statistics.median(float(r.get(key, "nan")) for r in runs)
                 worst = min(float(r.get("worst_ms", "nan")) for r in runs)
+                both = lambda key: f"{middle(key):.2f} ({min(float(r[key]) for r in runs):.2f})"
                 mm = lambda key: f"{1000 * middle(key):.1f}"
                 same = "" if len({r["hash"] for r in runs}) == 1 else " (differs between runs!)"
                 steps = runs[0]["steps"].split("/")
                 short = "" if steps[0] == steps[1] else f" ({steps[0]} of {steps[1]} steps)"
                 print(
-                    f"| {scene} | {threads} | {engine}{same}{short} | {middle('median_ms'):.2f} | {middle('p99_ms'):.2f}"
-                    f" | {worst:.2f} | {middle('mean_ms'):.2f} | {mm('pen_max_m')} / {mm('pen_end_m')}"
+                    f"| {scene} | {threads} | {engine}{same}{short} | {both('median_ms')} | {both('p99_ms')}"
+                    f" | {worst:.2f} | {both('mean_ms')} | {mm('pen_max_m')} / {mm('pen_end_m')}"
                     f" | {mm('joint_err_m')} | {mm('drift_m')} | {runs[0].get('escaped')} | {middle('mem_mb'):.0f} |",
                     flush=True,
                 )
