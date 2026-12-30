@@ -1006,28 +1006,28 @@ asset workbench model "props/workbench.glb"
   bytes 560084
 
 asset worker animation "models/worker.bsanim"
-  sha256 fa9437689d835b4605d1fc6106d0bb2c8020909718982ca1baaead24ad98544a
-  bytes 4488
+  sha256 1890a1fd387420f3b050f1732f3f53cc6ee772828073f2e291bdea2d079f2aa4
+  bytes 5423
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 cb62408c96d8073e83c3c2a7f130dda35772ac7f77fdf4b75dc62c71e88c5f82
-  bytes 2203892
+  sha256 c05246a9157f122fb1fb963a8a048e2c9dd57baa0c8336a81a3cc4696705d7bd
+  bytes 2208912
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 6ad7a42718ec374896b3a409af37d4188c9723cfdc9e7fe267392b1bb69353e1
-  bytes 1529088
+  sha256 c1385272ad04ecb2cfb3805d6c253011033b7f0a41ec2c478b4a8a476ceebad6
+  bytes 1534108
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 924e94d73ffb49d574654032f3420542f47016510c66696316c33d7362cdd893
-  bytes 2304048
+  sha256 721b5f26d78b65b4642ec14c30060e5ed995a78016cbeeb250d200bf8ffc984a
+  bytes 2309068
 
 asset worker_4 model "models/worker_4.glb"
-  sha256 6d8426b67b97f91ac1adb91e77e56fbf882d97ab7ed52a2b15dca1a994de63e4
-  bytes 1597612
+  sha256 b45fb6ee0c5a7f5d6065e97e032b70e07e9706de849799b6563335fd9246ba1e
+  bytes 1600332
 
 asset worker_script script "scripts/worker.luau"
-  sha256 a6762152d78008078e4f23f7c235c6039c7dad91638e644f062b54b34e834db5
-  bytes 14257
+  sha256 98e8d55059fc3b2c35ba43d60ee7be9917b0cfb2572d159b3bfba72591ae2036
+  bytes 16643
 
 asset wreck_a model "models/wreck_a.glb"
   sha256 b703e301bcadf2f30787038190eb7a19c22f76734152367aafd2c68e280672a1

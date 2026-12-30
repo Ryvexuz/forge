@@ -822,16 +822,16 @@ asset workbench model "props/workbench.glb"
   bytes 560084
 
 asset worker_1 model "models/worker_1.glb"
-  sha256 cb62408c96d8073e83c3c2a7f130dda35772ac7f77fdf4b75dc62c71e88c5f82
-  bytes 2203892
+  sha256 c05246a9157f122fb1fb963a8a048e2c9dd57baa0c8336a81a3cc4696705d7bd
+  bytes 2208912
 
 asset worker_2 model "models/worker_2.glb"
-  sha256 6ad7a42718ec374896b3a409af37d4188c9723cfdc9e7fe267392b1bb69353e1
-  bytes 1529088
+  sha256 c1385272ad04ecb2cfb3805d6c253011033b7f0a41ec2c478b4a8a476ceebad6
+  bytes 1534108
 
 asset worker_3 model "models/worker_3.glb"
-  sha256 924e94d73ffb49d574654032f3420542f47016510c66696316c33d7362cdd893
-  bytes 2304048
+  sha256 721b5f26d78b65b4642ec14c30060e5ed995a78016cbeeb250d200bf8ffc984a
+  bytes 2309068
 
 asset yard_air_1 sound "sounds/yard_air_1.ogg"
   sha256 fb806559d722fd95c6abbab633aa7c55ff3e67f0e65da0ee59c35154e1aa5052

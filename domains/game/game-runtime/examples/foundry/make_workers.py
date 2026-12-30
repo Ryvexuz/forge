@@ -40,7 +40,7 @@ GUN, LOAD = vec(0.095, 1.25, -0.16), vec(0, 1.13, -0.36)
 # Where the wrists are next to the gun.
 GRIPS = {"r": vec(0.05, -0.085, 0.10), "l": vec(-0.045, -0.07, -0.11)}
 # Degrees by which hips turn when somebody runs to the side.
-SIDE = 62
+SIDE = 48
 
 
 def carried(figure, at):
@@ -225,6 +225,8 @@ def hold(figure):
     def x(degrees):
         return about((1, 0, 0), degrees)
     figure.hold("armed", 1, {"gun": lambda s: (none, flat), "load": lambda s: (none, flat)}, 2)
+    # The gun held across the body, its end to the ground beside the left foot.
+    figure.hold("low", 1, {"gun": lambda s: (vec(-0.035, -0.085, 0.02), about((0, 1, 0), 38) @ x(-30)), "load": lambda s: (none, flat)}, 2)
     figure.hold("shot", 0.14, {"gun": lambda s: (vec(0, 0.010 * (1 - s), 0.06 * (1 - s) ** 2), x(5 * (1 - s)))}, 8)
     figure.hold("loaded", 1.2, {"gun": lambda s: (vec(0.02, 0.06, 0.50), about((0, 0, 1), 38) @ x(68)),
                                 "load": lambda s: (vec(0, 0.012 * wave(s), 0), flat)}, 13)
@@ -253,8 +255,8 @@ def worker(folder, name):
         take.speed = way / take.seconds * figure.place("hips")[1] / take.tall
         take.on_the_spot().closed(0.1)
     # The names in worker.bsanim, with the speed that each is for. Slower and faster ones are played like that.
-    for clip, take, speed in (("walk", walk, 1.35), ("jog", jog, 3), ("run", run, 5.6), ("sprint", run, 7), ("back", jog, 4.3),
-                              ("left", run, 5.3), ("right", run, 5.3)):
+    for clip, take, speed in (("walk", walk, 1.35), ("jog", jog, 3), ("run", run, 5.6), ("sprint", run, 7), ("back", jog, 3.0),
+                              ("left", jog, 3.2), ("right", jog, 3.2)):
         seconds = take.seconds * take.speed / speed
         take = take.copy()
         if clip == "back":

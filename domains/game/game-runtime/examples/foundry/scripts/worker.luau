@@ -2,7 +2,11 @@
 local plan = require("./lib/plan")
 local mates = require("./lib/mates")
 
-local settings = parameters({ speed = 5.3, run = 1.32, jump = 4.7 })
+local settings = parameters({ speed = 4.3, run = 1.45, jump = 4.7 })
+-- Metres per second with the gun up, forwards and backwards, and how quickly somebody starts, stops
+-- and changes their way, in metres per second each second.
+local steady, backwards = 3.3, 2.5
+local starts, stops, floats = 15, 21, 4
 
 replicate({
 	hp = "all",
@@ -20,6 +24,8 @@ replicate({
 	jammed = "owner",
 	pause = "owner",
 	power = "owner",
+	-- Seconds for which the gun stays up
+	ready = "owner",
 	cooling = "owner",
 	quick = "owner",
 	strikes = "owner",
@@ -32,7 +38,7 @@ replicate({
 	progress = "owner",
 })
 
-local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "", gun = nil, hod = nil })
+local state = persist({ hurt_at = -10, rises_at = 0, held = 0, held_on = "", gun = nil, hod = nil, lean = 0, turns = false })
 
 local function drop(thing)
 	thing:detach()
@@ -87,7 +93,7 @@ function start()
 	for key, value in
 		{
 			hp = 100, hp_most = 100, pitch = -8, gun = 0, pause = 0, power = 1, cooling = 1, quick = 1, sense = 1, help = 1,
-			progress = 0, chosen = 0, strikes = 0, wounds = 0, prompt = "", jammed = false, loaded = false, down = false,
+			progress = 0, ready = 0, chosen = 0, strikes = 0, wounds = 0, prompt = "", jammed = false, loaded = false, down = false,
 			working = false, upside = false,
 		}
 	do
@@ -326,7 +332,6 @@ function control(dt)
 	end
 	look(dt)
 	local yaw = entity:get("yaw")
-	entity.rotation = vector.create(0, yaw, 0)
 	local ahead, right = mates.ways(yaw, 0)
 	local x, z = input.value("move_x"), input.value("move_z")
 	local way = right * x - ahead * z
@@ -334,34 +339,78 @@ function control(dt)
 		way = mates.unit(way)
 	end
 	local loaded, working = entity:get("loaded"), entity:get("working")
-	local fires = input.down("fire") and not loaded
-	local speed = settings.speed * entity:get("quick")
-	if loaded then
-		speed *= 0.88
-	elseif input.down("run") and not fires and z < 0 then
+	local fires = input.down("fire") and not loaded and not working and not down
+	local ready = if fires then 1.4 elseif loaded or working or down then 0 else math.max(0, entity:get("ready") - dt)
+	entity:set("ready", ready)
+	local speed = settings.speed
+	if ready > 0 then
+		speed = steady + (backwards - steady) * math.max(0, -vector.dot(way, ahead))
+	elseif loaded then
+		speed *= 0.92
+	elseif input.down("run") then
 		speed *= settings.run
-	elseif fires then
-		speed *= 0.8
 	end
+	speed *= entity:get("quick")
 	if down or working or entity.limp then
 		way = vector.zero
 	end
+	-- A body has weight: it takes some steps to get going and to stop, and in the air it only goes on.
 	local old = entity.velocity
-	local now = mates.flat(old) + (way * speed - mates.flat(old)) * math.min(1, dt * 13)
+	local flat, falls = mates.flat(old), math.abs(old.y) > 0.6
+	local change = way * speed - flat
+	local most = (if falls then floats elseif vector.dot(change, flat) < 0 then stops else starts) * dt
+	local now = if vector.magnitude(change) > most then flat + mates.unit(change) * most else way * speed
 	local fall = old.y
 	if input.pressed("jump") and not down and math.abs(old.y) < 0.05 then
 		fall = settings.jump
 	end
 	entity.velocity = now + vector.create(0, fall, 0)
-	entity:animate("ahead", vector.dot(now, ahead))
-	entity:animate("side", vector.dot(now, right))
+
+	-- People run where they look, so the body turns to where it goes. With the gun up it stays behind
+	-- the gun, and only the hips go along to the side.
+	local body = entity.rotation.y
+	local goes = vector.magnitude(way) > 0.1
+	local goal = body
+	if ready > 0 then
+		goal = yaw
+		if goes then
+			local off = mates.turn(yaw, mates.yaw(way))
+			if math.abs(off) > 100 then
+				off = mates.turn(180, off)
+			end
+			goal += math.clamp(off * 0.4, -34, 34)
+		end
+	elseif goes then
+		goal = mates.yaw(way)
+	elseif not loaded and math.abs(mates.turn(body, yaw)) > 75 then
+		state.turns = true
+	end
+	if goes or ready > 0 then
+		state.turns = false
+	elseif state.turns then
+		goal = yaw
+		state.turns = math.abs(mates.turn(body, yaw)) > 8
+	end
+	local turn = mates.turn(body, goal) * (1 - math.exp(-dt * (if ready > 0 then 18 elseif goes then 11 else 7)))
+	turn = math.clamp(turn, -620 * dt, 620 * dt)
+	body += turn
+	entity.rotation = vector.create(0, body % 360, 0)
+	local front, side = mates.ways(body, 0)
+	-- Whoever turns on the spot takes small steps.
+	local steps = if goes then 0 else math.clamp(turn / dt / 200, -0.9, 0.9)
+	entity:animate("ahead", vector.dot(now, front))
+	entity:animate("side", vector.dot(now, side) - steps)
 	entity:animate("loaded", loaded)
 	entity:animate("working", working)
-	-- Whoever holds the gun points it where they look, and the head goes along.
+	entity:animate("ready", ready > 0)
+	-- With the gun up the chest follows the look. Otherwise it moves as it does when somebody runs,
+	-- and leans into starts, stops and turns.
 	local far = if down then nil else eye() + mates.ways(yaw, entity:get("pitch")) * 30
-	local armed = not loaded and not working
-	entity:aim("chest", if armed then far else nil, { limit = 65 })
-	entity:aim("head", far, { limit = 60 })
+	entity:aim("chest", if ready > 0 then far else nil, { limit = 80, seconds = 0.14 })
+	entity:aim("head", if ready > 0 or math.abs(mates.turn(body, yaw)) < 100 then far else nil, { limit = 60 })
+	local push = vector.dot((now - flat) / dt, front) * 0.013 + vector.dot(now, front) * 0.017
+	state.lean += (push - state.lean) * math.min(1, dt * 9)
+	entity:aim("spine", if down or working or ready > 0 then nil else eye() + (front - vector.create(0, state.lean, 0)) * 30, { limit = 30 })
 	gun(dt, down or loaded or working)
 	if net.is_server() then
 		if down then
