@@ -130,6 +130,11 @@ impl World {
             for (side, body) in contact.bodies.into_iter().enumerate() {
                 let body = &mut self.bodies[body as usize];
                 contact.in_body[side] = body.contacts.len() as u32;
+                // Few have more than four, but in a heap how many it is changes all the time. Those get
+                // room for all that can ever be near, so that no later step has to ask for memory.
+                if body.contacts.len() == body.contacts.capacity() && !body.contacts.is_empty() {
+                    body.contacts.reserve(CROWD);
+                }
                 body.contacts.push(index);
                 awake |= body.is_awake();
             }
@@ -324,6 +329,9 @@ impl World {
         }
     }
 }
+
+/// Room for so many more contacts in the list of a body that has more than a few.
+const CROWD: usize = 28;
 
 /// The rank of meshes and ground.
 const SURFACE: u8 = 3;
