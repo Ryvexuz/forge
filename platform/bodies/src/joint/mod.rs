@@ -539,7 +539,9 @@ impl Common {
         let delta_centre = b.centre - a.centre;
 
         let soft = match softness {
-            Some((hertz, damping)) if hertz > 0.0 => Soft::new(hertz, damping, step.h),
+            Some((hertz, damping)) if hertz > 0.0 => {
+                Soft::new(hertz.min(0.25 * step.per_h), damping, step.h)
+            }
             _ => step.joint,
         };
 

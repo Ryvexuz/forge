@@ -310,7 +310,7 @@ impl Free {
                             }
                             Drive::Spring {
                                 target, max_force, ..
-                            } => {
+                            } if push => {
                                 let c = unwind(angles[i] - target);
                                 let soft = self.ang_spring[i];
                                 let old = self.ang_drive_impulse[i];
@@ -325,6 +325,7 @@ impl Free {
                                 self.ang_drive_impulse[i] = next;
                                 delta
                             }
+                            Drive::Spring { .. } => 0.0,
                         };
                         w_a -= g_a * delta;
                         w_b += g_b * delta;
@@ -477,7 +478,7 @@ impl Free {
                     }
                     Drive::Spring {
                         target, max_force, ..
-                    } => {
+                    } if push => {
                         let c = disp - target;
                         let soft = self.lin_spring[i];
                         let old = self.lin_drive_impulse[i];
@@ -492,6 +493,7 @@ impl Free {
                         self.lin_drive_impulse[i] = next;
                         delta
                     }
+                    Drive::Spring { .. } => 0.0,
                 };
                 let p = axis * delta;
                 v_a -= common.inv_m_a * p;

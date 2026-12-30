@@ -209,7 +209,7 @@ impl Distance {
             v_b += common.inv_m_b * p;
             w_b += common.inv_i_b * r_b.cross(p);
         } else {
-            if self.spring.is_some() {
+            if self.spring.is_some() && push {
                 let vr = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
                 let cdot = axis.dot(vr);
                 let c = length - self.length;

@@ -178,7 +178,7 @@ impl Slider {
                 }
                 Drive::Spring {
                     target, max_force, ..
-                } => {
+                } if push => {
                     let c = translation - target;
                     let bias = self.spring_soft.bias * c;
                     let old = self.drive_impulse;
@@ -193,12 +193,15 @@ impl Slider {
                     self.drive_impulse = next;
                     delta
                 }
+                Drive::Spring { .. } => 0.0,
             };
-            let p = axis * delta;
-            v_a -= common.inv_m_a * p;
-            w_a -= common.inv_i_a * (s_ax * delta);
-            v_b += common.inv_m_b * p;
-            w_b += common.inv_i_b * (s_bx * delta);
+            if delta != 0.0 {
+                let p = axis * delta;
+                v_a -= common.inv_m_a * p;
+                w_a -= common.inv_i_a * (s_ax * delta);
+                v_b += common.inv_m_b * p;
+                w_b += common.inv_i_b * (s_bx * delta);
+            }
         }
 
         // Travel limits along axis.

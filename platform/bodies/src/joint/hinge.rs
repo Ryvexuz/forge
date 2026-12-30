@@ -204,7 +204,7 @@ impl Hinge {
                     }
                     Drive::Spring {
                         target, max_force, ..
-                    } => {
+                    } if push => {
                         let c = unwind(angle - target);
                         let bias = self.spring_soft.bias * c;
                         let old = self.drive_impulse;
@@ -220,6 +220,7 @@ impl Hinge {
                         axial_cdot += k * delta;
                         axial_impulse += delta;
                     }
+                    Drive::Spring { .. } => {}
                 }
             }
 

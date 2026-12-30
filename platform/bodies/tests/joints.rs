@@ -1,0 +1,1483 @@
+//! Standalone tests for all joint kinds using a minimal substep loop (gravity, warm, push, move,
+//! relax) matching DESIGN.md step 3.
+
+use core::f32::consts::{FRAC_PI_2, PI, TAU};
+
+use bodies::NONE;
+use bodies::body::{Body, Kind, State, flag};
+use bodies::joint::{
+    AxisMotion, Ball, Distance, Drive, Fixed, Free, Gear, Hinge, Joint, JointError, JointKind,
+    Muscle, Pulley, RackAndPinion, Slider, SwingTwist, world_body,
+};
+use bodies::math::{
+    Mat3, Pose, Quat, Vec3, acos, atan2, outside, quat_between, quat_from_axis_angle, sin, turned,
+    unit,
+};
+use bodies::step::Step;
+use bodies::tuning::{MOST_SPEED, MOST_TURN};
+
+const G: f32 = 9.81;
+const DT: f32 = 1.0 / 60.0;
+
+/// Creates a dynamic sphere body.
+fn sphere(mass: f32, radius: f32, pos: Vec3) -> Body {
+    let i = 0.4 * mass * radius * radius;
+    dynamic_body(mass, Vec3::splat(i), pos, Quat::IDENTITY)
+}
+
+/// Creates a dynamic box body with full side lengths `size`.
+fn box_body(mass: f32, size: Vec3, pos: Vec3) -> Body {
+    let ix = mass * (size.y * size.y + size.z * size.z) / 12.0;
+    let iy = mass * (size.x * size.x + size.z * size.z) / 12.0;
+    let iz = mass * (size.x * size.x + size.y * size.y) / 12.0;
+    dynamic_body(mass, Vec3::new(ix, iy, iz), pos, Quat::IDENTITY)
+}
+
+/// Creates a dynamic upright capsule (along local Y) with total height `height` and `radius`.
+fn capsule(mass: f32, radius: f32, height: f32, pos: Vec3) -> Body {
+    let cyl = (height - 2.0 * radius).max(0.0);
+    // Approximate capsule as cylinder + hemispheres inertia.
+    let i_xz = mass * (3.0 * radius * radius + height * height) / 12.0;
+    let i_y = mass * (0.4 * radius * radius + 0.1 * radius * cyl).max(0.4 * radius * radius);
+    dynamic_body(mass, Vec3::new(i_xz, i_y, i_xz), pos, Quat::IDENTITY)
+}
+
+fn dynamic_body(mass: f32, diag_inertia: Vec3, pos: Vec3, turn: Quat) -> Body {
+    let local_inertia = Mat3::from_diagonal(diag_inertia);
+    let local_inverse_inertia = Mat3::from_diagonal(Vec3::new(
+        1.0 / diag_inertia.x,
+        1.0 / diag_inertia.y,
+        1.0 / diag_inertia.z,
+    ));
+    let inverse_inertia = outside(turn, &local_inverse_inertia);
+    Body {
+        kind: Kind::Dynamic,
+        flags: flag::DYNAMIC,
+        generation: 0,
+        awake: 0,
+        island: 0,
+        pose: Pose::new(pos, turn),
+        centre: pos,
+        local_centre: Vec3::ZERO,
+        velocity: Vec3::ZERO,
+        spin: Vec3::ZERO,
+        force: Vec3::ZERO,
+        torque: Vec3::ZERO,
+        inverse_mass: 1.0 / mass,
+        local_inertia,
+        local_inverse_inertia,
+        inverse_inertia,
+        gravity_scale: 1.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        last_centre: pos,
+        last_turn: turn,
+        inner: 0.1,
+        outer: 1.0,
+        sleep_speed: 0.0,
+        sleep_after: 0.0,
+        still: 0.0,
+        colliders: Vec::new(),
+        contacts: Vec::new(),
+        joints: Vec::new(),
+        user: 0,
+    }
+}
+
+fn kinematic_body(pos: Vec3) -> Body {
+    let mut b = world_body();
+    b.kind = Kind::Kinematic;
+    b.pose.at = pos;
+    b.centre = pos;
+    b.last_centre = pos;
+    b
+}
+
+fn static_body(pos: Vec3) -> Body {
+    let mut b = world_body();
+    b.pose.at = pos;
+    b.centre = pos;
+    b.last_centre = pos;
+    b
+}
+
+/// Minimal standalone step loop following DESIGN.md step 3:
+/// gravity & damping -> warm -> push -> move -> relax, one joint after another.
+fn step_joints(bodies: &mut [Body], joints: &mut [Joint], step: &Step) {
+    let world = world_body();
+
+    // 1. Prepare all joints against current body poses and inertias.
+    for joint in joints.iter_mut() {
+        let a = if joint.bodies[0] == NONE {
+            &world
+        } else {
+            &bodies[joint.bodies[0] as usize]
+        };
+        let b = if joint.bodies[1] == NONE {
+            &world
+        } else {
+            &bodies[joint.bodies[1] as usize]
+        };
+        joint.prepare(a, b, step);
+    }
+
+    // 2. Build dense solver states.
+    let mut states: Vec<State> = bodies
+        .iter()
+        .map(|b| State {
+            velocity: b.velocity,
+            inverse_mass: if b.flags & flag::DYNAMIC != 0 {
+                b.inverse_mass
+            } else {
+                0.0
+            },
+            spin: b.spin,
+            flags: b.flags,
+            moved: Vec3::ZERO,
+            spare: 0.0,
+            turned: [0.0, 0.0, 0.0, 1.0],
+        })
+        .collect();
+
+    let max_spin = if step.dt > 0.0 {
+        MOST_TURN / step.dt
+    } else {
+        MOST_SPEED
+    };
+
+    // 3. Substeps.
+    for _ in 0..step.substeps {
+        // Gravity, forces, and damping.
+        for (body, state) in bodies.iter().zip(states.iter_mut()) {
+            if state.flags & flag::DYNAMIC == 0 {
+                continue;
+            }
+            let lin_damp = 1.0 / (1.0 + step.h * body.linear_damping);
+            let ang_damp = 1.0 / (1.0 + step.h * body.angular_damping);
+            let dv = body.force * (step.h * body.inverse_mass)
+                + step.gravity * (step.h * body.gravity_scale);
+            let mut v = state.velocity * lin_damp + dv;
+            let dw = body.inverse_inertia * (body.torque * step.h);
+            let mut w = state.spin * ang_damp + dw;
+
+            if state.flags & 1 != 0 {
+                v.x = 0.0;
+            }
+            if state.flags & 2 != 0 {
+                v.y = 0.0;
+            }
+            if state.flags & 4 != 0 {
+                v.z = 0.0;
+            }
+            if state.flags & 8 != 0 {
+                w.x = 0.0;
+            }
+            if state.flags & 16 != 0 {
+                w.y = 0.0;
+            }
+            if state.flags & 32 != 0 {
+                w.z = 0.0;
+            }
+            state.velocity = v;
+            state.spin = w;
+        }
+
+        // Warm start.
+        for joint in joints.iter_mut() {
+            with_pair(&mut states, joint.bodies, |a, b| joint.warm(a, b));
+        }
+
+        // Push (velocity + position bias).
+        for joint in joints.iter_mut() {
+            with_pair(&mut states, joint.bodies, |a, b| {
+                joint.solve(a, b, step, true)
+            });
+        }
+
+        // Move (integrate delta position and delta rotation).
+        for (body, state) in bodies.iter().zip(states.iter_mut()) {
+            if body.kind == Kind::Static {
+                continue;
+            }
+            let mut v = state.velocity;
+            let mut w = state.spin;
+            if v.length_sq() > MOST_SPEED * MOST_SPEED {
+                v *= MOST_SPEED / v.length();
+            }
+            if w.length_sq() > max_spin * max_spin {
+                w *= max_spin / w.length();
+            }
+            state.velocity = v;
+            state.spin = w;
+            state.moved += v * step.h;
+            let q = turned(state.turn(), w * step.h);
+            state.turned = q.to_xyzw();
+        }
+
+        // Relax (velocity only, removes bias energy).
+        for joint in joints.iter_mut() {
+            with_pair(&mut states, joint.bodies, |a, b| {
+                joint.solve(a, b, step, false)
+            });
+        }
+    }
+
+    // 4. Write back poses and velocities.
+    for (body, state) in bodies.iter_mut().zip(states.iter()) {
+        body.last_centre = body.centre;
+        body.last_turn = body.pose.turn;
+        body.force = Vec3::ZERO;
+        body.torque = Vec3::ZERO;
+        if body.kind == Kind::Static {
+            continue;
+        }
+        body.centre += state.moved;
+        body.pose.turn = unit(state.turn() * body.pose.turn);
+        body.pose.at = body.centre - body.pose.turn.rotate_vec(body.local_centre);
+        body.velocity = state.velocity;
+        body.spin = state.spin;
+        if body.flags & flag::DYNAMIC != 0 {
+            body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
+        }
+    }
+}
+
+/// Borrows the two states named by `pair` (using a fresh `State::STILL` for `NONE`).
+fn with_pair(states: &mut [State], pair: [u32; 2], f: impl FnOnce(&mut State, &mut State)) {
+    let mut still_a = State::STILL;
+    let mut still_b = State::STILL;
+    match (pair[0], pair[1]) {
+        (NONE, NONE) => f(&mut still_a, &mut still_b),
+        (NONE, b) => f(&mut still_a, &mut states[b as usize]),
+        (a, NONE) => f(&mut states[a as usize], &mut still_b),
+        (a, b) if a < b => {
+            let (left, right) = states.split_at_mut(b as usize);
+            f(&mut left[a as usize], &mut right[0]);
+        }
+        (a, b) => {
+            let (left, right) = states.split_at_mut(a as usize);
+            f(&mut right[0], &mut left[b as usize]);
+        }
+    }
+}
+
+/// Builds local frames for a world anchor and world primary `+X` axis.
+fn world_frames(bodies: &[Body], pair: [u32; 2], anchor: Vec3, axis: Vec3) -> [Pose; 2] {
+    let q = quat_between(Vec3::X, axis.normalize());
+    let world_pose = Pose::new(anchor, q);
+    let to_local = |idx: u32| {
+        if idx == NONE {
+            world_pose
+        } else {
+            bodies[idx as usize].pose.seen(&world_pose)
+        }
+    };
+    [to_local(pair[0]), to_local(pair[1])]
+}
+
+fn anchor_error(bodies: &[Body], joint: &Joint) -> f32 {
+    let world = world_body();
+    let a = if joint.bodies[0] == NONE {
+        &world
+    } else {
+        &bodies[joint.bodies[0] as usize]
+    };
+    let b = if joint.bodies[1] == NONE {
+        &world
+    } else {
+        &bodies[joint.bodies[1] as usize]
+    };
+    let pa = a.pose.then(&joint.frames[0]).at;
+    let pb = b.pose.then(&joint.frames[1]).at;
+    (pb - pa).length()
+}
+
+// ============================================================================
+// 1. Pendulum: length and energy conservation
+// ============================================================================
+
+#[test]
+fn pendulum_keeps_length_and_energy() {
+    let length = 2.0_f32;
+    let mass = 2.0_f32;
+    let radius = 0.05_f32;
+    let pivot = Vec3::new(0.0, 5.0, 0.0);
+    // Start 45 degrees out from vertical.
+    let theta0 = 0.25 * PI;
+    let bob_pos = pivot
+        + Vec3::new(
+            length * sin(theta0),
+            -length * bodies::math::cos(theta0),
+            0.0,
+        );
+
+    let mut bodies = vec![sphere(mass, radius, bob_pos)];
+    let frames = world_frames(&bodies, [NONE, 0], pivot, Vec3::Z);
+    let mut joints = vec![Joint::new([NONE, 0], frames, JointKind::Ball(Ball::new())).unwrap()];
+
+    let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+    let energy = |b: &Body| {
+        let ke_lin = 0.5 * mass * b.velocity.length_sq();
+        let i_w = outside(b.pose.turn, &b.local_inertia);
+        let ke_rot = 0.5 * b.spin.dot(i_w * b.spin);
+        let pe = mass * G * (b.centre.y - (pivot.y - length));
+        ke_lin + ke_rot + pe
+    };
+    let e0 = energy(&bodies[0]);
+
+    let mut max_len_err = 0.0_f32;
+    let mut max_energy_rel = 0.0_f32;
+    for _ in 0..300 {
+        step_joints(&mut bodies, &mut joints, &step);
+        let cur_len = (bodies[0].centre - pivot).length();
+        max_len_err = max_len_err.max((cur_len - length).abs());
+        let rel = (energy(&bodies[0]) - e0).abs() / e0;
+        max_energy_rel = max_energy_rel.max(rel);
+    }
+
+    assert!(
+        max_len_err < 0.005,
+        "pendulum length drift {max_len_err:.6} m exceeds 5 mm"
+    );
+    assert!(
+        max_energy_rel < 0.05,
+        "pendulum energy drift {:.3}% exceeds 5%",
+        max_energy_rel * 100.0
+    );
+}
+
+// ============================================================================
+// 2. Chain of 50 links holding a heavy ball
+// ============================================================================
+
+#[test]
+fn chain_of_50_links_holds_a_heavy_ball() {
+    let links = 50usize;
+    let link_len = 0.2_f32;
+    let link_mass = 0.5_f32;
+    let ball_mass = 20.0_f32;
+    let anchor_top = Vec3::new(0.0, 20.0, 0.0);
+
+    let mut bodies = Vec::with_capacity(links + 1);
+    for i in 0..links {
+        let y = anchor_top.y - (i as f32 + 0.5) * link_len;
+        bodies.push(box_body(
+            link_mass,
+            Vec3::new(0.08, link_len, 0.08),
+            Vec3::new(0.0, y, 0.0),
+        ));
+    }
+    let ball_y = anchor_top.y - links as f32 * link_len - 0.3;
+    bodies.push(sphere(ball_mass, 0.3, Vec3::new(0.0, ball_y, 0.0)));
+
+    let mut joints = Vec::with_capacity(links + 1);
+    for i in 0..links {
+        let a = if i == 0 { NONE } else { (i - 1) as u32 };
+        let b = i as u32;
+        let pivot = Vec3::new(0.0, anchor_top.y - i as f32 * link_len, 0.0);
+        let frames = world_frames(&bodies, [a, b], pivot, Vec3::Z);
+        joints.push(Joint::new([a, b], frames, JointKind::Ball(Ball::new())).unwrap());
+    }
+    let ball_pivot = Vec3::new(0.0, anchor_top.y - links as f32 * link_len, 0.0);
+    let frames = world_frames(
+        &bodies,
+        [(links - 1) as u32, links as u32],
+        ball_pivot,
+        Vec3::Z,
+    );
+    joints.push(
+        Joint::new(
+            [(links - 1) as u32, links as u32],
+            frames,
+            JointKind::Ball(Ball::new()),
+        )
+        .unwrap(),
+    );
+
+    let step = Step::new(DT, 8, Vec3::new(0.0, -G, 0.0));
+    for _ in 0..180 {
+        step_joints(&mut bodies, &mut joints, &step);
+    }
+
+    let total_expected_len = links as f32 * link_len + 0.3;
+    let actual_drop = anchor_top.y - bodies[links].centre.y;
+    let stretch = (actual_drop - total_expected_len).abs();
+    assert!(
+        stretch < 0.25,
+        "50-link chain stretched by {stretch:.4} m (actual drop {actual_drop:.3} vs {total_expected_len:.3})"
+    );
+    let top_load = joints[0].load(&step).0.length();
+    let expected_weight = (links as f32 * link_mass + ball_mass) * G;
+    assert!(
+        (top_load - expected_weight).abs() / expected_weight < 0.08,
+        "top link load {top_load:.1} N vs weight {expected_weight:.1} N"
+    );
+}
+
+// ============================================================================
+// 3. Hinge limits and motor speed
+// ============================================================================
+
+#[test]
+fn hinge_stops_at_limits_and_holds_motor_speed() {
+    // Part A: motor holds target angular speed.
+    {
+        let mut bodies = vec![box_body(
+            20.0,
+            Vec3::new(1.0, 2.0, 0.1),
+            Vec3::new(0.5, 1.0, 0.0),
+        )];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::ZERO, Vec3::Y);
+        let mut h = Hinge::new();
+        h.drive = Some(Drive::Motor {
+            speed: 0.5,
+            max_force: 1.0e4,
+        });
+        let mut joints = vec![Joint::new([NONE, 0], frames, JointKind::Hinge(h)).unwrap()];
+        let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+        for _ in 0..120 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        assert!(
+            (joints[0].position() - 1.0).abs() < 0.03,
+            "angle {}",
+            joints[0].position()
+        );
+        assert!(
+            (bodies[0].spin.y - 0.5).abs() < 0.01,
+            "spin {}",
+            bodies[0].spin.y
+        );
+    }
+
+    // Part B: hinge stops cleanly at lower and upper limits (under torque and ballistic swing).
+    for (dir, expected) in [(1.0_f32, 0.8_f32), (-1.0_f32, -0.4_f32)] {
+        let mut bodies = vec![box_body(
+            5.0,
+            Vec3::new(1.0, 0.2, 0.2),
+            Vec3::new(0.5, 0.0, 0.0),
+        )];
+        bodies[0].spin = Vec3::new(0.0, dir * 4.0, 0.0);
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::ZERO, Vec3::Y);
+        let mut h = Hinge::new();
+        h.limits = Some([-0.4, 0.8]);
+        let mut joints = vec![Joint::new([NONE, 0], frames, JointKind::Hinge(h)).unwrap()];
+        let step = Step::new(DT, 4, Vec3::ZERO);
+        for _ in 0..120 {
+            bodies[0].torque = Vec3::new(0.0, dir * 10.0, 0.0);
+            step_joints(&mut bodies, &mut joints, &step);
+            let angle = joints[0].position();
+            assert!(
+                (-0.43..=0.83).contains(&angle),
+                "hinge escaped limits: {angle}"
+            );
+        }
+        assert!(
+            (joints[0].position() - expected).abs() < 0.02,
+            "expected limit {expected}, got {}",
+            joints[0].position()
+        );
+    }
+}
+
+// ============================================================================
+// 4. Slider spring swings at the hertz it was given
+// ============================================================================
+
+#[test]
+fn slider_spring_swings_at_given_hertz() {
+    for (mass, freq) in [(1.0_f32, 1.0_f32), (50.0_f32, 2.0_f32)] {
+        let mut bodies = vec![box_body(mass, Vec3::ONE, Vec3::new(0.0, 5.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
+        let mut s = Slider::new();
+        s.drive = Some(Drive::Spring {
+            target: 0.0,
+            hertz: freq,
+            damping: 0.0,
+            max_force: None,
+        });
+        let mut joints = vec![Joint::new([NONE, 0], frames, JointKind::Slider(s)).unwrap()];
+        let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+
+        // Equilibrium sag = g / (2*pi*f)^2; released from 0, maximum dip at T/2 is 2*sag.
+        // Measure both the oscillation frequency (time of first minimum) and amplitude.
+        let sag = G / (TAU * freq).powi(2);
+        let period = 1.0 / freq;
+        let steps_for_period = (period / DT).round() as usize;
+        let mut deepest = 0.0_f32;
+        let mut deepest_step = 0usize;
+        let mut return_peak = f32::MAX;
+        let mut return_step = 0usize;
+
+        for s in 1..=(steps_for_period + steps_for_period / 4) {
+            step_joints(&mut bodies, &mut joints, &step);
+            let dip = -joints[0].position();
+            if s <= steps_for_period * 3 / 4 && dip > deepest {
+                deepest = dip;
+                deepest_step = s;
+            }
+            if s >= steps_for_period * 3 / 4 && dip < return_peak {
+                return_peak = dip;
+                return_step = s;
+            }
+        }
+
+        let measured_half_period = deepest_step as f32 * DT;
+        let measured_period = return_step as f32 * DT;
+        let measured_freq = 1.0 / measured_period;
+        assert!(
+            (measured_freq - freq).abs() / freq < 0.05,
+            "mass {mass} freq {freq}: measured {measured_freq:.3} Hz (T/2={measured_half_period:.3}s, T={measured_period:.3}s)"
+        );
+        assert!(
+            (deepest - 2.0 * sag).abs() < 2.0 * sag * 0.10,
+            "mass {mass} freq {freq}: deepest {deepest:.4} vs {:.4}",
+            2.0 * sag
+        );
+        // Implicit Euler amplitude decay over one period is 1 - (1 + (omega*h)^2)^(-N/2).
+        let omega_h = TAU * freq * step.h;
+        let expected_decay = 1.0
+            - (1.0 + omega_h * omega_h)
+                .powf(-0.5 * (steps_for_period as f32 * step.substeps as f32));
+        let expected_return = sag * expected_decay;
+        assert!(
+            (return_peak - expected_return).abs() < sag * 0.05,
+            "mass {mass} freq {freq}: return {return_peak:.4} vs implicit-Euler {expected_return:.4} (sag {sag:.4})"
+        );
+    }
+}
+
+// ============================================================================
+// 5. Ragdoll of 11 capsules hanging and falling (< 5 mm, < 2 deg)
+// ============================================================================
+
+#[test]
+fn ragdoll_of_11_capsules_stays_within_5mm_and_2_degrees() {
+    // 11 capsules: pelvis(0), torso(1), head(2),
+    // upper_arm_l(3), forearm_l(4), upper_arm_r(5), forearm_r(6),
+    // thigh_l(7), shin_l(8), thigh_r(9), shin_r(10).
+    let mut bodies = vec![
+        capsule(12.0, 0.12, 0.30, Vec3::new(0.0, 4.00, 0.0)), // 0 pelvis
+        capsule(18.0, 0.14, 0.45, Vec3::new(0.0, 4.40, 0.0)), // 1 torso
+        capsule(5.0, 0.10, 0.24, Vec3::new(0.0, 4.78, 0.0)),  // 2 head
+        capsule(3.0, 0.05, 0.30, Vec3::new(-0.22, 4.42, 0.0)), // 3 upper arm L
+        capsule(2.0, 0.04, 0.28, Vec3::new(-0.22, 4.12, 0.0)), // 4 forearm L
+        capsule(3.0, 0.05, 0.30, Vec3::new(0.22, 4.42, 0.0)), // 5 upper arm R
+        capsule(2.0, 0.04, 0.28, Vec3::new(0.22, 4.12, 0.0)), // 6 forearm R
+        capsule(7.0, 0.07, 0.42, Vec3::new(-0.10, 3.64, 0.0)), // 7 thigh L
+        capsule(4.5, 0.06, 0.40, Vec3::new(-0.10, 3.22, 0.0)), // 8 shin L
+        capsule(7.0, 0.07, 0.42, Vec3::new(0.10, 3.64, 0.0)), // 9 thigh R
+        capsule(4.5, 0.06, 0.40, Vec3::new(0.10, 3.22, 0.0)), // 10 shin R
+    ];
+    for b in &mut bodies {
+        b.angular_damping = 0.5;
+    }
+
+    let mut joints = Vec::new();
+    let add_st = |joints: &mut Vec<Joint>,
+                  bodies: &[Body],
+                  a: u32,
+                  b: u32,
+                  anchor: Vec3,
+                  axis: Vec3,
+                  sy: f32,
+                  sz: f32,
+                  twist: [f32; 2]| {
+        let frames = world_frames(bodies, [a, b], anchor, axis);
+        joints.push(
+            Joint::new(
+                [a, b],
+                frames,
+                JointKind::SwingTwist(SwingTwist::elliptical(sy, sz, twist)),
+            )
+            .unwrap(),
+        );
+    };
+    let add_hinge = |joints: &mut Vec<Joint>,
+                     bodies: &[Body],
+                     a: u32,
+                     b: u32,
+                     anchor: Vec3,
+                     axis: Vec3,
+                     limits: [f32; 2]| {
+        let frames = world_frames(bodies, [a, b], anchor, axis);
+        let mut h = Hinge::new();
+        h.limits = Some(limits);
+        joints.push(Joint::new([a, b], frames, JointKind::Hinge(h)).unwrap());
+    };
+
+    // Hang from the head initially with a ball joint to the world.
+    let hang_frames = world_frames(&bodies, [NONE, 2], Vec3::new(0.0, 4.92, 0.0), Vec3::Y);
+    joints.push(Joint::new([NONE, 2], hang_frames, JointKind::Ball(Ball::new())).unwrap());
+
+    // Spine, neck, shoulders, hips (swing-twist with elliptical cones).
+    add_st(
+        &mut joints,
+        &bodies,
+        0,
+        1,
+        Vec3::new(0.0, 4.16, 0.0),
+        Vec3::Y,
+        0.4,
+        0.5,
+        [-0.3, 0.3],
+    );
+    add_st(
+        &mut joints,
+        &bodies,
+        1,
+        2,
+        Vec3::new(0.0, 4.64, 0.0),
+        Vec3::Y,
+        0.5,
+        0.6,
+        [-0.6, 0.6],
+    );
+    add_st(
+        &mut joints,
+        &bodies,
+        1,
+        3,
+        Vec3::new(-0.22, 4.56, 0.0),
+        -Vec3::Y,
+        1.2,
+        0.9,
+        [-0.8, 0.8],
+    );
+    add_st(
+        &mut joints,
+        &bodies,
+        1,
+        5,
+        Vec3::new(0.22, 4.56, 0.0),
+        -Vec3::Y,
+        1.2,
+        0.9,
+        [-0.8, 0.8],
+    );
+    add_st(
+        &mut joints,
+        &bodies,
+        0,
+        7,
+        Vec3::new(-0.10, 3.85, 0.0),
+        -Vec3::Y,
+        0.9,
+        0.6,
+        [-0.4, 0.4],
+    );
+    add_st(
+        &mut joints,
+        &bodies,
+        0,
+        9,
+        Vec3::new(0.10, 3.85, 0.0),
+        -Vec3::Y,
+        0.9,
+        0.6,
+        [-0.4, 0.4],
+    );
+
+    // Elbows and knees (hinges with anatomical limits).
+    add_hinge(
+        &mut joints,
+        &bodies,
+        3,
+        4,
+        Vec3::new(-0.22, 4.26, 0.0),
+        Vec3::X,
+        [-2.2, 0.0],
+    );
+    add_hinge(
+        &mut joints,
+        &bodies,
+        5,
+        6,
+        Vec3::new(0.22, 4.26, 0.0),
+        Vec3::X,
+        [-2.2, 0.0],
+    );
+    add_hinge(
+        &mut joints,
+        &bodies,
+        7,
+        8,
+        Vec3::new(-0.10, 3.43, 0.0),
+        Vec3::X,
+        [0.0, 2.2],
+    );
+    add_hinge(
+        &mut joints,
+        &bodies,
+        9,
+        10,
+        Vec3::new(0.10, 3.43, 0.0),
+        Vec3::X,
+        [0.0, 2.2],
+    );
+
+    // Give a sideways kick so limbs swing hard against their limits while hanging.
+    bodies[0].velocity = Vec3::new(1.5, 0.0, 1.2);
+    bodies[8].velocity = Vec3::new(0.0, 0.0, 2.5);
+    bodies[4].velocity = Vec3::new(0.0, 0.0, -2.5);
+
+    let step = Step::new(DT, 6, Vec3::new(0.0, -G, 0.0));
+    let mut max_pos_err = 0.0_f32;
+    let mut max_limit_deg = 0.0_f32;
+
+    let measure = |bodies: &[Body], joints: &[Joint], max_pos: &mut f32, max_deg: &mut f32| {
+        for j in joints {
+            *max_pos = max_pos.max(anchor_error(bodies, j));
+            match &j.kind {
+                JointKind::Hinge(h) => {
+                    if let Some([low, high]) = h.limits {
+                        let a = j.position();
+                        let over = (low - a).max(a - high).max(0.0);
+                        *max_deg = max_deg.max(over.to_degrees());
+                    }
+                }
+                JointKind::SwingTwist(st) => {
+                    let fa = bodies[j.bodies[0] as usize].pose.then(&j.frames[0]);
+                    let fb = bodies[j.bodies[1] as usize].pose.then(&j.frames[1]);
+                    let mut qb = fb.turn;
+                    if fa.turn.dot(qb) < 0.0 {
+                        qb = -qb;
+                    }
+                    let rel = fa.turn.conjugate() * qb;
+                    // Twist violation.
+                    let twist = 2.0 * atan2(rel.x, rel.w);
+                    let t_over = (st.twist[0] - twist).max(twist - st.twist[1]).max(0.0);
+                    *max_deg = max_deg.max(t_over.to_degrees());
+                    // Swing ellipse violation.
+                    let wx2 = rel.w * rel.w + rel.x * rel.x;
+                    let inv = 1.0 / wx2.sqrt();
+                    let qt = Quat::new(rel.w * inv, rel.x * inv, 0.0, 0.0);
+                    let qs = rel * qt.conjugate();
+                    let sy = qs.y;
+                    let sz = qs.z;
+                    let a = sin(0.5 * st.swing_y);
+                    let b = sin(0.5 * st.swing_z);
+                    let r = ((sy / a).powi(2) + (sz / b).powi(2)).sqrt();
+                    if r > 1.0 {
+                        let cur_ang = 2.0 * atan2((sy * sy + sz * sz).sqrt(), qs.w.abs());
+                        let lim_ang = 2.0
+                            * atan2(
+                                ((sy / r).powi(2) + (sz / r).powi(2)).sqrt(),
+                                (1.0 - (sy / r).powi(2) - (sz / r).powi(2)).max(0.0).sqrt(),
+                            );
+                        *max_deg = max_deg.max((cur_ang - lim_ang).max(0.0).to_degrees());
+                    }
+                }
+                _ => {}
+            }
+        }
+    };
+
+    // Phase 1: hang for 1.5 s.
+    for _ in 0..90 {
+        step_joints(&mut bodies, &mut joints, &step);
+        measure(&bodies, &joints, &mut max_pos_err, &mut max_limit_deg);
+    }
+
+    // Phase 2: release the world anchor and fall with spin for 1.5 s.
+    joints.remove(0);
+    bodies[1].spin = Vec3::new(2.0, 1.5, -1.5);
+    for _ in 0..90 {
+        step_joints(&mut bodies, &mut joints, &step);
+        measure(&bodies, &joints, &mut max_pos_err, &mut max_limit_deg);
+    }
+
+    assert!(
+        max_pos_err < 0.005,
+        "ragdoll max joint separation {:.2} mm exceeds 5 mm",
+        max_pos_err * 1000.0
+    );
+    assert!(
+        max_limit_deg < 2.0,
+        "ragdoll max limit violation {max_limit_deg:.2} deg exceeds 2 deg"
+    );
+}
+
+// ============================================================================
+// 6. Fixed tower does not sag visibly
+// ============================================================================
+
+#[test]
+fn fixed_tower_does_not_sag_visibly() {
+    let blocks = 10usize;
+    let h = 0.5_f32;
+    let mut bodies = Vec::with_capacity(blocks);
+    let mut joints = Vec::with_capacity(blocks);
+    // Cantilevered/tilted tower or vertical tower with a sideways beam on top.
+    for i in 0..blocks {
+        let pos = Vec3::new(0.0, (i as f32 + 0.5) * h, 0.0);
+        bodies.push(box_body(2.0, Vec3::new(0.5, h, 0.5), pos));
+    }
+    // Add a 2-block horizontal cantilever arm at the top to test bending stiffness too!
+    let top_y = (blocks as f32 - 0.5) * h;
+    bodies.push(box_body(
+        2.0,
+        Vec3::new(0.5, h, 0.5),
+        Vec3::new(0.5, top_y, 0.0),
+    ));
+    bodies.push(box_body(
+        2.0,
+        Vec3::new(0.5, h, 0.5),
+        Vec3::new(1.0, top_y, 0.0),
+    ));
+
+    for i in 0..blocks {
+        let a = if i == 0 { NONE } else { (i - 1) as u32 };
+        let b = i as u32;
+        let anchor = Vec3::new(0.0, i as f32 * h, 0.0);
+        let frames = world_frames(&bodies, [a, b], anchor, Vec3::Y);
+        joints.push(Joint::new([a, b], frames, JointKind::Fixed(Fixed::new())).unwrap());
+    }
+    let f1 = world_frames(
+        &bodies,
+        [(blocks - 1) as u32, blocks as u32],
+        Vec3::new(0.25, top_y, 0.0),
+        Vec3::X,
+    );
+    joints.push(
+        Joint::new(
+            [(blocks - 1) as u32, blocks as u32],
+            f1,
+            JointKind::Fixed(Fixed::new()),
+        )
+        .unwrap(),
+    );
+    let f2 = world_frames(
+        &bodies,
+        [blocks as u32, (blocks + 1) as u32],
+        Vec3::new(0.75, top_y, 0.0),
+        Vec3::X,
+    );
+    joints.push(
+        Joint::new(
+            [blocks as u32, (blocks + 1) as u32],
+            f2,
+            JointKind::Fixed(Fixed::new()),
+        )
+        .unwrap(),
+    );
+
+    let step = Step::new(DT, 8, Vec3::new(0.0, -G, 0.0));
+    let tower_top_y0 = bodies[blocks - 1].centre.y;
+    let tip_y0 = bodies[blocks + 1].centre.y;
+    for _ in 0..180 {
+        step_joints(&mut bodies, &mut joints, &step);
+    }
+    let tower_sag = (tower_top_y0 - bodies[blocks - 1].centre.y).abs();
+    let tip_sag = (tip_y0 - bodies[blocks + 1].centre.y).abs();
+    assert!(
+        tower_sag < 0.005,
+        "vertical tower sagged by {tower_sag:.4} m"
+    );
+    assert!(
+        tip_sag < 0.025,
+        "fixed tower cantilever sagged by {tip_sag:.4} m"
+    );
+}
+
+// ============================================================================
+// 7. Load reported for a hanging mass matches weight within 5% in ALL kinds
+// ============================================================================
+
+#[test]
+fn hanging_mass_load_matches_weight_in_all_kinds() {
+    let mass = 10.0_f32;
+    let weight = mass * G;
+    let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+
+    let check_load = |name: &str, mut bodies: Vec<Body>, mut joints: Vec<Joint>| {
+        for _ in 0..120 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        let (force, _torque) = joints[0].load(&step);
+        let err = (force.length() - weight).abs() / weight;
+        assert!(
+            err < 0.05,
+            "{name}: reported load {:.2} N vs weight {:.2} N ({:.1}% off)",
+            force.length(),
+            weight,
+            err * 100.0
+        );
+    };
+
+    // Fixed (also verify cantilevered torque!).
+    {
+        let mut bodies = vec![box_body(
+            mass,
+            Vec3::new(1.0, 0.2, 1.0),
+            Vec3::new(0.5, 3.0, 0.0),
+        )];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.0, 0.0), Vec3::Y);
+        let mut joints =
+            vec![Joint::new([NONE, 0], frames, JointKind::Fixed(Fixed::new())).unwrap()];
+        for _ in 0..120 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        let (force, torque) = joints[0].load(&step);
+        assert!(
+            (force.length() - weight).abs() / weight < 0.05,
+            "fixed force {force:?}"
+        );
+        let expected_torque = 0.5 * weight;
+        assert!(
+            (torque.length() - expected_torque).abs() / expected_torque < 0.05,
+            "fixed torque {:.2} vs {:.2}",
+            torque.length(),
+            expected_torque
+        );
+    }
+
+    // Ball.
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.5, 0.0), Vec3::Y);
+        let joints = vec![Joint::new([NONE, 0], frames, JointKind::Ball(Ball::new())).unwrap()];
+        check_load("Ball", bodies, joints);
+    }
+
+    // Hinge.
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.5, 0.0), Vec3::Z);
+        let joints = vec![Joint::new([NONE, 0], frames, JointKind::Hinge(Hinge::new())).unwrap()];
+        check_load("Hinge", bodies, joints);
+    }
+
+    // Slider (hanging at lower limit).
+    {
+        let bodies = vec![box_body(mass, Vec3::splat(0.4), Vec3::new(0.0, 3.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.0, 0.0), Vec3::Y);
+        let mut s = Slider::new();
+        s.limits = Some([0.0, 1.0]);
+        let joints = vec![Joint::new([NONE, 0], frames, JointKind::Slider(s)).unwrap()];
+        check_load("Slider", bodies, joints);
+    }
+
+    // Distance rod.
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = [
+            Pose::new(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY),
+            Pose::IDENTITY,
+        ];
+        let joints =
+            vec![Joint::new([NONE, 0], frames, JointKind::Distance(Distance::rod(2.0))).unwrap()];
+        check_load("Distance(rod)", bodies, joints);
+    }
+
+    // Distance rope.
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = [
+            Pose::new(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY),
+            Pose::IDENTITY,
+        ];
+        let joints =
+            vec![Joint::new([NONE, 0], frames, JointKind::Distance(Distance::rope(2.0))).unwrap()];
+        check_load("Distance(rope)", bodies, joints);
+    }
+
+    // Distance damped spring (settled at equilibrium).
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = [
+            Pose::new(Vec3::new(0.0, 5.0, 0.0), Quat::IDENTITY),
+            Pose::IDENTITY,
+        ];
+        let joints = vec![
+            Joint::new(
+                [NONE, 0],
+                frames,
+                JointKind::Distance(Distance::spring(2.0, 4.0, 1.0)),
+            )
+            .unwrap(),
+        ];
+        check_load("Distance(spring)", bodies, joints);
+    }
+
+    // SwingTwist.
+    {
+        let bodies = vec![sphere(mass, 0.2, Vec3::new(0.0, 3.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.5, 0.0), -Vec3::Y);
+        let joints = vec![
+            Joint::new(
+                [NONE, 0],
+                frames,
+                JointKind::SwingTwist(SwingTwist::elliptical(0.8, 0.5, [-0.4, 0.4])),
+            )
+            .unwrap(),
+        ];
+        check_load("SwingTwist", bodies, joints);
+    }
+
+    // Free (6-DOF with Y locked).
+    {
+        let bodies = vec![box_body(mass, Vec3::splat(0.4), Vec3::new(0.0, 3.0, 0.0))];
+        let frames = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.0, 0.0), Vec3::X);
+        let mut f = Free::new();
+        f.linear = [AxisMotion::Locked; 3];
+        let joints = vec![Joint::new([NONE, 0], frames, JointKind::Free(Box::new(f))).unwrap()];
+        check_load("Free", bodies, joints);
+    }
+
+    // Pulley (body A hanging from fixed_a, body B fixed at fixed_b).
+    {
+        let bodies = vec![
+            sphere(mass, 0.2, Vec3::new(-1.0, 3.0, 0.0)),
+            static_body(Vec3::new(1.0, 3.0, 0.0)),
+        ];
+        let frames = [Pose::IDENTITY, Pose::IDENTITY];
+        let pulley = Pulley::new(
+            Vec3::new(-1.0, 5.0, 0.0),
+            Vec3::new(1.0, 5.0, 0.0),
+            1.0,
+            0.0,
+            4.0,
+        );
+        let joints = vec![Joint::new([0, 1], frames, JointKind::Pulley(pulley)).unwrap()];
+        check_load("Pulley", bodies, joints);
+    }
+}
+
+// ============================================================================
+// 8. Pose Muscle on SwingTwist, Ball, and Hinge
+// ============================================================================
+
+#[test]
+fn muscle_holds_limb_in_pose_and_respects_limits_and_torque() {
+    let run_arm = |kind: JointKind, wanted: Quat, torque: f32| -> Quat {
+        let mut bodies = vec![
+            static_body(Vec3::new(0.0, 2.0, 0.0)),
+            capsule(4.0, 0.05, 0.6, Vec3::new(0.0, 1.7, 0.0)),
+        ];
+        bodies[1].angular_damping = 1.0;
+        let axis = match &kind {
+            JointKind::Hinge(_) => Vec3::X,
+            _ => -Vec3::Y,
+        };
+        let frames = world_frames(&bodies, [0, 1], Vec3::new(0.0, 2.0, 0.0), axis);
+        let mut joint = Joint::new([0, 1], frames, kind).unwrap();
+        let muscle = Muscle::from_poses(
+            Quat::IDENTITY,
+            wanted,
+            joint.frames[0].turn,
+            joint.frames[1].turn,
+            2000.0,
+            60.0,
+            torque,
+        )
+        .unwrap();
+        joint.set_muscle(Some(muscle)).unwrap();
+        let mut joints = vec![joint];
+        let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+        for _ in 0..240 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        assert!(anchor_error(&bodies, &joints[0]) < 0.01);
+        bodies[1].pose.turn
+    };
+
+    let wanted = quat_from_axis_angle(Vec3::X, 1.1)
+        * quat_from_axis_angle(Vec3::Z, 0.6)
+        * quat_from_axis_angle(Vec3::Y, 0.4);
+
+    // Strong muscle reaches target on SwingTwist.
+    let turn = run_arm(
+        JointKind::SwingTwist(SwingTwist::circular(1.9, [-0.8, 0.8])),
+        wanted,
+        40.0,
+    );
+    let ang_err = 2.0 * acos(turn.dot(wanted).abs().min(1.0));
+    assert!(ang_err < 0.02, "strong muscle off by {ang_err:.4} rad");
+
+    // Weak muscle (3 N·m < 11 N·m gravity torque) cannot lift it.
+    let weak = run_arm(
+        JointKind::SwingTwist(SwingTwist::circular(1.9, [-0.8, 0.8])),
+        wanted,
+        3.0,
+    );
+    let weak_err = 2.0 * acos(weak.dot(wanted).abs().min(1.0));
+    assert!(weak_err > 0.5, "weak muscle too close: {weak_err:.4} rad");
+
+    // Strong muscle on Ball reaches target.
+    let ball_turn = run_arm(JointKind::Ball(Ball::new()), wanted, 40.0);
+    let ball_err = 2.0 * acos(ball_turn.dot(wanted).abs().min(1.0));
+    assert!(ball_err < 0.02, "ball muscle off by {ball_err:.4} rad");
+
+    // Hinge muscle respects upper limit 0.8 when asked for 1.5.
+    let mut h = Hinge::new();
+    h.limits = Some([0.0, 0.8]);
+    let elbow = run_arm(
+        JointKind::Hinge(h),
+        quat_from_axis_angle(Vec3::X, 1.5),
+        40.0,
+    );
+    let expected = quat_from_axis_angle(Vec3::X, 0.8);
+    let elbow_err = 2.0 * acos(elbow.dot(expected).abs().min(1.0));
+    assert!(elbow_err < 0.03, "elbow off limit by {elbow_err:.4} rad");
+
+    // SwingTwist asymmetric twist limits [-0.2, 0.6].
+    let axis = -Vec3::Y;
+    for (ask, stop) in [(1.0_f32, 0.6_f32), (-1.0, -0.2), (0.4, 0.4)] {
+        let turn = run_arm(
+            JointKind::SwingTwist(SwingTwist::circular(1.0, [-0.2, 0.6])),
+            quat_from_axis_angle(axis, ask),
+            40.0,
+        );
+        let want = quat_from_axis_angle(axis, stop);
+        let err = 2.0 * acos(turn.dot(want).abs().min(1.0));
+        assert!(err < 0.03, "twist ask {ask} stop {stop}: err {err:.4}");
+    }
+}
+
+// ============================================================================
+// 9. Gear, RackAndPinion, Pulley, and 6-DOF Free joint
+// ============================================================================
+
+#[test]
+fn gear_rack_and_pulley_couple_motion_accurately() {
+    let step = Step::new(DT, 4, Vec3::ZERO);
+
+    // Gear: ratio 2.0 -> body A turns -2x body B.
+    {
+        let mut bodies = vec![
+            box_body(2.0, Vec3::splat(0.5), Vec3::new(-1.0, 0.0, 0.0)),
+            box_body(2.0, Vec3::splat(0.5), Vec3::new(1.0, 0.0, 0.0)),
+        ];
+        let mut h1 = Hinge::new();
+        h1.drive = Some(Drive::Motor {
+            speed: 2.0,
+            max_force: 100.0,
+        });
+        let f1 = world_frames(&bodies, [NONE, 0], Vec3::new(-1.0, 0.0, 0.0), Vec3::Z);
+        let f2 = world_frames(&bodies, [NONE, 1], Vec3::new(1.0, 0.0, 0.0), Vec3::Z);
+        let fg = [
+            Pose::new(Vec3::ZERO, quat_between(Vec3::X, Vec3::Z)),
+            Pose::new(Vec3::ZERO, quat_between(Vec3::X, Vec3::Z)),
+        ];
+        let mut joints = vec![
+            Joint::new([NONE, 0], f1, JointKind::Hinge(h1)).unwrap(),
+            Joint::new([NONE, 1], f2, JointKind::Hinge(Hinge::new())).unwrap(),
+            Joint::new([0, 1], fg, JointKind::Gear(Gear::new(2.0))).unwrap(),
+        ];
+        for _ in 0..90 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        assert!(
+            (bodies[0].spin.z - 2.0).abs() < 0.05,
+            "gear A spin {}",
+            bodies[0].spin.z
+        );
+        assert!(
+            (bodies[1].spin.z + 1.0).abs() < 0.05,
+            "gear B spin {}",
+            bodies[1].spin.z
+        );
+    }
+
+    // Rack and pinion: ratio 2.0 rad/m -> pinion spin 4 rad/s drives rack at 2 m/s.
+    {
+        let mut bodies = vec![
+            box_body(2.0, Vec3::splat(0.5), Vec3::new(0.0, 1.0, 0.0)),
+            box_body(2.0, Vec3::new(2.0, 0.2, 0.2), Vec3::new(0.0, 0.0, 0.0)),
+        ];
+        let mut h = Hinge::new();
+        h.drive = Some(Drive::Motor {
+            speed: 4.0,
+            max_force: 200.0,
+        });
+        let fh = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 1.0, 0.0), Vec3::Z);
+        let fs = world_frames(&bodies, [NONE, 1], Vec3::ZERO, Vec3::X);
+        let fr = [
+            Pose::new(Vec3::ZERO, quat_between(Vec3::X, Vec3::Z)),
+            Pose::IDENTITY,
+        ];
+        let mut joints = vec![
+            Joint::new([NONE, 0], fh, JointKind::Hinge(h)).unwrap(),
+            Joint::new([NONE, 1], fs, JointKind::Slider(Slider::new())).unwrap(),
+            Joint::new(
+                [0, 1],
+                fr,
+                JointKind::RackAndPinion(RackAndPinion::new(2.0)),
+            )
+            .unwrap(),
+        ];
+        for _ in 0..60 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        assert!(
+            (bodies[1].velocity.x - 2.0).abs() < 0.05,
+            "rack speed {}",
+            bodies[1].velocity.x
+        );
+        assert!(
+            (bodies[1].centre.x - 2.0).abs() < 0.1,
+            "rack travel {}",
+            bodies[1].centre.x
+        );
+    }
+
+    // Pulley Atwood machine: m1 = 1 kg, m2 = 3 kg, ratio = 1 -> a = (3-1)/(3+1) * g = 0.5*g.
+    {
+        let mut bodies = vec![
+            sphere(1.0, 0.2, Vec3::new(-1.0, 3.0, 0.0)),
+            sphere(3.0, 0.2, Vec3::new(1.0, 3.0, 0.0)),
+        ];
+        let pulley = Pulley::new(
+            Vec3::new(-1.0, 6.0, 0.0),
+            Vec3::new(1.0, 6.0, 0.0),
+            1.0,
+            6.0,
+            6.0,
+        );
+        let mut joints =
+            vec![Joint::new([0, 1], [Pose::IDENTITY; 2], JointKind::Pulley(pulley)).unwrap()];
+        let g_step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+        for _ in 0..30 {
+            step_joints(&mut bodies, &mut joints, &g_step);
+        }
+        // After t = 0.5 s: v = a * t = 0.5 * 9.81 * 0.5 = 2.4525 m/s.
+        let expected_v = 0.5 * G * 0.5;
+        assert!(
+            (bodies[0].velocity.y - expected_v).abs() < 0.15,
+            "light side v {} vs {expected_v}",
+            bodies[0].velocity.y
+        );
+        assert!(
+            (bodies[1].velocity.y + expected_v).abs() < 0.15,
+            "heavy side v {} vs -{expected_v}",
+            bodies[1].velocity.y
+        );
+    }
+
+    // 6-DOF Free joint: lock X and Z linear, limit Y to [-0.5, 0.5], drive Y with motor, lock rot X/Z.
+    {
+        let mut bodies = vec![box_body(2.0, Vec3::splat(0.4), Vec3::ZERO)];
+        bodies[0].velocity = Vec3::new(5.0, 0.0, -5.0);
+        bodies[0].spin = Vec3::new(3.0, 2.0, -3.0);
+        let mut f = Free::new();
+        f.linear = [
+            AxisMotion::Locked,
+            AxisMotion::Limited {
+                lower: -0.5,
+                upper: 0.5,
+            },
+            AxisMotion::Locked,
+        ];
+        f.angular = [AxisMotion::Locked, AxisMotion::Free, AxisMotion::Locked];
+        f.linear_drive[1] = Some(Drive::Motor {
+            speed: 2.0,
+            max_force: 100.0,
+        });
+        let mut joints =
+            vec![Joint::new([NONE, 0], [Pose::IDENTITY; 2], JointKind::Free(Box::new(f))).unwrap()];
+        for _ in 0..90 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        assert!(bodies[0].centre.x.abs() < 0.01, "x {}", bodies[0].centre.x);
+        assert!(bodies[0].centre.z.abs() < 0.01, "z {}", bodies[0].centre.z);
+        assert!(
+            (bodies[0].centre.y - 0.5).abs() < 0.02,
+            "y {}",
+            bodies[0].centre.y
+        );
+        assert!(bodies[0].spin.x.abs() < 0.02, "wx {}", bodies[0].spin.x);
+        assert!(bodies[0].spin.z.abs() < 0.02, "wz {}", bodies[0].spin.z);
+        assert!(
+            bodies[0].spin.y > 1.5,
+            "wy should stay free: {}",
+            bodies[0].spin.y
+        );
+    }
+}
+
+// ============================================================================
+// 10. Edge cases: kinematic, 1:100 mass ratio, locked body axes, out-of-place
+// ============================================================================
+
+#[test]
+fn kinematic_body_carries_dynamic_body_and_is_never_modified() {
+    let mut bodies = vec![
+        kinematic_body(Vec3::new(0.0, 5.0, 0.0)),
+        sphere(5.0, 0.2, Vec3::new(0.0, 4.0, 0.0)),
+    ];
+    bodies[0].velocity = Vec3::new(0.0, 1.0, 0.0);
+    let frames = world_frames(&bodies, [0, 1], Vec3::new(0.0, 5.0, 0.0), Vec3::Y);
+    let mut joints = vec![Joint::new([0, 1], frames, JointKind::Ball(Ball::new())).unwrap()];
+    let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+    for _ in 0..120 {
+        step_joints(&mut bodies, &mut joints, &step);
+        assert_eq!(bodies[0].velocity, Vec3::new(0.0, 1.0, 0.0));
+        assert_eq!(bodies[0].spin, Vec3::ZERO);
+    }
+    assert!((bodies[0].centre.y - 7.0).abs() < 0.01);
+    assert!((bodies[1].centre.y - 6.0).abs() < 0.05);
+}
+
+#[test]
+fn mass_ratio_1_to_100_stays_stable() {
+    // 1 kg link holding a 100 kg ball from the world!
+    let mut bodies = vec![
+        box_body(1.0, Vec3::new(0.2, 1.0, 0.2), Vec3::new(0.0, 9.5, 0.0)),
+        sphere(100.0, 0.5, Vec3::new(0.0, 8.5, 0.0)),
+    ];
+    let f0 = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 10.0, 0.0), Vec3::Z);
+    let f1 = world_frames(&bodies, [0, 1], Vec3::new(0.0, 9.0, 0.0), Vec3::Z);
+    let mut joints = vec![
+        Joint::new([NONE, 0], f0, JointKind::Ball(Ball::new())).unwrap(),
+        Joint::new([0, 1], f1, JointKind::Ball(Ball::new())).unwrap(),
+    ];
+    let step = Step::new(DT, 6, Vec3::new(0.0, -G, 0.0));
+    for _ in 0..180 {
+        step_joints(&mut bodies, &mut joints, &step);
+        assert!(bodies[0].centre.is_finite());
+        assert!(bodies[1].centre.is_finite());
+    }
+    assert!(anchor_error(&bodies, &joints[0]) < 0.02);
+    assert!(anchor_error(&bodies, &joints[1]) < 0.02);
+    assert!((bodies[1].centre.y - 8.5).abs() < 0.05);
+}
+
+#[test]
+fn bodies_with_locked_axes_never_move_on_locked_axes() {
+    let mut bodies = vec![box_body(5.0, Vec3::splat(0.5), Vec3::new(0.0, 3.0, 0.0))];
+    // Lock world X translation (bit 0) and world Y, Z rotation (bits 4, 5).
+    bodies[0].flags |= 1 | 16 | 32;
+    let frames = world_frames(&bodies, [NONE, 0], Vec3::new(1.0, 4.0, 0.0), Vec3::Z);
+    let mut joints = vec![Joint::new([NONE, 0], frames, JointKind::Ball(Ball::new())).unwrap()];
+    let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+    for _ in 0..90 {
+        step_joints(&mut bodies, &mut joints, &step);
+        assert_eq!(bodies[0].velocity.x, 0.0);
+        assert_eq!(bodies[0].centre.x, 0.0);
+        assert_eq!(bodies[0].spin.y, 0.0);
+        assert_eq!(bodies[0].spin.z, 0.0);
+    }
+}
+
+#[test]
+fn joints_starting_out_of_place_converge_softly_without_explosion() {
+    // Two bodies starting 2 metres apart and 120 degrees rotated on a Fixed joint.
+    let mut bodies = vec![
+        box_body(2.0, Vec3::splat(0.5), Vec3::new(-1.0, 0.0, 0.0)),
+        dynamic_body(
+            2.0,
+            Vec3::splat(2.0 * 0.5 / 12.0),
+            Vec3::new(1.0, 0.5, 0.0),
+            quat_from_axis_angle(Vec3::new(1.0, 1.0, 0.0).normalize(), 2.0 * FRAC_PI_2 * 0.66),
+        ),
+    ];
+    let mut joints =
+        vec![Joint::new([0, 1], [Pose::IDENTITY; 2], JointKind::Fixed(Fixed::new())).unwrap()];
+    let step = Step::new(DT, 4, Vec3::ZERO);
+
+    let mut peak_speed = 0.0_f32;
+    for _ in 0..120 {
+        step_joints(&mut bodies, &mut joints, &step);
+        for b in &bodies {
+            assert!(b.centre.is_finite() && b.velocity.is_finite());
+            peak_speed = peak_speed.max(b.velocity.length());
+        }
+    }
+    let sep = (bodies[1].centre - bodies[0].centre).length();
+    let ang = 2.0 * acos(bodies[0].pose.turn.dot(bodies[1].pose.turn).abs().min(1.0));
+    assert!(sep < 0.005, "residual separation {sep:.5} m");
+    assert!(ang < 0.01, "residual angle {ang:.5} rad");
+    assert!(
+        bodies[0].velocity.length() < 0.1 && bodies[1].velocity.length() < 0.1,
+        "residual speed too high: {:?}, {:?}",
+        bodies[0].velocity,
+        bodies[1].velocity
+    );
+    assert!(peak_speed < 40.0, "explosion detected: peak {peak_speed}");
+}
+
+#[test]
+fn invalid_joint_specs_return_errors() {
+    assert_eq!(
+        Joint::new([1, 1], [Pose::IDENTITY; 2], JointKind::Ball(Ball::new())),
+        Err(JointError::SameBody)
+    );
+    assert!(
+        Joint::new(
+            [NONE, 0],
+            [
+                Pose::new(Vec3::splat(f32::NAN), Quat::IDENTITY),
+                Pose::IDENTITY
+            ],
+            JointKind::Ball(Ball::new()),
+        )
+        .is_err()
+    );
+    let mut h = Hinge::new();
+    h.limits = Some([1.0, -1.0]);
+    assert!(Joint::new([NONE, 0], [Pose::IDENTITY; 2], JointKind::Hinge(h)).is_err());
+    assert!(
+        Joint::new(
+            [NONE, 0],
+            [Pose::IDENTITY; 2],
+            JointKind::Distance(Distance::spring(1.0, 0.0, 0.5)),
+        )
+        .is_err()
+    );
+    assert!(
+        Joint::new(
+            [NONE, 0],
+            [Pose::IDENTITY; 2],
+            JointKind::Gear(Gear::new(0.0)),
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn joint_simulation_is_bit_deterministic() {
+    let run = || {
+        let mut bodies = vec![
+            capsule(5.0, 0.06, 0.5, Vec3::new(0.0, 3.0, 0.0)),
+            capsule(3.0, 0.05, 0.4, Vec3::new(0.0, 2.5, 0.0)),
+        ];
+        bodies[0].velocity = Vec3::new(1.3, 0.2, -0.9);
+        bodies[1].spin = Vec3::new(2.1, -1.7, 0.8);
+        let f0 = world_frames(&bodies, [NONE, 0], Vec3::new(0.0, 3.25, 0.0), -Vec3::Y);
+        let f1 = world_frames(&bodies, [0, 1], Vec3::new(0.0, 2.75, 0.0), Vec3::X);
+        let mut h = Hinge::new();
+        h.limits = Some([-1.5, 1.5]);
+        let mut joints = vec![
+            Joint::new(
+                [NONE, 0],
+                f0,
+                JointKind::SwingTwist(SwingTwist::elliptical(1.1, 0.7, [-0.5, 0.5])),
+            )
+            .unwrap(),
+            Joint::new([0, 1], f1, JointKind::Hinge(h)).unwrap(),
+        ];
+        let step = Step::new(DT, 4, Vec3::new(0.0, -G, 0.0));
+        for _ in 0..120 {
+            step_joints(&mut bodies, &mut joints, &step);
+        }
+        bodies
+            .iter()
+            .flat_map(|b| {
+                [
+                    b.centre.x.to_bits(),
+                    b.centre.y.to_bits(),
+                    b.centre.z.to_bits(),
+                    b.pose.turn.w.to_bits(),
+                    b.pose.turn.x.to_bits(),
+                    b.pose.turn.y.to_bits(),
+                    b.pose.turn.z.to_bits(),
+                    b.velocity.x.to_bits(),
+                    b.velocity.y.to_bits(),
+                    b.velocity.z.to_bits(),
+                ]
+            })
+            .collect::<Vec<u32>>()
+    };
+    assert_eq!(run(), run());
+}
