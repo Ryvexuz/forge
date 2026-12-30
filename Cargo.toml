@@ -66,6 +66,10 @@ debug = false
 # exercised by dev tests; opt-level = 0 renders at ~0.52 and misses it.
 opt-level = 2
 
+[profile.dev.package.bodies]
+# Tests let thousands of bodies fall for thousands of steps. Assertions stay on.
+opt-level = 2
+
 [profile.dev.package.rigid-body]
 # Real 7,200-step 1,000-box stack replay tests exceed the 60s probe budget under opt-level = 0.
 opt-level = 2

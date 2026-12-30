@@ -485,6 +485,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "bodies"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "threads",
+]
+
+[[package]]
 name = "brep-kernel"
 version = "0.1.0"
 dependencies = [

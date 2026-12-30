@@ -1,0 +1,35 @@
+//! Lengths and times that the whole engine agrees on, in metres and seconds. They are those of
+//! Box3D, which was tuned with them; change one only with the benchmark's judgement before and
+//! after.
+
+/// Overlap that is left alone.
+pub const SLOP: f32 = 0.005;
+/// Contacts exist from this far apart, so that nothing arrives unseen between two steps.
+pub const SPECULATIVE: f32 = 4.0 * SLOP;
+/// How far above a surface of triangles things rest, which hides the edges between them.
+pub const SURFACE_REST: f32 = SLOP;
+/// A contact is not worked out anew while its bodies moved less than this against each other…
+pub const RECYCLE_DISTANCE: f32 = 10.0 * SLOP;
+/// …and turned less than 10°: the square of the cosine of half of it.
+pub const RECYCLE_TURN: f32 = 0.992_403_9;
+/// Most that boxes in the tree are larger than what is in them.
+pub const BOX_MARGIN: f32 = 0.05;
+/// The same as a part of the size of the shape. The smaller of the two counts.
+pub const BOX_MARGIN_PART: f32 = 0.125;
+/// Most turning in one step, in radians. Continuous collision needs it below a quarter turn.
+pub const MOST_TURN: f32 = 0.25 * std::f32::consts::PI;
+/// Fastest that anything moves, in metres per second.
+pub const MOST_SPEED: f32 = 400.0;
+/// Slower impacts than this do not bounce.
+pub const BOUNCE_SPEED: f32 = 1.0;
+/// Two edges count as parallel below this part of their lengths' product.
+pub const PARALLEL_EDGES: f32 = 0.005;
+/// Points between two shapes that touch face to face.
+pub const POINTS: usize = 4;
+/// Faces of a surface that one body can rest on at once; the least useful go first.
+pub const MOST_MANIFOLDS: usize = 8;
+/// Corners, faces and edges that a hull may have, so that their indices fit into a byte.
+pub const MOST_HULL: usize = 128;
+/// Colours of the constraint graph. The last one takes what fits in no other and is solved by one
+/// thread.
+pub const COLOURS: usize = 24;

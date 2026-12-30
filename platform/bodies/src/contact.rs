@@ -1,0 +1,82 @@
+//! Pairs of colliders whose boxes overlap, for as long as they do.
+
+use crate::manifold::{Cache, Manifold};
+use crate::math::{Aabb, Pose, Quat, Vec3};
+
+/// Bits of [`Contact::flags`].
+pub mod flag {
+    /// It has points that hold.
+    pub const TOUCHING: u32 = 1;
+    /// Its boxes no longer overlap, so it goes at the end of the step.
+    pub const APART: u32 = 1 << 1;
+    pub const BEGAN: u32 = 1 << 2;
+    pub const ENDED: u32 = 1 << 3;
+    /// One of the colliders is a sensor.
+    pub const SENSOR: u32 = 1 << 4;
+    /// The first shape is a surface.
+    pub const SURFACE: u32 = 1 << 5;
+    /// `then` and `turns` say where the bodies were when the points were found.
+    pub const KNOWN: u32 = 1 << 6;
+    /// This step uses the points of an earlier one, so only their gaps are new.
+    pub const RECYCLED: u32 = 1 << 7;
+    /// One of the bodies cannot be pushed.
+    pub const FIXED: u32 = 1 << 8;
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contact {
+    /// First the one whose shape ranks higher, or the lower index of two that rank the same.
+    pub colliders: [u32; 2],
+    pub bodies: [u32; 2],
+    pub flags: u32,
+    /// Where it is in the constraint graph, if it is.
+    pub colour: u32,
+    pub place: u32,
+    /// Its place in the `contacts` of its bodies.
+    pub in_body: [u32; 2],
+    pub friction: f32,
+    pub bounce: f32,
+    pub rolling: f32,
+    /// How fast the surface of the first runs over that of the second, in the world.
+    pub belt: Vec3,
+    /// The second body in the first when the points were found, and how both were turned.
+    pub then: Pose,
+    pub turns: [Quat; 2],
+    pub cache: Cache,
+    /// Of two convex shapes. `count` is zero when they do not touch.
+    pub manifold: Manifold,
+    /// Instead of `manifold` and `cache`, if the first shape is a surface.
+    pub surface: Option<Box<SurfaceContact>>,
+}
+
+/// What a contact with triangles has more of.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SurfaceContact {
+    pub manifolds: Vec<Manifold>,
+    /// For each triangle that was near.
+    pub caches: Vec<(u32, Cache)>,
+    /// The box, in the space of the surface, that `caches` has all triangles of.
+    pub around: Option<Aabb>,
+}
+
+impl Contact {
+    pub fn is_touching(&self) -> bool {
+        self.flags & flag::TOUCHING != 0
+    }
+
+    pub fn manifolds(&self) -> &[Manifold] {
+        match &self.surface {
+            Some(surface) => &surface.manifolds,
+            None if self.manifold.count > 0 => std::slice::from_ref(&self.manifold),
+            None => &[],
+        }
+    }
+
+    pub fn manifolds_mut(&mut self) -> &mut [Manifold] {
+        match &mut self.surface {
+            Some(surface) => &mut surface.manifolds,
+            None if self.manifold.count > 0 => std::slice::from_mut(&mut self.manifold),
+            None => &mut [],
+        }
+    }
+}

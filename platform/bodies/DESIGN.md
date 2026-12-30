@@ -1,0 +1,95 @@
+# The rigid-body engine
+
+Forge's own. It replaces Rapier behind `game-physics` once it does everything Rapier does there, at
+least as well, by the same tests. The aim: 10,000 loose pieces in real time on a six-core laptop,
+stacks that stand, nothing that falls through, the same bits on every processor and for any number
+of threads.
+
+## The best of each
+
+| Part | Taken from | Why |
+|---|---|---|
+| Soft-step solver, substeps, push and relax, constraint graph with colours, contacts solved eight at a time | Box3D | three times as fast as the others on piles, and the calmest stacks |
+| Contacts that are kept while things barely move | Box3D | most of a pile needs no collision detection |
+| Hull against hull with one point set per pair, axis remembered from the last step | Box3D | |
+| Edges inside surfaces known when a mesh is built, things rest a hair above them | Box3D, Jolt | no kicks when sliding over ground |
+| Quick rejection of far pairs, compact bodies and contacts | Jolt | a third of Rapier's memory |
+| Swing and twist limits, motors that go to a pose | Jolt | ragdolls that hold a pose |
+| Same bits everywhere, always on instead of an option | Rapier's idea | replays and network play between different computers; costs nothing without fused multiply-add |
+| One body asleep by itself, load on each contact, seams between tiles of ground, water, tyres, characters | ours, in `game-physics` | they stay and get this underneath |
+
+Code follows Box3D (MIT, © Erin Catto) in many places, and Jolt (MIT, © Jorrit Rouwe) and Parry
+(Apache-2.0, © Dimforge) in some. A file that follows one says so in its first lines, and the notices
+are in `THIRD_PARTY_NOTICES.md`.
+
+## A step
+
+1. **Pairs**: colliders whose fat boxes left their place in the tree look for new neighbours. New
+   pairs become contacts, pairs whose boxes parted go.
+2. **Collide**: each awake contact is kept if its bodies barely moved against each other, and worked
+   out anew otherwise. Contacts that begin or end to touch enter or leave the constraint graph and
+   join islands, in the order of their index.
+3. **Solve**: awake bodies' velocities go into dense `State`s. For each substep: gravity and damping,
+   warm start, push (corrects overlap), move, relax (takes the correction's speed away again).
+   Then bounces, and impulses go back to the contacts.
+4. **Finish**: new poses and boxes. Whatever moved far for its size is swept against what stands,
+   and stopped where it would have passed through. What stayed still long enough sleeps.
+5. **Events**: began, ended, sensors, broken joints.
+
+## Rules of the whole crate
+
+- The same bits for any number of threads and on any processor. Nothing depends on which thread was
+  first: results go to the place of their index, or are sorted. No fused multiply-add, no estimated
+  roots, no `sin`, `cos`, `atan2` or `powf` of the standard library in a step (they differ between
+  systems): `math.rs` gets our own. No hash map is iterated.
+- No allocation in a step that is like the one before: buffers are kept.
+- `unsafe` only in `simd.rs`, `shared.rs` and the solver, each with its reason.
+- Normals point from the first body or shape to the second. Impulses push the second along the
+  normal and the first against it.
+- Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
+  never a panic in a step.
+
+## Parts and what they offer each other
+
+Files belong to one part. Whoever needs something else from another's file asks for it, or adds it in
+a commit of its own.
+
+| Part | Files | Offers |
+|---|---|---|
+| base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
+| hulls | `hull.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies)` |
+| surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
+| search | `tree.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
+| solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
+| joints | `joint/*.rs` | `Joint`, with `prepare`, `warm`, `solve`, `load` |
+| world | `world.rs island.rs events.rs`, `game-physics/bench`, `examples/` | `World`: bodies, colliders, joints, `step`, events, sleep; the benchmark |
+
+`collide::convex` and `surface::collide` work in the space of the first shape:
+
+    pub fn convex(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut LocalManifold);
+
+`refresh` turns that into the world, finds the points of the last step again by their features, keeps
+their impulses, and sets `TOUCHING`, `BEGAN`, `ENDED`, `RECYCLED`. It touches one contact only, so any
+number run at once.
+
+A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
+
+    fn prepare(&mut self, a: &Body, b: &Body, step: &Step);
+    fn warm(&mut self, a: &mut State, b: &mut State);
+    fn solve(&mut self, a: &mut State, b: &mut State, step: &Step, push: bool);
+
+The solver takes what it needs and owns the threads while it runs:
+
+    pub struct Solving<'a> {
+        pub step: &'a Step,
+        pub pool: &'a Pool,
+        pub bodies: &'a mut [Body],
+        pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
+        pub contacts: &'a mut [Contact],
+        pub joints: &'a mut [Joint],
+        pub graph: &'a mut Graph,
+        pub scratch: &'a mut Scratch,  // everything it keeps between steps
+    }
+
+It leaves new velocities, `centre`, `pose`, `last_centre`, `last_turn` and `inverse_inertia` in the
+bodies and impulses in contacts and joints. Boxes, sweeping and sleep are the world's.
