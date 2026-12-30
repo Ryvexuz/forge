@@ -125,16 +125,22 @@ pub fn acos(x: f32) -> f32 {
 }
 
 /// `e` to the power of `x`, giving the same bits on every processor.
+#[inline]
 pub fn exp(x: f32) -> f32 {
     use core::f64::consts::{LN_2, LOG2_E};
     // Beyond these it is zero or endless.
     let x = f64::from(x).clamp(-120.0, 120.0);
-    let twos = (x * LOG2_E).round();
-    let rest = x - twos * LN_2;
-    // The series, from its small end.
-    let near = (1..=12)
-        .rev()
-        .fold(1.0, |sum, n| 1.0 + sum * rest / f64::from(n));
+    // So large a number has no place left for anything behind the point.
+    const WHOLE: f64 = 1.5 * (1u64 << 52) as f64;
+    let twos = (x * LOG2_E + WHOLE) - WHOLE;
+    let r = x - twos * LN_2;
+    // The series up to the eighth power, which is a tenth of what an `f32` can tell. In pairs, so
+    // that the processor can work on several at once.
+    let r2 = r * r;
+    let low = (1.0 + r) + r2 * (1.0 / 2.0 + r * (1.0 / 6.0));
+    let high = (1.0 / 24.0 + r * (1.0 / 120.0)) + r2 * (1.0 / 720.0 + r * (1.0 / 5040.0));
+    let r4 = r2 * r2;
+    let near = low + r4 * (high + r4 * (1.0 / 40320.0));
     let twos = f64::from_bits(((1023 + twos as i64) as u64) << 52);
     (near * twos) as f32
 }
