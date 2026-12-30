@@ -59,7 +59,7 @@ local function glow(heat, t)
 	entity:set_material_value("heat", heat, { on = "coals" })
 	entity:set_material_value("heat", heat, { on = "lining" })
 	local flicker = 1 + 0.10 * math.sin(t * 11.3) + 0.08 * math.sin(t * 17.9 + 1.7) + 0.09 * math.sin(t * 5.1 + 0.6)
-	local bright = (heat * heat * 0.6 + heat * 0.4) * flicker + 0.5 * shown.surge
+	local bright = (heat * heat * 0.6 + heat * 0.4) * flicker + 0.25 * shown.surge
 	local red = vector.create(1, 0.10 + 0.24 * heat, 0.01 + 0.04 * heat)
 	entity:set_glow(red * (6 * bright), { material = "slot" })
 	local color = vector.create(1, 0.26 + 0.18 * heat, 0.05 + 0.08 * heat)

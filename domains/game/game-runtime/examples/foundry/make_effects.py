@@ -55,7 +55,7 @@ def fireball(count, size, speed, radius=0.4, glow=5):
                 look=puffs(0, 0.4, "add"))
 
 
-def roar(name, rate, shape, size, life=(1.1, 1.8), speed=0, glow=2.8, lamp=None, **more):
+def roar(name, rate, shape, size, life=(1.1, 1.8), speed=0, glow=2.2, lamp=None, **more):
     """The wide fire of make_fire.py, which moves by itself."""
     out = {"name": name, "rate": rate, "life": list(life), "shape": shape, "speed": speed, "size": list(size),
            "size_over": [[0, 0.7], [0.3, 1], [1, 1.05]], "color": [[1, 0.50, 0.15, 0.95], [1, 0.62, 0.23, 0.95]],

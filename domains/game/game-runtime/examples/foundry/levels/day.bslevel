@@ -302,8 +302,8 @@ asset furnace_low_1 sound "sounds/furnace_low_1.ogg"
   bytes 24664
 
 asset furnace_script script "scripts/furnace.luau"
-  sha256 a0e075f604353b1872b90f0c72b85705e0f9180cdfaf0b1ca118b5343140d934
-  bytes 4260
+  sha256 f76f5df19059025bccd8b0e2ba05dc2a9e62bcc0c1e4f53eeba7ac7d55b75f59
+  bytes 4261
 
 asset furnace_solid model "models/furnace_solid.glb"
   sha256 61d47cec65f7cd61551d39b0145d78b372744e35672598801561a4709719af56
@@ -366,7 +366,7 @@ asset hazard_rough_texture texture "textures/hazard_rough.jpg"
   bytes 135746
 
 asset hearth_fire effect "effects/hearth_fire.bsfx"
-  sha256 04a68d558f1cd2d395d95c4e866eaf2651236ad435803066100e7bd92eae5aa9
+  sha256 19d87118a44d45db8c9c4675b41538288fdcbdd2f35912c0ae5c61942a387a23
   bytes 1770
 
 asset hit_earth sound "materials/sounds/hit_earth.wav"
@@ -542,11 +542,11 @@ asset metal_toolbox model "props/metal_toolbox.glb"
   bytes 822816
 
 asset mouth_fire effect "effects/mouth_fire.bsfx"
-  sha256 64ee74cc21a54851e65b9820307c1ae79cd9805ae0568681a898c56356a08086
+  sha256 c90ce8a60cbed59dc312c2cdcd8fe0aead983475a5c8edddbd0740bed4e23beb
   bytes 1728
 
 asset mouth_licks effect "effects/mouth_licks.bsfx"
-  sha256 5c787ec8da254189aa2eefb4bda083caad7ec214ff4345186ece278e0bf4b39b
+  sha256 c84ec6ff4a666134a7c51d6415edfc83f902734c885072830e83392c2b407796
   bytes 1023
 
 asset music_air sound "sounds/music_air.ogg"
@@ -914,7 +914,7 @@ asset tank model "models/tank.glb"
   bytes 90440
 
 asset throat_fire effect "effects/throat_fire.bsfx"
-  sha256 67b7b5befa2f4531551598b19c6a91e4616f5370e65e4f8aabf23235344ff5c2
+  sha256 d524cda07ca3e5908328c607e374a52ee2360bca37b23af92c17128f844164c2
   bytes 1784
 
 asset tick_1 sound "sounds/tick_1.wav"
@@ -2410,12 +2410,12 @@ entity 224 "Barrel"
   tags barrel
 
 entity 225 "Fire light"
-  position 0 1.3 -3.6
+  position 0 1.15 -2.7
   light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
 
 entity 226 "Fire light"
-  position 0 1.3 3.6
+  position 0 1.15 2.7
   light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
 

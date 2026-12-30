@@ -326,8 +326,8 @@ def menu():
 
 def fire_light(level):
     """In front of both mouths of the furnace, and in it. Its script makes them as bright as the fire."""
-    for z in (-3.6, 3.6):
-        level.entity("Fire light", (0, 1.3, z), 0, "light point 14 color 1 0.42 0.12 intensity 36", "tags fire_light")
+    for z in (-2.7, 2.7):
+        level.entity("Fire light", (0, 1.15, z), 0, "light point 14 color 1 0.42 0.12 intensity 36", "tags fire_light")
     level.entity("Hearth light", (0, 1.75, 0), 0, "light point 3.2 color 1 0.36 0.09 intensity 12", "tags hearth_light")
 
 
