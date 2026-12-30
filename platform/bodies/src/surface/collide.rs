@@ -679,14 +679,17 @@ fn drop_inner(points: &mut Vec<Flat>) {
         }
     }
     let ring = far.map(|(_, i)| (points[i].x, points[i].y));
+    let mut place = 0..;
     points.retain(|p| {
-        // Outside of any side of the ring, or close to one.
-        (0..8).any(|k| {
-            let (a, b) = (ring[k], ring[(k + 1) % 8]);
-            let (nx, ny) = (b.1 - a.1, a.0 - b.0);
-            let long = (nx * nx + ny * ny).sqrt();
-            long > 0.0 && nx * (p.x - a.0) + ny * (p.y - a.1) >= -SAME * long
-        })
+        // Those of the ring, and what is outside of any side of it or close to one.
+        let place = place.next();
+        far.iter().any(|&(_, i)| Some(i) == place)
+            || (0..8).any(|k| {
+                let (a, b) = (ring[k], ring[(k + 1) % 8]);
+                let (nx, ny) = (b.1 - a.1, a.0 - b.0);
+                let long = (nx * nx + ny * ny).sqrt();
+                long > 0.0 && nx * (p.x - a.0) + ny * (p.y - a.1) >= -SAME * long
+            })
     });
 }
 
@@ -719,4 +722,53 @@ fn keep_deepest(points: &mut [Flat], deepest: Flat) {
         }
     }
     points[place] = deepest;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifold::Feature;
+
+    /// What is kept of `count` points that all have the same gap.
+    fn kept(count: usize, place: impl Fn(f32) -> (f32, f32)) -> Vec<Flat> {
+        let flat = |i: usize| {
+            let (x, y) = place(i as f32);
+            let spot = Spot {
+                at: Vec3::new(x, y, 0.0),
+                gap: 0.01,
+                feature: i as Feature,
+                triangle: 0,
+            };
+            Flat { x, y, spot }
+        };
+        let mut points = (0..count).map(flat).collect();
+        reduce(&mut points);
+        points
+    }
+
+    /// However many there are, and wherever they lie, something is kept and it lies as far apart.
+    #[test]
+    fn points_that_hold_best_are_picked_from_any() {
+        for count in [1, 2, 5, 13, 70] {
+            assert_eq!(kept(count, |_| (0.3, 0.1)).len(), 1, "{count} in one place");
+            let line = kept(count, |i| (i * 0.1, i * 0.05));
+            assert_eq!(line.len(), count.min(2), "{count} on a line");
+            let long = line.iter().fold(0f32, |m, p| m.max(p.x));
+            assert_eq!(long, (count - 1) as f32 * 0.1, "{count} on a line");
+        }
+        // Rings within each other: four of the outermost, that span nearly a square in it.
+        for count in [16, 64, 160] {
+            let round = kept(count, |i| {
+                let (sin, cos) = (i * std::f32::consts::TAU / 16.0).sin_cos();
+                let radius = 1.0 / (1.0 + (i / 16.0).floor());
+                (radius * cos, radius * sin)
+            });
+            assert_eq!(round.len(), 4, "{count} all around");
+            for p in &round {
+                assert!((p.x * p.x + p.y * p.y - 1.0).abs() < 1e-3, "{round:?}");
+            }
+            let middle = round.iter().fold((0.0, 0.0), |m, p| (m.0 + p.x, m.1 + p.y));
+            assert!(middle.0.abs() + middle.1.abs() < 1.0, "{round:?}");
+        }
+    }
 }

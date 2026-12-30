@@ -1,6 +1,6 @@
 //! What meshes and ground cost: building, memory, finding triangles, rays, and touching.
 //!
-//!   surface_bench [build] [query] [touch] [slide]
+//!   surface_bench [build] [query] [touch] [slide] [mesh] [heights] [box] [cylinder] [capsule] [sphere]
 //!
 //! The ground is the wave of Box3D's `mesh_benchmark.c` (MIT, © Erin Catto), a million triangles of half
 //! a metre. `tools/surface_bench.c` does the same in Box3D. Times are the best and the middle of all runs.
@@ -190,8 +190,8 @@ fn query(name: &str, surface: &Surface, off: Vec3) {
     });
 }
 
-fn touch(name: &str, surface: &Surface, off: Vec3) {
-    for (shape_name, shape, high) in &shapes() {
+fn touch(name: &str, surface: &Surface, off: Vec3, wants: &dyn Fn(&str) -> bool) {
+    for (shape_name, shape, high) in shapes().iter().filter(|s| wants(s.0)) {
         let mut dice = Dice(2);
         let poses: Vec<[Pose; 2]> = (0..PLACES)
             .map(|_| {
@@ -245,12 +245,12 @@ fn touch(name: &str, surface: &Surface, off: Vec3) {
 }
 
 /// Two thousand bodies that slide over the ground, so that all contacts are found anew in each step.
-fn slide(name: &str, ground: &Shape, at: Vec3) {
+fn slide(name: &str, ground: &Shape, at: Vec3, wants: &dyn Fn(&str) -> bool) {
     let slippery = Material {
         friction: 0.0,
         ..Material::default()
     };
-    for (shape_name, shape, high) in shapes() {
+    for (shape_name, shape, high) in shapes().into_iter().filter(|s| wants(s.0)) {
         let mut world = World::new(Config {
             pool: Pool::one(),
             sleep: false,
@@ -307,7 +307,13 @@ fn slide(name: &str, ground: &Shape, at: Vec3) {
 
 fn main() {
     let asked: Vec<String> = std::env::args().skip(1).collect();
-    let wants = |what: &str| asked.is_empty() || asked.iter().any(|a| a == what);
+    // Of what belongs together all are done, unless some of it is asked for.
+    let wants_of = |all: &[&str], what: &str| {
+        let has = |what: &str| asked.iter().any(|a| a == what);
+        has(what) || !all.iter().any(|one| has(one))
+    };
+    let wants = |what: &str| wants_of(&["build", "query", "touch", "slide"], what);
+    let wants_shape = |what: &str| wants_of(&["box", "cylinder", "capsule", "sphere"], what);
     let (corners, triangles) = wave();
     println!("{:34} {:>9} {:>9}", "", "best", "middle");
     if wants("build") {
@@ -335,15 +341,18 @@ fn main() {
     let field = Shape::Height(Arc::new(field));
     let off = Vec3::new(0.5 * long, 0.0, 0.5 * long);
     for (name, shape, off) in [("mesh", &mesh, Vec3::ZERO), ("heights", &field, off)] {
+        if !wants_of(&["mesh", "heights"], name) {
+            continue;
+        }
         let surface = Surface::of(shape).expect("a surface");
         if wants("query") {
             query(name, &surface, off);
         }
         if wants("touch") {
-            touch(name, &surface, off);
+            touch(name, &surface, off, &wants_shape);
         }
         if wants("slide") {
-            slide(name, shape, off);
+            slide(name, shape, off, &wants_shape);
         }
     }
 }
