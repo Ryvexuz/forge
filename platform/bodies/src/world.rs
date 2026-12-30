@@ -20,7 +20,7 @@ use crate::bits::Bits;
 use crate::body::{Body, BodyId, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::{Collider, ColliderId, Filter, Material};
-use crate::contact::Contact;
+use crate::contact::{Contact, SurfaceContact};
 use crate::events::Event;
 use crate::graph::Graph;
 use crate::island::Islands;
@@ -187,6 +187,9 @@ pub struct World {
     free_colliders: Vec<u32>,
     contacts: Vec<Contact>,
     free_contacts: Vec<u32>,
+    /// Lists of contacts with surfaces that ended, for those to come.
+    #[expect(clippy::vec_box, reason = "a contact takes the box as it is")]
+    spare: Vec<Box<SurfaceContact>>,
     joints: Vec<Joint>,
     free_joints: Vec<u32>,
     /// The awake bodies. During a step their numbers rise.
@@ -224,6 +227,7 @@ impl World {
             free_colliders: Vec::new(),
             contacts: Vec::new(),
             free_contacts: Vec::new(),
+            spare: Vec::new(),
             joints: Vec::new(),
             free_joints: Vec::new(),
             awake: Vec::new(),

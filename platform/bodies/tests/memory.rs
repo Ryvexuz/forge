@@ -4,11 +4,15 @@
 mod common;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bodies::body::BodyId;
-use bodies::math::Vec3;
-use bodies::world::World;
+use bodies::collider::Material;
+use bodies::math::{Pose, Vec3};
+use bodies::shape::Shape;
+use bodies::surface::{Height, Mesh};
+use bodies::world::{NewBody, NewCollider, World};
 use common::*;
 use threads::Pool;
 
@@ -40,16 +44,65 @@ fn asked_by(world: &mut World, count: usize) -> usize {
     ASKED.load(Ordering::Relaxed) - before
 }
 
+/// Meshes with a height field beside them, all with hills and three materials, and `count` things on it.
+fn hills(world: &mut World, count: usize) {
+    let height = |x: usize, z: usize| 0.15 * ((x * 7 + z * 5) % 4) as f32;
+    let materials = vec![Material::default(); 3];
+    let mut stand = |shape, at| {
+        let ground = NewBody {
+            pose: at,
+            ..NewBody::default()
+        };
+        let ground = world.add_body(&ground).unwrap();
+        let new = NewCollider {
+            materials: materials.clone(),
+            ..NewCollider::new(shape)
+        };
+        world.add_collider(ground, &new).unwrap();
+    };
+    let corners: Vec<Vec3> = (0..21 * 21)
+        .map(|i| v((i % 21) as f32, height(i % 21, i / 21), (i / 21) as f32))
+        .collect();
+    let mut triangles = Vec::new();
+    for i in (0..20u32).flat_map(|z| (0..20).map(move |x| z * 21 + x)) {
+        triangles.extend([[i, i + 21, i + 1], [i + 22, i + 1, i + 21]]);
+    }
+    let of: Vec<u16> = (0..triangles.len()).map(|i| (i % 3) as u16).collect();
+    for (part, of) in triangles.chunks(200).zip(of.chunks(200)) {
+        let mesh = Arc::new(Mesh::with_materials(&corners, part, of).unwrap());
+        let scale = Vec3::ONE;
+        stand(Shape::Mesh { mesh, scale }, at(-20.0, 0.0, -10.0));
+    }
+    let heights: Vec<f32> = (0..21 * 21).map(|i| height(i % 21, i / 21)).collect();
+    let field = Height::new(&heights, 21, v(20.0, 1.0, 20.0)).unwrap();
+    let field = field.with_materials(|x, z| ((x + z) % 3) as u16);
+    stand(Shape::Height(Arc::new(field)), at(10.0, 0.0, 0.0));
+    let mut dice = Dice(5);
+    for i in 0..count {
+        let shape = match i % 3 {
+            0 => ball(0.3),
+            1 => capsule(0.4, 0.2),
+            _ => cube(v(0.5, 0.2, 0.3)),
+        };
+        let place = v(15.0 * dice.side(), 1.5, 8.0 * dice.side());
+        add(world, &dynamic(Pose::new(place, dice.turn())), shape);
+    }
+}
+
 /// One test for all, because two at once would count each other.
 #[test]
 fn a_step_like_the_last_asks_for_no_memory() {
-    for threads in [1, 4] {
+    for (threads, on_hills) in [(1, false), (4, false), (1, true), (4, true)] {
         let mut world = world_with(if threads > 1 {
             Pool::new(threads)
         } else {
             Pool::one()
         });
-        heap(&mut world, 300, Vec3::ZERO);
+        if on_hills {
+            hills(&mut world, 200);
+        } else {
+            heap(&mut world, 300, Vec3::ZERO);
+        }
         // Nothing may sleep, so that it has all its work to do.
         let all: Vec<BodyId> = world.bodies().map(|(id, _)| id).collect();
         for id in all {
@@ -65,6 +118,9 @@ fn a_step_like_the_last_asks_for_no_memory() {
         } else {
             0
         };
-        assert!(asked <= calls, "{asked} times on {threads} threads");
+        assert!(
+            asked <= calls,
+            "{asked} times on {threads} threads, on hills: {on_hills}"
+        );
     }
 }

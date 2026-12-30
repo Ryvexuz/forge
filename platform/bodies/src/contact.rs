@@ -66,6 +66,16 @@ pub struct SurfaceContact {
     pub around: Option<Aabb>,
 }
 
+impl SurfaceContact {
+    /// Forgets everything, but keeps the memory.
+    pub fn clear(&mut self) {
+        self.manifolds.clear();
+        self.materials.clear();
+        self.caches.clear();
+        self.around = None;
+    }
+}
+
 impl Contact {
     pub fn is_touching(&self) -> bool {
         self.flags & flag::TOUCHING != 0

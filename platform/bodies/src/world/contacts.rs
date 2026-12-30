@@ -98,7 +98,12 @@ impl World {
                 && !held_apart(owners[0], owners[1], bodies, joints)
         });
         for &(a, b) in pairs {
-            let contact = new_contact(a, b, &self.colliders, &self.bodies);
+            let mut contact = new_contact(a, b, &self.colliders, &self.bodies);
+            if contact.flags & flag::SURFACE != 0 {
+                let mut lists = self.spare.pop().unwrap_or_default();
+                lists.clear();
+                contact.surface = Some(lists);
+            }
             let index = match self.free_contacts.pop() {
                 Some(index) => {
                     self.contacts[index as usize] = contact;
@@ -153,7 +158,7 @@ impl World {
         });
         let contact = &mut self.contacts[index as usize];
         contact.flags = 0;
-        contact.surface = None;
+        self.spare.extend(contact.surface.take());
         let (bodies, places) = (contact.bodies, contact.in_body);
         contact.colliders = [NONE; 2];
         for (body, place) in bodies.into_iter().zip(places) {

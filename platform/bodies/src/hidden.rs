@@ -52,9 +52,14 @@ pub struct Around<'a> {
     pub colliders: &'a [Collider],
 }
 
+thread_local! {
+    static SIDES: RefCell<Vec<Side>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Whether one of the pushes on `body` is hidden, so that [`hide`] has something to do.
 pub fn any(body: &Body, around: Around, contacts: &[Contact]) -> bool {
-    with_sides(body, around, contacts, |sides| {
+    SIDES.with_borrow_mut(|sides| {
+        find(body, around, contacts, sides);
         sides.iter().any(|side| side.hidden.is_some())
     })
 }
@@ -62,39 +67,30 @@ pub fn any(body: &Body, around: Around, contacts: &[Contact]) -> bool {
 /// Switches off what is hidden for this step. What points nearly the same way as the face that hides
 /// it holds the body too, only it has to push exactly that way.
 pub fn hide(body: &Body, around: Around, contacts: &mut [Contact]) {
-    let sides = with_sides(body, around, contacts, |sides| sides.to_vec());
-    for side in &sides {
-        let Some(hidden) = side.hidden else { continue };
-        let contact = &mut contacts[side.contact as usize];
-        let sign = 1.0 - 2.0 * fixed(contact, around).0 as f32;
-        let m = &mut contact.manifolds_mut()[side.manifold as usize];
-        if let Some(normal) = hidden {
-            m.normal = normal * sign;
-            continue;
+    SIDES.with_borrow_mut(|sides| {
+        find(body, around, contacts, sides);
+        for side in sides {
+            let Some(hidden) = side.hidden else { continue };
+            let contact = &mut contacts[side.contact as usize];
+            let sign = 1.0 - 2.0 * fixed(contact, around).0 as f32;
+            let m = &mut contact.manifolds_mut()[side.manifold as usize];
+            if let Some(normal) = hidden {
+                m.normal = normal * sign;
+                continue;
+            }
+            (m.friction, m.rolling, m.twist) = (Vec3::ZERO, Vec3::ZERO, 0.0);
+            for p in m.points_mut() {
+                // `base` stays, so it is back as soon as nothing hides it.
+                (p.gap, p.push) = (FAR, 0.0);
+            }
         }
-        (m.friction, m.rolling, m.twist) = (Vec3::ZERO, Vec3::ZERO, 0.0);
-        for p in m.points_mut() {
-            // `base` stays, so it is back as soon as nothing hides it.
-            (p.gap, p.push) = (FAR, 0.0);
-        }
-    }
+    });
 }
 
-fn with_sides<R>(
-    body: &Body,
-    around: Around,
-    contacts: &[Contact],
-    then: impl FnOnce(&[Side]) -> R,
-) -> R {
-    thread_local! {
-        static SIDES: RefCell<Vec<Side>> = const { RefCell::new(Vec::new()) };
-    }
-    SIDES.with_borrow_mut(|sides| {
-        sides.clear();
-        look_at_all(body, body.centre, around, contacts, sides);
-        judge(body, around, contacts, sides);
-        then(sides)
-    })
+fn find(body: &Body, around: Around, contacts: &[Contact], sides: &mut Vec<Side>) {
+    sides.clear();
+    look_at_all(body, body.centre, around, contacts, sides);
+    judge(body, around, contacts, sides);
 }
 
 /// Everything that cannot be pushed and holds the body, seen from `from`.
