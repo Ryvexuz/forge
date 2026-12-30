@@ -7,16 +7,17 @@ use foundation::vec::DVec3;
 
 use threads::Pool;
 
-use crate::body::{Body, Kind, flag};
+use crate::body::{Body, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::manifold::Cache;
-use crate::math::{Pose, Quat, Vec3, boxed, unit};
+use crate::math::{Aabb, Pose, Quat, Vec3, boxed, unit};
 use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
 use crate::solver::free_to_turn;
 use crate::step::Step;
+use crate::surface::Surface;
 use crate::tuning::SLOP;
 
 /// How something moves during a step: its centre straight on and evenly, and turning about it.
@@ -424,6 +425,7 @@ struct Share {
     from: usize,
     to: usize,
     stops: Vec<Stop>,
+    triangles: Vec<u32>,
 }
 
 /// What [`stop_fast`] keeps between steps, so that it does not ask for memory in each.
@@ -435,16 +437,10 @@ pub struct Scratch {
 
 /// So many bodies go to a thread at once.
 const GRAIN: usize = 8;
-/// A body or shape is fast if a point of it moved more than this part of its inner radius.
+/// A shape is fast if a point of it moved more than this part of its inner radius.
 const FAST_PART: f32 = 0.5;
 /// The middle of a shape goes no further towards something that is as close as this already.
 const CLOSEST: f64 = 0.25 * SLOP as f64;
-
-/// Whether the last step moved a body so far for its size that it may have passed through something.
-pub fn is_fast(body: &Body) -> bool {
-    let sweep = Sweep::of(body);
-    body.kind == Kind::Dynamic && sweep.moves(body.outer) > FAST_PART * body.inner
-}
 
 impl Sweep {
     /// The most that any point within `radius` of the centre moves.
@@ -462,7 +458,7 @@ pub struct Stopping<'a> {
     pub pool: &'a Pool,
     pub step: &'a Step,
     pub bodies: &'a mut [Body],
-    /// Indices of those that [`is_fast`] says yes to.
+    /// Indices of those with [`flag::FAST`].
     pub fast: &'a [u32],
     pub colliders: &'a [Collider],
     pub broad: &'a Broad,
@@ -504,7 +500,7 @@ pub fn stop_fast<'s>(
     let seen: &[Body] = bodies;
     pool.change(shares, 1, |share| {
         for &body in &fast[share.from..share.to] {
-            let stop = first_stop(body, seen, colliders, broad, &keep);
+            let stop = first_stop(body, seen, colliders, broad, &keep, &mut share.triangles);
             share.stops.extend(stop);
         }
     });
@@ -535,6 +531,7 @@ fn first_stop(
     colliders: &[Collider],
     broad: &Broad,
     keep: &impl Fn(u32, u32) -> bool,
+    triangles: &mut Vec<u32>,
 ) -> Option<Stop> {
     let body = &bodies[index as usize];
     let bullet = body.flags & flag::BULLET != 0;
@@ -546,7 +543,10 @@ fn first_stop(
         let bounds = collider.shape.bounds();
         let far = (bounds.min - body.local_centre).abs();
         let far = far.max((bounds.max - body.local_centre).abs()).length();
-        let mover = Mover::new(&collider.shape, &sweep);
+        // Surfaces are never pushed, so none of them comes here.
+        let Some(mover) = Mover::new(&collider.shape, &sweep) else {
+            continue;
+        };
         if collider.sensor || !bullet && sweep.moves(far) <= FAST_PART * mover.inner {
             continue;
         }
@@ -566,7 +566,7 @@ fn first_stop(
                 }
                 let most = first.map_or(1.0, |stop| stop.part);
                 let place = Sweep::still(&bodies[against.body as usize].pose);
-                if let Some(hit) = mover.meets(&against.shape, &place, most) {
+                if let Some(hit) = mover.meets(&against.shape, &place, &area, most, triangles) {
                     // The lower number of two that are met at once, whatever the tree looks like.
                     let better = first.is_none_or(|stop| {
                         hit.part < stop.part || hit.part == stop.part && other < stop.against
@@ -589,6 +589,15 @@ fn first_stop(
     first
 }
 
+fn middle_of(shape: &Shape) -> Vec3 {
+    match shape {
+        Shape::Sphere(s) => s.centre,
+        Shape::Capsule(c) => (c.a + c.b) * 0.5,
+        Shape::Hull(h) => h.centre,
+        Shape::Mesh { .. } | Shape::Height(_) => shape.bounds().center(),
+    }
+}
+
 /// A shape on its way.
 struct Mover<'a> {
     cloud: Cloud<'a>,
@@ -596,29 +605,66 @@ struct Mover<'a> {
     /// Its middle, and where that begins and ends.
     middle: Vec3,
     middles: [DVec3; 2],
-    /// Radius of a ball about the middle that is all inside.
+    /// Radius of a ball about the middle that is all inside, and of one that has all inside.
     inner: f32,
+    outer: f32,
 }
 
 impl<'a> Mover<'a> {
-    fn new(shape: &'a Shape, sweep: &Sweep) -> Self {
-        let middle = match shape {
-            Shape::Sphere(s) => s.centre,
-            Shape::Capsule(c) => (c.a + c.b) * 0.5,
-            Shape::Hull(h) => h.centre,
-        };
+    fn new(shape: &'a Shape, sweep: &Sweep) -> Option<Self> {
+        let middle = middle_of(shape);
         let path = Path::from(sweep);
-        Self {
-            cloud: Cloud::of(shape),
+        let (inner, outer) = shape.inner_and_outer(middle);
+        Some(Self {
+            cloud: Cloud::of(shape)?,
             middles: [0.0, 1.0].map(|part| path.at(part).point(middle.into())),
             path,
             middle,
-            inner: shape.inner_and_outer(middle).0,
-        }
+            inner,
+            outer,
+        })
     }
 
-    fn meets(&self, other: &Shape, place: &Sweep, most: f32) -> Option<Impact> {
-        self.meets_convex(&Cloud::of(other), &place.into(), most)
+    /// The first moment before `most` at which it would go into something that stays where `place` says.
+    /// `area` has all of its way inside.
+    fn meets(
+        &self,
+        other: &Shape,
+        place: &Sweep,
+        area: &Aabb,
+        most: f32,
+        triangles: &mut Vec<u32>,
+    ) -> Option<Impact> {
+        let path = Path::from(place);
+        if let Some(other) = Cloud::of(other) {
+            return self.meets_convex(&other, &path, most);
+        }
+        let from_there = place.at(0.0).seen(&Pose::IDENTITY);
+        let there = path.at(0.0);
+        let middles = self.middles.map(|m| there.point_in(m));
+        let reach = f64::from(self.outer) + 2.0 * f64::from(SLOP);
+        let core = 0.5 * f64::from(self.inner);
+        let mut first: Option<Impact> = None;
+        Surface::of(other)?.each_triangle(&boxed(*area, &from_there), triangles, |_, corners| {
+            let [a, b, c] = corners.map(DVec3::from);
+            let up = (b - a).cross(c - a);
+            let up = up * (1.0 / up.length());
+            let [begins, ends] = middles.map(|m| (m - a).dot(up));
+            // From behind there is nothing. Who stays far in front, or only sinks a little and ends in
+            // front, does not meet it either.
+            let slides = begins - ends < core && ends > core;
+            if begins < 0.0 || begins.min(ends) > reach || slides {
+                return;
+            }
+            let most = first.map_or(most, |hit| hit.part);
+            let hit = self.meets_convex(&Cloud::triangle(corners), &path, most);
+            if let Some(hit) = hit
+                && first.is_none_or(|first| hit.part < first.part)
+            {
+                first = Some(hit);
+            }
+        });
+        first
     }
 
     fn meets_convex(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
@@ -657,9 +703,11 @@ impl<'a> Mover<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::body::Kind;
     use crate::distance::tests::{corners_only, turn};
     use crate::distance::{cores, distance};
     use crate::hull::Hull;
+    use crate::surface::{Height, Mesh};
     use crate::tree::tests::Dice;
 
     #[test]
@@ -888,7 +936,6 @@ mod tests {
     /// and again, with nobody who solves contacts and turns it back: plates, needles, crumbs, balls.
     #[test]
     fn nothing_leaves_a_closed_room() {
-        let mut dice = Dice::new(4);
         let mut scene = Scene::new();
         for side in [-4.005, 4.005] {
             scene.add(
@@ -907,8 +954,55 @@ mod tests {
                 at(0.0, 0.0, side),
             );
         }
+        stays_inside(scene, 400, &mut Dice::new(4));
+    }
+
+    /// The same between triangles, which have no thickness at all, and with hills as the floor.
+    #[test]
+    fn nothing_leaves_a_room_of_triangles() {
+        let corners: Vec<_> = (0..8)
+            .map(|i| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32) * 8.0)
+            .map(|p| p - Vec3::splat(4.0))
+            .collect();
+        // Seen from inside, against the clock.
+        let sides = [
+            [0, 2, 6, 4],
+            [1, 5, 7, 3],
+            [0, 4, 5, 1],
+            [2, 3, 7, 6],
+            [0, 1, 3, 2],
+            [4, 6, 7, 5],
+        ];
+        let triangles: Vec<_> = (sides.iter())
+            .flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]])
+            .collect();
+        let mesh = |triangles: &[[u32; 3]]| Shape::Mesh {
+            mesh: Mesh::new(&corners, triangles).expect("a room").into(),
+            scale: Vec3::splat(1.0),
+        };
+        let middle = corners[0] + corners[2] + corners[6] + corners[4];
+        let up = (corners[2] - corners[0]).cross(corners[6] - corners[0]);
+        assert!(up.dot(middle) < 0.0, "the front is inside");
+        let mut scene = Scene::new();
+        scene.add(Kind::Static, mesh(&triangles), Pose::IDENTITY);
+        stays_inside(scene, 200, &mut Dice::new(5));
+
+        let mut scene = Scene::new();
+        scene.add(Kind::Static, mesh(&triangles), Pose::IDENTITY);
+        let hills: Vec<_> = (0..81).map(|i| (i * i % 7) as f32 / 7.0).collect();
+        let hills = Height::new(&hills, 9, Vec3::new(8.0, 1.0, 8.0)).expect("hills");
+        scene.add(
+            Kind::Static,
+            Shape::Height(hills.into()),
+            at(0.0, -3.9, 0.0),
+        );
+        stays_inside(scene, 200, &mut Dice::new(6));
+    }
+
+    /// Throws `count` things about in a room of 8 metres around zero.
+    fn stays_inside(mut scene: Scene, count: usize, dice: &mut Dice) {
         let walls = scene.bodies.len();
-        for i in 0..400 {
+        for i in 0..count {
             let shape = match i % 8 {
                 0 => cube(Vec3::new(1.0, 0.005, 1.0)),
                 1 => cube(Vec3::new(0.005, 1.5, 0.005)),
@@ -926,7 +1020,7 @@ mod tests {
                 6 => cube(Vec3::new(1.0, 0.3, 0.002)),
                 _ => cube(Vec3::new(0.3, 0.3, 0.003)),
             };
-            let pose = Pose::new(dice.vec(2.0), turn(&mut dice));
+            let pose = Pose::new(dice.vec(2.0), turn(dice));
             scene.add(Kind::Dynamic, shape, pose);
         }
         let fast: Vec<u32> = (walls as u32..scene.bodies.len() as u32).collect();
@@ -949,23 +1043,15 @@ mod tests {
             assert_eq!(one, scene.bodies, "the same with six threads");
             stopped += stops.len();
             for body in &scene.bodies[walls..] {
-                let middle = body
-                    .pose
-                    .point(middle_of(&scene.colliders[body.colliders[0] as usize]));
+                let middle = body.pose.point(middle_of(
+                    &scene.colliders[body.colliders[0] as usize].shape,
+                ));
                 let far = middle.x.abs().max(middle.y.abs()).max(middle.z.abs());
                 assert!(far < 4.0, "step {step}: {middle:?} is outside");
             }
         }
         // 16 m in a room of 8 m always end at a wall.
         assert_eq!(stopped, 60 * fast.len());
-    }
-
-    fn middle_of(collider: &Collider) -> Vec3 {
-        match &collider.shape {
-            Shape::Sphere(s) => s.centre,
-            Shape::Capsule(c) => (c.a + c.b) * 0.5,
-            Shape::Hull(h) => h.centre,
-        }
     }
 
     /// What slides over the ground is not held up by it, also when gravity pressed it in a little or it
@@ -1006,7 +1092,7 @@ mod tests {
     fn bullets_meet_what_moves() {
         for bullet in [false, true] {
             let mut scene = Scene::new();
-            let door = scene.add(
+            scene.add(
                 Kind::Dynamic,
                 cube(Vec3::new(0.02, 1.0, 1.0)),
                 at(3.0, 0.0, 0.0),
@@ -1018,7 +1104,6 @@ mod tests {
             let i = scene.add(Kind::Dynamic, ball, at(0.0, 0.0, 0.0));
             scene.bodies[i].flags |= if bullet { flag::BULLET } else { 0 };
             scene.fly(i, Vec3::X * 13.0, Vec3::ZERO);
-            assert!(is_fast(&scene.bodies[i]) && !is_fast(&scene.bodies[door]));
             let stops = scene.stop(&Pool::one(), &[i as u32]);
             assert_eq!(stops.len(), usize::from(bullet));
             let x = scene.bodies[i].centre.x;

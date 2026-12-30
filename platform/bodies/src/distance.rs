@@ -45,6 +45,11 @@ impl Place {
     }
 
     #[inline]
+    pub fn point_in(&self, p: DVec3) -> DVec3 {
+        self.way_in(p - self.at)
+    }
+
+    #[inline]
     pub fn way(&self, v: DVec3) -> DVec3 {
         self.turn.mul_vec3(v)
     }
