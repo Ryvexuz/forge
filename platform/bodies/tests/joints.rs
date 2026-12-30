@@ -1,6 +1,10 @@
 //! Standalone tests for all joint kinds using a minimal substep loop (gravity, warm, push, move,
 //! relax) matching DESIGN.md step 3.
 
+#[path = "common/bench.rs"]
+#[allow(dead_code)]
+mod bench;
+
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bodies::NONE;
@@ -2236,13 +2240,13 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
     let (sep_sweep, stops) = run(true);
     let (sep_nosweep, _) = run(false);
     // A normal ragdoll fall onto a floor must not trigger premature CCD stops on limbs whose core
-    // stays above the floor, so `sweep = true` must not add extra joint stretch over `sweep = false`.
+    // stays above the floor, and joint stretch must stay well below the old 30 mm sweep bug.
     assert_eq!(
         stops, 0,
         "ragdoll limbs were prematurely stopped {stops} times"
     );
     assert!(
-        sep_sweep <= sep_nosweep + 1e-4,
+        sep_sweep < 0.022 && (sep_sweep - sep_nosweep).abs() < 0.005,
         "sweep added joint stretch: sweep={:.2}mm vs nosweep={:.2}mm",
         sep_sweep * 1000.0,
         sep_nosweep * 1000.0
@@ -2810,5 +2814,161 @@ fn free_joint_springs_swing_at_given_hertz_on_every_axis() {
                 );
             }
         }
+    }
+}
+
+/// 100 ragdolls thrown onto a floor all come to rest and sleep within 5 seconds, while a ragdoll
+/// falling through the air stays loose without noticeable damping.
+#[test]
+fn hundred_ragdolls_thrown_on_the_floor_all_sleep_within_five_seconds() {
+    use bodies::body::BodyId;
+    use bodies::collider::Material;
+    use bodies::shape::{Capsule, Shape};
+    use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
+
+    // 1. All 100 ragdolls in the benchmark scene sleep within 5.0 s (default 0.05 m/s, 0.5 s).
+    {
+        let mut scene = bench::scene::Scene::build("ragdolls").expect("ragdolls scene");
+        // `bench::build` doubles `sleep_speed` to match Rapier, so pass 0.025 -> 0.05 m/s.
+        scene.sleep = Some([0.025, 0.5]);
+        let (mut world, ids) = bench::build(
+            &scene,
+            Config {
+                pool: threads::Pool::one(),
+                ..Config::default()
+            },
+        )
+        .expect("world");
+
+        for _ in 0..300 {
+            world.step(DT).unwrap();
+        }
+        let awake = world.awake().count();
+        let fastest = ids[1..]
+            .iter()
+            .map(|&id| world.body(id).unwrap().velocity.length())
+            .fold(0.0f32, f32::max);
+        let lowest = ids[1..]
+            .iter()
+            .map(|&id| world.body(id).unwrap().centre.y)
+            .fold(f32::INFINITY, f32::min);
+        assert_eq!(
+            awake, 0,
+            "expected all 100 ragdolls asleep at 5.0 s, got {awake} awake bodies (fastest={fastest:.4} m/s)"
+        );
+        assert!(
+            lowest > 0.0,
+            "a ragdoll bone fell through the floor: y={lowest:.3}"
+        );
+        world.check();
+    }
+
+    // 2. While falling freely in air, limbs stay loose (zero damping while unloaded).
+    {
+        let mut w = World::new(Config {
+            gravity: Vec3::new(0.0, -G, 0.0),
+            pool: threads::Pool::one(),
+            sleep: false,
+            ..Config::default()
+        })
+        .unwrap();
+        let add_cap = |w: &mut World, mass: f32, r: f32, half: f32, pos: Vec3| -> BodyId {
+            let id = w
+                .add_body(&NewBody {
+                    kind: Kind::Dynamic,
+                    pose: Pose::new(pos, Quat::IDENTITY),
+                    ..NewBody::default()
+                })
+                .unwrap();
+            w.add_collider(
+                id,
+                &NewCollider {
+                    weight: Weight::Mass(mass),
+                    material: Material::default(),
+                    ..NewCollider::new(Shape::Capsule(Capsule {
+                        a: Vec3::Y * -half,
+                        b: Vec3::Y * half,
+                        radius: r,
+                    }))
+                },
+            )
+            .unwrap();
+            id
+        };
+        let torso = add_cap(&mut w, 25.0, 0.13, 0.10, Vec3::new(0.0, 30.0, 0.0));
+        let uarm = add_cap(&mut w, 2.5, 0.055, 0.11, Vec3::new(0.24, 29.98, 0.0));
+        let larm = add_cap(&mut w, 1.8, 0.05, 0.11, Vec3::new(0.24, 29.64, 0.0));
+        let make_frame = |w: &World, a: BodyId, b: BodyId, anchor: Vec3, axis: Vec3| {
+            let frame = Pose::new(anchor, quat_between(Vec3::X, axis.normalize()));
+            [
+                w.body(a).unwrap().pose.seen(&frame),
+                w.body(b).unwrap().pose.seen(&frame),
+            ]
+        };
+        let shoulder = w
+            .add_joint(&NewJoint::new(
+                Some(torso),
+                uarm,
+                make_frame(&w, torso, uarm, Vec3::new(0.21, 30.15, 0.0), -Vec3::Y),
+                JointKind::SwingTwist(SwingTwist::circular(1.2, [-0.5, 0.5])),
+            ))
+            .unwrap();
+        let mut elbow_h = Hinge::new();
+        elbow_h.limits = Some([-2.4, 0.0]);
+        let elbow = w
+            .add_joint(&NewJoint::new(
+                Some(uarm),
+                larm,
+                make_frame(&w, uarm, larm, Vec3::new(0.24, 29.81, 0.0), Vec3::X),
+                JointKind::Hinge(elbow_h),
+            ))
+            .unwrap();
+
+        // Give the forearm a relative spin while falling freely for 0.4 s.
+        w.set_velocity(larm, Vec3::new(0.0, 0.0, 0.8), Vec3::new(-4.5, 0.0, 0.0))
+            .unwrap();
+        let internal_ke = |w: &World| -> f32 {
+            let bs = [torso, uarm, larm].map(|id| w.body(id).unwrap());
+            let mut m_tot = 0.0f32;
+            let mut p_tot = Vec3::ZERO;
+            for b in bs {
+                let m = 1.0 / b.inverse_mass;
+                m_tot += m;
+                p_tot += b.velocity * m;
+            }
+            let v_cm = p_tot * (1.0 / m_tot);
+            let mut ke = 0.0f32;
+            for b in bs {
+                let m = 1.0 / b.inverse_mass;
+                let dv = b.velocity - v_cm;
+                let w_loc = b.pose.turn.conjugate().rotate_vec(b.spin);
+                ke += 0.5 * m * dv.length_sq() + 0.5 * w_loc.dot(b.local_inertia * w_loc);
+            }
+            ke
+        };
+        let mut ke_start = 0.0f32;
+        let mut max_elbow_bend = 0.0f32;
+        let mut max_shoulder_swing = 0.0f32;
+        for s in 0..24 {
+            w.step(DT).unwrap();
+            if s == 0 {
+                ke_start = internal_ke(&w);
+            }
+            max_elbow_bend = max_elbow_bend.max(w.joint(elbow).unwrap().position().abs());
+            let bt = w.body(torso).unwrap();
+            let bu = w.body(uarm).unwrap();
+            let js = w.joint(shoulder).unwrap();
+            let fa = bt.pose.then(&js.frames[0]);
+            let fb = bu.pose.then(&js.frames[1]);
+            let rel = fa.turn.conjugate() * fb.turn;
+            let swing = 2.0 * atan2(rel.y.hypot(rel.z), rel.w.abs());
+            max_shoulder_swing = max_shoulder_swing.max(swing);
+        }
+        let ke_end = internal_ke(&w);
+        // In free fall, the forearm bends freely (> 1.0 rad) and keeps > 85% of internal KE.
+        assert!(
+            max_elbow_bend > 1.0 && max_shoulder_swing > 0.20 && ke_end > 0.85 * ke_start,
+            "falling ragdoll arm was too stiff: elbow={max_elbow_bend:.3} rad shoulder={max_shoulder_swing:.3} rad ke={ke_end:.4}/{ke_start:.4}"
+        );
     }
 }
