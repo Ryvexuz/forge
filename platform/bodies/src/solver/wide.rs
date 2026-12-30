@@ -3,8 +3,9 @@
 //!
 //! - All pushes of a manifold go along one normal, so between them only three numbers change: how
 //!   fast the two bodies part at the middle of the contact, and how fast they tilt against each other
-//!   about the two directions along it. The loop over the points works on those with one small
-//!   matrix, and the bodies get the sum. That is a third of the arithmetic.
+//!   about the two directions along it. Twist and friction need three more. All of it is worked out
+//!   with those six, and the bodies get the sum once. How much a push at one point changes the speed
+//!   at another is known from the start, so that no point waits long for the one before.
 //! - A point is then given by how far it lies from the middle, two numbers instead of six.
 //! - What most contacts do not have, bouncing and resistance to rolling, is kept apart.
 //! - Contacts with as many points are solved together, so that no lane goes along empty.
@@ -179,18 +180,24 @@ pub struct Touch {
     /// How gaps have changed since the step began, see [`Shift`]. [`hold`] works it out, and it stays
     /// right until bodies move again.
     shift: [Eight; 3],
-    /// How a push at the middle and turns about the two directions along change the speed at the
-    /// middle and the tilting.
-    tilt: Eight6,
+    /// How a push at one point changes the speed at another: points 0 and 1, then 0 and 2, 1 and 2,
+    /// then 0, 1 and 2 with 3. So fewer points need only the first ones.
+    pairs: [Eight; PAIRS],
     /// `xx`, `xy`, `yy`.
     friction_mass: [Eight; 3],
     friction: [Eight; 2],
     belt: [Eight; 2],
     twist_mass: Eight,
     twist: Eight,
+    /// How the slip along both directions changes with a push at the middle, with turns about the
+    /// two directions and with one about the normal.
+    slips: [[Eight; 2]; 4],
+    /// How the turning about the normal changes with the first three of these.
+    twists: [Eight; 3],
     /// The most points that a lane has.
     count: u32,
 }
+const PAIRS: usize = POINTS * (POINTS - 1) / 2;
 
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
@@ -550,83 +557,119 @@ impl<W: Wide> Both<W> {
     }
 }
 
-/// How the bodies move against each other at the middle of a contact, as far as its points can tell.
+/// Where a contact is and which way it looks.
 #[derive(Clone, Copy)]
-struct Tilt<W> {
+struct Frame<W> {
     normal: Wide3<W>,
     along: [Wide3<W>; 2],
-    /// The middle from both centres, × the normal: how a push there turns each body.
-    arms: [Wide3<W>; 2],
-    /// Speed along the normal at the middle, and turning about the directions along.
-    speed: Wide3<W>,
-    /// The push and the turns that the points have given together.
-    given: Wide3<W>,
+    /// The middle from both centres.
+    middle: [Wide3<W>; 2],
 }
 
-impl<W: Wide> Tilt<W> {
+/// How two bodies move against each other at the middle of a contact.
+#[derive(Clone, Copy)]
+struct Apart<W> {
+    speed: Wide3<W>,
+    spin: Wide3<W>,
+}
+
+impl<W: Wide> Frame<W> {
     #[inline(always)]
-    fn new(touch: &Touch, both: &Both<W>) -> Self {
+    fn of(touch: &Touch) -> Self {
         let normal: Wide3<W> = touch.normal.get();
         let first: Wide3<W> = touch.along.get();
-        let second = normal.cross(first);
         let middle: Wide3<W> = touch.middle.get();
-        let arm = middle.cross(normal);
-        let arms = [arm, arm + touch.between.get().cross(normal)];
-        let apart = both.b.velocity - both.a.velocity;
-        let turning = both.b.spin - both.a.spin;
-        let speed = normal
-            .dot(apart)
-            .add(arms[1].dot(both.b.spin).sub(arms[0].dot(both.a.spin)));
         Self {
             normal,
-            along: [first, second],
-            arms,
-            speed: Wide3::new(speed, first.dot(turning), second.dot(turning)),
-            given: Wide3::zero(),
+            along: [first, normal.cross(first)],
+            middle: [middle, middle + touch.between.get()],
         }
     }
 
-    /// How fast the bodies part at a point: from the middle it is `x` along the first and `y` along
-    /// the second direction.
     #[inline(always)]
-    fn at(&self, x: W, y: W) -> W {
-        let s = self.speed;
-        s.x.add(y.mul(s.y).sub(x.mul(s.z)))
+    fn apart(&self, both: &Both<W>) -> Apart<W> {
+        let (a, b) = (&both.a, &both.b);
+        let a_there = a.velocity + a.spin.cross(self.middle[0]);
+        Apart {
+            speed: b.velocity + b.spin.cross(self.middle[1]) - a_there,
+            spin: both.b.spin - both.a.spin,
+        }
     }
 
-    /// Pushes there.
+    /// What the points need of it: the speed along the normal, and the turning about the two
+    /// directions along.
     #[inline(always)]
-    fn push(&mut self, tilt: &Sym8<W>, x: W, y: W, push: W) {
-        // A push of one there turns by y about the first direction and by -x about the second.
-        let row = |m: W, first: W, second: W| m.add(first.mul(y).sub(second.mul(x)));
-        let gain = Wide3::new(
-            row(tilt.xx, tilt.xy, tilt.xz),
-            row(tilt.xy, tilt.yy, tilt.yz),
-            row(tilt.xz, tilt.yz, tilt.zz),
-        );
-        self.speed = self.speed + gain * push;
-        self.give(x, y, push);
+    fn tilt(&self, apart: &Apart<W>) -> Wide3<W> {
+        Wide3::new(
+            self.normal.dot(apart.speed),
+            self.along[0].dot(apart.spin),
+            self.along[1].dot(apart.spin),
+        )
     }
 
+    /// Gives the bodies a push at the middle and a turn.
     #[inline(always)]
-    fn give(&mut self, x: W, y: W, push: W) {
-        self.given = Wide3::new(
-            self.given.x.add(push),
-            self.given.y.add(push.mul(y)),
-            self.given.z.sub(push.mul(x)),
-        );
-    }
-
-    /// Passes on to the bodies what the points gave.
-    #[inline(always)]
-    fn finish(&self, both: &mut Both<W>) {
-        let turn = self.along[0] * self.given.y + self.along[1] * self.given.z;
-        both.push(self.normal * self.given.x);
+    fn give(&self, both: &mut Both<W>, push: Wide3<W>, turn: Wide3<W>) {
+        both.push(push);
         both.turn(
-            self.arms[0] * self.given.x + turn,
-            self.arms[1] * self.given.x + turn,
+            self.middle[0].cross(push) + turn,
+            self.middle[1].cross(push) + turn,
         );
     }
+
+    /// The same for what the points of a contact gave together.
+    #[inline(always)]
+    fn give_points(&self, both: &mut Both<W>, given: Wide3<W>) {
+        let turn = self.along[0] * given.y + self.along[1] * given.z;
+        self.give(both, self.normal * given.x, turn);
+    }
+}
+
+/// How fast bodies part at a point: from the middle it is `x` along the first and `y` along the
+/// second direction.
+#[inline(always)]
+fn speed_at<W: Wide>(tilt: Wide3<W>, x: W, y: W) -> W {
+    tilt.x.add(y.mul(tilt.y).sub(x.mul(tilt.z)))
+}
+
+/// Pushes at the first `N` points, one after the other. The new push of each is `most - part * speed`,
+/// but not below zero; `limits` are these two for each. The result is the push and the turns that the
+/// bodies get from all of them, and the new pushes.
+///
+/// No closure tells the limits: one that is not inlined into a kernel makes a call of each operation.
+#[inline(always)]
+fn push_points<W: Wide, const N: usize>(
+    pairs: &[Eight; PAIRS],
+    tilt: Wide3<W>,
+    spots: &mut [Spot],
+    limits: &[[W; POINTS]; 2],
+) -> (Wide3<W>, [W; N]) {
+    let zero = W::zero();
+    let mut speeds = [zero; N];
+    for (speed, spot) in speeds.iter_mut().zip(&*spots) {
+        *speed = speed_at(tilt, spot.x.get(), spot.y.get());
+    }
+    let (mut more, mut news) = ([zero; N], [zero; N]);
+    let mut given = Wide3::<W>::zero();
+    for (j, spot) in spots.iter_mut().enumerate().take(N) {
+        let mut speed = speeds[j];
+        for (i, more) in more.iter().enumerate().take(j) {
+            speed = speed.add(pairs[j * (j - 1) / 2 + i].get::<W>().mul(*more));
+        }
+        let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
+        more[j] = new.sub(spot.push.get());
+        news[j] = new;
+        spot.push.set(new);
+        given = given + lever(spot, more[j]);
+    }
+    (given, news)
+}
+
+/// A push at a point as one at the middle and turns about the two directions along.
+#[inline(always)]
+fn lever<W: Wide>(spot: &Spot, push: W) -> Wide3<W> {
+    let (x, y): (W, W) = (spot.x.get(), spot.y.get());
+    Wide3::new(push, y.mul(push), x.neg().mul(push))
 }
 
 /// How gaps change while bodies move: by `all` at the middle, and by `x` and `y` for each metre from
@@ -643,18 +686,18 @@ impl<W: Wide> Shift<W> {
     /// of each point leaves little to do for each. What a point is above the plane through the middle
     /// is left out: it only counts times one less the cosine of a small angle.
     #[inline(always)]
-    fn new(touch: &Touch, tilt: &Tilt<W>, a: &Moved8<W>, b: &Moved8<W>) -> Self {
-        let normal = tilt.normal;
+    fn new(touch: &Touch, frame: &Frame<W>, a: &Moved8<W>, b: &Moved8<W>) -> Self {
+        let normal = frame.normal;
         let (na, nb) = (a.turn_back(normal), b.turn_back(normal));
         let slope = nb - na;
         let all = normal
             .dot(b.moved - a.moved)
             .add((nb - normal).dot(touch.between.get()))
-            .add(slope.dot(touch.middle.get()));
+            .add(slope.dot(frame.middle[0]));
         Self {
             all,
-            x: slope.dot(tilt.along[0]),
-            y: slope.dot(tilt.along[1]),
+            x: slope.dot(frame.along[0]),
+            y: slope.dot(frame.along[1]),
         }
     }
 
@@ -731,24 +774,20 @@ unsafe fn warm_wide<W: Wide>(
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
-                let mut tilt = Tilt::new(touch, &both);
-                for spot in spots {
-                    tilt.give(spot.x.get(), spot.y.get(), spot.push.get());
-                }
-                tilt.finish(&mut both);
+                let frame = Frame::of(touch);
+                let given = spots.iter().fold(Wide3::zero(), |sum, spot| {
+                    sum + lever(spot, spot.push.get())
+                });
                 let [x, y] = touch.friction;
-                let friction = tilt.along[0] * x.get() + tilt.along[1] * y.get();
-                let middle: Wide3<W> = touch.middle.get();
-                let mut twist = tilt.normal * touch.twist.get();
+                let [first, second] = frame.along;
+                let push = frame.normal * given.x + first * x.get() + second * y.get();
+                let mut turn =
+                    frame.normal * touch.twist.get() + first * given.y + second * given.z;
                 if head.rolls {
                     let roll = work.rolls.get(head.first[2] as usize + t);
-                    twist = twist + roll.impulse.get();
+                    turn = turn + roll.impulse.get();
                 }
-                both.push(friction);
-                both.turn(
-                    middle.cross(friction) + twist,
-                    (middle + touch.between.get()).cross(friction) + twist,
-                );
+                frame.give(&mut both, push, turn);
             }
             both.write(head, states);
         }
@@ -794,26 +833,50 @@ unsafe fn push_wide<W: Wide>(
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
-                let mut tilt = Tilt::new(touch, &both);
+                let frame = Frame::of(touch);
+                let tilt = frame.tilt(&frame.apart(&both));
                 let shift = Shift::<W>::known(touch);
-                let matrix = touch.tilt.get();
-                for spot in spots {
+                let mut limits = [[zero; POINTS]; 2];
+                for (i, spot) in spots.iter().enumerate() {
                     let (x, y, old) = (spot.x.get(), spot.y.get(), spot.push.get::<W>());
                     let gap = shift.gap(spot, x, y);
                     let apart = zero.less(gap);
                     let bias = apart.pick(gap.mul(per_h), rate.mul(gap).max(slowest));
-                    let (mass, lets_go) = (apart.pick(one, mass), apart.pick(zero, lets_go));
-                    let speed = mass.mul(tilt.at(x, y)).add(bias);
-                    let less = spot.mass.get::<W>().mul(speed).add(lets_go.mul(old));
-                    let new = old.sub(less).max(zero);
-                    spot.push.set(new);
-                    tilt.push(&matrix, x, y, new.sub(old));
+                    let (part, less) = (apart.pick(one, mass), apart.pick(zero, lets_go));
+                    let heavy: W = spot.mass.get();
+                    limits[0][i] = old.sub(heavy.mul(bias).add(less.mul(old)));
+                    limits[1][i] = heavy.mul(part);
                 }
-                tilt.finish(&mut both);
+                let given = match spots.len() {
+                    4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits).0,
+                    3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits).0,
+                    2 => push_points::<W, 2>(&touch.pairs, tilt, spots, &limits).0,
+                    _ => push_points::<W, 1>(&touch.pairs, tilt, spots, &limits).0,
+                };
+                frame.give_points(&mut both, given);
             }
             both.write(head, states);
         }
     }
+}
+
+/// Like [`push_points`], and adds up what friction needs: all pushes, and all of them times how far
+/// they are from the middle.
+#[inline(always)]
+fn hold_points<W: Wide, const N: usize>(
+    pairs: &[Eight; PAIRS],
+    tilt: Wide3<W>,
+    spots: &mut [Spot],
+    limits: &[[W; POINTS]; 2],
+) -> (Wide3<W>, W, W) {
+    let (given, news) = push_points::<W, N>(pairs, tilt, spots, limits);
+    let (mut pushed, mut levers) = (W::zero(), W::zero());
+    for (spot, new) in spots.iter_mut().zip(news) {
+        spot.total.set(spot.total.get::<W>().add(new));
+        pushed = pushed.add(new);
+        levers = levers.add(spot.lever.get::<W>().mul(new));
+    }
+    (given, pushed, levers)
 }
 
 on_widest! {
@@ -851,25 +914,30 @@ unsafe fn hold_wide<W: Wide>(
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
-                let mut tilt = Tilt::new(touch, &both);
-                let shift = Shift::new(touch, &tilt, &moved_a, &moved_b);
+                let frame = Frame::of(touch);
+                let shift = Shift::new(touch, &frame, &moved_a, &moved_b);
                 shift.note(touch);
-                let matrix = touch.tilt.get();
-                let (mut pushed, mut levers) = (zero, zero);
-                for spot in spots {
+                let mut limits = [[zero; POINTS]; 2];
+                for (i, spot) in spots.iter().enumerate() {
                     let (x, y, old) = (spot.x.get(), spot.y.get(), spot.push.get::<W>());
                     let bias = shift.gap(spot, x, y).mul(per_h).max(zero);
-                    let less = spot.mass.get::<W>().mul(tilt.at(x, y).add(bias));
-                    let new = old.sub(less).max(zero);
-                    spot.push.set(new);
-                    spot.total.set(spot.total.get::<W>().add(new));
-                    pushed = pushed.add(new);
-                    levers = levers.add(spot.lever.get::<W>().mul(new));
-                    tilt.push(&matrix, x, y, new.sub(old));
+                    let heavy: W = spot.mass.get();
+                    limits[0][i] = old.sub(heavy.mul(bias));
+                    limits[1][i] = heavy;
                 }
-                tilt.finish(&mut both);
+                let mut apart = frame.apart(&both);
+                let tilt = frame.tilt(&apart);
+                let (mut given, pushed, levers) = match spots.len() {
+                    4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits),
+                    3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits),
+                    2 => hold_points::<W, 2>(&touch.pairs, tilt, spots, &limits),
+                    _ => hold_points::<W, 1>(&touch.pairs, tilt, spots, &limits),
+                };
 
                 if head.rolls {
+                    // Few contacts do, so these take the way over the bodies.
+                    frame.give_points(&mut both, given);
+                    given = Wide3::zero();
                     let roll = work.rolls.get_mut(head.first[2] as usize + t);
                     let old: Wide3<W> = roll.impulse.get();
                     let speed = both.b.spin - both.a.spin;
@@ -878,26 +946,29 @@ unsafe fn hold_wide<W: Wide>(
                     let new = wanted * shorter(wanted.dot(wanted), most);
                     roll.impulse.set(new);
                     both.turn(new - old, new - old);
+                    apart = frame.apart(&both);
                 }
 
-                let normal = tilt.normal;
                 let old: W = touch.twist.get();
-                let speed = normal.dot(both.b.spin - both.a.spin);
+                let speed = frame.normal.dot(apart.spin);
+                let [a, b, c] = &touch.twists;
+                let speed = speed.add(Wide3::new(a.get(), b.get(), c.get()).dot(given));
                 let most = rubs.mul(levers);
                 let new = old.sub(touch.twist_mass.get::<W>().mul(speed));
                 let new = new.min(most).max(most.neg());
                 touch.twist.set(new);
-                let turn = normal * new.sub(old);
-                both.turn(turn, turn);
+                let twist = new.sub(old);
 
                 // Friction comes last, which keeps stacks steadier.
-                let a: Wide3<W> = touch.middle.get();
-                let b = a + touch.between.get();
-                let slip =
-                    both.b.velocity + both.b.spin.cross(b) - both.a.velocity - both.a.spin.cross(a);
-                let [first, second] = tilt.along;
-                let sx = slip.dot(first).sub(touch.belt[0].get());
-                let sy = slip.dot(second).sub(touch.belt[1].get());
+                let [first, second] = frame.along;
+                let mut slips = [zero; 2];
+                for (i, along) in [first, second].into_iter().enumerate() {
+                    let [a, b, c, d] = &touch.slips;
+                    let from_points = Wide3::new(a[i].get(), b[i].get(), c[i].get()).dot(given);
+                    let speed = along.dot(apart.speed).sub(touch.belt[i].get());
+                    slips[i] = speed.add(from_points).add(d[i].get::<W>().mul(twist));
+                }
+                let [sx, sy] = slips;
                 let [xx, xy, yy] = touch.friction_mass.map(|m| m.get::<W>());
                 let old = touch.friction.map(|m| m.get::<W>());
                 let x = old[0].sub(xx.mul(sx).add(xy.mul(sy)));
@@ -906,9 +977,11 @@ unsafe fn hold_wide<W: Wide>(
                 let (x, y) = (x.mul(less), y.mul(less));
                 touch.friction[0].set(x);
                 touch.friction[1].set(y);
-                let friction = first * x.sub(old[0]) + second * y.sub(old[1]);
-                both.push(friction);
-                both.turn(a.cross(friction), b.cross(friction));
+                frame.give(
+                    &mut both,
+                    frame.normal * given.x + first * x.sub(old[0]) + second * y.sub(old[1]),
+                    frame.normal * twist + first * given.y + second * given.z,
+                );
             }
             both.write(head, states);
         }
@@ -954,11 +1027,12 @@ unsafe fn bounce_wide<W: Wide>(
                 let fly = work.flies.get_mut(head.first[3] as usize + t);
                 let part: W = fly.bounce.get();
                 let any = zero.less(part);
-                let mut tilt = Tilt::new(touch, &both);
+                let frame = Frame::of(touch);
+                let tilt = frame.tilt(&frame.apart(&both));
+                let (mut given, mut gave) = (Wide3::zero(), [zero; POINTS]);
                 let shift = Shift::<W>::known(touch);
-                let matrix = touch.tilt.get();
-                for ((spot, met), bounced) in spots.iter_mut().zip(&fly.speed).zip(&mut fly.bounced)
-                {
+                for (j, spot) in spots.iter_mut().enumerate() {
+                    let (met, bounced) = (fly.speed[j], &mut fly.bounced[j]);
                     let (x, y, old) = (spot.x.get(), spot.y.get(), spot.push.get::<W>());
                     let (total, back) = (spot.total.get::<W>(), bounced.get::<W>());
                     let met: W = met.get();
@@ -968,7 +1042,11 @@ unsafe fn bounce_wide<W: Wide>(
                     let bias = flies.pick(part.mul(met), bias);
                     // Lanes that do not bounce are not pushed.
                     let mass = any.pick(spot.mass.get(), zero);
-                    let speed = tilt.at(x, y);
+                    let mut speed = speed_at(tilt, x, y);
+                    for (i, gave) in gave.iter().enumerate().take(j) {
+                        let pair: W = touch.pairs[j * (j - 1) / 2 + i].get();
+                        speed = speed.add(pair.mul(*gave));
+                    }
                     let more = old.sub(mass.mul(speed.add(bias))).max(zero).sub(old);
                     // Of that, what still stops it.
                     let stops = mass.mul(speed).neg().max(zero).min(more.max(zero));
@@ -977,9 +1055,10 @@ unsafe fn bounce_wide<W: Wide>(
                     spot.push.set(old.add(more));
                     spot.total.set(total.add(more));
                     bounced.set(back.add(more.sub(stops)));
-                    tilt.push(&matrix, x, y, more);
+                    gave[j] = more;
+                    given = given + lever(spot, more);
                 }
-                tilt.finish(&mut both);
+                frame.give_points(&mut both, given);
             }
             both.write(head, states);
         }
@@ -1140,8 +1219,9 @@ unsafe fn prepare_wide<W: Wide>(
 
                 // How the bodies answer to a push at the middle and to turns about the directions
                 // along: each with the arms that it turns them by.
-                let tilt = Tilt::new(touch, &both);
-                let [arm_a, arm_b] = tilt.arms;
+                let frame = Frame::of(touch);
+                let tilt = frame.tilt(&frame.apart(&both));
+                let [arm_a, arm_b] = frame.middle.map(|m| m.cross(normal));
                 let (turn_a, turn_b) = (both.ia.times(arm_a), both.ib.times(arm_b));
                 let gain = turn_a + turn_b;
                 let (turn_x, turn_y) = (together.times(first), together.times(second));
@@ -1153,7 +1233,10 @@ unsafe fn prepare_wide<W: Wide>(
                     yz: first.dot(turn_y),
                     zz: second.dot(turn_y),
                 };
-                touch.tilt.set(matrix);
+                let of_normal = [gain, turn_x, turn_y].map(|turn| turn.dot(normal));
+                for (to, v) in touch.twists.iter_mut().zip(of_normal) {
+                    to.set(v);
+                }
                 let heavy = normal.dot(together.times(normal));
                 touch.twist_mass.set(one_over(heavy, zero.less(heavy)));
 
@@ -1161,10 +1244,18 @@ unsafe fn prepare_wide<W: Wide>(
                 let b = middle + between;
                 let (ax, ay) = (middle.cross(first), middle.cross(second));
                 let (bx, by) = (b.cross(first), b.cross(second));
-                let (ia, ib) = (&both.ia, &both.ib);
-                let xx = mass.add(ax.dot(ia.times(ax))).add(bx.dot(ib.times(bx)));
-                let yy = mass.add(ay.dot(ia.times(ay))).add(by.dot(ib.times(by)));
-                let xy = ax.dot(ia.times(ay)).add(bx.dot(ib.times(by)));
+                let (ax2, ay2) = (both.ia.times(ax), both.ia.times(ay));
+                let (bx2, by2) = (both.ib.times(bx), both.ib.times(by));
+                let xx = mass.add(ax.dot(ax2)).add(bx.dot(bx2));
+                let yy = mass.add(ay.dot(ay2)).add(by.dot(by2));
+                let xy = ax.dot(ay2).add(bx.dot(by2));
+                for (i, (a, b)) in [(ax2, bx2), (ay2, by2)].into_iter().enumerate() {
+                    let both = a + b;
+                    touch.slips[0][i].set(arm_a.dot(a).add(arm_b.dot(b)));
+                    touch.slips[1][i].set(both.dot(first));
+                    touch.slips[2][i].set(both.dot(second));
+                    touch.slips[3][i].set(both.dot(normal));
+                }
                 let det = xx.mul(yy).sub(xy.mul(xy));
                 let s = one_over(
                     det,
@@ -1175,25 +1266,26 @@ unsafe fn prepare_wide<W: Wide>(
                 touch.friction_mass[2].set(s.mul(xx));
 
                 let mut speeds = [Eight::default(); POINTS];
+                let mut answers = [Wide3::zero(); POINTS];
                 for (p, spot) in spots.iter_mut().enumerate() {
                     let is = W::all(p as f32).less(counts);
                     let from = points[p] - middle;
                     let (x, y) = (is.and(from.dot(first)), is.and(from.dot(second)));
-                    let twice = |a: W, b: W| a.add(a).mul(b);
-                    let heavy = matrix
-                        .xx
-                        .add(matrix.yy.mul(y).mul(y))
-                        .add(matrix.zz.mul(x).mul(x))
-                        .add(twice(matrix.xy, y))
-                        .sub(twice(matrix.xz, x))
-                        .sub(twice(matrix.yz, x.mul(y)));
+                    // What the contact does when it is pushed there: from it follow the speeds at this
+                    // point and at the ones before.
+                    let answer = matrix.times(Wide3::new(one, y, x.neg()));
+                    let heavy = speed_at(answer, x, y);
+                    for (q, before) in answers.iter().enumerate().take(p) {
+                        touch.pairs[p * (p - 1) / 2 + q].set(is.and(speed_at(*before, x, y)));
+                    }
+                    answers[p] = answer;
                     spot.x.set(x);
                     spot.y.set(y);
                     spot.gap.set(gaps[p]);
                     spot.total.set(zero);
                     spot.mass.set(one_over(heavy, is.and(zero.less(heavy))));
                     spot.lever.set(x.mul(x).add(y.mul(y)).sqrt());
-                    speeds[p].set(tilt.at(x, y));
+                    speeds[p].set(speed_at(tilt, x, y));
                 }
 
                 if head.rolls {

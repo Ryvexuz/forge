@@ -113,8 +113,10 @@ pub struct Scratch {
 /// How long the parts of a step took, in milliseconds, all substeps together.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Times {
-    /// Reading the bodies, and sorting contacts into eights.
+    /// Reading the bodies.
     pub begin: f32,
+    /// Sorting contacts into eights.
+    pub arrange: f32,
     pub prepare: f32,
     /// Gravity and the warm start.
     pub drive: f32,
@@ -122,14 +124,17 @@ pub struct Times {
     pub advance: f32,
     pub hold: f32,
     pub bounce: f32,
-    /// Writing back.
+    /// Writing back to contacts and joints.
     pub store: f32,
+    /// And to bodies.
+    pub end: f32,
 }
 
 impl Times {
-    pub fn all(&self) -> [(&'static str, f32); 8] {
+    pub fn all(&self) -> [(&'static str, f32); 10] {
         [
             ("begin", self.begin),
+            ("arrange", self.arrange),
             ("prepare", self.prepare),
             ("drive", self.drive),
             ("push", self.push),
@@ -137,6 +142,7 @@ impl Times {
             ("hold", self.hold),
             ("bounce", self.bounce),
             ("store", self.store),
+            ("end", self.end),
         ]
     }
 }
@@ -718,6 +724,7 @@ fn go(
     let colours = || plan.each[..plan.used].iter();
 
     stage(Stage::Begin, &plan.bodies);
+    clock.lap(&mut times.begin);
     stage(Stage::Brief, &plan.lists);
     stage(Stage::Arrange, &plan.colours);
     // SAFETY: this thread is the only one that does something between the stages.
@@ -730,7 +737,7 @@ fn go(
         bounces |= colour.bounces();
         *work = colour.work();
     }
-    clock.lap(&mut times.begin);
+    clock.lap(&mut times.arrange);
     stage(Stage::Prepare, &plan.all);
     joints(Stage::Prepare);
     let which = last.contacts.iter().chain(&last.surfaces).copied();
@@ -780,6 +787,7 @@ fn go(
     stage(Stage::Store, &plan.all);
     // SAFETY: as above.
     overflow.store(unsafe { run.contacts.part(0, run.contacts.len()) });
-    stage(Stage::End, &plan.bodies);
     clock.lap(&mut times.store);
+    stage(Stage::End, &plan.bodies);
+    clock.lap(&mut times.end);
 }

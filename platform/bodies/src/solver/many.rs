@@ -155,10 +155,16 @@ fn tumble<W: Wide>(states: &mut [State], tumbles: &[Tumble], which: u8, h: f32) 
         let x = Wide3::new(i.xx, i.xy, i.xz);
         let y = Wide3::new(i.xy, i.yy, i.yz);
         let z = Wide3::new(i.xz, i.yz, i.zz);
-        let column = |c: Wide3<W>, unit: Wide3<W>| c * two + (unit + m.cross(c)) * h;
-        let a = column(x, Wide3::new(zero, l.z.neg(), l.y));
-        let b = column(y, Wide3::new(l.z, zero, l.x.neg()));
-        let c = column(z, Wide3::new(l.y.neg(), l.x, zero));
+        let units = [
+            Wide3::new(zero, l.z.neg(), l.y),
+            Wide3::new(l.z, zero, l.x.neg()),
+            Wide3::new(l.y.neg(), l.x, zero),
+        ];
+        let mut columns = [x, y, z];
+        for (c, unit) in columns.iter_mut().zip(units) {
+            *c = *c * two + (unit + m.cross(*c)) * h;
+        }
+        let [a, b, c] = columns;
         let bc = b.cross(c);
         let det = a.dot(bc);
         let s = zero.less(det.abs()).pick(W::all(1.0).div(det), zero);
