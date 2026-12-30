@@ -209,13 +209,18 @@ pub struct Apart {
 /// How far `b`, which stands at `b_in_a`, is from `a`. `cache` makes it quicker if it comes from the
 /// same two a moment ago.
 pub fn distance(a: &Cloud, b: &Cloud, b_in_a: &Pose, cache: &mut Cache) -> Apart {
-    let cores = cores(a, b, &b_in_a.into(), cache, f64::INFINITY);
-    let (ra, rb) = (f64::from(a.radius), f64::from(b.radius));
-    Apart {
-        gap: (cores.gap - ra - rb) as f32,
-        normal: cores.normal.into(),
-        a: (cores.a + cores.normal * ra).into(),
-        b: (cores.b - cores.normal * rb).into(),
+    Apart::of(&cores(a, b, &b_in_a.into(), cache, f64::INFINITY), a, b)
+}
+
+impl Apart {
+    pub(crate) fn of(cores: &Cores, a: &Cloud, b: &Cloud) -> Self {
+        let (ra, rb) = (f64::from(a.radius), f64::from(b.radius));
+        Self {
+            gap: (cores.gap - ra - rb) as f32,
+            normal: cores.normal.into(),
+            a: (cores.a + cores.normal * ra).into(),
+            b: (cores.b - cores.normal * rb).into(),
+        }
     }
 }
 

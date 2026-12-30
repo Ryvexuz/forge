@@ -701,7 +701,7 @@ impl<'a> Mover<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::body::Kind;
     use crate::distance::tests::{corners_only, turn};
@@ -830,14 +830,14 @@ mod tests {
     }
 
     /// Bodies with one collider each, put together by hand.
-    struct Scene {
-        bodies: Vec<Body>,
-        colliders: Vec<Collider>,
-        broad: Broad,
+    pub struct Scene {
+        pub bodies: Vec<Body>,
+        pub colliders: Vec<Collider>,
+        pub broad: Broad,
     }
 
     impl Scene {
-        fn new() -> Self {
+        pub fn new() -> Self {
             Self {
                 bodies: Vec::new(),
                 colliders: Vec::new(),
@@ -845,7 +845,7 @@ mod tests {
             }
         }
 
-        fn add(&mut self, kind: Kind, shape: Shape, pose: Pose) -> usize {
+        pub fn add(&mut self, kind: Kind, shape: Shape, pose: Pose) -> usize {
             let index = self.bodies.len() as u32;
             let mass = shape.mass(1000.0);
             let (inner, outer) = shape.inner_and_outer(mass.centre);

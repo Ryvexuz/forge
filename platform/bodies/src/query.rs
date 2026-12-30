@@ -1,0 +1,509 @@
+//! Questions to everything there is: what a ray or a moving shape meets, what is in a place, what is
+//! closest.
+//!
+//! Who asks says which colliders count, with a function: `|_, collider| !collider.sensor` for all that
+//! holds things. Of two that are met at the same moment, or are equally close, the one with the lower
+//! number is given, so that the answer never depends on how the trees grew.
+
+use threads::Pool;
+
+use crate::body::Body;
+use crate::broad::Broad;
+use crate::cast::{Cast, Hit, Near};
+use crate::collider::Collider;
+use crate::distance::Apart;
+use crate::math::{Aabb, Pose, Vec3, boxed};
+use crate::shape::Shape;
+use crate::tree::{Line, Tree};
+
+/// Boxes are met this much earlier than what is in them, so that rounding hides nobody.
+const EARLIER: f32 = 1e-4;
+/// So many rays go to a thread at once.
+const RAYS: usize = 32;
+
+/// All colliders and where they are.
+#[derive(Clone, Copy)]
+pub struct Space<'a> {
+    pub colliders: &'a [Collider],
+    pub bodies: &'a [Body],
+    pub broad: &'a Broad,
+}
+
+/// What was met, and where.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Found {
+    pub collider: u32,
+    pub hit: Hit,
+}
+
+/// One of many that are asked for together.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ray {
+    pub from: Vec3,
+    pub way: Vec3,
+    /// How many times `way` it goes at most.
+    pub most: f32,
+    /// The answer.
+    pub found: Option<Found>,
+}
+
+impl Ray {
+    pub fn new(from: Vec3, way: Vec3, most: f32) -> Self {
+        Self {
+            from,
+            way,
+            most,
+            found: None,
+        }
+    }
+}
+
+impl Space<'_> {
+    fn pose(&self, collider: &Collider) -> &Pose {
+        &self.bodies[collider.body as usize].pose
+    }
+
+    /// The first thing that a ray meets. See [`Shape::ray`] for one that begins inside of something.
+    pub fn ray(
+        &self,
+        from: Vec3,
+        way: Vec3,
+        most: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+    ) -> Option<Found> {
+        let line = Line::new(from, way, Vec3::splat(EARLIER));
+        self.first(&line, most, |index, most| {
+            let collider = &self.colliders[index as usize];
+            if !wants(index, collider) {
+                return None;
+            }
+            (collider.shape).ray_at(self.pose(collider), from, way, most)
+        })
+    }
+
+    /// Whether a ray meets anything at all, which is quicker than what it meets first.
+    pub fn ray_meets(
+        &self,
+        from: Vec3,
+        way: Vec3,
+        most: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+    ) -> bool {
+        let line = Line::new(from, way, Vec3::splat(EARLIER));
+        let mut meets = false;
+        self.along(&line, most, |index, most| {
+            let collider = &self.colliders[index as usize];
+            meets = wants(index, collider)
+                && (collider.shape)
+                    .ray_at(self.pose(collider), from, way, most)
+                    .is_some();
+            if meets { -1.0 } else { most }
+        });
+        meets
+    }
+
+    /// Everything that a ray meets, each collider once, in the order in which it comes to them.
+    pub fn ray_all(
+        &self,
+        from: Vec3,
+        way: Vec3,
+        most: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+        found: &mut Vec<Found>,
+    ) {
+        let line = Line::new(from, way, Vec3::splat(EARLIER));
+        found.clear();
+        self.along(&line, most, |index, most| {
+            let collider = &self.colliders[index as usize];
+            if wants(index, collider) {
+                let hit = (collider.shape).ray_at(self.pose(collider), from, way, most);
+                found.extend(hit.map(|hit| Found {
+                    collider: index,
+                    hit,
+                }));
+            }
+            most
+        });
+        in_order(found);
+    }
+
+    /// Asks [`Space::ray`] for each of them, side by side, and writes the answers into them.
+    pub fn rays(
+        &self,
+        pool: &Pool,
+        rays: &mut [Ray],
+        wants: impl Fn(u32, &Collider) -> bool + Sync,
+    ) {
+        pool.change(rays, RAYS, |ray| {
+            ray.found = self.ray(ray.from, ray.way, ray.most, &wants);
+        });
+    }
+
+    /// The first thing that a shape meets which begins at `pose` and moves without turning.
+    pub fn cast(
+        &self,
+        mover: &Shape,
+        pose: &Pose,
+        cast: &Cast,
+        wants: impl Fn(u32, &Collider) -> bool,
+    ) -> Option<Found> {
+        self.first(&line_of(mover, pose, cast), cast.most, |index, most| {
+            self.cast_at(mover, pose, &Cast { most, ..*cast }, index, &wants)
+        })
+    }
+
+    /// Everything that a shape meets on its way, each collider once, in the order in which it comes to
+    /// them, as if none of them stopped it.
+    pub fn cast_all(
+        &self,
+        mover: &Shape,
+        pose: &Pose,
+        cast: &Cast,
+        wants: impl Fn(u32, &Collider) -> bool,
+        found: &mut Vec<Found>,
+    ) {
+        found.clear();
+        self.along(&line_of(mover, pose, cast), cast.most, |index, most| {
+            let hit = self.cast_at(mover, pose, cast, index, &wants);
+            found.extend(hit.map(|hit| Found {
+                collider: index,
+                hit,
+            }));
+            most
+        });
+        in_order(found);
+    }
+
+    fn cast_at(
+        &self,
+        mover: &Shape,
+        pose: &Pose,
+        cast: &Cast,
+        index: u32,
+        wants: &impl Fn(u32, &Collider) -> bool,
+    ) -> Option<Hit> {
+        let collider = &self.colliders[index as usize];
+        if !wants(index, collider) {
+            return None;
+        }
+        let place = self.pose(collider);
+        let way = place.way_in(cast.way);
+        let hit = (collider.shape).cast(mover, &place.seen(pose), &Cast { way, ..*cast })?;
+        Some(hit.out_of(place))
+    }
+
+    /// All colliders that a shape at `pose` touches or comes within `reach` of, in rising order.
+    pub fn overlaps(
+        &self,
+        shape: &Shape,
+        pose: &Pose,
+        reach: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+        found: &mut Vec<u32>,
+    ) {
+        let area = boxed(shape.bounds(), pose).expand(reach + EARLIER);
+        self.inside(&area, found, |index, collider| {
+            wants(index, collider) && {
+                let place = self.pose(collider);
+                collider.shape.overlaps(shape, &place.seen(pose), reach)
+            }
+        });
+    }
+
+    /// All colliders whose boxes overlap `area`, in rising order. The boxes are as small as they can be
+    /// for how the colliders stand now.
+    pub fn in_box(
+        &self,
+        area: &Aabb,
+        wants: impl Fn(u32, &Collider) -> bool,
+        found: &mut Vec<u32>,
+    ) {
+        self.inside(area, found, |index, collider| {
+            wants(index, collider)
+                && boxed(collider.shape.bounds(), self.pose(collider)).overlaps(*area)
+        });
+    }
+
+    fn inside(&self, area: &Aabb, found: &mut Vec<u32>, wants: impl Fn(u32, &Collider) -> bool) {
+        found.clear();
+        for tree in self.broad.trees() {
+            tree.overlapping(area, |index| {
+                if wants(index, &self.colliders[index as usize]) {
+                    found.push(index);
+                }
+                true
+            });
+        }
+        found.sort_unstable();
+    }
+
+    /// The closest point of anything, not farther away than `most`, and whose it is. Inside of something
+    /// it is the nearest way out, and whatever is deepest around counts as closest.
+    pub fn closest(
+        &self,
+        to: Vec3,
+        most: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+    ) -> Option<(u32, Near)> {
+        let area = Aabb::new(to, to);
+        self.nearest(
+            &area,
+            most,
+            |near: &Near| near.gap,
+            |index, most| {
+                let collider = &self.colliders[index as usize];
+                let place = self.pose(collider);
+                let near = wants(index, collider)
+                    .then(|| collider.shape.closest(place.point_in(to), most))??;
+                Some(Near {
+                    point: place.point(near.point),
+                    normal: place.way(near.normal),
+                    ..near
+                })
+            },
+        )
+    }
+
+    /// What a shape at `pose` is closest to, not farther away than `most`. In the answer that is the first
+    /// and the shape the second.
+    pub fn closest_to(
+        &self,
+        shape: &Shape,
+        pose: &Pose,
+        most: f32,
+        wants: impl Fn(u32, &Collider) -> bool,
+    ) -> Option<(u32, Apart)> {
+        let area = boxed(shape.bounds(), pose);
+        self.nearest(
+            &area,
+            most,
+            |apart: &Apart| apart.gap,
+            |index, most| {
+                let collider = &self.colliders[index as usize];
+                let place = self.pose(collider);
+                let apart = wants(index, collider)
+                    .then(|| collider.shape.apart(shape, &place.seen(pose), most))??;
+                Some(Apart {
+                    gap: apart.gap,
+                    normal: place.way(apart.normal),
+                    a: place.point(apart.a),
+                    b: place.point(apart.b),
+                })
+            },
+        )
+    }
+
+    fn nearest<T: Copy>(
+        &self,
+        area: &Aabb,
+        most: f32,
+        gap: impl Fn(&T) -> f32,
+        ask: impl Fn(u32, f32) -> Option<T>,
+    ) -> Option<(u32, T)> {
+        let mut best: Option<(u32, T)> = None;
+        for tree in self.broad.trees() {
+            // Whatever overlaps is asked, however deep the best is in something already.
+            let reach = best.map_or(most, |best| gap(&best.1)).max(0.0) + EARLIER;
+            tree.near(area, reach, |index, reach| {
+                let limit = best.map_or(most, |best| gap(&best.1));
+                let Some(found) = ask(index, limit) else {
+                    return reach;
+                };
+                let better = best.is_none_or(|(other, best)| {
+                    let (new, old) = (gap(&found), gap(&best));
+                    new < old || new == old && index < other
+                });
+                if better {
+                    best = Some((index, found));
+                }
+                gap(&found).max(0.0).min(limit.max(0.0)) + EARLIER
+            });
+        }
+        best
+    }
+
+    /// Goes through the trees along a line. `each` is asked and answers as in [`Tree::along`].
+    fn along(&self, line: &Line, most: f32, mut each: impl FnMut(u32, f32) -> f32) {
+        let mut most = most;
+        let trees: &[Tree; 3] = self.broad.trees();
+        for tree in trees {
+            if most < 0.0 {
+                return;
+            }
+            tree.along(line, most, |index, now| {
+                most = each(index, now);
+                most
+            });
+        }
+    }
+
+    fn first(
+        &self,
+        line: &Line,
+        most: f32,
+        ask: impl Fn(u32, f32) -> Option<Hit>,
+    ) -> Option<Found> {
+        let mut best: Option<Found> = None;
+        self.along(line, most, |index, most| {
+            let Some(hit) = ask(index, most) else {
+                return most;
+            };
+            let better = best.is_none_or(|best| {
+                hit.part < best.hit.part || hit.part == best.hit.part && index < best.collider
+            });
+            if better {
+                best = Some(Found {
+                    collider: index,
+                    hit,
+                });
+            }
+            most.min(hit.part)
+        });
+        best
+    }
+}
+
+/// The line of the middle of a moving shape's box, which meets boxes that are larger by that box.
+fn line_of(mover: &Shape, pose: &Pose, cast: &Cast) -> Line {
+    let area = boxed(mover.bounds(), pose);
+    let reach = area.extents() + Vec3::splat(cast.gap + EARLIER);
+    Line::new(area.center(), cast.way, reach)
+}
+
+fn in_order(found: &mut [Found]) {
+    found.sort_unstable_by(|a, b| {
+        let first = a.hit.part.total_cmp(&b.hit.part);
+        first.then(a.collider.cmp(&b.collider))
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::body::Kind;
+    use crate::cast::tests::any;
+    use crate::distance::tests::turn;
+    use crate::surface::Height;
+    use crate::sweep::tests::Scene;
+    use crate::tree::tests::Dice;
+
+    /// Every question, against asking each collider by itself.
+    #[test]
+    fn finds_what_asking_everybody_finds() {
+        let mut dice = Dice::new(41);
+        let mut scene = Scene::new();
+        let heights: Vec<f32> = (0..144).map(|_| dice.range(-1.0, 1.0)).collect();
+        let hills = Height::new(&heights, 12, Vec3::new(30.0, 1.0, 30.0)).expect("hills");
+        scene.add(Kind::Static, Shape::Height(hills.into()), Pose::IDENTITY);
+        for i in 0..300 {
+            let kind = [Kind::Static, Kind::Kinematic, Kind::Dynamic][i % 3];
+            let pose = Pose::new(dice.vec(12.0), turn(&mut dice));
+            let at = scene.add(kind, any(&mut dice), pose);
+            scene.colliders[at].sensor = i % 5 == 0;
+        }
+        let space = Space {
+            colliders: &scene.colliders,
+            bodies: &scene.bodies,
+            broad: &scene.broad,
+        };
+        let pose = |c: &Collider| space.bodies[c.body as usize].pose;
+        let mut rays = Vec::new();
+        for round in 0..400 {
+            let sensors = round % 2 == 0;
+            let wants = |_: u32, c: &Collider| sensors || !c.sensor;
+            let everybody = || {
+                let all = space.colliders.iter().enumerate();
+                all.filter(|(i, c)| wants(*i as u32, c))
+                    .map(|(i, c)| (i as u32, c))
+            };
+            let (from, way) = (dice.vec(14.0), dice.vec(1.0));
+            let most = dice.range(0.0, 30.0);
+
+            let mut expected: Vec<_> = everybody()
+                .filter_map(|(collider, c)| {
+                    let hit = c.shape.ray_at(&pose(c), from, way, most)?;
+                    Some(Found { collider, hit })
+                })
+                .collect();
+            in_order(&mut expected);
+            let mut found = Vec::new();
+            space.ray_all(from, way, most, wants, &mut found);
+            assert_eq!(found, expected);
+            let first = space.ray(from, way, most, wants);
+            assert_eq!(first, expected.first().copied());
+            assert_eq!(space.ray_meets(from, way, most, wants), first.is_some());
+            if sensors {
+                let mut ray = Ray::new(from, way, most);
+                rays.push((ray, first));
+                ray.found = first;
+            }
+
+            let (mover, start) = (any(&mut dice), Pose::new(from, turn(&mut dice)));
+            let cast = Cast::new(way, most);
+            let mut expected: Vec<_> = everybody()
+                .filter_map(|(collider, c)| {
+                    let place = pose(c);
+                    let way = place.way_in(way);
+                    let hit = c
+                        .shape
+                        .cast(&mover, &place.seen(&start), &Cast { way, ..cast })?;
+                    Some(Found {
+                        collider,
+                        hit: hit.out_of(&place),
+                    })
+                })
+                .collect();
+            in_order(&mut expected);
+            space.cast_all(&mover, &start, &cast, wants, &mut found);
+            assert_eq!(found, expected);
+            // Told of an earlier hit it stops looking earlier, so digits at the end may differ.
+            match (space.cast(&mover, &start, &cast, wants), expected.first()) {
+                (Some(a), Some(b)) => assert!((a.hit.part - b.hit.part).abs() < 1e-4),
+                (a, b) => assert!(a.is_none() && b.is_none()),
+            }
+
+            let mut found = Vec::new();
+            let expected =
+                everybody().filter(|(_, c)| c.shape.overlaps(&mover, &pose(c).seen(&start), 0.5));
+            let expected: Vec<_> = expected.map(|(i, _)| i).collect();
+            space.overlaps(&mover, &start, 0.5, wants, &mut found);
+            assert_eq!(found, expected);
+
+            let area = dice.area(10.0);
+            let expected = everybody()
+                .filter(|(_, c)| boxed(c.shape.bounds(), &pose(c)).overlaps(area))
+                .map(|(i, _)| i);
+            let expected: Vec<_> = expected.collect();
+            space.in_box(&area, wants, &mut found);
+            assert_eq!(found, expected);
+
+            let gaps = everybody().filter_map(|(_, c)| {
+                let near = c.shape.closest(pose(c).point_in(from), most)?;
+                Some(near.gap)
+            });
+            let expected = gaps.min_by(f32::total_cmp);
+            let found = space.closest(from, most, wants);
+            assert_eq!(found.map(|(_, near)| near.gap), expected);
+            if let Some((_, near)) = found {
+                assert!((near.point.distance(from) - near.gap.abs()).abs() < 1e-5);
+            }
+            let gaps = everybody().filter_map(|(_, c)| {
+                let apart = c.shape.apart(&mover, &pose(c).seen(&start), most)?;
+                Some(apart.gap)
+            });
+            let expected = gaps.min_by(f32::total_cmp);
+            let found = space.closest_to(&mover, &start, most, wants);
+            assert_eq!(found.is_some(), expected.is_some());
+            if let (Some((_, apart)), Some(gap)) = (found, expected) {
+                assert!((apart.gap - gap).abs() < 1e-5);
+            }
+        }
+        for pool in [Pool::one(), Pool::new(6)] {
+            let mut many: Vec<Ray> = rays.iter().map(|(ray, _)| *ray).collect();
+            space.rays(&pool, &mut many, |_, _| true);
+            for (ray, (_, expected)) in many.iter().zip(&rays) {
+                assert_eq!(ray.found, *expected);
+            }
+        }
+    }
+}

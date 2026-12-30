@@ -6,6 +6,7 @@
 mod bits;
 pub mod body;
 pub mod broad;
+pub mod cast;
 pub mod collide;
 pub mod collider;
 pub mod contact;
@@ -17,6 +18,7 @@ pub mod island;
 pub mod joint;
 pub mod manifold;
 pub mod math;
+pub mod query;
 pub mod refresh;
 pub mod shape;
 pub mod shared;
