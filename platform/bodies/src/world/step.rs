@@ -53,6 +53,8 @@ struct Finished {
     /// For how long it was still, or below zero if not long enough to sleep.
     still: f32,
     island: u32,
+    /// It has joints, so it only rests together with all of its island.
+    jointed: bool,
     /// One of its colliders left its box in the tree.
     left: bool,
 }
@@ -60,8 +62,6 @@ struct Finished {
 /// What the bodies of an island say about sleeping.
 #[derive(Debug, Clone, Copy)]
 struct Resting {
-    /// None of it is awake: what was split off it rests already.
-    none: bool,
     all: bool,
     longest: f32,
 }
@@ -289,6 +289,7 @@ impl World {
                 Finished {
                     still: if enough { body.still } else { -1.0 },
                     island: body.island,
+                    jointed: !body.joints.is_empty(),
                     left: body.roam < 0.0,
                 }
             },
@@ -385,12 +386,12 @@ impl World {
     }
 
     fn rest_islands(&mut self, scratch: &mut Scratch) {
+        let alone = self.config.rest_alone;
         let islands = &mut scratch.islands;
         islands.clear();
         islands.resize(
             self.islands.end(),
             Resting {
-                none: true,
                 all: true,
                 longest: -1.0,
             },
@@ -398,18 +399,19 @@ impl World {
         for finished in &scratch.bodies {
             if finished.island != NONE {
                 let island = &mut islands[finished.island as usize];
-                island.none = false;
                 island.all &= finished.still >= 0.0;
-                island.longest = island.longest.max(finished.still);
+                // Who can rest alone does not wait for an island to be split.
+                if !alone || finished.jointed {
+                    island.longest = island.longest.max(finished.still);
+                }
             }
         }
         scratch.alone.clear();
-        if self.config.rest_alone {
+        if alone {
             for (finished, &index) in scratch.bodies.iter().zip(&self.awake) {
                 if finished.still >= 0.0
                     && finished.island != NONE
-                    && !islands[finished.island as usize].all
-                    && self.bodies[index as usize].joints.is_empty()
+                    && (islands[finished.island as usize].all || !finished.jointed)
                 {
                     scratch.alone.push(index);
                 }
@@ -421,15 +423,13 @@ impl World {
             if !island.awake || island.bodies.is_empty() {
                 continue;
             }
-            if resting.none {
-                self.rest_island(id as u32);
-                continue;
-            }
-            if resting.longest < 0.0 {
-                continue;
-            }
-            if island.parted && island.bodies.len() > 1 {
-                scratch.could_split.push((resting.longest, id as u32));
+            if alone && resting.all {
+                // Whoever of it is still awake rests below.
+                self.islands.set_awake(id as u32, false);
+            } else if island.parted && island.bodies.len() > 1 {
+                if resting.longest >= 0.0 {
+                    scratch.could_split.push((resting.longest, id as u32));
+                }
             } else if resting.all {
                 self.rest_island(id as u32);
             }
