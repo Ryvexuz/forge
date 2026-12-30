@@ -353,10 +353,11 @@ fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3, mut size: f32) -
     // Along no way are they farther apart than any two of their points are, so those found last rule
     // out most ways without a look at the shapes. What is better by a millionth of a metre is not.
     const BETTER: f32 = 1e-6;
+    const ENDS: f32 = 2e-3;
     let mut own = on_b - on_a;
     let mut seen = [own; 8];
     let mut looks = 0;
-    while size > 2e-4 {
+    while size > ENDS {
         let (x, y) = square(normal);
         // Where two pairs of points say the same the ground falls off to both sides, and the way up may
         // lie between any of the eight: along the ridge.
@@ -386,6 +387,61 @@ fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3, mut size: f32) -
         }
         size *= if better.0 == normal { 0.4 } else { 1.6 };
         (normal, own) = (better.0.normalize(), better.1);
+    }
+    peak(a, b, b_in_a, (normal, most), seen)
+}
+
+/// The best way out near one that is almost it. What the pairs of points in `seen` leave as the best
+/// one can be worked out, and a look there either agrees or brings a pair that says more. So sharp
+/// ridges end in the same place wherever the climb began.
+fn peak(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    (mut normal, mut most): (Vec3, f32),
+    mut seen: [Vec3; 8],
+) -> Vec3 {
+    const NEAR: f32 = 0.995;
+    for _ in 0..8 {
+        let least = |way: Vec3| seen.iter().fold(f32::MAX, |m, d| m.min(d.dot(way)));
+        let mut best = (normal, most + 1e-6);
+        let mut try_way = |way: Vec3| {
+            let long = way.length();
+            if long > 1e-7 {
+                let way = way * (1.0 / long);
+                let gap = least(way);
+                if gap > best.1 && way.dot(normal) > NEAR {
+                    best = (way, gap);
+                }
+            }
+        };
+        for (i, &p) in seen.iter().enumerate() {
+            try_way(p);
+            for (j, &q) in seen.iter().enumerate().skip(i + 1) {
+                let along = q - p;
+                let long = along.length_sq();
+                if long < 1e-10 {
+                    continue;
+                }
+                try_way(p - along * (p.dot(along) / long));
+                for &r in &seen[j + 1..] {
+                    let way = along.cross(r - p);
+                    try_way(if way.dot(normal) < 0.0 { -way } else { way });
+                }
+            }
+        }
+        if best.0 == normal {
+            break;
+        }
+        let (gap, on_a, on_b) = apart(a, b, b_in_a, best.0);
+        let useless = (0..seen.len()).max_by(|&i, &j| {
+            let far = |i: usize| seen[i].dot(best.0);
+            far(i).total_cmp(&far(j))
+        });
+        seen[useless.unwrap_or(0)] = on_b - on_a;
+        if gap > most {
+            (normal, most) = (best.0, gap);
+        }
     }
     normal
 }
