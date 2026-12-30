@@ -5,6 +5,7 @@
 
 pub mod body;
 pub mod broad;
+pub mod collide;
 pub mod collider;
 pub mod contact;
 pub mod graph;

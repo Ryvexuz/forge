@@ -1,0 +1,461 @@
+//! All pairs of shapes against brute force and against what a user would notice.
+
+use std::sync::Arc;
+
+use super::*;
+use crate::hull::Hull;
+use crate::math::{Quat, unit};
+use crate::shape::{Capsule, Sphere};
+use crate::tuning::{SLOP, SPECULATIVE};
+
+/// The same numbers in every run.
+pub struct Dice(u64);
+
+impl Dice {
+    pub fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    /// From -1 to 1.
+    pub fn one(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 40) as f32 / (1 << 23) as f32 - 1.0
+    }
+    pub fn vec(&mut self) -> Vec3 {
+        Vec3::new(self.one(), self.one(), self.one())
+    }
+    pub fn way(&mut self) -> Vec3 {
+        loop {
+            let v = self.vec();
+            if v.length_sq() < 1.0
+                && let Some(v) = v.try_normalize(0.01)
+            {
+                return v;
+            }
+        }
+    }
+    pub fn turn(&mut self) -> Quat {
+        loop {
+            let q = Quat::new(self.one(), self.one(), self.one(), self.one());
+            if q.norm_sq() < 1.0 && q.norm_sq() > 0.01 {
+                return unit(q);
+            }
+        }
+    }
+}
+
+fn cube(x: f32, y: f32, z: f32) -> Shape {
+    Shape::Hull(Arc::new(Hull::cube(Vec3::new(x, y, z)).unwrap()))
+}
+
+fn ball(radius: f32) -> Shape {
+    Shape::Sphere(Sphere {
+        centre: Vec3::ZERO,
+        radius,
+    })
+}
+
+fn capsule(half: f32, radius: f32) -> Shape {
+    Shape::Capsule(Capsule {
+        a: Vec3::X * -half,
+        b: Vec3::X * half,
+        radius,
+    })
+}
+
+fn at(x: f32, y: f32, z: f32) -> Pose {
+    Pose::new(Vec3::new(x, y, z), Quat::IDENTITY)
+}
+
+/// The rotation by `degrees` about an axis.
+fn about(axis: Vec3, degrees: f32) -> Quat {
+    let half = 0.5 * degrees.to_radians();
+    let v = axis.normalize() * half.sin();
+    Quat::new(half.cos(), v.x, v.y, v.z)
+}
+
+fn touch(a: &Shape, b: &Shape, b_in_a: &Pose) -> LocalManifold {
+    let mut out = LocalManifold::default();
+    convex(a, b, b_in_a, &mut Cache::Nothing, &mut out);
+    out
+}
+
+/// The points that a shape is the hull of, less its radius.
+fn core(shape: &Shape) -> (Vec<Vec3>, f32) {
+    match shape {
+        Shape::Sphere(s) => (vec![s.centre], s.radius),
+        Shape::Capsule(c) => (vec![c.a, c.b], c.radius),
+        Shape::Hull(h) => (h.corners.clone(), 0.0),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("not convex"),
+    }
+}
+
+/// How far `b` is from `a` along `way`.
+fn gap_along(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> f32 {
+    let ((a, ra), (b, rb)) = (core(a), core(b));
+    let far = a.iter().fold(f32::MIN, |m, p| m.max(p.dot(way)));
+    let near = b
+        .iter()
+        .fold(f32::MAX, |m, &p| m.min(b_in_a.point(p).dot(way)));
+    near - far - ra - rb
+}
+
+/// How far apart two shapes are, or how much they overlap at least, by trying every direction that
+/// can be the one: square to a face, to two edges, to an edge and through a corner, or through two
+/// corners.
+fn best_gap(a: &Shape, b: &Shape, b_in_a: &Pose) -> f32 {
+    let edges = |s: &Shape| match s {
+        Shape::Hull(h) => (0..h.edges.len()).step_by(2).map(|e| h.ends(e)).collect(),
+        Shape::Capsule(c) => vec![(c.a, c.b)],
+        _ => Vec::new(),
+    };
+    let mut ways: Vec<Vec3> = Vec::new();
+    if let Shape::Hull(h) = a {
+        ways.extend(h.planes.iter().map(|p| p.normal));
+    }
+    if let Shape::Hull(h) = b {
+        ways.extend(h.planes.iter().map(|p| b_in_a.way(p.normal)));
+    }
+    let corners_a = core(a).0;
+    let corners_b: Vec<Vec3> = core(b).0.iter().map(|&p| b_in_a.point(p)).collect();
+    let edges_a = edges(a);
+    let edges_b: Vec<_> = edges(b)
+        .iter()
+        .map(|e| (b_in_a.point(e.0), b_in_a.point(e.1)))
+        .collect();
+    for &p in &corners_a {
+        ways.extend(corners_b.iter().map(|&q| q - p));
+        ways.extend(edges_b.iter().map(|e| closest_on_segment(e.0, e.1, p) - p));
+    }
+    for &p in &corners_b {
+        ways.extend(edges_a.iter().map(|e| closest_on_segment(e.0, e.1, p) - p));
+    }
+    for u in &edges_a {
+        let u = (u.1 - u.0).normalize();
+        ways.extend(
+            edges_b
+                .iter()
+                .filter_map(|v| u.cross((v.1 - v.0).normalize()).try_normalize(0.006)),
+        );
+    }
+    let size = ways.iter().fold(0f32, |m, w| m.max(w.length()));
+    ways.iter()
+        .filter_map(|w| w.try_normalize(1e-3 * size))
+        .flat_map(|w| [w, -w])
+        .fold(f32::MIN, |m, w| m.max(gap_along(a, b, b_in_a, w)))
+}
+
+/// How far `p` is outside of a shape; at most that much, near corners.
+fn outside(shape: &Shape, p: Vec3) -> f32 {
+    match shape {
+        Shape::Sphere(s) => p.distance(s.centre) - s.radius,
+        Shape::Capsule(c) => p.distance(closest_on_segment(c.a, c.b, p)) - c.radius,
+        Shape::Hull(h) => h
+            .planes
+            .iter()
+            .fold(f32::MIN, |m, plane| m.max(plane.distance(p))),
+        #[allow(unreachable_patterns)]
+        _ => unreachable!("not convex"),
+    }
+}
+
+/// What must hold for whatever comes out.
+fn check(a: &Shape, b: &Shape, b_in_a: &Pose, out: &LocalManifold, size: f32) {
+    let small = 2e-5 * size;
+    let about = || format!("{:?}\n{:?}\n{b_in_a:?}\n{out:?}", a.bounds(), b.bounds());
+    if out.count == 0 {
+        return;
+    }
+    assert!((out.normal.length() - 1.0).abs() < 1e-4, "{}", about());
+    let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+    assert!(least <= SPECULATIVE, "{}", about());
+    for (i, p) in out.points().iter().enumerate() {
+        // Halfway between the surfaces: on the one half the gap back, on the other half ahead.
+        // Edges that are nearly parallel are left out, and then rounding may leave no other point.
+        let hulls = matches!((a, b), (Shape::Hull(_), Shape::Hull(_)));
+        let last_resort = hulls && p.feature == 0;
+        let half = 0.5 * p.gap.abs() + if last_resort { 0.005 * size } else { small };
+        assert!(outside(a, p.at) <= half, "{i} of a: {}", about());
+        assert!(
+            outside(b, b_in_a.point_in(p.at)) <= half,
+            "{i} of b: {}",
+            about()
+        );
+        for q in &out.points()[..i] {
+            assert_ne!(p.feature, q.feature, "{}", about());
+        }
+    }
+}
+
+fn shapes() -> Vec<Shape> {
+    vec![
+        ball(0.5),
+        capsule(0.7, 0.3),
+        capsule(0.1, 0.5),
+        cube(0.5, 0.5, 0.5),
+        cube(0.1, 1.0, 0.4),
+        cube(2.0, 0.05, 0.6),
+    ]
+}
+
+#[test]
+fn every_pair_agrees_with_all_directions_tried() {
+    let mut dice = Dice::new(1);
+    let shapes = shapes();
+    let (mut touching, mut deep) = (0, 0);
+    for a in &shapes {
+        for b in shapes.iter().filter(|b| b.rank() <= a.rank()) {
+            for _ in 0..1500 {
+                let pose = Pose::new(dice.vec() * 1.3, dice.turn());
+                let out = touch(a, b, &pose);
+                check(a, b, &pose, &out, 2.0);
+                let best = best_gap(a, b, &pose);
+                if out.count == 0 {
+                    assert!(
+                        best > -1e-4,
+                        "{best} {:?} {:?} {pose:?}",
+                        a.bounds(),
+                        b.bounds()
+                    );
+                    continue;
+                }
+                touching += 1;
+                deep += usize::from(best < -0.1);
+                // Pushing them apart by what the points say frees them, and no other way out is much
+                // shorter.
+                let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+                let along = gap_along(a, b, &pose, out.normal);
+                assert!(
+                    along <= least + 1e-4 && least > best.min(0.0) - 1.5 * SLOP,
+                    "{along} {least} {best} {:?} {:?} {pose:?} {out:?}",
+                    a.bounds(),
+                    b.bounds()
+                );
+            }
+        }
+    }
+    assert!(touching > 5000 && deep > 1000, "{touching} {deep}");
+}
+
+#[test]
+fn round_things_near_a_hull_find_its_closest_point() {
+    let mut dice = Dice::new(2);
+    let hull = cube(0.5, 0.3, 0.8);
+    let mut near = 0;
+    for i in 0..20000 {
+        let b = if i % 2 == 0 {
+            ball(0.5)
+        } else {
+            capsule(0.4, 0.5)
+        };
+        let pose = Pose::new(dice.vec() * 1.7, dice.turn());
+        let out = touch(&hull, &b, &pose);
+        if out.count != 1 || out.points[0].gap < -0.49 {
+            continue;
+        }
+        near += 1;
+        // The closest points are where a plane fits between.
+        let gap = out.points[0].gap;
+        let along = gap_along(&hull, &b, &pose, out.normal);
+        assert!((gap - along).abs() < 1e-5, "{gap} {along} {b:?} {pose:?}");
+    }
+    assert!(near > 2000, "{near}");
+}
+
+#[test]
+fn a_box_on_a_box_rests_on_four_corners() {
+    let (ground, small) = (cube(5.0, 0.5, 5.0), cube(0.5, 0.5, 0.5));
+    let out = touch(&ground, &small, &at(1.0, 0.99, -2.0));
+    assert_eq!((out.normal, out.count), (Vec3::Y, 4));
+    let mut seen = [false; 4];
+    for p in out.points() {
+        assert!((p.gap + 0.01).abs() < 1e-6);
+        assert!((p.at.y - 0.495).abs() < 1e-6);
+        let (x, z) = (p.at.x - 1.0, p.at.z + 2.0);
+        assert!((x.abs() - 0.5).abs() < 1e-6 && (z.abs() - 0.5).abs() < 1e-6);
+        seen[usize::from(x > 0.0) + 2 * usize::from(z > 0.0)] = true;
+    }
+    assert_eq!(seen, [true; 4]);
+}
+
+#[test]
+fn equal_boxes_stacked_exactly_touch_at_four_corners() {
+    for half in [0.01, 0.5, 40.0] {
+        let b = cube(half, half, half);
+        for turn in [0.0, 1e-5, 45.0, 90.0] {
+            let pose = Pose::new(Vec3::Y * (2.0 * half), about(Vec3::Y, turn));
+            let out = touch(&b, &b, &pose);
+            assert_eq!(out.count, 4, "{half} {turn} {out:?}");
+            assert!(out.normal.approx_eq(Vec3::Y, 1e-4));
+            let spread = out.points[0].at.distance(out.points[1].at);
+            assert!(spread > half, "{half} {turn} {out:?}");
+        }
+    }
+}
+
+#[test]
+fn points_exist_before_anything_touches_and_not_from_afar() {
+    let one = [ball(0.5), capsule(0.5, 0.5), cube(0.5, 0.5, 0.5)];
+    for a in &one {
+        for b in one.iter().filter(|b| b.rank() <= a.rank()) {
+            let out = touch(a, b, &at(0.0, 1.0 + 0.9 * SPECULATIVE, 0.0));
+            assert!(out.count > 0, "{a:?} {b:?}");
+            assert!(out.normal.approx_eq(Vec3::Y, 1e-6));
+            for p in out.points() {
+                assert!((p.gap - 0.9 * SPECULATIVE).abs() < 1e-6);
+            }
+            let out = touch(a, b, &at(0.0, 1.0 + 1.1 * SPECULATIVE, 0.0));
+            assert_eq!(out.count, 0);
+        }
+    }
+}
+
+#[test]
+fn a_box_on_its_edge_across_another_touches_in_one_point() {
+    let (a, b) = (cube(0.5, 0.5, 2.0), cube(2.0, 0.5, 0.5));
+    let up = 0.5 * 2f32.sqrt();
+    // Both stand on an edge, one along z and the other along x.
+    let on_edge = Pose::new(Vec3::ZERO, about(Vec3::Z, 45.0));
+    let other = Pose::new(Vec3::Y * (2.0 * up - 0.01), about(Vec3::X, 45.0));
+    let out = touch(&a, &b, &on_edge.seen(&other));
+    assert_eq!(out.count, 1);
+    assert!(on_edge.way(out.normal).approx_eq(Vec3::Y, 1e-3));
+    assert!((out.points[0].gap + 0.01).abs() < 1e-5);
+    let at = on_edge.point(out.points[0].at);
+    assert!(at.approx_eq(Vec3::Y * (up - 0.005), 1e-3), "{at:?}");
+}
+
+#[test]
+fn whatever_shares_its_centre_is_still_pushed_apart() {
+    let shapes = shapes();
+    for a in &shapes {
+        for b in shapes.iter().filter(|b| b.rank() <= a.rank()) {
+            for pose in [
+                Pose::IDENTITY,
+                Pose::new(Vec3::ZERO, about(Vec3::Z, 90.0)),
+                Pose::new(Vec3::ZERO, about(Vec3::new(1.0, 2.0, 3.0), 50.0)),
+            ] {
+                let out = touch(a, b, &pose);
+                check(a, b, &pose, &out, 2.0);
+                assert!(
+                    out.count > 0 && out.points[0].gap < 0.0,
+                    "{:?} {:?} {pose:?} {out:?}",
+                    a.bounds(),
+                    b.bounds()
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_capsule_lies_on_two_points_and_stands_on_one() {
+    let ground = cube(5.0, 0.5, 5.0);
+    let lying = touch(&ground, &capsule(0.5, 0.2), &at(0.0, 0.69, 0.0));
+    assert_eq!((lying.count, lying.normal), (2, Vec3::Y));
+    assert!((lying.points[0].at.x - lying.points[1].at.x).abs() > 0.99);
+    let standing = Pose::new(Vec3::Y * 1.19, about(Vec3::Z, 90.0));
+    let out = touch(&ground, &capsule(0.5, 0.2), &standing);
+    assert_eq!((out.count, out.normal), (1, Vec3::Y));
+    assert!((out.points[0].gap + 0.01).abs() < 1e-5);
+    // Half over the edge it lies on what is below it.
+    let out = touch(&ground, &capsule(0.5, 0.2), &at(5.0, 0.69, 0.0));
+    assert_eq!(out.count, 2);
+    let far = out.points().iter().fold(f32::MIN, |m, p| m.max(p.at.x));
+    assert!((far - 5.0).abs() < 1e-5);
+    // Side by side with another one.
+    let out = touch(&capsule(0.5, 0.2), &capsule(0.5, 0.2), &at(0.3, 0.39, 0.0));
+    assert_eq!(out.count, 2);
+    assert!(out.normal.approx_eq(Vec3::Y, 1e-6));
+}
+
+/// The cached way must give what the whole search gives, or something as good.
+#[test]
+fn what_is_remembered_does_not_change_the_answer_much() {
+    let mut dice = Dice::new(3);
+    let mut kept = 0;
+    for _ in 0..300 {
+        let (a, b) = (cube(0.5, 0.4, 0.6), cube(0.3, 0.5, 0.7));
+        let from = dice.way();
+        let mut pose = Pose::new(from * 3.0, dice.turn());
+        for _ in 0..20 {
+            let gap = best_gap(&a, &b, &pose) + 0.01;
+            pose.at -= from * gap;
+        }
+        let (way, spin) = (dice.vec() * 0.003, dice.vec() * 0.004);
+        let mut cache = Cache::Nothing;
+        let mut before = cache;
+        for _ in 0..100 {
+            let mut out = LocalManifold::default();
+            convex(&a, &b, &pose, &mut cache, &mut out);
+            check(&a, &b, &pose, &out, 2.0);
+            let best = best_gap(&a, &b, &pose);
+            if out.count > 0 {
+                let least = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
+                assert!(least > best.min(0.0) - 0.041 - SLOP, "{least} {best}");
+            } else {
+                assert!(best > -1e-4);
+            }
+            kept += usize::from(cache == before && cache != Cache::Nothing);
+            before = cache;
+            pose.at += way;
+            pose.turn = crate::math::turned(pose.turn, spin);
+        }
+    }
+    assert!(kept > 15000, "{kept}");
+}
+
+#[test]
+fn features_stay_while_a_box_slides_and_turns_over_another() {
+    let (ground, b) = (cube(5.0, 0.5, 5.0), cube(0.5, 0.5, 0.5));
+    let mut cache = Cache::Nothing;
+    let mut known: Option<Vec<u32>> = None;
+    for i in 0..200 {
+        let i = i as f32;
+        let pose = Pose::new(
+            Vec3::new(0.01 * i - 1.0, 0.999, 0.013 * i),
+            about(Vec3::Y, 0.4 * i),
+        );
+        // The ground's face or the box's: the names are the same.
+        for flip in [false, true] {
+            let mut out = LocalManifold::default();
+            if flip {
+                cache = Cache::Axis {
+                    kind: crate::manifold::AxisKind::FaceB,
+                    a: 0,
+                    b: 2,
+                    gap: -0.001,
+                };
+            }
+            convex(&ground, &b, &pose, &mut cache, &mut out);
+            let mut features: Vec<u32> = out.points().iter().map(|p| p.feature).collect();
+            features.sort_unstable();
+            assert_eq!(features.len(), 4);
+            assert_eq!(
+                *known.get_or_insert(features.clone()),
+                features,
+                "{i} {flip}"
+            );
+        }
+    }
+}
+
+#[test]
+fn huge_and_tiny_boxes_work_alike() {
+    let mut dice = Dice::new(4);
+    for scale in [0.01, 100.0] {
+        for _ in 0..3000 {
+            let (a, b) = (
+                cube(0.5 * scale, 0.4 * scale, 0.6 * scale),
+                cube(0.3 * scale, 0.5 * scale, 0.7 * scale),
+            );
+            let pose = Pose::new(dice.vec() * (1.2 * scale), dice.turn());
+            let out = touch(&a, &b, &pose);
+            check(&a, &b, &pose, &out, 5.0 * scale.max(0.1));
+            let best = best_gap(&a, &b, &pose);
+            assert!(out.count > 0 || best > -1e-4 * scale, "{best}");
+        }
+    }
+}

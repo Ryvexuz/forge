@@ -50,6 +50,11 @@ pub struct Hull {
     pub wide_corners: Vec<[[f32; 8]; 3]>,
     /// Unit normals of the planes the same way.
     pub wide_normals: Vec<[[f32; 8]; 3]>,
+    /// The two ends of every edge, as `x`, `y`, `z` and `x`, `y`, `z` in eights; the last edge fills
+    /// up the last block.
+    pub wide_edges: Vec<[[f32; 8]; 6]>,
+    /// For every edge the cosine of the angle between the normals of its two faces.
+    pub bends: Vec<f32>,
     /// Set for a box: half of its sides, centred on zero, with everything in the order of
     /// [`Hull::cube`]. Everything about boxes can then be quicker.
     pub cube: Option<Vec3>,
@@ -63,6 +68,42 @@ pub struct Hull {
 }
 
 impl Hull {
+    /// The corner that lies farthest along `way`; the first of several.
+    #[inline]
+    pub fn support(&self, way: Vec3) -> usize {
+        let (mut best, mut far) = (0, f32::MIN);
+        for (block, [x, y, z]) in self.wide_corners.iter().enumerate() {
+            let along: [f32; 8] =
+                std::array::from_fn(|i| way.x * x[i] + way.y * y[i] + way.z * z[i]);
+            for (i, &along) in along.iter().enumerate() {
+                if along > far {
+                    (best, far) = (8 * block + i, along);
+                }
+            }
+        }
+        best
+    }
+
+    /// The face that looks most in the direction of `way`; the first of several.
+    #[inline]
+    pub fn support_face(&self, way: Vec3) -> usize {
+        let (mut best, mut far) = (0, f32::MIN);
+        for (i, plane) in self.planes.iter().enumerate() {
+            let along = plane.normal.dot(way);
+            if along > far {
+                (best, far) = (i, along);
+            }
+        }
+        best
+    }
+
+    /// Where a half-edge starts and ends.
+    #[inline]
+    pub fn ends(&self, edge: usize) -> (Vec3, Vec3) {
+        let from = |e: usize| self.corners[self.edges[e].from as usize];
+        (from(edge), from(edge ^ 1))
+    }
+
     /// A box around zero with these half sides.
     ///
     /// Corner `i` is on the positive side of `x`, `y` and `z` where bit 0, 1 and 2 of `i` are set.
@@ -166,10 +207,26 @@ impl Hull {
             return Err(ShapeError::Broken);
         }
         let normals: Vec<Vec3> = planes.iter().map(|p| p.normal).collect();
+        let ends = |side: usize| -> Vec<Vec3> {
+            pairs
+                .iter()
+                .map(|p| corners[p.ends[side] as usize])
+                .collect()
+        };
+        let (from, to) = (in_eights(&ends(0)), in_eights(&ends(1)));
         let first = corners[0];
         let mut hull = Self {
             wide_corners: in_eights(&corners),
             wide_normals: in_eights(&normals),
+            wide_edges: from
+                .iter()
+                .zip(&to)
+                .map(|(a, b)| [a[0], a[1], a[2], b[0], b[1], b[2]])
+                .collect(),
+            bends: pairs
+                .iter()
+                .map(|p| normals[p.faces[0] as usize].dot(normals[p.faces[1] as usize]))
+                .collect(),
             cube: None,
             bounds: Aabb {
                 min: corners.iter().fold(first, |m, &p| m.min(p)),
