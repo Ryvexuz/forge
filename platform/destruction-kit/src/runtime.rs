@@ -148,6 +148,8 @@ pub struct ClusterView<'a> {
     /// Turns and moves the pieces' meshes into the world.
     pub transform: Transform,
     pub anchored: bool,
+    /// It goes where [`Destruction::guide`] sends it.
+    pub guided: bool,
     /// 1 until it fades out.
     pub opacity: f32,
 }
@@ -740,6 +742,7 @@ impl Destruction {
                 pieces: &cluster.pieces,
                 transform: world.body(body)?.transform,
                 anchored: cluster.anchored,
+                guided: cluster.guided,
                 opacity: cluster.fading.unwrap_or(1.0),
             })
         })

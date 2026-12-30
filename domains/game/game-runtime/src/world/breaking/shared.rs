@@ -158,7 +158,7 @@ impl Breaking {
     pub fn loose(&self, physics: &Physics) -> Vec<(Id, BodyState)> {
         let parts = self.destruction.clusters(physics);
         parts
-            .filter(|p| !p.anchored && self.is_led(p.object))
+            .filter(|p| !p.anchored && !p.guided && self.is_led(p.object))
             .filter_map(|p| Some((p.body, physics.body(p.body)?)))
             .collect()
     }
