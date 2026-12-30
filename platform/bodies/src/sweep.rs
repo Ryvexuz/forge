@@ -164,7 +164,7 @@ on_widest! {
     fn meet(a: &Cloud<'_>, path_a: &Path, b: &Cloud<'_>, path_b: &Path, most: f64, gap: [f64; 2]) -> Option<Impact> = meet_wide;
 }
 
-const MOST_ROUNDS: usize = 25;
+const MOST_ROUNDS: usize = 100;
 const MOST_CUTS: usize = 50;
 
 #[inline(always)]
@@ -953,6 +953,54 @@ pub(crate) mod tests {
         }
         assert!(met > 250 && missed > 250, "{met} met, {missed} did not");
         assert!(dips * 50 < met, "{dips} dips of {met}");
+    }
+
+    /// Two triangles that creep past each other edge to edge, a hair farther apart than things rest. It
+    /// takes many small steps along the way, and giving up halfway would stop what is free to go on.
+    #[test]
+    fn a_slow_near_miss_is_no_touch() {
+        let v = Vec3::new;
+        let a = Cloud::triangle([
+            v(-0.85028267, 0.62485135, -0.8582865),
+            v(-0.9850044, -0.036087275, 0.12938726),
+            v(0.4399532, -0.03701985, 0.17756593),
+        ]);
+        let b = Cloud::triangle([
+            v(0.77586186, 0.51335704, -0.9614917),
+            v(-0.15557265, -0.60226226, 0.6817144),
+            v(0.7213303, -0.4250157, 0.65213525),
+        ]);
+        let from = Sweep {
+            local_centre: v(0.07335186, -0.07175274, 0.07616061),
+            centres: [
+                v(0.28906584, -0.7348013, -1.0226998),
+                v(-0.039562464, 0.8450835, -0.3318559),
+            ],
+            turns: [
+                Quat::new(0.04028206, -0.35472208, 0.93178254, 0.06580933),
+                Quat::new(0.030538145, -0.19177535, 0.9496645, 0.24581908),
+            ],
+        };
+        let to = Sweep {
+            local_centre: v(-0.1325708, 0.19784477, 0.23448378),
+            centres: [
+                v(-0.28906584, 0.7348013, 1.0226998),
+                v(0.93315196, 0.73213005, -0.71232057),
+            ],
+            turns: [
+                Quat::new(0.30903354, -0.9473766, -0.07641289, 0.03371593),
+                Quat::new(0.44225633, -0.87793, -0.0045211497, -0.18337832),
+            ],
+        };
+        let (pa, pb) = (Path::from(&from), Path::from(&to));
+        let least = (0..=10_000).map(|i| {
+            let part = f64::from(i) / 10_000.0;
+            let place = pa.at(part).seen(&pb.at(part));
+            cores(&a, &b, &place, &mut Cache::Nothing, f64::INFINITY).gap
+        });
+        let least = least.fold(f64::INFINITY, f64::min);
+        assert!(least > 1.5 * f64::from(SLOP), "{least}");
+        assert_eq!(time_of_impact(&a, &from, &b, &to, 1.0), None);
     }
 
     /// Far away from zero it is as exact as the numbers of the poses.
