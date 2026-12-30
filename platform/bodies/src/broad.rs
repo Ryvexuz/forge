@@ -31,6 +31,8 @@ const GRAIN: usize = 64;
 /// …while the roots of two trees are divided until there are about so many, and each of those can be a
 /// lot of work.
 const DIVIDED: usize = 48;
+/// With fewer starts than this, waking other threads takes longer than all there is to do.
+const ALONE: usize = 1000;
 
 const STANDS: usize = 0;
 const ITSELF: usize = 1;
@@ -132,6 +134,10 @@ impl Broad {
     /// Makes the trees good again as well.
     pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
         self.begin();
+        // New things that stand are few starts and much work.
+        let alone = self.starts.len() < ALONE && !self.trees[STANDS].has_moved();
+        let one = Pool::one();
+        let pool = if alone { &one } else { pool };
         let Self {
             trees,
             starts,
@@ -322,6 +328,41 @@ mod tests {
     }
 
     const KINDS: [Kind; 3] = [Kind::Static, Kind::Kinematic, Kind::Dynamic];
+
+    /// Everything moves at once, so that there is work for all threads.
+    #[test]
+    fn many_threads_find_what_one_finds() {
+        let pools = [Pool::one(), Pool::new(6)];
+        let mut dice = Dice::new(21);
+        let mut broads = [Broad::new(), Broad::new()];
+        let mut things = Vec::new();
+        for i in 0..3000 {
+            let (kind, area) = (KINDS[i % 5 / 2], dice.area(25.0));
+            let leaves = (broads.each_mut()).map(|b| b.insert(kind, area, i as u32));
+            assert_eq!(leaves[0], leaves[1]);
+            let leaf = leaves[0];
+            things.push(Thing { kind, leaf, area });
+        }
+        for _ in 0..6 {
+            let mut expected = Vec::new();
+            for (i, a) in things.iter().enumerate() {
+                let others = things.iter().enumerate().skip(i + 1);
+                expected.extend(others.filter_map(|(j, b)| {
+                    let stand = a.kind == Kind::Static && b.kind == Kind::Static;
+                    (!stand && a.area.overlaps(b.area)).then_some((i as u32, j as u32))
+                }));
+            }
+            for (broad, pool) in broads.iter_mut().zip(&pools) {
+                assert_eq!(broad.pairs(pool, |_, _| true), expected);
+            }
+            for thing in things.iter_mut().filter(|t| t.kind != Kind::Static) {
+                thing.area = dice.area(25.0);
+                broads
+                    .iter_mut()
+                    .for_each(|b| b.set(thing.leaf, thing.area));
+            }
+        }
+    }
 
     /// Things come, go and move for a while. Whoever keeps what is given and drops what parts has
     /// exactly the pairs that overlap, for any number of threads.
