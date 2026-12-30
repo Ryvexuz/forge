@@ -97,6 +97,7 @@ impl Small {
             shape,
             mass,
             material: Material::default(),
+            materials: Vec::new(),
             filter: Filter::default(),
             body: index,
             generation: 0,

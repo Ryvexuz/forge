@@ -52,11 +52,11 @@ pub fn collide(
 }
 
 /// What the points of a contact rub on: the average of the materials under them. `all` are those of
-/// the collider with the surface.
+/// the collider with the surface. `None` if it has no such list, or if no triangle names one.
 pub fn material(seen: &SurfaceContact, all: &[Material]) -> Option<Material> {
     let last = all.len().checked_sub(1)?;
     if seen.materials.is_empty() {
-        return Some(all[0]);
+        return None;
     }
     let mut sum = Material {
         friction: 0.0,

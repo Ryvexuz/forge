@@ -889,6 +889,7 @@ pub(crate) mod tests {
                 mass,
                 shape,
                 material: Default::default(),
+                materials: Vec::new(),
                 filter: Default::default(),
                 body: index,
                 generation: 0,

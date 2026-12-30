@@ -116,6 +116,9 @@ pub struct NewCollider {
     pub shape: Shape,
     pub weight: Weight,
     pub material: Material,
+    /// What the numbers stand for that a mesh or ground gives its triangles, instead of `material`.
+    /// The last one also stands for numbers that are too high.
+    pub materials: Vec<Material>,
     pub filter: Filter,
     pub sensor: bool,
     pub user: u64,
@@ -128,6 +131,7 @@ impl NewCollider {
             shape,
             weight: Weight::Density(1000.0),
             material: Material::default(),
+            materials: Vec::new(),
             filter: Filter::default(),
             sensor: false,
             user: 0,

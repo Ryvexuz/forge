@@ -3,6 +3,8 @@
 //!
 //! Follows Box3D's `b3UpdateContact` and `b3CollideTask` (MIT, © Erin Catto).
 
+use std::cell::RefCell;
+
 use crate::body::{Body, Kind, flag as body_flag};
 use crate::collide::convex;
 use crate::collider::Collider;
@@ -10,7 +12,8 @@ use crate::contact::{Contact, flag};
 use crate::manifold::{LocalManifold, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3};
 use crate::shape::Shape;
-use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE};
+use crate::surface::{self, Surface};
+use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 
 /// Finds the points of `contact` for where its bodies are now, or keeps those it has if the two
 /// hardly moved against each other. `colliders` and `bodies` are those that it names, in its order.
@@ -40,26 +43,15 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     contact.turns = poses.map(|p| p.turn);
     contact.flags |= flag::KNOWN;
     let shapes = colliders.map(|c| &c.shape);
-    let mut found = LocalManifold::default();
-    convex(
-        shapes[0],
-        shapes[1],
-        &b_in_a,
-        &mut contact.cache,
-        &mut found,
-    );
-    let least = found.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
-    contact.manifold = if found.count > 0 {
-        let old = std::mem::take(&mut contact.manifold);
-        in_world(&found, bodies, std::slice::from_ref(&old))
-    } else {
-        Manifold::default()
+    let (count, least) = match Surface::of(shapes[0]) {
+        Some(surface) => on_surface(contact, &surface, shapes[1], &b_in_a, bodies),
+        None => between(contact, shapes, &b_in_a, bodies),
     };
     // A sensor tells of what is in it, not of what is about to be.
     let touching = if contact.flags & flag::SENSOR != 0 {
         least <= 0.0
     } else {
-        found.count > 0
+        count > 0
     };
     if touching {
         rub(contact, colliders, bodies);
@@ -70,6 +62,66 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     if touching != was_touching {
         contact.flags |= if touching { flag::BEGAN } else { flag::ENDED };
     }
+}
+
+/// Finds the points of two convex shapes. Returns how many there are and the smallest gap.
+fn between(
+    contact: &mut Contact,
+    shapes: [&Shape; 2],
+    b_in_a: &Pose,
+    bodies: [&Body; 2],
+) -> (usize, f32) {
+    let mut found = LocalManifold::default();
+    convex(shapes[0], shapes[1], b_in_a, &mut contact.cache, &mut found);
+    contact.manifold = if found.count > 0 {
+        in_world(&found, bodies, Some(&contact.manifold))
+    } else {
+        Manifold::default()
+    };
+    (found.count, least_gap(&found))
+}
+
+fn least_gap(found: &LocalManifold) -> f32 {
+    found.points().iter().fold(f32::MAX, |m, p| m.min(p.gap))
+}
+
+/// The same for a surface and a convex shape. How many manifolds there are is counted here.
+fn on_surface(
+    contact: &mut Contact,
+    surface: &Surface,
+    shape: &Shape,
+    b_in_a: &Pose,
+    bodies: [&Body; 2],
+) -> (usize, f32) {
+    // Which triangles touch changes all the time, so an old manifold is known by where it points.
+    const SAME_WAY: f32 = 0.995;
+    thread_local! {
+        static LISTS: RefCell<(Vec<LocalManifold>, Vec<Manifold>)> = RefCell::default();
+    }
+    let seen = contact.surface.get_or_insert_default();
+    LISTS.with_borrow_mut(|(found, old)| {
+        surface::collide(surface, shape, b_in_a, seen, found);
+        old.clear();
+        old.extend_from_slice(&seen.manifolds);
+        seen.manifolds.clear();
+        // Things rest above a surface, and a sensor asks for what one sees.
+        let mut least = f32::MAX;
+        for one in found.iter() {
+            least = least.min(least_gap(one) + SURFACE_REST);
+            let normal = bodies[0].pose.way(one.normal);
+            let mut like = None;
+            let mut most = SAME_WAY;
+            for (i, old) in old.iter().enumerate() {
+                let cos = old.normal.dot(normal);
+                if cos > most {
+                    (like, most) = (Some(i), cos);
+                }
+            }
+            let like = like.map(|i| old.swap_remove(i));
+            seen.manifolds.push(in_world(one, bodies, like.as_ref()));
+        }
+        (found.len(), least)
+    })
 }
 
 fn clear(contact: &mut Contact) {
@@ -134,8 +186,12 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
 }
 
 /// Turns points in the space of the first body into those of the world, and gives them the impulses
-/// that `old` ones had at the same place.
-pub(crate) fn in_world(found: &LocalManifold, bodies: [&Body; 2], old: &[Manifold]) -> Manifold {
+/// that `old`, if there is one, had at the same place.
+pub(crate) fn in_world(
+    found: &LocalManifold,
+    bodies: [&Body; 2],
+    old: Option<&Manifold>,
+) -> Manifold {
     let pose = &bodies[0].pose;
     let turn = pose.turn.to_mat3();
     let normal = turn.mul_vec3(found.normal);
@@ -159,14 +215,11 @@ pub(crate) fn in_world(found: &LocalManifold, bodies: [&Body; 2], old: &[Manifol
             ..Point::default()
         };
     }
-    let Some(old) = old
-        .iter()
-        .find(|m| m.count > 0 && m.triangle == found.triangle)
-    else {
-        return out;
-    };
     // Rubbing goes on unless it is another side that touches.
-    if old.normal.dot(normal) > 0.9 {
+    if let Some(old) = old
+        && old.count > 0
+        && old.normal.dot(normal) > 0.9
+    {
         out.friction = old.friction;
         out.twist = old.twist;
         out.rolling = old.rolling;
@@ -219,7 +272,10 @@ fn inherit(new: &mut Manifold, old: &Manifold) {
 
 /// What the materials of the two say, which may have changed since the last step.
 fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
-    let [a, b] = colliders.map(|c| &c.material);
+    let [mut a, b] = colliders.map(|c| c.material);
+    if let Some(seen) = &contact.surface {
+        a = surface::material(seen, &colliders[0].materials).unwrap_or(a);
+    }
     contact.friction = 0.5 * (a.friction + b.friction);
     contact.bounce = 0.5 * (a.bounce + b.bounce);
     let rolling = a.rolling.max(b.rolling);

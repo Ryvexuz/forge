@@ -73,6 +73,8 @@ pub struct Collider {
     /// What it adds to the mass of its body, in the same space.
     pub mass: Mass,
     pub material: Material,
+    /// See [`crate::world::NewCollider::materials`].
+    pub materials: Vec<Material>,
     pub filter: Filter,
     pub body: u32,
     pub generation: u32,

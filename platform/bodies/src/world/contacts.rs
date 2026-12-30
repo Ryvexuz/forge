@@ -240,6 +240,9 @@ impl World {
     }
 }
 
+/// The rank of meshes and ground.
+const SURFACE: u8 = 3;
+
 /// Whether two colliders would do anything if they touched.
 fn wanted(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> bool {
     let [a, b] = [a, b].map(|c| &colliders[c as usize]);
@@ -249,6 +252,8 @@ fn wanted(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> bool {
         && !(a.sensor && b.sensor)
         // Two of which neither can be pushed only matter to a sensor.
         && (sensor || kinds.contains(&Kind::Dynamic))
+        // Surfaces have no inside that another one could be in.
+        && a.shape.rank().min(b.shape.rank()) < SURFACE
         && a.filter.lets(&b.filter)
 }
 
@@ -269,6 +274,9 @@ fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Conta
     let [first, second] = pair.map(|c| &colliders[c as usize]);
     let owners = [first.body, second.body];
     let mut flags = 0;
+    if first.shape.rank() == SURFACE {
+        flags |= flag::SURFACE;
+    }
     if first.sensor || second.sensor {
         flags |= flag::SENSOR;
     }

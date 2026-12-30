@@ -54,7 +54,7 @@ pub struct Contact {
 pub struct SurfaceContact {
     pub manifolds: Vec<Manifold>,
     /// Which of the collider's materials the triangle under each point is of, for all points of all
-    /// manifolds one after the other. Empty if all are of the first.
+    /// manifolds one after the other. Empty if the surface does not tell them apart.
     pub materials: Vec<u16>,
     /// For each triangle that was near.
     pub caches: Vec<(u32, Cache)>,

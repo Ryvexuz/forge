@@ -77,6 +77,9 @@ impl World {
         let owner = self.find_body(body)?;
         new.shape.check()?;
         check_material(&new.material)?;
+        new.materials.iter().try_for_each(check_material)?;
+        let dynamic = self.bodies[owner as usize].kind == Kind::Dynamic;
+        need(!(dynamic && is_surface(&new.shape)), SURFACE_MOVES)?;
         let mass = weigh(&new.shape, new.weight)?;
         let old = self.free_colliders.last();
         let generation = old.map_or(1, |&i| self.colliders[i as usize].generation + 1);
@@ -84,6 +87,7 @@ impl World {
             shape: new.shape.clone(),
             mass,
             material: new.material,
+            materials: new.materials.clone(),
             filter: new.filter,
             body: owner,
             generation,
@@ -163,6 +167,9 @@ impl World {
         if body.kind == kind {
             return Ok(());
         }
+        let surface = |&c: &u32| is_surface(&self.colliders[c as usize].shape);
+        let has_surface = body.colliders.iter().any(surface);
+        need(!(kind == Kind::Dynamic && has_surface), SURFACE_MOVES)?;
         // Whom it collides with depends on what it is.
         self.drop_contacts(index, |_| true);
         self.hide_all(index);
@@ -243,16 +250,29 @@ impl World {
         Ok(())
     }
 
+    /// Changes what the triangles of a mesh or ground are made of, see [`NewCollider::materials`].
+    pub fn set_materials(&mut self, id: ColliderId, materials: Vec<Material>) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        materials.iter().try_for_each(check_material)?;
+        self.colliders[index as usize].materials = materials;
+        self.rub_anew(index);
+        Ok(())
+    }
+
     pub fn set_material(&mut self, id: ColliderId, material: Material) -> Result<(), Error> {
         let index = self.find_collider(id)?;
         check_material(&material)?;
         self.colliders[index as usize].material = material;
+        self.rub_anew(index);
+        Ok(())
+    }
+
+    fn rub_anew(&mut self, index: u32) {
         let owner = self.colliders[index as usize].body;
         // Contacts that are kept would go on with the old one.
         self.forget_contacts(owner);
         self.wake_touching(owner);
         self.wake_body(owner);
-        Ok(())
     }
 
     /// Whom it collides with from now on.
@@ -384,6 +404,13 @@ fn check_pose(pose: &Pose) -> Result<(), Error> {
 
 fn none_below_zero(all: [f32; 2], what: &'static str) -> Result<(), Error> {
     need(all.iter().all(|x| x.is_finite() && *x >= 0.0), what)
+}
+
+/// They have no volume, so nothing would say how they move.
+const SURFACE_MOVES: &str = "surface on a body that forces move";
+
+fn is_surface(shape: &Shape) -> bool {
+    matches!(shape, Shape::Mesh { .. } | Shape::Height(_))
 }
 
 fn check_material(material: &Material) -> Result<(), Error> {
