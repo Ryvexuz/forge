@@ -57,7 +57,8 @@ impl World {
     /// Puts a collider into the tree.
     pub(super) fn show(&mut self, index: u32) {
         let collider = &mut self.colliders[index as usize];
-        let body = &self.bodies[collider.body as usize];
+        let body = &mut self.bodies[collider.body as usize];
+        body.boxes_changed();
         let bounds = collider.shape.bounds();
         let size = (bounds.max - bounds.min).length() * 0.5;
         // What stands never moves out of its box. A little is needed for sweeping.
@@ -88,7 +89,8 @@ impl World {
 
     /// Another place in the tree for a body that is somewhere else now.
     pub(super) fn show_again(&mut self, body: u32) {
-        let body = &self.bodies[body as usize];
+        let body = &mut self.bodies[body as usize];
+        body.boxes_changed();
         for &index in &body.colliders {
             let collider = &mut self.colliders[index as usize];
             collider.fat = near(&collider.shape, &body.pose).expand(collider.margin);

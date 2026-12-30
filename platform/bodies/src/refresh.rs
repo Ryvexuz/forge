@@ -19,13 +19,17 @@ use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 /// hardly moved against each other. `colliders` and `bodies` are those that it names, in its order.
 ///
 /// Sets [`flag::TOUCHING`], [`flag::BEGAN`], [`flag::ENDED`], [`flag::RECYCLED`] and, if the boxes
-/// of the two no longer overlap, [`flag::APART`]. It reads and writes nothing else, so any number of
+/// of the two no longer overlap, [`flag::APART`]. For that a body with a new box has to have
+/// [`body_flag::NEW_BOX`]. It reads and writes nothing else, so any number of
 /// contacts can be done at once.
 pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
     let was_touching = contact.is_touching();
     contact.flags &= !(flag::BEGAN | flag::ENDED | flag::APART | flag::RECYCLED);
 
-    if !colliders[0].fat.overlaps(colliders[1].fat) {
+    // They overlap for as long as nobody gives one of them another box.
+    if (bodies[0].flags | bodies[1].flags) & body_flag::NEW_BOX != 0
+        && !colliders[0].fat.overlaps(colliders[1].fat)
+    {
         contact.flags &= !(flag::TOUCHING | flag::KNOWN);
         contact.flags |= flag::APART | if was_touching { flag::ENDED } else { 0 };
         clear(contact);

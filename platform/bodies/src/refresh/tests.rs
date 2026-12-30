@@ -84,6 +84,7 @@ impl Small {
             last_centre: pose.point(mass.centre),
             last_turn: pose.turn,
             inner,
+            roam: 0.0,
             outer,
             sleep_speed: 0.0,
             sleep_after: 0.0,
@@ -123,8 +124,9 @@ impl Small {
     }
 
     fn step(&mut self) {
-        for (c, b) in self.colliders.iter_mut().zip(&self.bodies) {
+        for (c, b) in self.colliders.iter_mut().zip(&mut self.bodies) {
             c.fat = boxed(c.shape.bounds(), &b.pose).expand(c.margin);
+            b.boxes_changed();
         }
         let mut awake = Vec::new();
         for (i, body) in self.bodies.iter_mut().enumerate() {
@@ -366,8 +368,9 @@ fn a_sensor_feels_only_what_is_inside() {
     let look = |small: &mut Small, y: f32| {
         small.bodies[b].pose.at.y = y;
         small.bodies[b].centre.y = y;
-        for (c, b) in small.colliders.iter_mut().zip(&small.bodies) {
+        for (c, b) in small.colliders.iter_mut().zip(&mut small.bodies) {
             c.fat = boxed(c.shape.bounds(), &b.pose).expand(0.05);
+            b.boxes_changed();
         }
         let Small {
             contacts,

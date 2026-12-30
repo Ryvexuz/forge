@@ -73,6 +73,7 @@ fn dynamic_body(mass: f32, diag_inertia: Vec3, pos: Vec3, turn: Quat) -> Body {
         last_centre: pos,
         last_turn: turn,
         inner: 0.1,
+        roam: 0.0,
         outer: 1.0,
         sleep_speed: 0.0,
         sleep_after: 0.0,

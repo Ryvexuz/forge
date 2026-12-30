@@ -42,6 +42,7 @@ impl World {
             last_centre: pose.at,
             last_turn: pose.turn,
             inner: 0.0,
+            roam: 0.0,
             outer: 0.0,
             sleep_speed: new.sleep_speed,
             sleep_after: new.sleep_after,

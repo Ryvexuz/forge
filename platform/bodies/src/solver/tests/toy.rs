@@ -107,6 +107,7 @@ impl Toy {
             last_centre: at,
             last_turn: Quat::IDENTITY,
             inner: 0.0,
+            roam: 0.0,
             outer: 0.0,
             sleep_speed: 0.0,
             sleep_after: 0.0,

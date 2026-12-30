@@ -447,6 +447,7 @@ impl Town {
             last_centre: pose.at,
             last_turn: pose.turn,
             inner: 0.1,
+            roam: 0.0,
             outer: 1.0,
             sleep_speed: 0.05,
             sleep_after: 0.5,

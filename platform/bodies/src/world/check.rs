@@ -1,5 +1,6 @@
 //! Whether everything fits together, for tests.
 
+use super::contacts::near;
 use super::*;
 use crate::contact::flag as contact;
 
@@ -47,6 +48,11 @@ impl World {
                 assert_eq!(collider.body, id.index);
                 assert_eq!(collider.generation % 2, 1);
                 assert_eq!(self.broad.area(collider.leaf), collider.fat);
+                let is = near(&collider.shape, &body.pose);
+                let out = [collider.fat.min - is.min, is.max - collider.fat.max];
+                let out = out.iter().fold(0.0f32, |m, d| m.max(d.x).max(d.y).max(d.z));
+                let rounded = 4.0 * f32::EPSILON * (1.0 + body.pose.at.length());
+                assert!(out <= rounded, "{out} outside of its box in the tree");
                 let item = self.broad.tree(body.kind).item(collider.leaf >> 2);
                 assert_eq!(item, index, "another collider has its leaf");
             }

@@ -898,6 +898,7 @@ pub(crate) mod tests {
                 last_centre: centre,
                 last_turn: pose.turn,
                 inner,
+                roam: 0.0,
                 outer,
                 sleep_speed: 0.05,
                 sleep_after: 0.5,

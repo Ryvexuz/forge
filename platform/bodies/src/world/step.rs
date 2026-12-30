@@ -278,13 +278,17 @@ impl World {
                     && body.still == 0.0
                     && body.kind == Kind::Dynamic
                     && way.max(speed * dt) > 0.5 * body.inner;
-                body.flags &= !(flag::FAST | flag::STOPPED);
+                body.flags &= !(flag::FAST | flag::STOPPED | flag::NEW_BOX);
                 body.flags |= if fast { flag::FAST } else { 0 };
+                body.roam -= way;
+                if body.roam < 0.0 {
+                    body.roam = room(body, colliders);
+                }
                 let enough = body.still > 0.0 && body.still >= body.sleep_after;
                 Finished {
                     still: if enough { body.still } else { -1.0 },
                     island: body.island,
-                    left: left_boxes(body, colliders),
+                    left: body.roam < 0.0,
                 }
             },
         );
@@ -316,8 +320,9 @@ impl World {
         };
         let stops = stop_fast(stopping, keep, &mut scratch.sweep);
         for stop in stops {
-            let body = &self.bodies[stop.body as usize];
-            scratch.bodies[body.awake as usize].left = left_boxes(body, colliders);
+            let body = &mut self.bodies[stop.body as usize];
+            body.roam = room(body, colliders);
+            scratch.bodies[body.awake as usize].left = body.roam < 0.0;
         }
         !stops.is_empty()
     }
@@ -327,7 +332,8 @@ impl World {
         scratch.left.clear();
         for (&body, finished) in self.awake.iter().zip(&mut scratch.bodies) {
             if std::mem::take(&mut finished.left) {
-                let body = &self.bodies[body as usize];
+                let body = &mut self.bodies[body as usize];
+                body.boxes_changed();
                 scratch.left.extend(&body.colliders);
             }
         }
@@ -489,18 +495,17 @@ impl World {
     }
 }
 
-/// Whether one of its colliders is no longer inside the box that the tree has of it.
-fn left_boxes(body: &Body, colliders: &[Collider]) -> bool {
-    body.colliders.iter().any(|&c| {
+/// How far the points of a body may move before one of its colliders can be outside of the box that the
+/// tree has of it. Below zero if one is.
+fn room(body: &Body, colliders: &[Collider]) -> f32 {
+    let mut room = f32::INFINITY;
+    for &c in &body.colliders {
         let collider = &colliders[c as usize];
-        !holds(&collider.fat, &near(&collider.shape, &body.pose))
-    })
-}
-
-/// Whether `inner` is all inside.
-fn holds(outer: &Aabb, inner: &Aabb) -> bool {
-    let (low, high) = (inner.min - outer.min, outer.max - inner.max);
-    [low.x, low.y, low.z, high.x, high.y, high.z]
-        .iter()
-        .all(|&d| d >= 0.0)
+        let (fat, is) = (&collider.fat, near(&collider.shape, &body.pose));
+        for d in [is.min - fat.min, fat.max - is.max] {
+            room = room.min(d.x).min(d.y).min(d.z);
+        }
+    }
+    // Far away from the middle of the world places are rounded.
+    room - 4.0 * f32::EPSILON * body.centre.length()
 }

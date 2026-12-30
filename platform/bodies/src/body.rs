@@ -18,6 +18,7 @@ impl BodyId {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u32)]
 pub enum Kind {
     #[default]
     Static,
@@ -40,49 +41,62 @@ pub mod flag {
     pub const STOPPED: u32 = 1 << 10;
     /// Its moments differ enough for spinning to change by itself.
     pub const GYROSCOPIC: u32 = 1 << 11;
+    /// Its boxes in the tree are others than in the step before, so some may no longer overlap.
+    pub const NEW_BOX: u32 = 1 << 12;
 }
 
 /// A body as it is kept between steps. All of them lie in one array at the index of their id, the
-/// awake ones in no order.
+/// awake ones in no order. What the stages of a step need lies together, in lines of 64 bytes.
 #[derive(Debug, Clone, PartialEq)]
+#[repr(C, align(64))]
 pub struct Body {
-    pub kind: Kind,
+    // For contacts.
+    /// Of what colliders and joint frames are given in.
+    pub pose: Pose,
+    /// Centre of mass in the world.
+    pub centre: Vec3,
+    /// Radius of a ball about the centre that has all inside.
+    pub outer: f32,
     pub flags: u32,
-    pub generation: u32,
+    pub kind: Kind,
     /// Its place among the awake, which is also that of its [`State`]; [`NONE`] if it sleeps or is
     /// static.
     pub awake: u32,
     pub island: u32,
-    /// Of what colliders and joint frames are given in.
-    pub pose: Pose,
-    /// Centre of mass, in the world and in the body.
-    pub centre: Vec3,
-    pub local_centre: Vec3,
+
+    // For the solver.
     /// Of the centre of mass.
     pub velocity: Vec3,
     pub spin: Vec3,
+    /// With the axes of the world, for how it is turned now.
+    pub inverse_inertia: Mat3,
+    /// Zero for what cannot be pushed.
+    pub inverse_mass: f32,
     /// For the next step only.
     pub force: Vec3,
     pub torque: Vec3,
-    /// Zero for what cannot be pushed.
-    pub inverse_mass: f32,
-    pub local_inertia: Mat3,
-    pub local_inverse_inertia: Mat3,
-    /// With the axes of the world, for how it is turned now.
-    pub inverse_inertia: Mat3,
     pub gravity_scale: f32,
     pub linear_damping: f32,
     pub angular_damping: f32,
+    /// Centre of mass in the body.
+    pub local_centre: Vec3,
+
+    // For what comes after it.
     /// Where it was before the last step, for finding out what it met on the way.
     pub last_centre: Vec3,
     pub last_turn: Quat,
-    /// Radius of a ball about the centre that is all inside, and one that has all inside.
+    /// Radius of a ball about the centre that is all inside.
     pub inner: f32,
-    pub outer: f32,
+    /// How far its points may still move before one of its boxes in the tree has to be looked at.
+    pub roam: f32,
     /// Sleeps once its farthest point stayed slower than this for this long.
     pub sleep_speed: f32,
     pub sleep_after: f32,
     pub still: f32,
+
+    pub local_inverse_inertia: Mat3,
+    pub local_inertia: Mat3,
+    pub generation: u32,
     pub colliders: Vec<u32>,
     pub contacts: Vec<u32>,
     pub joints: Vec<u32>,
@@ -91,6 +105,12 @@ pub struct Body {
 }
 
 impl Body {
+    /// One of its boxes in the tree is new.
+    pub(crate) fn boxes_changed(&mut self) {
+        self.flags |= flag::NEW_BOX;
+        self.roam = 0.0;
+    }
+
     pub fn is_awake(&self) -> bool {
         self.awake != NONE
     }
