@@ -17,7 +17,7 @@ use crate::surface::{self, Surface};
 use crate::tuning::{SLOP, SPECULATIVE};
 
 /// How often the line is moved at most.
-const TRIES: usize = 5;
+const TRIES: usize = 3;
 /// Closer than this to parallel is parallel.
 const FLAT: f32 = 0.9999;
 
@@ -402,29 +402,39 @@ fn peak(
     mut seen: [Vec3; 8],
 ) -> Vec3 {
     const NEAR: f32 = 0.995;
+    // Of this much more, in metres, nobody notices anything.
+    const MORE: f32 = 1e-5;
+    const MOST: usize = 6;
     for _ in 0..8 {
+        // Those that say the least here are what the best way lies between.
+        seen.sort_unstable_by(|p, q| p.dot(normal).total_cmp(&q.dot(normal)));
         let least = |way: Vec3| seen.iter().fold(f32::MAX, |m, d| m.min(d.dot(way)));
-        let mut best = (normal, most + 1e-6);
+        let mut best = (normal, most + MORE);
         let mut try_way = |way: Vec3| {
-            let long = way.length();
-            if long > 1e-7 {
-                let way = way * (1.0 / long);
+            let (long, along) = (way.length_sq(), way.dot(normal));
+            if long > 1e-14 && along > 0.0 && along * along > NEAR * NEAR * long {
+                let way = way * (1.0 / long.sqrt());
                 let gap = least(way);
-                if gap > best.1 && way.dot(normal) > NEAR {
+                if gap > best.1 {
                     best = (way, gap);
                 }
             }
         };
-        for (i, &p) in seen.iter().enumerate() {
+        let (mut first, mut count) = ([Vec3::ZERO; MOST], 0);
+        for &p in &seen {
+            let new = first[..count].iter().all(|q| (p - *q).length_sq() > 1e-10);
+            if new && count < MOST {
+                first[count] = p;
+                count += 1;
+            }
+        }
+        let first = &first[..count];
+        for (i, &p) in first.iter().enumerate() {
             try_way(p);
-            for (j, &q) in seen.iter().enumerate().skip(i + 1) {
+            for (j, &q) in first.iter().enumerate().skip(i + 1) {
                 let along = q - p;
-                let long = along.length_sq();
-                if long < 1e-10 {
-                    continue;
-                }
-                try_way(p - along * (p.dot(along) / long));
-                for &r in &seen[j + 1..] {
+                try_way(p - along * (p.dot(along) / along.length_sq()));
+                for &r in &first[j + 1..] {
                     let way = along.cross(r - p);
                     try_way(if way.dot(normal) < 0.0 { -way } else { way });
                 }
@@ -434,11 +444,7 @@ fn peak(
             break;
         }
         let (gap, on_a, on_b) = apart(a, b, b_in_a, best.0);
-        let useless = (0..seen.len()).max_by(|&i, &j| {
-            let far = |i: usize| seen[i].dot(best.0);
-            far(i).total_cmp(&far(j))
-        });
-        seen[useless.unwrap_or(0)] = on_b - on_a;
+        seen[7] = on_b - on_a;
         if gap > most {
             (normal, most) = (best.0, gap);
         }
