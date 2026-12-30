@@ -272,3 +272,35 @@ fn points_have_the_same_names_from_step_to_step() {
         assert_eq!(*names.get_or_insert(found.clone()), found, "step {step}");
     }
 }
+
+/// Things that fall onto uneven ground in steps of any length feel it from as far away as they should,
+/// whatever was near them in the step before.
+#[test]
+fn what_comes_nearer_step_by_step_is_seen_in_time() {
+    let mut dice = Dice::new(7);
+    let waves = |x: f32, z: f32| 0.3 * (0.9 * x).sin() * (0.7 * z).cos();
+    let (vertices, triangles) = ground(16, &mut dice, waves);
+    let shape = mesh(&vertices, &triangles);
+    let surface = Surface::of(&shape).unwrap();
+    let mut felt = 0;
+    for body in bodies() {
+        for _ in 0..200 {
+            let mut seen = SurfaceContact::default();
+            let mut out = Vec::new();
+            let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.1));
+            let side = Vec3::new(dice.range(-5.0, 5.0), 0.0, dice.range(-5.0, 5.0));
+            let mut pose = Pose::new(side + Vec3::Y * 1.5, turn);
+            for _ in 0..200 {
+                pose.at.y -= dice.range(0.0, 0.05);
+                collide(&surface, &body, &pose, &mut seen, &mut out);
+                let fresh = touch(&surface, &body, &pose);
+                assert_eq!(out.is_empty(), fresh.is_empty(), "{body:?} {pose:?}");
+                if !out.is_empty() {
+                    felt += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(felt > 150 * bodies().len(), "{felt}");
+}
