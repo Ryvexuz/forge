@@ -2694,3 +2694,119 @@ fn sixty_figures_with_ten_muscles_keep_walking_pose_and_stay_calm() {
     );
     w.check();
 }
+
+/// Every linear and angular axis of a `Free` joint swings at the hertz it was given, even when the
+/// anchor sits off the body's centre and the other axes are locked (like a door or rail), or only
+/// the translational/rotational triple is locked.
+#[test]
+fn free_joint_springs_swing_at_given_hertz_on_every_axis() {
+    for alone in [true, false] {
+        for axis in 0..6 {
+            let linear = axis < 3;
+            let slot = axis % 3;
+            // Orient the door's long dimension along the lever arm so all 3 axes test the same
+            // door/rail geometry (anchor at the edge, perpendicular to the driven axis).
+            let (size, anchor, pos_b) = if slot == 2 {
+                (
+                    Vec3::new(0.3, 1.0, 0.2),
+                    Vec3::new(0.0, -0.6, 0.0),
+                    Vec3::new(0.0, -1.2, 0.0),
+                )
+            } else {
+                (
+                    Vec3::new(0.3, 0.2, 1.0),
+                    Vec3::new(0.0, 0.0, -0.6),
+                    Vec3::new(0.0, 0.0, -1.2),
+                )
+            };
+
+            let run = |damping: f32, partial_lock: bool| {
+                let mut bodies = vec![
+                    box_body(20.0, size, Vec3::ZERO),
+                    box_body(35.0, size, pos_b),
+                ];
+                let mut free = Free::new();
+                if partial_lock {
+                    if linear {
+                        // Linear spring with rotation locked and all 3 translations free.
+                        free.angular = [AxisMotion::Locked; 3];
+                    } else {
+                        // Angular spring with translation locked (ball-like) and rotation free.
+                        free.linear = [AxisMotion::Locked; 3];
+                    }
+                } else {
+                    free.linear = [AxisMotion::Locked; 3];
+                    free.angular = [AxisMotion::Locked; 3];
+                }
+                let drive = Some(Drive::Spring {
+                    target: 0.3,
+                    hertz: 1.0,
+                    damping,
+                    max_force: None,
+                });
+                if linear {
+                    free.linear[slot] = AxisMotion::Free;
+                    free.linear_drive[slot] = drive;
+                } else {
+                    free.angular[slot] = AxisMotion::Free;
+                    free.angular_drive[slot] = drive;
+                }
+                let ends = [if alone { NONE } else { 1 }, 0];
+                let frames = world_frames(&bodies, ends, anchor, Vec3::X);
+                let mut joints =
+                    vec![Joint::new(ends, frames, JointKind::Free(Box::new(free))).unwrap()];
+                let step = Step::new(DT, 8, Vec3::ZERO);
+
+                let measure = |bodies: &[Body], j: &Joint| -> f32 {
+                    let world = world_body();
+                    let ba = if j.bodies[0] == NONE {
+                        &world
+                    } else {
+                        &bodies[j.bodies[0] as usize]
+                    };
+                    let bb = &bodies[j.bodies[1] as usize];
+                    let fa = ba.pose.then(&j.frames[0]);
+                    let fb = bb.pose.then(&j.frames[1]);
+                    if linear {
+                        let rot = fa.turn.to_mat3();
+                        (fb.at - fa.at).dot(rot.cols[slot])
+                    } else {
+                        let mut qb = fb.turn;
+                        if fa.turn.dot(qb) < 0.0 {
+                            qb = -qb;
+                        }
+                        let rel = fa.turn.conjugate() * qb;
+                        let comp = [rel.x, rel.y, rel.z][slot];
+                        2.0 * atan2(comp, rel.w)
+                    }
+                };
+
+                let (mut most, mut when) = (0.0_f32, 0usize);
+                for i in 1..=60 {
+                    step_joints(&mut bodies, &mut joints, &step);
+                    let pos = measure(&bodies, &joints[0]);
+                    if pos > most {
+                        (most, when) = (pos, i);
+                    }
+                }
+                (most, when)
+            };
+
+            for partial_lock in [false, true] {
+                let (most, when) = run(0.0, partial_lock);
+                let label = format!(
+                    "alone={alone} partial={partial_lock} axis={axis} (linear={linear}[{slot}])"
+                );
+                assert!(
+                    (29..=31).contains(&when) && (0.54..0.61).contains(&most),
+                    "{label}: undamped peak {most:.4} at step {when}"
+                );
+                let (most_calm, _) = run(1.0, partial_lock);
+                assert!(
+                    (0.28..0.305).contains(&most_calm),
+                    "{label}: critically damped peak {most_calm:.4}"
+                );
+            }
+        }
+    }
+}

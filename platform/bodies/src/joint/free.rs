@@ -139,13 +139,38 @@ impl Free {
         self.axes = [rot.cols[0], rot.cols[1], rot.cols[2]];
         self.last_axes = self.axes;
 
+        let has_spring = self
+            .linear_drive
+            .iter()
+            .chain(&self.angular_drive)
+            .any(|d| matches!(d, Some(Drive::Spring { .. })));
+        let locked_mask = [
+            matches!(self.linear[0], AxisMotion::Locked),
+            matches!(self.linear[1], AxisMotion::Locked),
+            matches!(self.linear[2], AxisMotion::Locked),
+            matches!(self.angular[0], AxisMotion::Locked),
+            matches!(self.angular[1], AxisMotion::Locked),
+            matches!(self.angular[2], AxisMotion::Locked),
+        ];
+        let any_locked = locked_mask.iter().any(|&l| l);
+        let times = if has_spring && any_locked {
+            let d = (common.r_b - common.r_a) + common.delta_centre;
+            free_spring_mass_ratios(common, common.r_a + d, &self.axes, locked_mask)
+        } else {
+            [1.0; 6]
+        };
+
         for i in 0..3 {
             self.lin_spring[i] = match self.linear_drive[i] {
-                Some(Drive::Spring { hertz, damping, .. }) => Soft::new(hertz, damping, step.h),
+                Some(Drive::Spring { hertz, damping, .. }) => {
+                    Soft::heavier(hertz, damping, step.h, times[i])
+                }
                 _ => Soft::default(),
             };
             self.ang_spring[i] = match self.angular_drive[i] {
-                Some(Drive::Spring { hertz, damping, .. }) => Soft::new(hertz, damping, step.h),
+                Some(Drive::Spring { hertz, damping, .. }) => {
+                    Soft::heavier(hertz, damping, step.h, times[3 + i])
+                }
                 _ => Soft::default(),
             };
 
@@ -675,4 +700,111 @@ impl Free {
         }
         (p * inv_h, t * inv_h)
     }
+}
+
+/// How many times heavier each of the 6 axes is when the locked axes hold everything else fixed,
+/// via the Schur complement `K_pp / (K_pp - K_{p,L} K_{L,L}^{-1} K_{L,p})` of the 6×6 joint
+/// compliance matrix.
+fn free_spring_mass_ratios(
+    common: &Common,
+    r_ad: Vec3,
+    axes: &[Vec3; 3],
+    locked: [bool; 6],
+) -> [f32; 6] {
+    let m_sum = common.inv_m_a + common.inv_m_b;
+    let s_a = axes.map(|u| r_ad.cross(u));
+    let s_b = axes.map(|u| common.r_b.cross(u));
+    let ia_sa = s_a.map(|s| common.inv_i_a * s);
+    let ib_sb = s_b.map(|s| common.inv_i_b * s);
+    let ia_ax = axes.map(|u| common.inv_i_a * u);
+    let ib_ax = axes.map(|u| common.inv_i_b * u);
+
+    let mut k = [[0.0f32; 6]; 6];
+    for i in 0..3 {
+        for j in i..3 {
+            let ll = axes[i].dot(m_sum * axes[j]) + s_a[j].dot(ia_sa[i]) + s_b[j].dot(ib_sb[i]);
+            k[i][j] = ll;
+            k[j][i] = ll;
+
+            let aa = axes[i].dot(ia_ax[j] + ib_ax[j]);
+            k[3 + i][3 + j] = aa;
+            k[3 + j][3 + i] = aa;
+        }
+        for j in 0..3 {
+            let la = s_a[i].dot(ia_ax[j]) + s_b[i].dot(ib_ax[j]);
+            k[i][3 + j] = la;
+            k[3 + j][i] = la;
+        }
+    }
+
+    let mut idx = [0usize; 6];
+    let mut n = 0usize;
+    for (i, &is_locked) in locked.iter().enumerate() {
+        if is_locked {
+            idx[n] = i;
+            n += 1;
+        }
+    }
+    if n == 0 || n == 6 {
+        return [1.0; 6];
+    }
+
+    // Symmetric LDL^T factorization of the locked submatrix `K_LL` (n <= 5).
+    let mut max_diag = 0.0f32;
+    for &i in &idx[..n] {
+        max_diag = max_diag.max(k[i][i]);
+    }
+    let eps = (1e-6 * max_diag).max(1000.0 * f32::MIN_POSITIVE);
+    let mut l = [[0.0f32; 5]; 5];
+    let mut d = [0.0f32; 5];
+    for i in 0..n {
+        l[i][i] = 1.0;
+        let mut diag = k[idx[i]][idx[i]];
+        for p in 0..i {
+            diag -= l[i][p] * l[i][p] * d[p];
+        }
+        if diag > eps {
+            d[i] = diag;
+            let inv_d = 1.0 / diag;
+            for j in (i + 1)..n {
+                let mut sum = k[idx[j]][idx[i]];
+                for p in 0..i {
+                    sum -= l[j][p] * l[i][p] * d[p];
+                }
+                l[j][i] = sum * inv_d;
+            }
+        }
+    }
+
+    let mut ratios = [1.0f32; 6];
+    for p in 0..6 {
+        if locked[p] {
+            continue;
+        }
+        let k_pp = k[p][p];
+        if k_pp <= eps {
+            continue;
+        }
+        // Forward substitution: L * z = K_{L, p}.
+        let mut z = [0.0f32; 5];
+        for i in 0..n {
+            let mut sum = k[idx[i]][p];
+            for j in 0..i {
+                sum -= l[i][j] * z[j];
+            }
+            z[i] = sum;
+        }
+        // K_{p, L} * K_{LL}^{-1} * K_{L, p} = sum_i z_i^2 / d_i.
+        let mut reduction = 0.0f32;
+        for i in 0..n {
+            if d[i] > eps {
+                reduction += (z[i] * z[i]) / d[i];
+            }
+        }
+        let k_eff = k_pp - reduction;
+        if k_eff > eps {
+            ratios[p] = (k_pp / k_eff).max(1.0);
+        }
+    }
+    ratios
 }
