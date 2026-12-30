@@ -519,6 +519,25 @@ fn a_low_ceiling_lets_a_character_walk_under_it_and_stops_its_jump() {
 }
 
 #[test]
+fn characters_that_appear_in_the_same_place_step_apart() {
+    let mut w = world();
+    w.add(1, &fixed(cube(v(40.0, 1.0, 40.0)), v(0.0, -0.5, 0.0)))
+        .unwrap();
+    for id in [2, 3] {
+        let spec = CharacterSpec::default();
+        w.add_character(id, &spec, v(0.0, 0.95, 0.0)).unwrap();
+    }
+    for _ in 0..60 {
+        w.step(1.0 / 60.0).unwrap();
+    }
+    let [a, b] = [2, 3].map(|id| w.body(id).unwrap().transform.translation);
+    let radii = 2.0 * CharacterSpec::default().radius;
+    let apart = (a - b).length();
+    assert!((radii - 0.01..radii + 0.1).contains(&apart), "{a:?} {b:?}");
+    assert!((a + b).length() < 2.0, "{a:?} {b:?}");
+}
+
+#[test]
 fn two_characters_walking_into_each_other_stop_without_passing() {
     let mut w = world();
     floor(&mut w, 1);

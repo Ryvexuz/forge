@@ -410,6 +410,7 @@ impl World {
         let in_reach = obstacles.iter().any(|o| Some(o.id) == under);
 
         let mut sweeper = Sweeper {
+            id,
             obstacles,
             capsule,
             level: cos(spec.max_slope),

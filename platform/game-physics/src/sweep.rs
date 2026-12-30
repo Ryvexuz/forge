@@ -139,6 +139,8 @@ pub(crate) fn touches(
 }
 
 pub(crate) struct Sweeper<'a> {
+    /// Who moves.
+    pub id: Id,
     pub obstacles: Vec<Obstacle<'a>>,
     pub capsule: Capsule,
     /// Cosine of the steepest walkable slope.
@@ -426,10 +428,12 @@ impl Sweeper<'_> {
 
     /// Steps out of fixed and moved things that have run into it.
     pub(crate) fn step_out(&self, mut at: Vec3, ground: Option<Id>) -> Vec3 {
-        for _ in 0..TURNS {
+        for turn in 0..TURNS {
             let mut moved = false;
             for obstacle in &self.obstacles {
+                // Half the way, and half of what is left again, would be nearly all of it.
                 if obstacle.dynamic
+                    || (obstacle.character && turn > 0)
                     || Some(obstacle.id) == ground
                     || !self.around(at).intersects(obstacle.bounds)
                 {
@@ -442,7 +446,15 @@ impl Sweeper<'_> {
                     // Two characters each go half the way.
                     let share = if obstacle.character { 0.5 } else { 1.0 };
                     let out = (SKIN - near.gap).min(self.capsule.radius);
-                    at += near.normal * (out * share);
+                    let across = obstacle.pose.at - at;
+                    let normal = if obstacle.character && flat(across).length() < 1e-4 {
+                        // Nothing says which way is out, and both going the same way would never
+                        // part them.
+                        Vec3::X * if self.id < obstacle.id { 1.0 } else { -1.0 }
+                    } else {
+                        near.normal
+                    };
+                    at += normal * (out * share);
                     moved = true;
                 }
             }
