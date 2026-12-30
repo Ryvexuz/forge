@@ -86,12 +86,17 @@ impl Fixed {
         self.pin = -to;
     }
 
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
+        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    }
+
     pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
         self.pin = Vec3::ZERO;
         if self.linear_hertz == 0.0 && self.angular_hertz == 0.0 {
             self.move_in(common);
         }
-        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        self.weigh(common);
         self.linear_spring = if self.linear_hertz == 0.0 {
             common.soft
         } else {

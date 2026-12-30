@@ -95,14 +95,20 @@ impl Slider {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
-        let inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.rotation_mass = if common.fixed_rotation {
-            self.angular_impulse = Vec3::ZERO;
             Mat3::ZERO
         } else {
-            invert_angular_block(&inv_i_sum)
+            invert_angular_block(&add_mat3(&common.inv_i_a, &common.inv_i_b))
         };
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
+        if common.fixed_rotation {
+            self.angular_impulse = Vec3::ZERO;
+        }
+        self.weigh(common);
 
         let rot = common.q_a.to_mat3();
         self.axis = rot.cols[0];

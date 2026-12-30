@@ -19,11 +19,11 @@ const ROW_SPRING: u8 = 1 << 3;
 const ROW_MUSCLE: u8 = 1 << 4;
 const ROW_FRICTION: u8 = 1 << 5;
 const ROW_NEEDS_ANGLE: u8 = ROW_LIMIT_LOW | ROW_LIMIT_HIGH | ROW_SPRING | ROW_MUSCLE;
-/// Load-proportional bearing friction on passive limited hinges (`limits.is_some()` with no drive
-/// or muscle): effective pin friction radius in metres (times linear reaction) and fraction of
-/// perpendicular bending torque. Zero in free fall, stops hanging limbs from swinging forever.
-pub(crate) const HINGE_BEARING_RADIUS: f32 = 0.005;
-pub(crate) const HINGE_PERP_FRICTION: f32 = 0.05;
+/// Effective hinge pin radius in metres (`2 cm`) and bending-torque coupling factor (`0.2`).
+/// When `Hinge::friction > 0.0`, the bearing friction torque cap is
+/// `friction * (HINGE_BEARING_RADIUS * |linear_impulse| + HINGE_PERP_SCALE * |perp_impulse|)`.
+pub(crate) const HINGE_BEARING_RADIUS: f32 = 0.02;
+pub(crate) const HINGE_PERP_SCALE: f32 = 0.2;
 
 /// Hinge joint about local `+X`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -56,6 +56,9 @@ pub struct Hinge {
     pub drive: Option<Drive>,
     /// Optional force-based pose muscle (used instead of `drive` when set).
     pub muscle: Option<Muscle>,
+    /// Dry Coulomb bearing friction coefficient when passive (`0.0` by default, so doors and
+    /// pendulums swing freely unless friction is asked for).
+    pub friction: f32,
 }
 
 impl Default for Hinge {
@@ -104,10 +107,14 @@ impl Hinge {
             limits: None,
             drive: None,
             muscle: None,
+            friction: 0.0,
         }
     }
 
     pub fn check(&self) -> Result<(), JointError> {
+        if !self.friction.is_finite() || self.friction < 0.0 {
+            return Err(JointError::Invalid("hinge friction"));
+        }
         if let Some([low, high]) = self.limits
             && (!low.is_finite() || !high.is_finite() || low > high)
         {
@@ -131,17 +138,18 @@ impl Hinge {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        let turned = [&common.inv_i_a, &common.inv_i_b].map(|inverse| *inverse * self.axis);
+        [self.g_a, self.g_b] = turned;
+        (self.axial_k, self.axial_mass) = axial(self.axis, turned);
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
         let axis = quat_axis_x(common.q_a);
         self.axis = axis;
-        let g_a = common.inv_i_a * axis;
-        let g_b = common.inv_i_b * axis;
-        self.g_a = g_a;
-        self.g_b = g_b;
-        let k = axis.dot(g_a + g_b);
-        self.axial_k = k;
-        self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+        self.weigh(common);
 
         let mut qb = common.q_b;
         if common.q_a.dot(qb) < 0.0 {
@@ -182,12 +190,13 @@ impl Hinge {
             self.drive_impulse = 0.0;
         }
 
+        if self.friction > 0.0 && self.drive.is_none() && self.muscle.is_none() {
+            rows |= ROW_FRICTION;
+        } else {
+            self.friction_impulse = 0.0;
+        }
+
         if let Some([low_raw, high_raw]) = self.limits {
-            if self.drive.is_none() && self.muscle.is_none() {
-                rows |= ROW_FRICTION;
-            } else {
-                self.friction_impulse = 0.0;
-            }
             let cap = 0.99 * PI;
             let low = low_raw.clamp(-cap, cap);
             let high = high_raw.clamp(-cap, cap);
@@ -401,9 +410,28 @@ impl Hinge {
             let ang = perp_y * delta[0] + perp_z * delta[1];
             w_a -= common.inv_i_a * ang;
             w_b += common.inv_i_b * ang;
+
+            // 3. Bearing friction when `friction > 0` (before point constraint; active in both
+            // push and relax so warm-started stiction stays bounded on reversals/unloading).
+            if self.rows & ROW_FRICTION != 0 {
+                let lin = self.linear_impulse;
+                let lin_mag = lin.dot(lin).sqrt();
+                let p0 = self.perp_impulse[0];
+                let p1 = self.perp_impulse[1];
+                let perp_mag = (p0 * p0 + p1 * p1).sqrt();
+                let max_f =
+                    self.friction * (HINGE_BEARING_RADIUS * lin_mag + HINGE_PERP_SCALE * perp_mag);
+                let cdot = (w_b - w_a).dot(self.axis);
+                let old = self.friction_impulse;
+                let next = (old - self.axial_mass * cdot).clamp(-max_f, max_f);
+                let delta = next - old;
+                self.friction_impulse = next;
+                w_a -= self.g_a * delta;
+                w_b += self.g_b * delta;
+            }
         }
 
-        // 3. Point-to-point linear constraint.
+        // 4. Point-to-point linear constraint (last so anchors stay tight).
         {
             let (r_a, r_b) = common.anchors(a, b);
             let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
@@ -437,23 +465,6 @@ impl Hinge {
             w_b += common.inv_i_b * r_b.cross(impulse);
         }
 
-        // 4. Bearing friction on passive limited hinges (relax pass, zero when unloaded).
-        if !push && self.rows & ROW_FRICTION != 0 {
-            let lin = self.linear_impulse;
-            let lin_mag = lin.dot(lin).sqrt();
-            let p0 = self.perp_impulse[0];
-            let p1 = self.perp_impulse[1];
-            let perp_mag = (p0 * p0 + p1 * p1).sqrt();
-            let max_f = HINGE_BEARING_RADIUS * lin_mag + HINGE_PERP_FRICTION * perp_mag;
-            let cdot = (w_b - w_a).dot(self.axis);
-            let old = self.friction_impulse;
-            let next = (old - self.axial_mass * cdot).clamp(-max_f, max_f);
-            let delta = next - old;
-            self.friction_impulse = next;
-            w_a -= self.g_a * delta;
-            w_b += self.g_b * delta;
-        }
-
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);
     }
@@ -466,6 +477,14 @@ impl Hinge {
             + self.axis * axial;
         (self.linear_impulse * inv_h, angular * inv_h)
     }
+}
+
+/// How easily two turn against each other about `axis`, with what a turn about it does to each, and how
+/// hard it is.
+#[inline]
+pub(crate) fn axial(axis: Vec3, turned: [Vec3; 2]) -> (f32, f32) {
+    let k = axis.dot(turned[0] + turned[1]);
+    (k, if k > 0.0 { 1.0 / k } else { 0.0 })
 }
 
 /// Jacobian directions for `[rel_q.y, rel_q.z] = 0` (collinearity of local `+X` axes).

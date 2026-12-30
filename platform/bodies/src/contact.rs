@@ -26,9 +26,9 @@ pub mod flag {
 }
 
 /// Contacts are many and lie scattered, so what is needed together shares lines of the cache: the
-/// first line has what the solver reads once, and `points` of the manifold have the three from the
-/// fourth on to themselves. The solver leaves out the second and the last. The order below is the one
-/// in memory.
+/// first has what the solver reads once, the second where the bodies were, the third what is needed
+/// when points are found anew, and the last three are the [`Manifold`]. The order below is the one in
+/// memory.
 #[derive(Debug, Clone, PartialEq)]
 #[repr(C, align(64))]
 pub struct Contact {
@@ -46,20 +46,21 @@ pub struct Contact {
     /// Instead of `manifold` and `cache`, if the first shape is a surface.
     pub surface: Option<Box<SurfaceContact>>,
     pub place: u32,
-    /// Its place in the `contacts` of its bodies.
-    pub in_body: [u32; 2],
     /// The second body in the first when the points were found, and how both were turned.
     pub then: Pose,
     pub turns: [Quat; 2],
+    /// Its place in the `contacts` of its bodies.
+    pub in_body: [u32; 2],
     pub cache: Cache,
-    /// Of two convex shapes. `count` is zero when they do not touch.
-    pub manifold: Manifold,
     /// See [`flag::RESTED`]. Newton seconds of a step, on the second body.
     pub rested: Vec3,
+    /// Of two convex shapes. `count` is zero when they do not touch.
+    pub manifold: Manifold,
 }
 
-const _: () = assert!(size_of::<Contact>() == 7 * 64);
-const _: () = assert!(std::mem::offset_of!(Contact, manifold.points) == 3 * 64);
+const _: () = assert!(size_of::<Contact>() == 6 * 64);
+const _: () = assert!(std::mem::offset_of!(Contact, cache) == 2 * 64);
+const _: () = assert!(std::mem::offset_of!(Contact, manifold) == 3 * 64);
 
 /// What a contact with triangles has more of.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -98,8 +99,8 @@ impl Contact {
     pub fn load(&self, substeps: u32) -> Vec3 {
         let mut load = Vec3::ZERO;
         for manifold in self.manifolds() {
-            let push: f32 = manifold.points().iter().map(|point| point.total).sum();
-            load += manifold.normal * push + manifold.friction * substeps as f32;
+            let push: f32 = manifold.pushes.total.iter().sum();
+            load += manifold.normal * push + manifold.pushes.friction * substeps as f32;
         }
         load
     }

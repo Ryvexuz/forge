@@ -142,7 +142,7 @@ impl World {
         self.set_off(dt);
         self.find_pairs();
         self.times.pairs = clock.lap();
-        self.collide(&mut scratch);
+        self.collide(dt, &mut scratch);
         self.times.collide = clock.lap();
         self.settle(&scratch.contacts, &scratch.changed);
         self.looked();
@@ -184,7 +184,7 @@ impl World {
     }
 
     /// Finds the points of all awake contacts.
-    fn collide(&mut self, scratch: &mut Scratch) {
+    fn collide(&mut self, dt: f32, scratch: &mut Scratch) {
         scratch.contacts.clear();
         scratch.contacts.extend(self.awake_contacts.iter());
         let (colliders, bodies) = (&self.colliders, &self.bodies);
@@ -199,7 +199,7 @@ impl World {
                 let pair = one.colliders.map(|c| &colliders[c as usize]);
                 let owners = one.bodies.map(|b| &bodies[b as usize]);
                 let mut changed = roused(one, owners, substeps);
-                refresh(one, pair, owners);
+                refresh(one, pair, owners, dt);
                 if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
                     changed |= NEWS;
                 }

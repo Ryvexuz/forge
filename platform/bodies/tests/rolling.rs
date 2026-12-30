@@ -5,7 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use bodies::body::BodyId;
-use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
+use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle, unit};
 use bodies::round::Round;
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::Height;
@@ -229,7 +229,65 @@ fn whatever_round_is_thrown_together_comes_to_rest() {
         assert!(now.pose.at.y > 0.03, "{:?}", now.pose);
         moving += usize::from(now.velocity.length() > 0.3);
     }
-    // Some may still roll away.
-    println!("{moving} still move");
-    assert!(moving <= 6, "{moving}");
+    // One may still roll slowly over the flat floor, where nothing stops it.
+    assert_eq!(moving, 0);
+}
+
+/// As it lay in a heap: it touches each of two others with one point and swings about the line through
+/// them. Nothing may make it swing higher.
+#[test]
+fn a_barrel_that_rocks_between_two_others_comes_to_rest() {
+    let barrel = |radius: f32, half: f32| {
+        Shape::Round(Arc::new(
+            Round::cylinder(radius, half, Pose::IDENTITY).unwrap(),
+        ))
+    };
+    let mut world = world();
+    for (radius, half, at, turn) in [
+        (
+            0.286,
+            0.435,
+            v(1.3203, 3.0892, -6.5331),
+            [0.14201, -0.17849, 0.49971, -0.83562],
+        ),
+        (
+            0.280,
+            0.285,
+            v(2.3571, 3.2580, -7.1847),
+            [0.14300, -0.72925, 0.53681, 0.39948],
+        ),
+    ] {
+        let [w, x, y, z] = turn;
+        let still = NewBody {
+            pose: Pose::new(at, unit(Quat::new(w, x, y, z))),
+            ..NewBody::default()
+        };
+        add(&mut world, &still, barrel(radius, half));
+    }
+    let turn = unit(Quat::new(0.42062, 0.50825, -0.73820, -0.14080));
+    let start = NewBody {
+        spin: v(1.9547, 0.3265, -1.1761),
+        ..dynamic(Pose::new(v(1.7812, 3.3434, -6.8112), turn))
+    };
+    let (body, _) = add(&mut world, &start, barrel(0.212, 0.2515));
+    // Joules for each kilogram.
+    let energy = |world: &World| {
+        let b = world.body(body).unwrap();
+        let inertia = b.inverse_inertia.inverse().unwrap();
+        let turns = b.spin.dot(inertia.mul_vec3(b.spin)) * b.inverse_mass;
+        0.5 * (b.velocity.length_sq() + turns) + 9.81 * b.centre.y
+    };
+    let first = energy(&world);
+    let (mut most, mut rests) = (f32::MIN, None);
+    for i in 0..900 {
+        steps(&mut world, 1);
+        most = most.max(energy(&world) - first);
+        if world.awake().next().is_none() {
+            rests = Some(i as f32 * DT);
+            break;
+        }
+    }
+    println!("{most} J/kg more at most, at rest after {rests:?} s");
+    assert!(most < 0.03, "{most}");
+    assert!(rests.is_some());
 }

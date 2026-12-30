@@ -34,3 +34,33 @@ fn a_scene_is_the_same_on_any_number_of_threads() {
         }
     }
 }
+
+/// Ragdolls that whirl through the air and onto the ground, and onto each other. Single joints give way
+/// for a moment when something strikes hard, so this looks at how wide the widest thousandth are.
+#[test]
+fn ragdolls_stay_together_when_they_land() {
+    let scene = Scene::build("ragdolls").expect("a scene");
+    let (mut world, ids) = bench::build(&scene, Config::default()).expect("a world");
+    let joints: Vec<_> = (scene.joints.iter())
+        .map(|joint| {
+            let (a, b, anchor) = joint.bodies();
+            [a, b].map(|i| {
+                let pose = world.body(ids[i]).expect("a body").pose;
+                (ids[i], pose.point_in(bench::v(anchor)))
+            })
+        })
+        .collect();
+    let mut gaps = Vec::new();
+    for _ in 0..scene.steps {
+        world.step(scene.dt).expect("a step");
+        gaps.extend(joints.iter().map(|ends| {
+            let [a, b] = ends.map(|(id, at)| world.body(id).expect("a body").pose.point(at));
+            a.distance(b)
+        }));
+    }
+    gaps.sort_unstable_by(f32::total_cmp);
+    // It is 16, and little else when they start a little elsewhere. It was 27 to 34 when joints kept answering
+    // pushes of the ground that the solver had taken back.
+    let most = gaps[gaps.len() / 1000 * 999] * 1000.0;
+    assert!(most < 24.0, "one in a thousand is wider than {most} mm");
+}

@@ -442,17 +442,17 @@ fn scan(case: &Case) -> (Vec<String>, usize) {
         steps += 1;
         for contact in world.contacts_of(id).filter(|c| c.surface.is_some()) {
             for m in contact.manifolds() {
-                let push: f32 = m.points().iter().map(|p| p.total).sum();
+                let push: f32 = m.pushes.total.iter().sum();
                 if push <= 0.0 {
                     continue;
                 }
                 pushes += 1;
-                let z = m.points().iter().fold([f32::MAX, f32::MIN], |[l, h], p| {
-                    let z = centre.z + p.b.z;
+                let z = (0..m.points().len()).fold([f32::MAX, f32::MIN], |[l, h], i| {
+                    let z = centre.z + m.from_second(i).z;
                     [l.min(z), h.max(z)]
                 });
                 if is_ghost(case, &ground, m.normal, &seen, z) {
-                    let (n, p) = (m.normal.to_array(), (centre + m.points[0].b).to_array());
+                    let (n, p) = (m.normal.to_array(), (centre + m.from_second(0)).to_array());
                     ghosts.push(format!(
                         "step {step} normal {n:.3?} at {p:.2?} push {push:.3}"
                     ));

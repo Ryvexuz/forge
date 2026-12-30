@@ -18,11 +18,14 @@ use crate::step::Step;
 const LOCKED_ANGLE: f32 = 0.008_726_65;
 /// Threshold above which a limit counts as free (179.5 degrees).
 const FREE_ANGLE: f32 = PI - LOCKED_ANGLE;
-/// Dry Coulomb friction along the cone wall when the swing limit carries load (`swing_impulse > 0`),
-/// plus socket bearing friction (effective friction radius in metres times linear joint load).
-/// Zero in free fall; stops hanging heads and limbs from swinging forever.
-pub(crate) const CONE_FRICTION: f32 = 0.25;
-pub(crate) const SOCKET_BEARING_RADIUS: f32 = 0.005;
+/// Default dry Coulomb friction coefficient for passive [`SwingTwist`] joints: applies along the
+/// swing cone wall (`friction * swing_impulse`) and as socket bearing friction
+/// (`friction * SOCKET_BEARING_RADIUS * |linear_impulse|`). Zero in free fall; set `friction = 0.0`
+/// to disable.
+pub const DEFAULT_FRICTION: f32 = 0.25;
+/// Effective ball-socket bearing radius in metres (`2.5 cm`). At the default `friction = 0.25`,
+/// the socket bearing torque cap is `0.00625 m * |linear_impulse|`.
+pub(crate) const SOCKET_BEARING_RADIUS: f32 = 0.025;
 
 /// Shoulder or hip joint: point-to-point anchor with elliptical swing cone `(swing_y, swing_z)`,
 /// asymmetric twist range `twist = [min, max]` about local `+X`, and optional [`Muscle`].
@@ -34,6 +37,8 @@ pub struct SwingTwist {
     pub swing_z: f32,
     /// `[min, max]` twist angle about local `+X`, in `[-π, π]`.
     pub twist: [f32; 2],
+    /// Dry Coulomb friction coefficient when passive (`0.0` disables; defaults to `0.25`).
+    pub friction: f32,
     /// Optional pose muscle (clamped to the limits before driving).
     pub muscle: Option<Muscle>,
     /// Optional angular velocity motor in frame A (active when `max_motor_torque > 0`).
@@ -45,6 +50,7 @@ pub struct SwingTwist {
     pub(crate) motor_impulse: Vec3,
     pub(crate) swing_impulse: f32,
     pub(crate) cone_friction: Vec3,
+    pub(crate) relax_load: f32,
     pub(crate) swing_lock_impulse: [f32; 2],
     pub(crate) twist_lower_impulse: f32,
     pub(crate) twist_upper_impulse: f32,
@@ -59,6 +65,9 @@ pub struct SwingTwist {
 }
 
 impl SwingTwist {
+    /// Default dry Coulomb friction coefficient for passive swing-twist joints (`0.25`).
+    pub const DEFAULT_FRICTION: f32 = DEFAULT_FRICTION;
+
     /// Creates a swing-twist joint with symmetric circular cone `swing` and twist range `twist`.
     pub fn circular(swing: f32, twist: [f32; 2]) -> Self {
         Self::elliptical(swing, swing, twist)
@@ -70,6 +79,7 @@ impl SwingTwist {
             swing_y,
             swing_z,
             twist,
+            friction: DEFAULT_FRICTION,
             muscle: None,
             motor_velocity: Vec3::ZERO,
             max_motor_torque: 0.0,
@@ -78,6 +88,7 @@ impl SwingTwist {
             motor_impulse: Vec3::ZERO,
             swing_impulse: 0.0,
             cone_friction: Vec3::ZERO,
+            relax_load: 0.0,
             swing_lock_impulse: [0.0; 2],
             twist_lower_impulse: 0.0,
             twist_upper_impulse: 0.0,
@@ -103,6 +114,9 @@ impl SwingTwist {
         {
             return Err(JointError::Invalid("swing-twist limits"));
         }
+        if !self.friction.is_finite() || self.friction < 0.0 {
+            return Err(JointError::Invalid("swing-twist friction"));
+        }
         if let Some(m) = &self.muscle {
             m.check()?;
         }
@@ -121,14 +135,20 @@ impl SwingTwist {
         self.motor_impulse = Vec3::ZERO;
         self.swing_impulse = 0.0;
         self.cone_friction = Vec3::ZERO;
+        self.relax_load = 0.0;
         self.swing_lock_impulse = [0.0; 2];
         self.twist_lower_impulse = 0.0;
         self.twist_upper_impulse = 0.0;
         self.twist_lock_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    }
+
+    pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
+        self.weigh(common);
         self.sin_half_y = sin(0.5 * self.swing_y.clamp(0.0, PI));
         self.sin_half_z = sin(0.5 * self.swing_z.clamp(0.0, PI));
 
@@ -138,7 +158,7 @@ impl SwingTwist {
         }
         let rel_q = common.q_a.conjugate() * qb;
         let (q_swing, _) = decompose_swing_twist_x(rel_q);
-        let sw = q_swing.w.max(0.1);
+        let sw = q_swing.w.max(0.5);
         self.twist_axis = common
             .q_a
             .rotate_vec(Vec3::new(1.0, q_swing.z / sw, -q_swing.y / sw));
@@ -152,6 +172,8 @@ impl SwingTwist {
             self.muscle_impulse = Vec3::ZERO;
             self.motor_impulse = Vec3::ZERO;
             self.swing_impulse = 0.0;
+            self.cone_friction = Vec3::ZERO;
+            self.relax_load = 0.0;
             self.swing_lock_impulse = [0.0; 2];
             self.twist_lower_impulse = 0.0;
             self.twist_upper_impulse = 0.0;
@@ -162,6 +184,10 @@ impl SwingTwist {
             }
             if self.max_motor_torque == 0.0 {
                 self.motor_impulse = Vec3::ZERO;
+            }
+            if self.friction <= 0.0 || self.muscle.is_some() || self.max_motor_torque > 0.0 {
+                self.cone_friction = Vec3::ZERO;
+                self.relax_load = 0.0;
             }
         }
     }
@@ -255,9 +281,44 @@ impl SwingTwist {
                 &mut w_a,
                 &mut w_b,
             );
+
+            // 6. Passive socket + cone-wall dry Coulomb friction (before point constraint so
+            // anchors always stay tight; uses post-relax load so Baumgarte impact spikes on
+            // linear or swing limits do not inflate friction).
+            if self.friction > 0.0 && self.muscle.is_none() && self.max_motor_torque == 0.0 {
+                let max_f = self.relax_load;
+                let old = self.cone_friction;
+                if max_f > 0.0 {
+                    let mut w_rel = w_b - w_a;
+                    let on_cone =
+                        self.swing_impulse > 0.0 && self.swing_axis.dot(self.swing_axis) > 0.5;
+                    if on_cone {
+                        let n = self.swing_axis;
+                        w_rel -= n * w_rel.dot(n);
+                    }
+                    let d = -solve_sym3_scalar(&self.inv_i_sum, w_rel);
+                    let mut new_f = old + d;
+                    if on_cone {
+                        let n = self.swing_axis;
+                        new_f -= n * new_f.dot(n);
+                    }
+                    let len_sq = new_f.dot(new_f);
+                    if len_sq > max_f * max_f {
+                        new_f *= max_f / len_sq.sqrt();
+                    }
+                    let delta = new_f - old;
+                    self.cone_friction = new_f;
+                    w_a -= common.inv_i_a * delta;
+                    w_b += common.inv_i_b * delta;
+                } else if old.dot(old) > 0.0 {
+                    self.cone_friction = Vec3::ZERO;
+                    w_a += common.inv_i_a * old;
+                    w_b -= common.inv_i_b * old;
+                }
+            }
         }
 
-        // 6. Point-to-point linear constraint.
+        // 7. Point-to-point linear constraint (last so anchors stay tight).
         {
             let (r_a, r_b) = common.anchors(a, b);
             let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
@@ -289,41 +350,10 @@ impl SwingTwist {
             w_a -= common.inv_i_a * r_a.cross(impulse);
             v_b += common.inv_m_b * impulse;
             w_b += common.inv_i_b * r_b.cross(impulse);
-        }
-
-        // 7. Passive socket + cone-wall dry Coulomb friction (relax pass, zero when unloaded).
-        if !push && !common.fixed_rotation && self.muscle.is_none() && self.max_motor_torque == 0.0
-        {
-            let lin = self.linear_impulse;
-            let lin_mag = lin.dot(lin).sqrt();
-            let max_f = CONE_FRICTION * self.swing_impulse + SOCKET_BEARING_RADIUS * lin_mag;
-            let old = self.cone_friction;
-            if max_f > 0.0 {
-                let mut w_rel = w_b - w_a;
-                let on_cone =
-                    self.swing_impulse > 0.0 && self.swing_axis.dot(self.swing_axis) > 0.5;
-                if on_cone {
-                    let n = self.swing_axis;
-                    w_rel -= n * w_rel.dot(n);
-                }
-                let d = -solve_sym3_scalar(&self.inv_i_sum, w_rel);
-                let mut new_f = old + d;
-                if on_cone {
-                    let n = self.swing_axis;
-                    new_f -= n * new_f.dot(n);
-                }
-                let len_sq = new_f.dot(new_f);
-                if len_sq > max_f * max_f {
-                    new_f *= max_f / len_sq.sqrt();
-                }
-                let delta = new_f - old;
-                self.cone_friction = new_f;
-                w_a -= common.inv_i_a * delta;
-                w_b += common.inv_i_b * delta;
-            } else if old.dot(old) > 0.0 {
-                self.cone_friction = Vec3::ZERO;
-                w_a += common.inv_i_a * old;
-                w_b -= common.inv_i_b * old;
+            if !push && self.friction > 0.0 {
+                let lin_mag = self.linear_impulse.dot(self.linear_impulse).sqrt();
+                self.relax_load =
+                    self.friction * (self.swing_impulse + SOCKET_BEARING_RADIUS * lin_mag);
             }
         }
 
@@ -355,7 +385,7 @@ impl SwingTwist {
 
         // Exact Jacobian of twist_angle = 2 * atan2(q_twist.x, q_twist.w) under q = q_swing * q_twist:
         // in frame A, J_twist = (1, q_swing.z / q_swing.w, -q_swing.y / q_swing.w) = e_x + tan(θ/2) * perp.
-        let sw = q_swing.w.max(0.1);
+        let sw = q_swing.w.max(0.5);
         let axis = quat_a.rotate_vec(Vec3::new(1.0, q_swing.z / sw, -q_swing.y / sw));
         self.twist_axis = axis;
         let g_a = common.inv_i_a * axis;
@@ -450,6 +480,7 @@ impl SwingTwist {
         if free_y && free_z {
             self.swing_impulse = 0.0;
             self.cone_friction = Vec3::ZERO;
+            self.relax_load = 0.0;
             self.swing_lock_impulse = [0.0; 2];
             return;
         }
@@ -732,7 +763,7 @@ fn solve_bilateral_angle(
 
 /// Symmetric 3×3 cofactor solve matching `wide::solve_sym3_w` bit-for-bit.
 #[inline]
-fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
+pub(crate) fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
     let xx = m.cols[0].x;
     let xy = m.cols[0].y;
     let xz = m.cols[0].z;

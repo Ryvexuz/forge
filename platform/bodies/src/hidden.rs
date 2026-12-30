@@ -15,6 +15,7 @@ use foundation::vec::DVec3;
 use crate::body::{Body, Kind};
 use crate::collider::Collider;
 use crate::contact::{Contact, flag};
+use crate::manifold::Pushes;
 use crate::math::{Mat3, Vec3};
 use crate::shape::Shape;
 use crate::surface::{Surface, level};
@@ -79,11 +80,9 @@ pub fn hide(body: &Body, around: Around, contacts: &mut [Contact]) {
                 m.normal = normal * sign;
                 continue;
             }
-            (m.friction, m.rolling, m.twist) = (Vec3::ZERO, Vec3::ZERO, 0.0);
-            for p in m.points_mut() {
-                // `base` stays, so it is back as soon as nothing hides it.
-                (p.gap, p.push) = (FAR, 0.0);
-            }
+            m.pushes = Pushes::default();
+            // `bases` stay, so it is back as soon as nothing hides it.
+            m.points_mut().iter_mut().for_each(|p| p.gap = FAR);
         }
     });
 }
@@ -234,8 +233,8 @@ fn points(contact: &Contact, m: usize, from: Vec3, around: Around, mut f: impl F
     let between = other.centre - from;
     let m = &contact.manifolds()[m];
     let out = m.normal * if side == 0 { -0.5 } else { 0.5 };
-    for p in m.points() {
-        let at = [p.a, p.b][side] + out * p.base;
+    for (i, p) in m.points().iter().enumerate() {
+        let at = [p.a, m.from_second(i)][side] + out * m.bases[i];
         f(between + turned.map_or(at, |t| t.mul_vec3(at)));
     }
 }

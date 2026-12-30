@@ -57,8 +57,7 @@ pub mod flag {
     /// [`TURNS`].
     pub const AFRESH: u32 = 1 << 30;
     /// For the solver: the arms of its contacts are worked out anew in each substep, because of
-    /// [`AFRESH`], because it rolls fast, or because it is a limb that turns far. The highest bit, which
-    /// is the quickest to look at in eight at once.
+    /// [`AFRESH`] or because it rolls fast. The highest bit, which is the quickest to look at in eight at once.
     pub const TURNS: u32 = 1 << 31;
 }
 

@@ -340,6 +340,33 @@ impl Joint {
         }
     }
 
+    /// Takes the inertia that its bodies have now, where one has turned far since the step began. With that
+    /// of before, a push across a thin limb would be partly one along it, about which it turns a hundred
+    /// times as easily, and energy would come from nowhere.
+    pub(crate) fn weigh(&mut self, a: &State, b: &State, inverses: [Option<Mat3>; 2]) {
+        let common = &mut self.common;
+        common.inv_i_a = inverses[0].unwrap_or(common.inv_i_a);
+        common.inv_i_b = inverses[1].unwrap_or(common.inv_i_b);
+        match &mut self.kind {
+            JointKind::Fixed(j) => j.weigh(common),
+            JointKind::Ball(j) => j.weigh(common),
+            JointKind::Hinge(j) => {
+                j.axis = quat_axis_x(common.rotations(a, b).0);
+                j.weigh(common);
+            }
+            JointKind::Slider(j) => j.weigh(common),
+            JointKind::Distance(j) => {
+                let (r_a, r_b) = common.anchors(a, b);
+                let axis = normalize_or_zero(common.separation(a, b, r_a, r_b));
+                j.weigh(common, [r_a, r_b], axis);
+            }
+            JointKind::SwingTwist(j) => j.weigh(common),
+            JointKind::Free(j) => j.weigh(common),
+            // These work out what they need each time.
+            JointKind::Gear(_) | JointKind::RackAndPinion(_) | JointKind::Pulley(_) => {}
+        }
+    }
+
     /// Applies the previous substep's accumulated impulses to the body velocities.
     pub fn warm(&mut self, a: &mut State, b: &mut State) {
         match &mut self.kind {

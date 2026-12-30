@@ -21,7 +21,7 @@ use std::ops::Range;
 use crate::NONE;
 use crate::body::{State, flag};
 use crate::contact::Contact;
-use crate::manifold::{Manifold, Point};
+use crate::manifold::{Manifold, Point, Pushes};
 use crate::math::Vec3;
 use crate::shared::Shared;
 use crate::simd::{Wide, Wide3, on_widest};
@@ -168,6 +168,8 @@ pub struct Head {
     /// [`Turning`].
     round: bool,
     renewed: bool,
+    /// Whether some lane has a surface, whose manifolds lie elsewhere.
+    surfaces: bool,
     /// The first of its touches, spots, rolls and flies. The others follow.
     first: [u32; 4],
 }
@@ -200,6 +202,8 @@ pub struct Touch {
     slips: [[Eight; 2]; 4],
     /// How the turning about the normal changes with the first three of these.
     twists: [Eight; 3],
+    /// See [`Pushes::met`].
+    met: Eight,
     /// The most points that a lane has.
     count: u32,
 }
@@ -420,6 +424,7 @@ impl Colour {
                 bounces,
                 round: false,
                 renewed: false,
+                surfaces: false,
                 first: *need,
             });
             need[0] += touches;
@@ -434,7 +439,7 @@ impl Colour {
 #[inline(always)]
 fn fetch_contact(contact: &Contact) {
     fetch(contact, 0..1);
-    fetch(contact, 2..6);
+    fetch(contact, 3..6);
 }
 
 /// How many eights [`Colour::arrange`] makes of two lists.
@@ -1156,28 +1161,30 @@ unsafe fn bounce_wide<W: Wide>(
 /// What lanes without a contact or without so many manifolds read.
 static NO_MANIFOLD: Manifold = Manifold {
     normal: Vec3::ZERO,
-    twist: 0.0,
-    friction: Vec3::ZERO,
     count: 0,
-    rolling: Vec3::ZERO,
+    between: Vec3::ZERO,
     triangle: 0,
+    bases: [0.0; POINTS],
+    features: [0; POINTS],
     points: [Point {
         a: Vec3::ZERO,
         gap: 0.0,
-        b: Vec3::ZERO,
-        push: 0.0,
-        base: 0.0,
-        total: 0.0,
-        speed: 0.0,
-        feature: 0,
     }; POINTS],
+    pushes: Pushes {
+        friction: Vec3::ZERO,
+        twist: 0.0,
+        rolling: Vec3::ZERO,
+        met: 0.0,
+        last: [0.0; POINTS],
+        total: [0.0; POINTS],
+    },
 };
 
 on_widest! {
-    /// Reads the contacts of these heads, and tells each point how fast its bodies met.
+    /// Reads the contacts of these heads.
     ///
     /// # Safety
-    /// Nobody else has these heads or their contacts meanwhile, and nobody changes a body.
+    /// Nobody else has these heads meanwhile, and nobody changes their contacts or a body.
     pub unsafe fn prepare(
         work: Work,
         which: Range<usize>,
@@ -1218,8 +1225,10 @@ unsafe fn prepare_wide<W: Wide>(
             head.pushed = [0; 2];
             head.round = false;
             head.renewed = false;
+            head.surfaces = false;
             for (lane, &c) in order.iter().enumerate().filter(|(_, c)| **c != NONE) {
                 let contact = contacts.get(c as usize);
+                head.surfaces |= contact.surface.is_some();
                 friction[lane] = contact.friction;
                 rolling[lane] = contact.rolling;
                 bounce[lane] = contact.bounce;
@@ -1269,10 +1278,15 @@ unsafe fn prepare_wide<W: Wide>(
                 work.touches.get_mut(head.first[0] as usize + t).count = most;
                 let (touch, spots) = touch(work, head, t, &mut next);
 
-                // The first eight numbers of a manifold.
-                let [nx, ny, nz, twist, fx, fy, fz, _] =
+                let [nx, ny, nz, _, bx, by, bz, _] =
                     W::read_columns(manifolds.map(|m| std::ptr::from_ref(m).cast()));
-                let normal = Wide3::new(nx, ny, nz);
+                let (normal, between) = (Wide3::new(nx, ny, nz), Wide3::new(bx, by, bz));
+                let pushed: [*const [f32; LANES]; LANES] =
+                    manifolds.map(|m| std::ptr::from_ref(&m.pushes).cast());
+                let [fx, fy, fz, twist, rx, ry, rz, _] = W::read_columns(pushed);
+                let [push0, push1, push2, push3, ..] =
+                    W::read_columns(pushed.map(|m| m.wrapping_add(1)));
+                let pushes = [push0, push1, push2, push3];
                 let friction = Wide3::new(fx, fy, fz);
                 let counts = W::from_array(manifolds.map(|m| m.count as f32));
                 let first = square(normal);
@@ -1280,16 +1294,21 @@ unsafe fn prepare_wide<W: Wide>(
 
                 let (mut points, mut gaps) = ([Wide3::zero(); POINTS], [zero; POINTS]);
                 let (mut middle, mut weights) = (Wide3::zero(), zero);
-                let mut between = Wide3::zero();
+                let mut read = [zero; LANES];
                 for (p, spot) in spots.iter_mut().enumerate() {
-                    // The first eight numbers of a point.
-                    let [ax, ay, az, gap, bx, by, bz, push] =
-                        W::read_columns(manifolds.map(|m| std::ptr::from_ref(&m.points[p]).cast()));
+                    if p % 2 == 0 {
+                        // Two points are eight numbers.
+                        let two =
+                            manifolds.map(|m| std::ptr::from_ref(&m.points).cast::<[f32; 8]>());
+                        read = W::read_columns(two.map(|m| m.wrapping_add(p / 2)));
+                    }
+                    let [ax, ay, az, gap] = if p % 2 == 0 {
+                        [read[0], read[1], read[2], read[3]]
+                    } else {
+                        [read[4], read[5], read[6], read[7]]
+                    };
                     let is = W::all(p as f32).less(counts);
                     let a = Wide3::new(ax, ay, az);
-                    if p == 0 {
-                        between = Wide3::new(bx, by, bz) - a;
-                    }
                     let lift = W::all(STOPPED_FROM).less(gap);
                     let gap = lift.pick(gap.max(least), gap);
                     // Points that are about to touch count too, the less the farther they are, so that
@@ -1300,7 +1319,7 @@ unsafe fn prepare_wide<W: Wide>(
                     weights = weights.add(weight);
                     points[p] = a;
                     gaps[p] = is.and(gap);
-                    spot.push.set(is.and(push));
+                    spot.push.set(is.and(pushes[p]));
                 }
                 let begun = middle * one_over(weights, zero.less(weights));
                 let mut middle = begun;
@@ -1332,6 +1351,7 @@ unsafe fn prepare_wide<W: Wide>(
                 let matrix = weigh(touch, &frame, &both, zero.less(weights));
                 let tilt = frame.tilt(&frame.apart(&both));
                 let mut speeds = [Eight::default(); POINTS];
+                let mut met = zero;
                 let mut answers = [Wide3::zero(); POINTS];
                 for (p, spot) in spots.iter_mut().enumerate() {
                     let is = W::all(p as f32).less(counts);
@@ -1341,18 +1361,16 @@ unsafe fn prepare_wide<W: Wide>(
                         weigh_spot(&mut touch.pairs, spot, &matrix, &answers, (p, is), [x, y]);
                     spot.gap.set(gaps[p]);
                     spot.total.set(zero);
-                    speeds[p].set(speed_at(tilt, x, y));
+                    let speed = speed_at(tilt, x, y);
+                    met = met.max(is.and(speed.neg()));
+                    speeds[p].set(speed);
                 }
+                touch.met.set(met);
 
                 if head.rolls {
                     let roll = work.rolls.get_mut(head.first[2] as usize + t);
                     let resists = zero.less(counts).and(resists);
-                    let old = manifolds.map(|m| m.rolling);
-                    let old = Wide3::new(
-                        W::from_array(old.map(|v| v.x)),
-                        W::from_array(old.map(|v| v.y)),
-                        W::from_array(old.map(|v| v.z)),
-                    );
+                    let old = Wide3::new(rx, ry, rz);
                     roll.resists.set(resists);
                     roll.mass.set(both.ia.plus(&both.ib).inverse());
                     let rolls = zero.less(resists);
@@ -1363,14 +1381,6 @@ unsafe fn prepare_wide<W: Wide>(
                     fly.bounce.set(bounce);
                     fly.speed = speeds;
                     fly.bounced = [Eight::default(); POINTS];
-                }
-                for (lane, &c) in order.iter().enumerate().filter(|(_, c)| **c != NONE) {
-                    let all = contacts.get_mut(c as usize).manifolds_mut();
-                    if let Some(m) = all.get_mut(t) {
-                        for (point, speed) in m.points_mut().iter_mut().zip(&speeds) {
-                            point.speed = speed.0[lane];
-                        }
-                    }
                 }
             }
         }
@@ -1679,45 +1689,69 @@ fn square<W: Wide>(n: Wide3<W>) -> Wide3<W> {
     v * one_over(sq.sqrt(), zero.less(sq))
 }
 
-/// Writes into the contacts of these heads what the next step begins with.
-///
-/// # Safety
-/// Nobody else has these heads or their contacts meanwhile.
-pub unsafe fn store(work: Work, which: Range<usize>, contacts: Shared<Contact>) {
+on_widest! {
+    /// Writes into the contacts of these heads what the next step begins with.
+    ///
+    /// # Safety
+    /// Nobody else has these heads or their contacts meanwhile.
+    pub unsafe fn store(work: Work, which: Range<usize>, contacts: Shared<Contact>) = store_wide;
+}
+
+#[inline(always)]
+unsafe fn store_wide<W: Wide>(work: Work, which: Range<usize>, contacts: Shared<Contact>) {
     for i in which {
         // SAFETY: the caller promises that nobody else has these heads and contacts. The order has
         // each contact once.
         unsafe {
             if let Some(later) = work.order.get(i + 2) {
+                let lines = if work.heads.get(i + 2).surfaces {
+                    0..1
+                } else {
+                    5..6
+                };
                 for &c in later.iter().filter(|&&c| c != NONE) {
-                    fetch_contact(contacts.get(c as usize));
+                    fetch(contacts.get(c as usize), lines.clone());
                 }
             }
             let head = work.heads.get(i);
-            for (lane, &c) in work.order[i].iter().enumerate() {
-                if c == NONE {
-                    continue;
-                }
-                let manifolds = contacts.get_mut(c as usize).manifolds_mut();
-                let mut next = head.first[1] as usize;
-                for (t, m) in manifolds.iter_mut().enumerate().take(head.touches as usize) {
-                    let (touch, spots) = touch(work, head, t, &mut next);
-                    let lane_of =
-                        |v: &Eight3| Vec3::new(v.0[0].0[lane], v.0[1].0[lane], v.0[2].0[lane]);
-                    let (normal, first) = (lane_of(&touch.normal), lane_of(&touch.along));
-                    m.friction = first * touch.friction[0].0[lane]
-                        + normal.cross(first) * touch.friction[1].0[lane];
-                    m.twist = touch.twist.0[lane];
-                    m.rolling = if head.rolls {
-                        lane_of(&work.rolls.get(head.first[2] as usize + t).impulse)
+            let mut next = head.first[1] as usize;
+            for t in 0..head.touches as usize {
+                let (mut has, mut rows) = (0u8, [std::ptr::null_mut::<[f32; LANES]>(); LANES]);
+                for (lane, &c) in work.order[i]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| **c != NONE)
+                {
+                    let contact = contacts.get_mut(c as usize);
+                    let manifold = if head.surfaces {
+                        contact.manifolds_mut().get_mut(t)
                     } else {
-                        Vec3::ZERO
+                        // Without a look at whether it is a surface, only one line is needed.
+                        Some(&mut contact.manifold)
                     };
-                    for (point, spot) in m.points_mut().iter_mut().zip(spots) {
-                        point.push = spot.push.0[lane];
-                        point.total = spot.total.0[lane];
+                    if let Some(m) = manifold {
+                        has |= 1 << lane;
+                        rows[lane] = std::ptr::from_mut(&mut m.pushes).cast();
                     }
                 }
+                let (touch, spots) = touch(work, head, t, &mut next);
+                let (normal, first): (Wide3<W>, Wide3<W>) = (touch.normal.get(), touch.along.get());
+                let friction = first * touch.friction[0].get::<W>()
+                    + normal.cross(first) * touch.friction[1].get::<W>();
+                let rolling: Wide3<W> = if head.rolls {
+                    work.rolls.get(head.first[2] as usize + t).impulse.get()
+                } else {
+                    Wide3::zero()
+                };
+                let mut pushes = [W::zero(); LANES];
+                for (p, spot) in spots.iter().enumerate() {
+                    (pushes[p], pushes[p + POINTS]) = (spot.push.get(), spot.total.get());
+                }
+                let Wide3 { x, y, z } = friction;
+                let (twist, met) = (touch.twist.get(), touch.met.get());
+                let along = [x, y, z, twist, rolling.x, rolling.y, rolling.z, met];
+                W::write_rows(along, rows, has);
+                W::write_rows(pushes, rows.map(|row| row.wrapping_add(1)), has);
             }
         }
     }

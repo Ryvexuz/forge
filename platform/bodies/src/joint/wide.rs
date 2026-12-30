@@ -8,7 +8,7 @@ use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::joint::{Ball, Common, Hinge, Joint, JointKind, world_body};
-use crate::math::{Mat3, Vec3, sin};
+use crate::math::{Mat3, Quat, Vec3, sin};
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::step::Step;
 
@@ -182,6 +182,16 @@ fn pack_sym(m: &Mat3, dst: &mut [[f32; 8]; 6], lane: usize) {
     dst[3][lane] = m.cols[0].y;
     dst[4][lane] = m.cols[0].z;
     dst[5][lane] = m.cols[1].z;
+}
+
+/// The other way round.
+fn unpack_sym(src: &[[f32; 8]; 6], lane: usize) -> Mat3 {
+    let [xx, yy, zz, xy, xz, yz] = src.map(|all| all[lane]);
+    Mat3::from_cols(
+        Vec3::new(xx, xy, xz),
+        Vec3::new(xy, yy, yz),
+        Vec3::new(xz, yz, zz),
+    )
 }
 
 /// Deterministic 8-wide `atan2`, matching [`crate::math::atan2`] bit-for-bit.
@@ -540,8 +550,9 @@ impl BallWide8 {
             JointKind::Ball(Ball {
                 muscle: None,
                 max_motor_torque,
+                friction,
                 ..
-            }) if *max_motor_torque == 0.0
+            }) if *max_motor_torque == 0.0 && *friction == 0.0
         ) && (a.flags & 7 == 0)
             && (b.flags & 7 == 0)
     }
@@ -602,6 +613,15 @@ impl BallWide8 {
                 for axis in 0..3 {
                     self.linear_impulse[axis][lane] = p[axis];
                 }
+            }
+        }
+    }
+
+    /// See [`Joint::weigh`].
+    pub(crate) fn weigh(&mut self, lane: usize, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
             }
         }
     }
@@ -805,7 +825,7 @@ pub struct HingeWide8 {
     soft_impulse: [f32; 8],
     has_low: [f32; 8],
     has_high: [f32; 8],
-    has_friction: [f32; 8],
+    friction: [f32; 8],
     lower: [f32; 8],
     upper: [f32; 8],
     axial_k: [f32; 8],
@@ -842,7 +862,7 @@ impl Default for HingeWide8 {
             soft_impulse: [0.0; 8],
             has_low: [0.0; 8],
             has_high: [0.0; 8],
-            has_friction: [0.0; 8],
+            friction: [0.0; 8],
             lower: [-PI; 8],
             upper: [PI; 8],
             axial_k: [0.0; 8],
@@ -937,11 +957,7 @@ impl HingeWide8 {
 
             if let JointKind::Hinge(h) = &joint.kind {
                 let ax = crate::joint::quat_axis_x(c.q_a);
-                let ga = c.inv_i_a * ax;
-                let gb = c.inv_i_b * ax;
-                let k = ax.dot(ga + gb);
-                self.axial_k[lane] = k;
-                self.axial_mass[lane] = if k > 0.0 { 1.0 / k } else { 0.0 };
+                self.set_axis(lane, ax, [c.inv_i_a, c.inv_i_b]);
                 let mut q_b_pol = c.q_b;
                 if c.q_a.dot(q_b_pol) < 0.0 {
                     q_b_pol = -q_b_pol;
@@ -949,9 +965,6 @@ impl HingeWide8 {
                 let rel_q = c.q_a.conjugate() * q_b_pol;
                 let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
                 for k in 0..3 {
-                    self.axis[k][lane] = ax.to_array()[k];
-                    self.g_a[k][lane] = ga.to_array()[k];
-                    self.g_b[k][lane] = gb.to_array()[k];
                     self.perp_y[k][lane] = py.to_array()[k];
                     self.perp_z[k][lane] = pz.to_array()[k];
                 }
@@ -981,21 +994,23 @@ impl HingeWide8 {
                     } else {
                         0.0
                     };
-                    self.has_friction[lane] = f32::from_bits(u32::MAX);
-                    self.friction_impulse[lane] = h.friction_impulse;
                     self.lower_impulse[lane] = if near_low { h.lower_impulse } else { 0.0 };
                     self.upper_impulse[lane] = if near_high { h.upper_impulse } else { 0.0 };
                 } else {
                     self.has_low[lane] = 0.0;
                     self.has_high[lane] = 0.0;
-                    self.has_friction[lane] = 0.0;
-                    self.friction_impulse[lane] = 0.0;
                     self.lower[lane] = -cap;
                     self.upper[lane] = cap;
                     self.lower_impulse[lane] = 0.0;
                     self.upper_impulse[lane] = 0.0;
                     self.position[lane] = joint.common.position;
                 }
+                self.friction[lane] = h.friction;
+                self.friction_impulse[lane] = if h.friction > 0.0 {
+                    h.friction_impulse
+                } else {
+                    0.0
+                };
                 let lin = h.linear_impulse.to_array();
                 for (dst, &val) in self.linear_impulse.iter_mut().zip(&lin) {
                     dst[lane] = val;
@@ -1003,6 +1018,30 @@ impl HingeWide8 {
                 self.perp_impulse[0][lane] = h.perp_impulse[0];
                 self.perp_impulse[1][lane] = h.perp_impulse[1];
             }
+        }
+    }
+
+    /// See [`Joint::weigh`]. `turn_a` is how the first body has turned since the step began.
+    pub(crate) fn weigh(&mut self, lane: usize, turn_a: Quat, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
+            }
+        }
+        let [x, y, z, w] = self.q_a.map(|all| all[lane]);
+        let axis = crate::joint::quat_axis_x(turn_a * Quat::new(w, x, y, z));
+        let both = [&self.inv_i_a, &self.inv_i_b].map(|from| unpack_sym(from, lane));
+        self.set_axis(lane, axis, both);
+    }
+
+    fn set_axis(&mut self, lane: usize, axis: Vec3, inverses: [Mat3; 2]) {
+        let turned = inverses.map(|inverse| inverse * axis);
+        (self.axial_k[lane], self.axial_mass[lane]) = crate::joint::hinge::axial(axis, turned);
+        let [g_a, g_b] = turned.map(Vec3::to_array);
+        for (k, along) in axis.to_array().into_iter().enumerate() {
+            self.axis[k][lane] = along;
+            self.g_a[k][lane] = g_a[k];
+            self.g_b[k][lane] = g_b[k];
         }
     }
 
@@ -1219,7 +1258,36 @@ impl HingeWide8 {
             w_b = w_b + i_b.mul_vec(ang);
         }
 
-        // 3. Point-to-point linear constraint.
+        // 3. Bearing friction when `friction > 0` (before point constraint, push & relax).
+        {
+            let fric = W::from_array(self.friction);
+            let has_fric = zero.less(fric);
+            if has_fric.bits() != 0 {
+                let lin = load3::<W>(&self.linear_impulse);
+                let lin_mag = lin.dot(lin).sqrt();
+                let p0 = W::from_array(self.perp_impulse[0]);
+                let p1 = W::from_array(self.perp_impulse[1]);
+                let perp_mag = p0.mul(p0).add(p1.mul(p1)).sqrt();
+                let max_f = fric.mul(
+                    W::all(crate::joint::hinge::HINGE_BEARING_RADIUS)
+                        .mul(lin_mag)
+                        .add(W::all(crate::joint::hinge::HINGE_PERP_SCALE).mul(perp_mag)),
+                );
+                let axis = load3::<W>(&self.axis);
+                let g_a = load3::<W>(&self.g_a);
+                let g_b = load3::<W>(&self.g_b);
+                let eff = W::from_array(self.axial_mass);
+                let cdot = (w_b - w_a).dot(axis);
+                let old = W::from_array(self.friction_impulse);
+                let next = old.sub(eff.mul(cdot)).max(max_f.neg()).min(max_f);
+                let delta = has_fric.pick(next.sub(old), zero);
+                self.friction_impulse = has_fric.pick(next, old).to_array();
+                w_a = w_a - g_a * delta;
+                w_b = w_b + g_b * delta;
+            }
+        }
+
+        // 4. Point-to-point linear constraint (last so anchors stay tight).
         {
             let r_a = dq_a.rotate(load3::<W>(&self.r_a));
             let r_b = dq_b.rotate(load3::<W>(&self.r_b));
@@ -1240,32 +1308,6 @@ impl HingeWide8 {
             w_a = w_a - i_a.mul_vec(r_a.cross(delta));
             v_b = v_b + delta * m_b;
             w_b = w_b + i_b.mul_vec(r_b.cross(delta));
-        }
-
-        // 4. Bearing friction on passive limited hinges (relax pass).
-        if !push {
-            let has_fric = W::from_array(self.has_friction);
-            if has_fric.bits() != 0 {
-                let lin = load3::<W>(&self.linear_impulse);
-                let lin_mag = lin.dot(lin).sqrt();
-                let p0 = W::from_array(self.perp_impulse[0]);
-                let p1 = W::from_array(self.perp_impulse[1]);
-                let perp_mag = p0.mul(p0).add(p1.mul(p1)).sqrt();
-                let max_f = W::all(crate::joint::hinge::HINGE_BEARING_RADIUS)
-                    .mul(lin_mag)
-                    .add(W::all(crate::joint::hinge::HINGE_PERP_FRICTION).mul(perp_mag));
-                let axis = load3::<W>(&self.axis);
-                let g_a = load3::<W>(&self.g_a);
-                let g_b = load3::<W>(&self.g_b);
-                let eff = W::from_array(self.axial_mass);
-                let cdot = (w_b - w_a).dot(axis);
-                let old = W::from_array(self.friction_impulse);
-                let next = old.sub(eff.mul(cdot)).max(max_f.neg()).min(max_f);
-                let delta = has_fric.pick(next.sub(old), zero);
-                self.friction_impulse = has_fric.pick(next, old).to_array();
-                w_a = w_a - g_a * delta;
-                w_b = w_b + g_b * delta;
-            }
         }
 
         (v_a, w_a, v_b, w_b)
@@ -1354,11 +1396,15 @@ impl HingeWide8 {
                     } else {
                         0.0
                     };
-                    block.has_friction[lane] = f32::from_bits(u32::MAX);
-                    block.friction_impulse[lane] = h.friction_impulse;
                     block.lower_impulse[lane] = if near_low { h.lower_impulse } else { 0.0 };
                     block.upper_impulse[lane] = if near_high { h.upper_impulse } else { 0.0 };
                 }
+                block.friction[lane] = h.friction;
+                block.friction_impulse[lane] = if h.friction > 0.0 {
+                    h.friction_impulse
+                } else {
+                    0.0
+                };
                 let lin = h.linear_impulse.to_array();
                 for (dst, &val) in block.linear_impulse.iter_mut().zip(&lin) {
                     dst[lane] = val;
@@ -1467,9 +1513,11 @@ pub struct SwingTwistWide8 {
     sin_half_z: [f32; 8],
     twist_min: [f32; 8],
     twist_max: [f32; 8],
+    friction: [f32; 8],
     pub linear_impulse: [[f32; 8]; 3],
     pub swing_impulse: [f32; 8],
     pub cone_friction: [[f32; 8]; 3],
+    pub relax_load: [f32; 8],
     pub twist_lower_impulse: [f32; 8],
     pub twist_upper_impulse: [f32; 8],
     swing_axis: [[f32; 8]; 3],
@@ -1497,9 +1545,11 @@ impl Default for SwingTwistWide8 {
             sin_half_z: [0.7; 8],
             twist_min: [-PI; 8],
             twist_max: [PI; 8],
+            friction: [0.0; 8],
             linear_impulse: [[0.0; 8]; 3],
             swing_impulse: [0.0; 8],
             cone_friction: [[0.0; 8]; 3],
+            relax_load: [0.0; 8],
             twist_lower_impulse: [0.0; 8],
             twist_upper_impulse: [0.0; 8],
             swing_axis: [[0.0; 8]; 3],
@@ -1588,25 +1638,44 @@ impl SwingTwistWide8 {
                 self.sin_half_z[lane] = sin(0.5 * st.swing_z.clamp(0.0, PI));
                 self.twist_min[lane] = st.twist[0];
                 self.twist_max[lane] = st.twist[1];
+                self.friction[lane] = st.friction;
                 let mut qb_pol = c.q_b;
                 if c.q_a.dot(qb_pol) < 0.0 {
                     qb_pol = -qb_pol;
                 }
                 let rel_q = c.q_a.conjugate() * qb_pol;
                 let (q_swing, _) = crate::joint::swing_twist::decompose_swing_twist_x(rel_q);
-                let sw = q_swing.w.max(0.1);
+                let sw = q_swing.w.max(0.5);
                 let twist_axis = c
                     .q_a
                     .rotate_vec(Vec3::new(1.0, q_swing.z / sw, -q_swing.y / sw));
                 for k in 0..3 {
                     self.linear_impulse[k][lane] = st.linear_impulse.to_array()[k];
-                    self.cone_friction[k][lane] = st.cone_friction.to_array()[k];
+                    self.cone_friction[k][lane] = if st.friction > 0.0 {
+                        st.cone_friction.to_array()[k]
+                    } else {
+                        0.0
+                    };
                     self.swing_axis[k][lane] = st.swing_axis.to_array()[k];
                     self.twist_axis[k][lane] = twist_axis.to_array()[k];
                 }
                 self.swing_impulse[lane] = st.swing_impulse;
+                self.relax_load[lane] = if st.friction > 0.0 {
+                    st.relax_load
+                } else {
+                    0.0
+                };
                 self.twist_lower_impulse[lane] = st.twist_lower_impulse;
                 self.twist_upper_impulse[lane] = st.twist_upper_impulse;
+            }
+        }
+    }
+
+    /// See [`Joint::weigh`].
+    pub(crate) fn weigh(&mut self, lane: usize, inverses: [Option<Mat3>; 2]) {
+        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
+            if let Some(inverse) = inverse {
+                pack_sym(inverse, to, lane);
             }
         }
     }
@@ -1620,6 +1689,7 @@ impl SwingTwistWide8 {
                 self.linear_impulse[2][lane],
             );
             st.swing_impulse = self.swing_impulse[lane];
+            st.relax_load = self.relax_load[lane];
             st.cone_friction = Vec3::new(
                 self.cone_friction[0][lane],
                 self.cone_friction[1][lane],
@@ -1750,7 +1820,7 @@ impl SwingTwistWide8 {
             let has_hi = t_max.less(W::all(FREE_ANGLE));
             let has_twist = has_low.or(has_hi);
 
-            let sw_clamped = q_swing.w.max(W::all(0.1));
+            let sw_clamped = q_swing.w.max(W::all(0.5));
             let twist_axis = quat_a.rotate(Wide3::new(
                 one,
                 q_swing.z.div(sw_clamped),
@@ -1915,37 +1985,11 @@ impl SwingTwistWide8 {
             }
         }
 
-        // 3. Point-to-point linear constraint.
+        // 3. Passive socket + cone-wall dry Coulomb friction (before point constraint, push &
+        // relax; uses post-relax load so Baumgarte impact spikes do not inflate friction).
         {
-            let r_a = dq_a.rotate(load3::<W>(&self.r_a));
-            let r_b = dq_b.rotate(load3::<W>(&self.r_b));
-            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
-            let (bias, ms, is) = if push {
-                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&self.delta_centre);
-                (sep * soft_bias, soft_mass, soft_imp)
-            } else {
-                (Wide3::zero(), one, zero)
-            };
-
-            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
-            let old = load3::<W>(&self.linear_impulse);
-            let delta = sol * ms.neg() - old * is;
-            store3(&mut self.linear_impulse, old + delta);
-
-            v_a = v_a - delta * m_a;
-            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
-            v_b = v_b + delta * m_b;
-            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
-        }
-
-        // 4. Passive socket + cone-wall dry Coulomb friction (relax pass).
-        if !push {
-            let lin = load3::<W>(&self.linear_impulse);
-            let lin_mag = lin.dot(lin).sqrt();
+            let max_f = W::from_array(self.relax_load);
             let swing_imp = W::from_array(self.swing_impulse);
-            let max_f = W::all(crate::joint::swing_twist::CONE_FRICTION)
-                .mul(swing_imp)
-                .add(W::all(crate::joint::swing_twist::SOCKET_BEARING_RADIUS).mul(lin_mag));
             let active_f = zero.less(max_f);
             let old = load3::<W>(&self.cone_friction);
             if active_f.bits() != 0 {
@@ -1970,6 +2014,40 @@ impl SwingTwistWide8 {
                 w_a = w_a + i_a.mul_vec(old);
                 w_b = w_b - i_b.mul_vec(old);
             }
+        }
+
+        // 4. Point-to-point linear constraint (last so anchors stay tight).
+        {
+            let r_a = dq_a.rotate(load3::<W>(&self.r_a));
+            let r_b = dq_b.rotate(load3::<W>(&self.r_b));
+            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
+            let (bias, ms, is) = if push {
+                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&self.delta_centre);
+                (sep * soft_bias, soft_mass, soft_imp)
+            } else {
+                (Wide3::zero(), one, zero)
+            };
+
+            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
+            let old = load3::<W>(&self.linear_impulse);
+            let delta = sol * ms.neg() - old * is;
+            let next_lin = old + delta;
+            store3(&mut self.linear_impulse, next_lin);
+            if !push {
+                let fric = W::from_array(self.friction);
+                let lin_mag = next_lin.dot(next_lin).sqrt();
+                let swing_imp = W::from_array(self.swing_impulse);
+                self.relax_load =
+                    fric.mul(swing_imp.add(
+                        W::all(crate::joint::swing_twist::SOCKET_BEARING_RADIUS).mul(lin_mag),
+                    ))
+                    .to_array();
+            }
+
+            v_a = v_a - delta * m_a;
+            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
+            v_b = v_b + delta * m_b;
+            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
         }
 
         (v_a, w_a, v_b, w_b)
@@ -2016,13 +2094,23 @@ impl SwingTwistWide8 {
                 block.sin_half_z[lane] = sin(0.5 * st.swing_z.clamp(0.0, PI));
                 block.twist_min[lane] = st.twist[0];
                 block.twist_max[lane] = st.twist[1];
+                block.friction[lane] = st.friction;
                 for k in 0..3 {
                     block.linear_impulse[k][lane] = st.linear_impulse.to_array()[k];
-                    block.cone_friction[k][lane] = st.cone_friction.to_array()[k];
+                    block.cone_friction[k][lane] = if st.friction > 0.0 {
+                        st.cone_friction.to_array()[k]
+                    } else {
+                        0.0
+                    };
                     block.swing_axis[k][lane] = st.swing_axis.to_array()[k];
                     block.twist_axis[k][lane] = st.twist_axis.to_array()[k];
                 }
                 block.swing_impulse[lane] = st.swing_impulse;
+                block.relax_load[lane] = if st.friction > 0.0 {
+                    st.relax_load
+                } else {
+                    0.0
+                };
                 block.twist_lower_impulse[lane] = st.twist_lower_impulse;
                 block.twist_upper_impulse[lane] = st.twist_upper_impulse;
             }
@@ -2274,6 +2362,7 @@ mod tests {
                     b_w[0].linear_impulse = [[0.0; 8]; 3];
                     b_w[0].swing_impulse = [0.0; 8];
                     b_w[0].cone_friction = [[0.0; 8]; 3];
+                    b_w[0].relax_load = [0.0; 8];
                     b_w[0].twist_lower_impulse = [0.0; 8];
                     b_w[0].twist_upper_impulse = [0.0; 8];
                     b_p[0] = b_w[0].clone();

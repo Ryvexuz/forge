@@ -5,15 +5,27 @@
 
 use std::cell::RefCell;
 
+use crate::axle::Axle;
 use crate::body::{Body, Kind, flag as body_flag};
 use crate::collide::{convex, rolling};
 use crate::collider::Collider;
 use crate::contact::{Contact, flag};
+use crate::hull::LEAST_THICKNESS;
 use crate::manifold::{LocalManifold, Manifold, Point};
-use crate::math::{Mat3, Pose, Quat, Vec3};
+use crate::math::{Mat3, Pose, Quat, Vec3, quat_between, turned};
 use crate::shape::Shape;
 use crate::surface::{self, Surface};
 use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
+
+/// Barrels and capsules that run past others faster than this, in metres per second, are looked at anew
+/// in each step. Slower ones are about to fall asleep.
+const ROLLS: f32 = 0.07;
+/// How many steps ahead they are looked at; see [`Soon`]. Less for what is pressed hard, which
+/// would swing past where it should be, and farther each time.
+const AHEAD: f32 = 2.0;
+/// Pressed harder than this, about seven times what a thing weighs, it is stuck and does not roll. Deep
+/// in each other the way out of two rims turns much with little, and looked at anew they would shake.
+const STUCK: f32 = 0.1;
 
 /// Finds the points of `contact` for where its bodies are now, or keeps those it has if the two
 /// hardly moved against each other. `colliders` and `bodies` are those that it names, in its order.
@@ -22,7 +34,7 @@ use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 /// of the two no longer overlap, [`flag::APART`]. For that a body with a new box has to have
 /// [`body_flag::NEW_BOX`]. It reads and writes nothing else, so any number of
 /// contacts can be done at once.
-pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
+pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2], dt: f32) {
     let was_touching = contact.is_touching();
     contact.flags &= !(flag::BEGAN | flag::ENDED | flag::APART | flag::RECYCLED);
 
@@ -37,7 +49,16 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     }
     let poses = bodies.map(|b| b.pose);
     let b_in_a = poses[0].seen(&poses[1]);
-    if contact.flags & flag::KNOWN != 0 && hardly_moved(contact, &b_in_a, bodies) {
+    // Where a limb goes is up to its joints as well.
+    let free = bodies.iter().all(|b| b.joints.is_empty());
+    let rocks = free && colliders.iter().any(|c| c.shape.rocks());
+    let pressed = if rocks {
+        pressed(contact, bodies, dt)
+    } else {
+        0.0
+    };
+    let rolls = rocks && pressed < STUCK && speed(bodies) > ROLLS;
+    if contact.flags & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
         contact.flags |= flag::RECYCLED;
         follow(contact, bodies);
         return;
@@ -47,9 +68,18 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     contact.turns = poses.map(|p| p.turn);
     contact.flags |= flag::KNOWN;
     let shapes = colliders.map(|c| &c.shape);
-    let (count, least) = match Surface::of(shapes[0]) {
-        Some(surface) => on_surface(contact, &surface, shapes[1], &b_in_a, bodies),
-        None => between(contact, shapes, &b_in_a, bodies),
+    let surface = Surface::of(shapes[0]);
+    // Which sides of a surface count depends on where one is now.
+    let (soon, b_in_a) = if rocks && contact.is_solid() && surface.is_none() {
+        let soon = Soon::after(AHEAD * dt / (1.0 + 20.0 * pressed), bodies);
+        let b_in_a = soon.poses[0].seen(&soon.poses[1]);
+        (soon, b_in_a)
+    } else {
+        (Soon::now(bodies), b_in_a)
+    };
+    let (count, least) = match surface {
+        Some(surface) => on_surface(contact, &surface, shapes[1], &b_in_a, &soon),
+        None => between(contact, shapes, &b_in_a, &soon),
     };
     // A sensor tells of what is in it, not of what is about to be.
     let touching = if contact.flags & flag::SENSOR != 0 {
@@ -69,16 +99,11 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
 }
 
 /// Finds the points of two convex shapes. Returns how many there are and the smallest gap.
-fn between(
-    contact: &mut Contact,
-    shapes: [&Shape; 2],
-    b_in_a: &Pose,
-    bodies: [&Body; 2],
-) -> (usize, f32) {
+fn between(contact: &mut Contact, shapes: [&Shape; 2], b_in_a: &Pose, soon: &Soon) -> (usize, f32) {
     let mut found = LocalManifold::default();
     convex(shapes[0], shapes[1], b_in_a, &mut contact.cache, &mut found);
     contact.manifold = if found.count > 0 {
-        in_world(&found, bodies, Some(&contact.manifold))
+        in_world(&found, soon, Some(&contact.manifold))
     } else {
         Manifold::default()
     };
@@ -95,7 +120,7 @@ fn on_surface(
     surface: &Surface,
     shape: &Shape,
     b_in_a: &Pose,
-    bodies: [&Body; 2],
+    soon: &Soon,
 ) -> (usize, f32) {
     // Which triangles touch changes all the time, so an old manifold is known by where it points.
     const SAME_WAY: f32 = 0.995;
@@ -115,7 +140,7 @@ fn on_surface(
         let mut least = f32::MAX;
         for one in found.iter() {
             least = least.min(least_gap(one) + SURFACE_REST);
-            let normal = bodies[0].pose.way(one.normal);
+            let normal = soon.poses[0].way(one.normal);
             let mut like = None;
             let mut most = SAME_WAY;
             for (i, old) in old.iter().enumerate() {
@@ -125,7 +150,7 @@ fn on_surface(
                 }
             }
             let like = like.map(|i| old.swap_remove(i));
-            seen.manifolds.push(in_world(one, bodies, like.as_ref()));
+            seen.manifolds.push(in_world(one, soon, like.as_ref()));
         }
         (found.len(), least)
     })
@@ -180,56 +205,140 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
     if contact.manifolds().is_empty() {
         return;
     }
-    let turns: [Mat3; 2] =
-        [0, 1].map(|i| (bodies[i].pose.turn * contact.turns[i].conjugate()).to_mat3());
+    let turns = [0, 1].map(|i| {
+        let turn = bodies[i].pose.turn * contact.turns[i].conjugate();
+        takes(bodies[i], contact.turns[i], turn)
+    });
     let centres = bodies[1].centre - bodies[0].centre;
     for manifold in contact.manifolds_mut() {
-        let normal = manifold.normal;
-        for p in manifold.points_mut() {
-            let apart = centres + (turns[1].mul_vec3(p.b) - turns[0].mul_vec3(p.a));
-            p.gap = p.base + apart.dot(normal);
+        let Manifold {
+            normal,
+            between,
+            bases,
+            ..
+        } = *manifold;
+        for (p, base) in manifold.points_mut().iter_mut().zip(bases) {
+            let b = p.a + between;
+            let apart = centres + (turns[1].mul_vec3(b) - turns[0].mul_vec3(p.a));
+            p.gap = base + apart.dot(normal);
         }
+    }
+}
+
+/// How far the push of the last step would turn the lighter one within a step, in radians, if it all
+/// went into turning it. About 0.015 for something that lies on the ground.
+fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
+    let pushes = contact.manifolds().iter().flat_map(|m| m.pushes.total);
+    let push: f32 = pushes.sum();
+    // The inertia of most things is about that of their mass at 0.6 of their size.
+    let [a, b] = bodies.map(|b| b.inverse_mass / (0.4 * b.outer.max(LEAST_THICKNESS)));
+    push * a.max(b) * dt
+}
+
+/// The fastest that any place of one can run past the other.
+fn speed(bodies: [&Body; 2]) -> f32 {
+    let [a, b] = bodies.map(|b| match b.kind {
+        Kind::Static => 0.0,
+        _ => b.spin.length() * b.outer,
+    });
+    (bodies[1].velocity - bodies[0].velocity).length() + a + b
+}
+
+/// What `turn` does to the places where a body touches that was turned like `was` before. What is round
+/// touches right below its axle however it turns about that, so for it only what turns the axle counts.
+fn takes(body: &Body, was: Quat, turn: Quat) -> Mat3 {
+    match (body.kind, body.axle) {
+        (Kind::Static, _) | (_, Axle::Ball) => Mat3::IDENTITY,
+        (_, Axle::Round(_)) => {
+            let axle = was.rotate_vec(body.axle.way().unwrap_or(Vec3::Y));
+            quat_between(axle, turn.rotate_vec(axle)).to_mat3()
+        }
+        _ => turn.to_mat3(),
+    }
+}
+
+/// Where the two of a contact are when their points are looked for.
+///
+/// For barrels and capsules that is a little later. The solver keeps the normal and the levers for a whole
+/// step, but where a round thing touches runs on as it rolls. With those from the beginning a barrel
+/// that rocks between two others sinks into them a little in each step, is pushed out again for
+/// nothing and swings higher and higher. With those from the middle its swing stays the same, and with
+/// later ones it dies down, the sooner the later they are. Rolling straight on is right with all.
+struct Soon {
+    poses: [Pose; 2],
+    centres: [Vec3; 2],
+    /// What their turning until then does, and how much farther the second centre is from the first.
+    turns: [Mat3; 2],
+    apart: Vec3,
+}
+
+impl Soon {
+    fn now(bodies: [&Body; 2]) -> Self {
+        Self {
+            poses: bodies.map(|b| b.pose),
+            centres: bodies.map(|b| b.centre),
+            turns: [Mat3::IDENTITY; 2],
+            apart: Vec3::ZERO,
+        }
+    }
+
+    /// In `seconds`, or sooner if they are so fast that they might be in each other by then. The first
+    /// one only turns, and the second goes on as seen from there.
+    fn after(seconds: f32, bodies: [&Body; 2]) -> Self {
+        const FARTHEST: f32 = 2.0 * SPECULATIVE;
+        let seconds = seconds.min(FARTHEST / speed(bodies).max(1e-6));
+        let apart = (bodies[1].velocity - bodies[0].velocity) * seconds;
+        let centres = [bodies[0].centre, bodies[1].centre + apart];
+        let turns = bodies.map(|b| turned(Quat::IDENTITY, b.spin * seconds));
+        let poses = [0, 1].map(|i| {
+            let turn = turns[i] * bodies[i].pose.turn;
+            Pose::new(centres[i] - turn.rotate_vec(bodies[i].local_centre), turn)
+        });
+        Self {
+            poses,
+            centres,
+            turns: [0, 1].map(|i| takes(bodies[i], bodies[i].pose.turn, turns[i])),
+            apart,
+        }
+    }
+
+    /// How much farther apart `a` and `b` get until then, two places from the centres.
+    fn parts(&self, a: Vec3, b: Vec3) -> Vec3 {
+        let turns = (self.turns[1].mul_vec3(b) - b) - (self.turns[0].mul_vec3(a) - a);
+        self.apart + turns
     }
 }
 
 /// Turns points in the space of the first body into those of the world, and gives them the impulses
 /// that `old`, if there is one, had at the same place.
-pub(crate) fn in_world(
-    found: &LocalManifold,
-    bodies: [&Body; 2],
-    old: Option<&Manifold>,
-) -> Manifold {
-    let pose = &bodies[0].pose;
-    let turn = pose.turn.to_mat3();
+fn in_world(found: &LocalManifold, soon: &Soon, old: Option<&Manifold>) -> Manifold {
+    let turn = soon.poses[0].turn.to_mat3();
     let normal = turn.mul_vec3(found.normal);
     let mut out = Manifold {
         normal,
+        between: soon.centres[0] - soon.centres[1],
         count: found.count as u32,
         triangle: found.triangle,
         ..Manifold::default()
     };
     // Differences first, so that nothing is lost far from the middle of the world.
-    let from_centre = pose.at - bodies[0].centre;
-    let centres = bodies[0].centre - bodies[1].centre;
-    for (p, new) in out.points.iter_mut().zip(found.points()) {
+    let from_centre = soon.poses[0].at - soon.centres[0];
+    for (i, new) in found.points().iter().enumerate() {
         let a = turn.mul_vec3(new.at) + from_centre;
-        *p = Point {
-            a,
-            b: a + centres,
-            gap: new.gap,
-            base: new.gap,
-            feature: new.feature,
-            ..Point::default()
-        };
+        // The gap of now is what leads to the one found.
+        let gap = new.gap - soon.parts(a, a + out.between).dot(normal);
+        out.points[i] = Point { a, gap };
+        out.bases[i] = gap + soon.apart.dot(normal);
+        out.features[i] = new.feature;
     }
     // Rubbing goes on unless it is another side that touches.
     if let Some(old) = old
         && old.count > 0
         && old.normal.dot(normal) > 0.9
     {
-        out.friction = old.friction;
-        out.twist = old.twist;
-        out.rolling = old.rolling;
+        out.pushes.friction = old.pushes.friction;
+        out.pushes.twist = old.pushes.twist;
+        out.pushes.rolling = old.pushes.rolling;
         inherit(&mut out, old);
     }
     out
@@ -239,40 +348,33 @@ pub(crate) fn in_world(
 /// nearest one that is left: where edges lie exactly on each other rounding decides which of them a
 /// corner belongs to.
 fn inherit(new: &mut Manifold, old: &Manifold) {
-    let mut left = old.points;
+    // What is given away is less than nothing from then on.
+    let mut left = old.pushes.last;
     let left = &mut left[..old.count as usize];
     let mut lost = 0u32;
-    for (i, p) in new.points_mut().iter_mut().enumerate() {
-        match left
-            .iter_mut()
-            .find(|o| o.push >= 0.0 && o.feature == p.feature)
-        {
-            Some(o) => {
-                p.push = o.push;
-                o.push = -1.0;
-            }
+    for i in 0..new.count as usize {
+        let feature = new.features[i];
+        match (0..left.len()).find(|&j| left[j] >= 0.0 && old.features[j] == feature) {
+            Some(j) => new.pushes.last[i] = std::mem::replace(&mut left[j], -1.0),
             None => lost |= 1 << i,
         }
     }
     if lost == 0 {
         return;
     }
-    for (i, p) in new.points_mut().iter_mut().enumerate() {
-        if lost >> i & 1 == 0 {
-            continue;
-        }
+    for i in (0..new.count as usize).filter(|i| lost >> i & 1 != 0) {
         let mut nearest = None;
         let mut least = SPECULATIVE * SPECULATIVE;
-        for (j, o) in left.iter().enumerate() {
+        for (j, &push) in left.iter().enumerate() {
             // A point that slides stays near on one of the two.
-            let far = (o.a - p.a).length_sq().min((o.b - p.b).length_sq());
-            if o.push >= 0.0 && far < least {
+            let on_first = (old.points[j].a - new.points[i].a).length_sq();
+            let far = on_first.min((old.from_second(j) - new.from_second(i)).length_sq());
+            if push >= 0.0 && far < least {
                 (nearest, least) = (Some(j), far);
             }
         }
         if let Some(j) = nearest {
-            p.push = left[j].push;
-            left[j].push = -1.0;
+            new.pushes.last[i] = std::mem::replace(&mut left[j], -1.0);
         }
     }
 }

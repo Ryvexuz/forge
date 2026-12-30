@@ -102,6 +102,7 @@ pub fn build(scene: &Scene, config: Config) -> Any<(World, Vec<BodyId>)> {
             Joint::Hinge { axis, limits, .. } => {
                 let mut hinge = Hinge::new();
                 hinge.limits = Some(limits);
+                hinge.friction = SwingTwist::DEFAULT_FRICTION;
                 (axis, JointKind::Hinge(hinge))
             }
         };

@@ -6,13 +6,13 @@
 
 use std::ops::Range;
 
-use super::Before;
+use super::{Before, Weight};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::wide::{BallWide8, HingeWide8, QuatW, SwingTwistWide8};
 use crate::joint::{Joint, world_body};
-use crate::math::Vec3;
+use crate::math::{Mat3, Quat, Vec3};
 use crate::shared::Shared;
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::step::Step;
@@ -478,6 +478,92 @@ unsafe fn warm_swings_k<W: Wide>(
             scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
+}
+
+/// Lets the wide joint packs in `range` know the inertia that bodies have now which turned far, see
+/// [`Joint::weigh`].
+///
+/// # Safety
+/// Nobody else uses the packs in `range`, and nobody writes to `states` and `weights` of their bodies.
+pub(super) unsafe fn weigh(
+    work: Work<'_>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    weights: Shared<'_, Weight>,
+) {
+    let (balls, hinges, swings) = split_range(&work, range);
+    // SAFETY: the caller promises it.
+    unsafe {
+        for i in balls {
+            let joints = work.balls.get_mut(i);
+            turned_far(states, weights, work.ball_meta.get(i), |lane, _, now| {
+                joints.weigh(lane, now);
+            });
+        }
+        for i in hinges {
+            let joints = work.hinges.get_mut(i);
+            turned_far(
+                states,
+                weights,
+                work.hinge_meta.get(i),
+                |lane, turn, now| {
+                    joints.weigh(lane, turn, now);
+                },
+            );
+        }
+        for i in swings {
+            let joints = work.swing_twists.get_mut(i);
+            turned_far(
+                states,
+                weights,
+                work.swing_twist_meta.get(i),
+                |lane, _, now| {
+                    joints.weigh(lane, now);
+                },
+            );
+        }
+    }
+}
+
+/// Calls `weigh` with the lane, how the first body has turned, and the inertia of now, for each joint of
+/// which a body has turned far, see [`Joint::weigh`].
+///
+/// # Safety
+/// The places are in both lists, and nobody writes to them.
+#[inline(always)]
+unsafe fn turned_far(
+    states: Shared<'_, State>,
+    weights: Shared<'_, Weight>,
+    meta: &Meta,
+    mut weigh: impl FnMut(usize, Quat, [Option<Mat3>; 2]),
+) {
+    for lane in 0..8 {
+        let places = meta.places.map(|side| side[lane] as usize);
+        // SAFETY: the caller promises it.
+        let [a, b] = places.map(|place| unsafe { states.get(place) });
+        if (a.flags | b.flags) & flag::AFRESH != 0 {
+            // SAFETY: as above.
+            weigh(lane, a.turn(), unsafe {
+                inertia_now([a, b], places, weights)
+            });
+        }
+    }
+}
+
+/// The inverse inertia of those of two bodies that have turned far.
+///
+/// # Safety
+/// Those have a place in `weights`, and nobody writes to it.
+pub(super) unsafe fn inertia_now(
+    states: [&State; 2],
+    places: [usize; 2],
+    weights: Shared<'_, Weight>,
+) -> [Option<Mat3>; 2] {
+    std::array::from_fn(|i| {
+        let far = states[i].flags & flag::AFRESH != 0;
+        // SAFETY: the caller promises it.
+        far.then(|| unsafe { weights.get(places[i]) }.inverse_inertia.whole())
+    })
 }
 
 #[inline(always)]

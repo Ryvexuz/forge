@@ -94,6 +94,13 @@ impl Shape {
         }
     }
 
+    /// Whether it can rock between others without sliding, so that where it touches runs to and fro. A
+    /// ball only rolls off them.
+    #[inline]
+    pub(crate) fn rocks(&self) -> bool {
+        matches!(self, Self::Capsule(_) | Self::Round(_))
+    }
+
     /// The box around it in its own space.
     pub fn bounds(&self) -> Aabb {
         match self {

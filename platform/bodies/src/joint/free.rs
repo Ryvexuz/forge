@@ -133,8 +133,13 @@ impl Free {
         self.muscle_impulse = Vec3::ZERO;
     }
 
-    pub(crate) fn prepare(&mut self, common: &Common, step: &Step) {
+    /// What it needs of how hard the two are to turn, which changes when they turn far.
+    pub(crate) fn weigh(&mut self, common: &Common) {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+    }
+
+    pub(crate) fn prepare(&mut self, common: &Common, step: &Step) {
+        self.weigh(common);
         let rot = common.q_a.to_mat3();
         self.axes = [rot.cols[0], rot.cols[1], rot.cols[2]];
         self.last_axes = self.axes;

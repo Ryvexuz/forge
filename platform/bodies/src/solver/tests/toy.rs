@@ -180,12 +180,14 @@ impl Toy {
                     }
                     (Some(i), Some(mut manifold)) => {
                         let old = &self.contacts[i].manifold;
-                        manifold.friction = old.friction;
-                        manifold.twist = old.twist;
-                        manifold.rolling = old.rolling;
-                        for p in manifold.points_mut() {
-                            let same = old.points().iter().find(|o| o.feature == p.feature);
-                            p.push = same.map_or(0.0, |o| o.push);
+                        manifold.pushes.friction = old.pushes.friction;
+                        manifold.pushes.twist = old.pushes.twist;
+                        manifold.pushes.rolling = old.pushes.rolling;
+                        for i in 0..manifold.count as usize {
+                            let feature = manifold.features[i];
+                            let same =
+                                (0..old.count as usize).find(|&j| old.features[j] == feature);
+                            manifold.pushes.last[i] = same.map_or(0.0, |j| old.pushes.last[j]);
                         }
                         self.contacts[i].manifold = manifold;
                         let (then, turns) = self.stand(pair);
@@ -231,10 +233,11 @@ impl Toy {
         }
         let since = [0, 1].map(|i| turns[i] * contact.turns[i].conjugate());
         let [a, b] = contact.bodies.map(|i| self.bodies[i as usize].centre);
-        let normal = contact.manifold.normal;
-        for p in self.contacts[i].manifold.points_mut() {
-            let apart = b - a + (since[1].rotate_vec(p.b) - since[0].rotate_vec(p.a));
-            p.gap = p.base + apart.dot(normal);
+        let m = &mut self.contacts[i].manifold;
+        for i in 0..m.count as usize {
+            let arms = [m.points[i].a, m.from_second(i)];
+            let apart = b - a + (since[1].rotate_vec(arms[1]) - since[0].rotate_vec(arms[0]));
+            m.points[i].gap = m.bases[i] + apart.dot(m.normal);
         }
         true
     }
@@ -269,15 +272,12 @@ impl Toy {
         let mut add = |normal: Vec3, gap: f32, at: Vec3, feature| {
             if gap < SPECULATIVE && (found.count as usize) < found.points.len() {
                 found.normal = normal;
-                found.points[found.count as usize] = Point {
-                    a: at - one.centre,
-                    b: at - two.centre,
-                    gap,
-                    // Both points are the same one, so nothing else is in the gap.
-                    base: gap,
-                    feature,
-                    ..Point::default()
-                };
+                found.between = one.centre - two.centre;
+                let a = at - one.centre;
+                let i = found.count as usize;
+                found.points[i] = Point { a, gap };
+                // Both points are the same one, so nothing else is in the gap.
+                (found.bases[i], found.features[i]) = (gap, feature);
                 found.count += 1;
             }
         };

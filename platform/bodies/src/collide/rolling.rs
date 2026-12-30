@@ -17,7 +17,7 @@ use crate::surface::{self, Surface};
 use crate::tuning::{SLOP, SPECULATIVE};
 
 /// How often the line is moved at most.
-const TRIES: usize = 5;
+const TRIES: usize = 3;
 /// Closer than this to parallel is parallel.
 const FLAT: f32 = 0.9999;
 
@@ -353,10 +353,11 @@ fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3, mut size: f32) -
     // Along no way are they farther apart than any two of their points are, so those found last rule
     // out most ways without a look at the shapes. What is better by a millionth of a metre is not.
     const BETTER: f32 = 1e-6;
+    const ENDS: f32 = 2e-3;
     let mut own = on_b - on_a;
     let mut seen = [own; 8];
     let mut looks = 0;
-    while size > 2e-4 {
+    while size > ENDS {
         let (x, y) = square(normal);
         // Where two pairs of points say the same the ground falls off to both sides, and the way up may
         // lie between any of the eight: along the ridge.
@@ -386,6 +387,67 @@ fn climb(a: &Shape, b: &Shape, b_in_a: &Pose, mut normal: Vec3, mut size: f32) -
         }
         size *= if better.0 == normal { 0.4 } else { 1.6 };
         (normal, own) = (better.0.normalize(), better.1);
+    }
+    peak(a, b, b_in_a, (normal, most), seen)
+}
+
+/// The best way out near one that is almost it. What the pairs of points in `seen` leave as the best
+/// one can be worked out, and a look there either agrees or brings a pair that says more. So sharp
+/// ridges end in the same place wherever the climb began.
+fn peak(
+    a: &Shape,
+    b: &Shape,
+    b_in_a: &Pose,
+    (mut normal, mut most): (Vec3, f32),
+    mut seen: [Vec3; 8],
+) -> Vec3 {
+    const NEAR: f32 = 0.995;
+    // Of this much more, in metres, nobody notices anything.
+    const MORE: f32 = 1e-5;
+    const MOST: usize = 6;
+    for _ in 0..8 {
+        // Those that say the least here are what the best way lies between.
+        seen.sort_unstable_by(|p, q| p.dot(normal).total_cmp(&q.dot(normal)));
+        let least = |way: Vec3| seen.iter().fold(f32::MAX, |m, d| m.min(d.dot(way)));
+        let mut best = (normal, most + MORE);
+        let mut try_way = |way: Vec3| {
+            let (long, along) = (way.length_sq(), way.dot(normal));
+            if long > 1e-14 && along > 0.0 && along * along > NEAR * NEAR * long {
+                let way = way * (1.0 / long.sqrt());
+                let gap = least(way);
+                if gap > best.1 {
+                    best = (way, gap);
+                }
+            }
+        };
+        let (mut first, mut count) = ([Vec3::ZERO; MOST], 0);
+        for &p in &seen {
+            let new = first[..count].iter().all(|q| (p - *q).length_sq() > 1e-10);
+            if new && count < MOST {
+                first[count] = p;
+                count += 1;
+            }
+        }
+        let first = &first[..count];
+        for (i, &p) in first.iter().enumerate() {
+            try_way(p);
+            for (j, &q) in first.iter().enumerate().skip(i + 1) {
+                let along = q - p;
+                try_way(p - along * (p.dot(along) / along.length_sq()));
+                for &r in &first[j + 1..] {
+                    let way = along.cross(r - p);
+                    try_way(if way.dot(normal) < 0.0 { -way } else { way });
+                }
+            }
+        }
+        if best.0 == normal {
+            break;
+        }
+        let (gap, on_a, on_b) = apart(a, b, b_in_a, best.0);
+        seen[7] = on_b - on_a;
+        if gap > most {
+            (normal, most) = (best.0, gap);
+        }
     }
     normal
 }

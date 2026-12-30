@@ -380,14 +380,17 @@ impl Run<'_> {
                             self.step.per_h,
                             true,
                         ),
-                        Stage::Hold => joints::solve(
-                            work,
-                            range,
-                            self.states,
-                            self.before,
-                            self.step.per_h,
-                            false,
-                        ),
+                        Stage::Hold => {
+                            joints::weigh(work, range.clone(), self.states, self.weights);
+                            joints::solve(
+                                work,
+                                range,
+                                self.states,
+                                self.before,
+                                self.step.per_h,
+                                false,
+                            );
+                        }
                         Stage::Store => joints::store(work, range, self.joints),
                         _ => {}
                     }
@@ -516,7 +519,14 @@ impl Run<'_> {
             match stage {
                 Stage::Warm => joint.warm(&mut a, &mut b),
                 Stage::Push => joint.solve(&mut a, &mut b, self.step, true),
-                Stage::Hold => joint.solve(&mut a, &mut b, self.step, false),
+                Stage::Hold => {
+                    if (a.flags | b.flags) & flag::AFRESH != 0 {
+                        let places = places.map(|place| place as usize);
+                        let now = joints::inertia_now([&a, &b], places, self.weights);
+                        joint.weigh(&a, &b, now);
+                    }
+                    joint.solve(&mut a, &mut b, self.step, false);
+                }
                 _ => return,
             }
             for ((place, new), old) in places.into_iter().zip([a, b]).zip(old) {

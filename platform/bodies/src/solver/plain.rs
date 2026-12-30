@@ -12,6 +12,7 @@ use crate::NONE;
 use crate::axle::across;
 use crate::body::{State, flag};
 use crate::contact::Contact;
+use crate::manifold::Pushes;
 use crate::math::{Vec3, square};
 use crate::step::{Soft, Step};
 use crate::tuning::{BOUNCE_SPEED, POINTS, SPECULATIVE};
@@ -376,13 +377,16 @@ impl Plain {
         for pair in &self.pairs {
             let manifolds = contacts[pair.contact as usize].manifolds_mut();
             for (m, t) in manifolds.iter_mut().zip(&self.touches[pair.first..]) {
-                m.friction = t.along[0] * t.friction[0] + t.along[1] * t.friction[1];
-                m.twist = t.twist;
-                m.rolling = t.rolling;
-                for (to, from) in m.points_mut().iter_mut().zip(&t.points) {
-                    to.push = from.push;
-                    to.total = from.total;
-                    to.speed = from.speed;
+                let real = &t.points[..t.count];
+                m.pushes = Pushes {
+                    friction: t.along[0] * t.friction[0] + t.along[1] * t.friction[1],
+                    twist: t.twist,
+                    rolling: t.rolling,
+                    met: real.iter().fold(0.0, |met, p| met.max(-p.speed)),
+                    ..Pushes::default()
+                };
+                for (i, p) in real.iter().enumerate() {
+                    (m.pushes.last[i], m.pushes.total[i]) = (p.push, p.total);
                 }
             }
         }
@@ -428,35 +432,36 @@ fn touch(
         normal,
         along: [first, second],
         count: m.count as usize,
-        friction: [m.friction.dot(first), m.friction.dot(second)],
+        friction: [m.pushes.friction.dot(first), m.pushes.friction.dot(second)],
         belt: [belt.dot(first), belt.dot(second)],
-        twist: m.twist,
+        twist: m.pushes.twist,
         rolling: if pair.rolling > 0.0 {
-            m.rolling
+            m.pushes.rolling
         } else {
             Vec3::ZERO
         },
         ..Touch::default()
     };
     let mut weights = 0.0;
-    for (p, from) in t.points.iter_mut().zip(m.points()) {
+    for (i, (p, from)) in t.points.iter_mut().zip(m.points()).enumerate() {
+        let (a, b) = (from.a, m.from_second(i));
         let mut gap = from.gap;
         if stopped && gap > STOPPED_FROM {
             gap = gap.max(STOPPED_GAP);
         }
         *p = Point {
-            a: from.a,
-            b: from.b,
-            arms: [from.a, from.b],
+            a,
+            b,
+            arms: [a, b],
             base: gap,
-            push: from.push,
+            push: m.pushes.last[i],
             ..Point::default()
         };
         // Points that are about to touch count too, the less the farther they are, so that the
         // middle glides instead of jumping when one begins to.
         let weight = (2.0 - gap / SPECULATIVE).clamp(LEAST_WEIGHT, 1.0);
-        t.middle[0] += from.a * weight;
-        t.middle[1] += from.b * weight;
+        t.middle[0] += a * weight;
+        t.middle[1] += b * weight;
         weights += weight;
     }
     t.middle = t.middle.map(|m| m * one_over(weights));
