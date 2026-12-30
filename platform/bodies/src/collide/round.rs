@@ -1,10 +1,12 @@
 //! Spheres and capsules, with each other and with hulls.
 
+use super::axis::{Largest, heights, three};
 use super::{closest_of_segments, closest_on_segment, one};
 use crate::hull::Hull;
 use crate::manifold::{LocalManifold, LocalPoint};
 use crate::math::{Vec3, square};
 use crate::shape::Capsule;
+use crate::simd::{Wide, Wide3, on_widest};
 use crate::tuning::{PARALLEL_EDGES, RECYCLE_DISTANCE, SLOP, SPECULATIVE};
 
 /// Closer than this the way between two points says nothing.
@@ -126,33 +128,57 @@ fn above(hull: &Hull, face: usize, p: Vec3) -> bool {
 }
 
 /// The face that keeps all of `points` farthest away, and how far.
-fn best_face<const N: usize>(hull: &Hull, points: [Vec3; N]) -> (usize, f32) {
-    let (mut best, mut far) = (0, f32::MIN);
-    for (i, plane) in hull.planes.iter().enumerate() {
-        let least = points
-            .iter()
-            .fold(f32::MAX, |least, &p| least.min(plane.distance(p)));
-        if least > far {
-            (best, far) = (i, least);
+#[inline(always)]
+fn best_face<W: Wide, const N: usize>(hull: &Hull, points: [Vec3; N]) -> (usize, f32) {
+    let mut best = Largest::<W>::new();
+    for (i, planes) in hull.wide_planes.iter().enumerate() {
+        let mut least = heights(planes, Wide3::<W>::all(points[0]));
+        for &p in &points[1..] {
+            least = least.min(heights(planes, Wide3::all(p)));
         }
+        best.add(i, least);
     }
-    (best, far)
+    let (face, far) = best.end();
+    (face.min(hull.planes.len() - 1), far)
 }
 
 /// The closest points of a hull's edges and a segment outside of it.
-fn closest_edge(hull: &Hull, ends: [Vec3; 2]) -> (Vec3, Vec3) {
-    let mut best = (Vec3::ZERO, Vec3::ZERO);
-    let mut least = f32::MAX;
-    for edge in (0..hull.edges.len()).step_by(2) {
-        let (p, q) = hull.ends(edge);
-        let (s, t) = closest_of_segments([p, q], ends);
-        let (on, off) = (p + (q - p) * s, ends[0] + (ends[1] - ends[0]) * t);
-        let far = (off - on).length_sq();
-        if far < least {
-            (best, least) = ((on, off), far);
-        }
+#[inline(always)]
+fn closest_edge<W: Wide>(hull: &Hull, ends: [Vec3; 2]) -> (Vec3, Vec3) {
+    let start = Wide3::<W>::all(ends[0]);
+    let way = Wide3::<W>::all(ends[1] - ends[0]);
+    let none = W::zero();
+    let whole = way.dot(way).max(W::all(f32::MIN_POSITIVE));
+    let mut best = Largest::<W>::new();
+    for (i, edges) in hull.wide_edges.iter().enumerate() {
+        let (along, length) = (three::<W>(&edges.along), W::from_array(edges.length));
+        let r = three::<W>(&edges.from) - start;
+        let (both, on_edge, on_way) = (along.dot(way), along.dot(r), way.dot(r));
+        // First where the endless lines are closest, or anywhere if they never cross. Then the best
+        // place on the segment for that, and the best on the edge for that one.
+        let cross = along.cross(way);
+        let across = cross.dot(cross);
+        let s = W::all(1e-12)
+            .mul(whole)
+            .less(across)
+            .pick(cross.dot(way.cross(r)).div(across), none)
+            .max(none)
+            .min(length);
+        let t = both.mul_add(s, on_way).div(whole);
+        let t = t.max(none).min(W::all(1.0));
+        let s = both.mul(t).sub(on_edge).max(none).min(length);
+        let apart = r + along * s - way * t;
+        best.add(i, apart.dot(apart).neg());
     }
-    best
+    let edge = (2 * best.end().0).min(hull.edges.len() - 2);
+    between_edge(hull, edge, ends)
+}
+
+/// The closest points of one edge and a segment.
+fn between_edge(hull: &Hull, edge: usize, ends: [Vec3; 2]) -> (Vec3, Vec3) {
+    let (p, q) = hull.ends(edge);
+    let (s, t) = closest_of_segments([p, q], ends);
+    (p + (q - p) * s, ends[0] + (ends[1] - ends[0]) * t)
 }
 
 // What is outside of a hull is closest either to the inside of a face or to an edge (whose ends are
@@ -160,14 +186,27 @@ fn closest_edge(hull: &Hull, ends: [Vec3; 2]) -> (Vec3, Vec3) {
 // can keep it farther. So the face is the one that `best_face` finds, and if that one is not below
 // it, it is an edge.
 
-pub fn hull_sphere(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifold) {
-    let (face, far) = best_face(hull, [centre]);
+on_widest! {
+    pub fn hull_sphere(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifold)
+        = hull_sphere_wide;
+}
+
+#[inline(always)]
+pub fn hull_sphere_wide<W: Wide>(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifold) {
+    if let Some(half) = hull.cube {
+        let on = centre.max(-half).min(half);
+        if (centre - on).length_sq() > SAME_PLACE * SAME_PLACE * (1.0 + radius * radius) {
+            balls(on, 0.0, centre, radius, out);
+            return;
+        }
+    }
+    let (face, far) = best_face::<W, 1>(hull, [centre]);
     if far > radius + SPECULATIVE {
         return;
     }
     let normal = hull.planes[face].normal;
     if far > 0.0 && !above(hull, face, centre) {
-        let (on, _) = closest_edge(hull, [centre; 2]);
+        let (on, _) = closest_edge::<W>(hull, [centre; 2]);
         let way = centre - on;
         if way.length_sq() > SAME_PLACE * SAME_PLACE {
             balls(on, 0.0, centre, radius, out);
@@ -178,26 +217,40 @@ pub fn hull_sphere(hull: &Hull, centre: Vec3, radius: f32, out: &mut LocalManifo
     one(out, normal, at, far - radius, 0);
 }
 
-pub fn hull_capsule(hull: &Hull, ends: [Vec3; 2], radius: f32, out: &mut LocalManifold) {
+on_widest! {
+    pub fn hull_capsule(hull: &Hull, ends: [Vec3; 2], radius: f32, out: &mut LocalManifold)
+        = hull_capsule_wide;
+}
+
+#[inline(always)]
+pub fn hull_capsule_wide<W: Wide>(
+    hull: &Hull,
+    ends: [Vec3; 2],
+    radius: f32,
+    out: &mut LocalManifold,
+) {
     let most = radius + SPECULATIVE;
-    let (face, far) = best_face(hull, ends);
+    let (face, far) = best_face::<W, 2>(hull, ends);
     if far > most {
         return;
     }
     // Outside of the hull if a plane says so, or one through an edge and along the capsule.
     let (mut normal, mut edge, mut apart) = (hull.planes[face].normal, None, far);
     if far <= 0.0
-        && let Some((n, e, gap)) = best_edge(hull, ends)
+        && let Some((n, e, gap)) = best_edge::<W>(hull, ends)
         && gap > far + if gap > 0.0 { 0.0 } else { 0.1 * SLOP }
     {
         (normal, edge, apart) = (n, Some(e), gap);
+    }
+    if apart > most {
+        return;
     }
     if apart > 0.0 {
         let lower = ends[usize::from(
             hull.planes[face].distance(ends[1]) < hull.planes[face].distance(ends[0]),
         )];
         if edge.is_some() || !above(hull, face, lower) {
-            let (on, off) = closest_edge(hull, ends);
+            let (on, off) = closest_edge::<W>(hull, ends);
             let way = off - on;
             let length = way.length();
             if length > most {
@@ -235,10 +288,7 @@ pub fn hull_capsule(hull: &Hull, ends: [Vec3; 2], radius: f32, out: &mut LocalMa
     if let Some(edge) = edge {
         let clipped = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
         if !through_face || apart - radius > clipped + SLOP {
-            let (p, q) = hull.ends(edge);
-            let (s, t) = closest_of_segments([p, q], ends);
-            let on = p + (q - p) * s;
-            let off = ends[0] + (ends[1] - ends[0]) * t;
+            let (on, off) = between_edge(hull, edge, ends);
             one(
                 out,
                 normal,
@@ -293,24 +343,33 @@ fn lying(
 
 /// The edge that keeps a segment farthest away, along a way that is square to both: that way, the
 /// edge and how far.
-fn best_edge(hull: &Hull, ends: [Vec3; 2]) -> Option<(Vec3, usize, f32)> {
+#[inline(always)]
+fn best_edge<W: Wide>(hull: &Hull, ends: [Vec3; 2]) -> Option<(Vec3, usize, f32)> {
     let along = ends[1] - ends[0];
-    let least = PARALLEL_EDGES * PARALLEL_EDGES * along.length_sq();
-    let mut best = None;
-    let mut far = f32::MIN;
-    for edge in (0..hull.edges.len()).step_by(2) {
-        let normal = |e: usize| hull.planes[hull.edges[e].face as usize].normal;
-        let (u, v) = (normal(edge), normal(edge + 1));
+    let least = W::all(PARALLEL_EDGES * PARALLEL_EDGES * along.length_sq());
+    let (along, start) = (Wide3::<W>::all(along), Wide3::<W>::all(ends[0]));
+    let mut best = Largest::<W>::new();
+    for (i, edges) in hull.wide_edges.iter().enumerate() {
+        let (u, v) = (three::<W>(&edges.left[..3]), three::<W>(&edges.right[..3]));
         let (cu, cv) = (u.dot(along), v.dot(along));
         // Only a way between the normals of the edge's two faces leads out past it.
-        if cu * cv >= 0.0 || (cu * cu).max(cv * cv) <= least {
+        let past = cu.mul(cv).less(W::zero());
+        let past = past.and(least.less(cu.mul(cu).max(cv.mul(cv))));
+        if past.bits() == 0 {
             continue;
         }
-        let way = (u + (v - u) * (cu / (cu - cv))).normalize();
-        let gap = way.dot(ends[0] - hull.ends(edge).0);
-        if gap > far {
-            (best, far) = (Some((way, edge, gap)), gap);
-        }
+        let way = u + (v - u) * cu.div(cu.sub(cv));
+        let gap = way.dot(start - three(&edges.from)).div(way.dot(way).sqrt());
+        best.add(i, past.pick(gap, W::all(f32::NEG_INFINITY)));
     }
-    best
+    let (edge, far) = best.end();
+    if far == f32::NEG_INFINITY {
+        return None;
+    }
+    let edge = (2 * edge).min(hull.edges.len() - 2);
+    let normal = |e: usize| hull.planes[hull.edges[e].face as usize].normal;
+    let (u, v) = (normal(edge), normal(edge + 1));
+    let along = ends[1] - ends[0];
+    let (cu, cv) = (u.dot(along), v.dot(along));
+    Some(((u + (v - u) * (cu / (cu - cv))).normalize(), edge, far))
 }

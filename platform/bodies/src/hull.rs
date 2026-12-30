@@ -37,6 +37,21 @@ impl Plane {
     }
 }
 
+/// Eight edges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WideEdges {
+    /// The planes of the faces of the first and the second half.
+    pub left: [[f32; 8]; 4],
+    pub right: [[f32; 8]; 4],
+    /// Where the first half starts.
+    pub from: [[f32; 8]; 3],
+    /// The way it goes from there, one long, and how far.
+    pub along: [[f32; 8]; 3],
+    pub length: [f32; 8],
+    /// The cosine of the angle between the two normals.
+    pub bend: [f32; 8],
+}
+
 /// A convex body with flat faces, never changed once built and shared by all that have it. A box is
 /// one too. At most [`crate::tuning::MOST_HULL`] corners, faces and edges.
 ///
@@ -52,13 +67,10 @@ pub struct Hull {
     pub starts: Vec<u8>,
     /// Corners again, as `x`, `y` and `z` in eights; the last block repeats the last corner.
     pub wide_corners: Vec<[[f32; 8]; 3]>,
-    /// Unit normals of the planes the same way.
-    pub wide_normals: Vec<[[f32; 8]; 3]>,
-    /// The two ends of every edge, as `x`, `y`, `z` and `x`, `y`, `z` in eights; the last edge fills
-    /// up the last block.
-    pub wide_edges: Vec<[[f32; 8]; 6]>,
-    /// For every edge the cosine of the angle between the normals of its two faces.
-    pub bends: Vec<f32>,
+    /// The planes the same way: `x`, `y` and `z` of the normals, then the offsets.
+    pub wide_planes: Vec<[[f32; 8]; 4]>,
+    /// The edges the same way, by the first of their halves.
+    pub wide_edges: Vec<WideEdges>,
     /// Set for a box: half of its sides, centred on zero, with everything in the order of
     /// [`Hull::cube`]. Everything about boxes can then be quicker.
     pub cube: Option<Vec3>,
@@ -349,27 +361,32 @@ impl Hull {
         if !sound {
             return Err(ShapeError::Broken);
         }
-        let normals: Vec<Vec3> = planes.iter().map(|p| p.normal).collect();
-        let ends = |side: usize| -> Vec<Vec3> {
-            pairs
-                .iter()
-                .map(|p| corners[p.ends[side] as usize])
-                .collect()
-        };
-        let (from, to) = (in_eights(&ends(0)), in_eights(&ends(1)));
+        let plane = |p: &Plane| [p.normal.x, p.normal.y, p.normal.z, p.offset];
+        let wide_edges = pairs.chunks(8).map(|some| {
+            let of = |i: usize| &some[i.min(some.len() - 1)];
+            let side = |k: usize| rows(|i| plane(&planes[of(i).faces[k] as usize]));
+            let end = |i: usize, k: usize| corners[of(i).ends[k] as usize];
+            let length = |i: usize| (end(i, 1) - end(i, 0)).length();
+            WideEdges {
+                left: side(0),
+                right: side(1),
+                from: rows(|i| end(i, 0).to_array()),
+                along: rows(|i| ((end(i, 1) - end(i, 0)) * (1.0 / length(i))).to_array()),
+                length: std::array::from_fn(length),
+                bend: std::array::from_fn(|i| {
+                    let normal = |k: usize| planes[of(i).faces[k] as usize].normal;
+                    normal(0).dot(normal(1))
+                }),
+            }
+        });
         let first = corners[0];
         let mut hull = Self {
             wide_corners: in_eights(&corners),
-            wide_normals: in_eights(&normals),
-            wide_edges: from
-                .iter()
-                .zip(&to)
-                .map(|(a, b)| [a[0], a[1], a[2], b[0], b[1], b[2]])
+            wide_planes: planes
+                .chunks(8)
+                .map(|some| rows(|i| plane(&some[i.min(some.len() - 1)])))
                 .collect(),
-            bends: pairs
-                .iter()
-                .map(|p| normals[p.faces[0] as usize].dot(normals[p.faces[1] as usize]))
-                .collect(),
+            wide_edges: wide_edges.collect(),
             cube: None,
             bounds: Aabb {
                 min: corners.iter().fold(first, |m, &p| m.min(p)),
@@ -470,9 +487,11 @@ struct Pair {
 /// `x`, `y` and `z` of eight at a time; the last one fills up the last block.
 fn in_eights(all: &[Vec3]) -> Vec<[[f32; 8]; 3]> {
     all.chunks(8)
-        .map(|some| {
-            let at = |i: usize| some[i.min(some.len() - 1)].to_array();
-            std::array::from_fn(|axis| std::array::from_fn(|i| at(i)[axis]))
-        })
+        .map(|some| rows(|i| some[i.min(some.len() - 1)].to_array()))
         .collect()
+}
+
+/// Eight times `N` numbers as `N` times eight.
+fn rows<const N: usize>(of: impl Fn(usize) -> [f32; N]) -> [[f32; 8]; N] {
+    std::array::from_fn(|row| std::array::from_fn(|i| of(i)[row]))
 }

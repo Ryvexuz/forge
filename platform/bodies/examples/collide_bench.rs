@@ -248,8 +248,10 @@ fn check_hulls(path: &str) {
     for line in text.lines().filter_map(|l| l.strip_prefix("hull ")) {
         let numbers: Vec<f32> = line.split(' ').map(|n| n.parse().unwrap()).collect();
         let points: Vec<Vec3> = numbers[1..]
-            .chunks_exact(3)
-            .map(|p| Vec3::new(p[0], p[1], p[2]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|&p| Vec3::from_array(p))
             .collect();
         let hull = Hull::of(&points).unwrap_or_else(|e| panic!("{path}: {e}"));
         for plane in &hull.planes {

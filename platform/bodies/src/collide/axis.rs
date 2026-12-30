@@ -11,6 +11,9 @@ use crate::math::{Mat3, Pose, Vec3};
 use crate::simd::{Wide, Wide3};
 use crate::tuning::{MOST_HULL, PARALLEL_EDGES, SLOP, SPECULATIVE};
 
+/// Products of two cosines below this are nothing but rounding.
+const ROUNDING: f32 = 1e-6;
+
 /// One direction, and what of the two hulls it comes from.
 #[derive(Debug, Clone, Copy)]
 pub struct Axis {
@@ -43,7 +46,7 @@ pub enum Found {
     Near {
         /// The better of the faces of the two hulls.
         face: Axis,
-        /// The best pair of edges, unless it cannot be better than `face`.
+        /// The best pair of edges, if it is better than `face`.
         edges: Option<Axis>,
     },
 }
@@ -89,13 +92,14 @@ impl Between {
     }
 }
 
-/// Eight rows of numbers for up to [`MOST_HULL`] faces.
-type PerFace = [[f32; 8]; MOST_HULL / 8];
-
 #[inline(always)]
 pub fn search<W: Wide>(a: &Hull, b: &Hull, between: &Between) -> Found {
+    if let (Some(half_a), Some(half_b)) = (a.cube, b.cube) {
+        return cubes(a, b, half_a, half_b, between);
+    }
     let back = between.flipped();
-    let to_b = between.point(b.centre) - a.centre;
+    let middle_b = between.point(b.centre);
+    let to_b = middle_b - a.centre;
     let (apart, inner) = (to_b.length(), a.inner + b.inner);
     // No direction keeps them farther apart than their centres less both balls. Rounding must not
     // leave out the best one.
@@ -119,90 +123,175 @@ pub fn search<W: Wide>(a: &Hull, b: &Hull, between: &Between) -> Found {
     }
     let face = if on_a.gap > on_b.gap { on_a } else { on_b };
 
-    let (mut some_a, mut some_b) = (Few::NONE, Few::NONE);
-    let middle_b = between.point(b.centre);
     let middle_a = between.point_in(a.centre);
+    let mut some_a = Few::all(a);
+    let mut some_b = Few::all(b);
     some_a.useful::<W>(a, middle_b, face.gap + b.inner - slack);
     some_b.useful::<W>(b, middle_a, face.gap + a.inner - slack);
     // The nearest corners are points of the other hull too, and a better measure than its middle.
     // Looking again pays only when many pairs are left.
-    if some_a.count.div_ceil(4) * some_b.count > 10 {
+    if some_a.count.div_ceil(8) * some_b.count > 10 {
         let bound = face.gap - 0.1 * SLOP - 0.001 * (apart + inner);
-        some_a.still_useful::<W>(a, between.point(b.corners[on_a.b]), bound);
-        some_b.still_useful::<W>(b, between.point_in(a.corners[on_b.a]), bound);
+        some_a.useful::<W>(a, between.point(b.corners[on_a.b]), bound);
+        some_b.useful::<W>(b, between.point_in(a.corners[on_b.a]), bound);
     }
-    let edges = match some_a.count.max(some_b.count) {
-        0..=16 => pairs::<W, 2>(a, b, between, &some_a, &some_b),
-        17..=48 => pairs::<W, 6>(a, b, between, &some_a, &some_b),
-        _ => pairs::<W, 16>(a, b, between, &some_a, &some_b),
+    let edges = if some_a.count <= 16 {
+        pairs::<W, 2>(a, b, between, &some_a, &some_b, face.gap)
+    } else {
+        pairs::<W, 16>(a, b, between, &some_a, &some_b, face.gap)
     };
-    if edges.gap > SPECULATIVE {
-        return Found::Apart(edges);
-    }
-    Found::Near {
-        face,
-        edges: (edges.gap > f32::NEG_INFINITY).then_some(edges),
+    match edges {
+        Some(edges) if edges.gap > SPECULATIVE => Found::Apart(edges),
+        _ => Found::Near { face, edges },
     }
 }
 
-/// `v` along the normal of each face.
+/// The same for two boxes, where the only directions are three of each and what is square to one of
+/// each. Along every one of them the nearest corners and edges follow from signs.
 #[inline(always)]
-fn along_normals<W: Wide>(hull: &Hull, v: Vec3) -> PerFace {
-    let v = Wide3::<W>::all(v);
-    let mut out: PerFace = [[0.0; 8]; MOST_HULL / 8];
-    for (out, normals) in out.iter_mut().zip(&hull.wide_normals) {
-        *out = Wide3::new(
-            W::from_array(normals[0]),
-            W::from_array(normals[1]),
-            W::from_array(normals[2]),
-        )
-        .dot(v)
-        .to_array();
+fn cubes(a: &Hull, b: &Hull, half_a: Vec3, half_b: Vec3, between: &Between) -> Found {
+    let columns = between.turn.cols;
+    // `turn[j][i]` is axis `j` of the second along axis `i` of the first.
+    let turn = columns.map(Vec3::to_array);
+    let size = columns.map(|c| c.abs().to_array());
+    let (ha, hb) = (half_a.to_array(), half_b.to_array());
+    let at = between.at.to_array();
+
+    let mut on_a = Axis::none(AxisKind::FaceA);
+    for i in 0..3 {
+        let gap =
+            at[i].abs() - ha[i] - (size[0][i] * hb[0] + size[1][i] * hb[1] + size[2][i] * hb[2]);
+        if gap > on_a.gap {
+            (on_a.gap, on_a.a) = (gap, 2 * i + usize::from(at[i] > 0.0));
+        }
     }
-    out
+    on_a.normal = a.planes[on_a.a].normal;
+    if on_a.gap <= SPECULATIVE {
+        let mut on_b = Axis::none(AxisKind::FaceB);
+        for j in 0..3 {
+            let far = between.at.dot(columns[j]);
+            let gap = far.abs() - hb[j] - half_a.dot(columns[j].abs());
+            if gap > on_b.gap {
+                (on_b.gap, on_b.b) = (gap, 2 * j + usize::from(far < 0.0));
+            }
+        }
+        on_b.normal = -between.turn.mul_vec3(b.planes[on_b.b].normal);
+        if on_b.gap > SPECULATIVE {
+            return Found::Apart(on_b);
+        }
+        on_a.b = corner_along(between.back.mul_vec3(-on_a.normal));
+        on_b.a = corner_along(on_b.normal);
+        let face = if on_a.gap > on_b.gap { on_a } else { on_b };
+        let mut best = (face.gap, 0, 0);
+        for j in 0..3 {
+            let (k, l) = ((j + 1) % 3, (j + 2) % 3);
+            for i in 0..3 {
+                let (u, v) = ((i + 1) % 3, (i + 2) % 3);
+                // Along another axis of either box it is a face that is in the way.
+                let (over_a, over_b) = (size[j][u] * size[j][v], size[k][i] * size[l][i]);
+                let square = turn[j][u] * turn[j][u] + turn[j][v] * turn[j][v];
+                if (over_a <= ROUNDING)
+                    | (over_b <= ROUNDING)
+                    | (size[k][i].max(size[l][i]) <= PARALLEL_EDGES)
+                {
+                    continue;
+                }
+                let far = at[v] * turn[j][u] - at[u] * turn[j][v];
+                let gap = far.abs()
+                    - (ha[u] * size[j][v] + ha[v] * size[j][u])
+                    - (hb[k] * size[l][i] + hb[l] * size[k][i]);
+                // Not yet divided by the length of the direction.
+                if gap > best.0 * square.sqrt() {
+                    let sign = if far > 0.0 { 1.0 } else { -1.0 };
+                    let up = |v: f32| usize::from(v * sign > 0.0);
+                    best = (
+                        gap / square.sqrt(),
+                        8 * i + 2 * up(-turn[j][v]) + 4 * up(turn[j][u]),
+                        8 * j + 2 * up(-turn[l][i]) + 4 * up(turn[k][i]),
+                    );
+                }
+            }
+        }
+        let edges = if best.0 > face.gap {
+            edge_axis(a, b, between, best.1, best.2)
+        } else {
+            None
+        };
+        return match edges {
+            Some(edges) if edges.gap > SPECULATIVE => Found::Apart(edges),
+            _ => Found::Near { face, edges },
+        };
+    }
+    Found::Apart(on_a)
 }
 
-/// How far `p` is outside of the plane of each face.
-#[inline(always)]
-fn above_planes<W: Wide>(hull: &Hull, p: Vec3) -> PerFace {
-    let mut out = along_normals::<W>(hull, p);
-    for (out, plane) in out.as_flattened_mut().iter_mut().zip(&hull.planes) {
-        *out -= plane.offset;
+/// The largest of many numbers that come in eights, and which one it was.
+pub struct Largest<W> {
+    lanes: W,
+    from: W,
+}
+
+impl<W: Wide> Largest<W> {
+    #[inline(always)]
+    pub fn new() -> Self {
+        Self {
+            lanes: W::all(f32::NEG_INFINITY),
+            from: W::zero(),
+        }
     }
-    out
+
+    #[inline(always)]
+    pub fn add(&mut self, block: usize, all: W) {
+        let better = self.lanes.less(all);
+        self.lanes = better.pick(all, self.lanes);
+        self.from = better.pick(W::all(block as f32), self.from);
+    }
+
+    #[inline(always)]
+    pub fn end(self) -> (usize, f32) {
+        let most = self.lanes.most();
+        let lane = (W::all(most).at_most(self.lanes).bits().trailing_zeros() & 7) as usize;
+        (8 * self.from.to_array()[lane] as usize + lane, most)
+    }
+}
+
+#[inline(always)]
+pub fn three<W: Wide>(rows: &[[f32; 8]]) -> Wide3<W> {
+    Wide3::new(
+        W::from_array(rows[0]),
+        W::from_array(rows[1]),
+        W::from_array(rows[2]),
+    )
+}
+
+/// How far `p` is outside of eight planes.
+#[inline(always)]
+pub fn heights<W: Wide>(planes: &[[f32; 8]; 4], p: Wide3<W>) -> W {
+    three::<W>(&planes[..3])
+        .dot(p)
+        .sub(W::from_array(planes[3]))
+}
+
+/// The corner of a [`Hull::cube`] that lies farthest along `way`.
+#[inline(always)]
+fn corner_along(way: Vec3) -> usize {
+    usize::from(way.x > 0.0) | usize::from(way.y > 0.0) << 1 | usize::from(way.z > 0.0) << 2
 }
 
 /// The corner farthest along `way`, and how far that is.
 #[inline(always)]
 pub fn farthest<W: Wide>(hull: &Hull, way: Vec3) -> (usize, f32) {
-    let wide = Wide3::<W>::all(way);
-    let along = |block: &[[f32; 8]; 3]| {
-        Wide3::new(
-            W::from_array(block[0]),
-            W::from_array(block[1]),
-            W::from_array(block[2]),
-        )
-        .dot(wide)
-    };
-    // The best of each lane, and which block it was in.
-    let mut best = along(&hull.wide_corners[0]);
-    let mut from = W::zero();
-    for (i, block) in hull.wide_corners.iter().enumerate().skip(1) {
-        let far = along(block);
-        let better = best.less(far);
-        best = better.pick(far, best);
-        from = better.pick(W::all(i as f32), from);
+    if let Some(half) = hull.cube {
+        return (corner_along(way), half.dot(way.abs()));
     }
-    let best = best.to_array();
-    let mut lane = 0;
-    for i in 1..8 {
-        if best[i] > best[lane] {
-            lane = i;
-        }
+    let way = Wide3::<W>::all(way);
+    let mut best = Largest::<W>::new();
+    for (i, block) in hull.wide_corners.iter().enumerate() {
+        best.add(i, three::<W>(block).dot(way));
     }
-    let block = from.to_array()[lane] as usize;
+    let (corner, far) = best.end();
     // Past the end lies the last corner again.
-    ((8 * block + lane).min(hull.corners.len() - 1), best[lane])
+    (corner.min(hull.corners.len() - 1), far)
 }
 
 /// The face of `a` that keeps all of `b` farthest away. Those that cannot beat `known` are left
@@ -216,107 +305,120 @@ fn faces<W: Wide>(
     reach: f32,
     known: f32,
 ) -> Axis {
-    let mut best = Axis::none(AxisKind::FaceA);
-    let along = along_normals::<W>(a, to_b);
-    let along = &along.as_flattened()[..a.planes.len()];
     // The one that looks at the other hull is most often the best, and then rules out the rest.
-    let mut first = 0;
-    for (i, &far) in along.iter().enumerate() {
-        if far > along[first] {
-            first = i;
-        }
+    let way = Wide3::<W>::all(to_b);
+    let mut first = Largest::<W>::new();
+    for (i, block) in a.wide_planes.iter().enumerate() {
+        first.add(i, three::<W>(&block[..3]).dot(way));
     }
-    let test = |i: usize, best: &mut Axis| {
-        let plane = &a.planes[i];
-        let way = between.back.mul_vec3(-plane.normal);
-        let (corner, far) = farthest::<W>(b, way);
-        let gap = plane.normal.dot(between.at) - plane.offset - far;
-        if gap > best.gap {
-            *best = Axis {
-                normal: plane.normal,
-                gap,
-                a: i,
-                b: corner,
-                ..*best
-            };
-        }
-    };
-    test(first, &mut best);
-    for (i, &far) in along.iter().enumerate() {
-        if i != first && far - reach >= best.gap.max(known) {
-            if best.gap > SPECULATIVE {
-                break;
+    let first = first.end().0.min(a.planes.len() - 1);
+    let mut best = face_axis::<W>(a, b, between, first);
+    let reach = W::all(reach);
+    for (i, block) in a.wide_planes.iter().enumerate() {
+        let bound = three::<W>(&block[..3]).dot(way).sub(reach);
+        let mut left = W::all(best.gap.max(known)).at_most(bound).bits();
+        while left != 0 {
+            let face = 8 * i + left.trailing_zeros() as usize;
+            left &= left - 1;
+            if face == first || face >= a.planes.len() {
+                continue;
             }
-            test(i, &mut best);
+            if best.gap > SPECULATIVE {
+                return best;
+            }
+            let this = face_axis::<W>(a, b, between, face);
+            if this.gap > best.gap {
+                best = this;
+            }
         }
     }
     best
 }
 
-/// Edges that are left, by the index of the first of their two halves.
+/// A face of `a` against the corner of `b` that is nearest to it.
+#[inline(always)]
+pub fn face_axis<W: Wide>(a: &Hull, b: &Hull, between: &Between, face: usize) -> Axis {
+    let plane = &a.planes[face];
+    let (corner, far) = farthest::<W>(b, between.back.mul_vec3(-plane.normal));
+    Axis {
+        kind: AxisKind::FaceA,
+        normal: plane.normal,
+        gap: plane.normal.dot(between.at) - plane.offset - far,
+        a: face,
+        b: corner,
+    }
+}
+
+/// Edges that are left, one bit each.
 struct Few {
-    edges: [u8; MOST_HULL],
+    edges: [u8; MOST_HULL.div_ceil(8)],
     count: usize,
 }
 
 impl Few {
-    const NONE: Self = Self {
-        edges: [0; MOST_HULL],
-        count: 0,
-    };
+    fn all(hull: &Hull) -> Self {
+        let count = hull.edges.len() / 2;
+        let mut edges = [0; MOST_HULL.div_ceil(8)];
+        edges[..count / 8].fill(0xff);
+        if !count.is_multiple_of(8) {
+            edges[count / 8] = (1 << (count % 8)) - 1;
+        }
+        Self { edges, count }
+    }
 
-    /// Those of all edges that may have a way past them on which `p` is `bound` or more above.
+    /// Those of them that may have a way past them on which `p` is `bound` or more above.
+    ///
+    /// How high `p` is above a plane that rolls around an edge from one face to the other is largest
+    /// where the plane looks straight at it, if that lies between them (`inside`). There its square is
+    /// `(u² + v² - 2 bend u v) / (1 - bend²)`, with `u` and `v` its heights above the two faces.
     #[inline(always)]
     fn useful<W: Wide>(&mut self, hull: &Hull, p: Vec3, bound: f32) {
-        let above = above_planes::<W>(hull, p);
-        let above = above.as_flattened();
-        for (i, &bend) in hull.bends.iter().enumerate() {
-            let face = |e: usize| above[hull.edges[e].face as usize];
-            self.edges[self.count] = (2 * i) as u8;
-            self.count += usize::from(may_reach(face(2 * i), face(2 * i + 1), bend, bound));
+        let p = Wide3::<W>::all(p);
+        let bound = W::all(bound);
+        self.count = 0;
+        for (left, edges) in self.edges.iter_mut().zip(&hull.wide_edges) {
+            if *left == 0 {
+                continue;
+            }
+            let (u, v) = (heights(&edges.left, p), heights(&edges.right, p));
+            let bend = W::from_array(edges.bend);
+            let (high, low) = (u.max(v), u.min(v));
+            let inside = low.sub(bend.mul(high));
+            let square = W::all(1.0).sub(bend.mul(bend));
+            let needed = bound.sub(high).mul(bound.add(high)).mul(square);
+            // Where the faces are almost one plane the formula says nothing, so keep it.
+            let reaches = needed
+                .at_most(inside.mul(inside))
+                .or(square.less(W::all(1e-4)))
+                .and(W::zero().at_most(inside));
+            *left &= bound.at_most(high).or(reaches).bits() as u8;
+            self.count += left.count_ones() as usize;
         }
     }
 
-    /// The same with those that are left.
+    /// The first halves of those edges, one after the other.
     #[inline(always)]
-    fn still_useful<W: Wide>(&mut self, hull: &Hull, p: Vec3, bound: f32) {
-        let above = above_planes::<W>(hull, p);
-        let above = above.as_flattened();
-        let mut kept = 0;
-        for k in 0..self.count {
-            let e = self.edges[k] as usize;
-            let face = |e: usize| above[hull.edges[e].face as usize];
-            self.edges[kept] = e as u8;
-            kept += usize::from(may_reach(face(e), face(e + 1), hull.bends[e / 2], bound));
+    fn list(&self) -> [u8; MOST_HULL] {
+        let mut list = [0; MOST_HULL];
+        let mut count = 0;
+        for (i, &left) in self.edges.iter().enumerate() {
+            let mut left = left as u32;
+            while left != 0 {
+                list[count] = (16 * i as u32 + 2 * left.trailing_zeros()) as u8;
+                count += 1;
+                left &= left - 1;
+            }
         }
-        self.count = kept;
+        list
     }
 }
 
-/// Whether a point can be `bound` or more above a plane that rolls around an edge from one face to
-/// the other. `u` and `v` are how far it is above the two faces and `bend` is the cosine between
-/// their normals.
-///
-/// Between the faces its height is largest where the plane looks straight at it, if that lies between
-/// them (`inside`), and there its square is `(u² + v² - 2 bend u v) / (1 - bend²)`.
-#[inline(always)]
-fn may_reach(u: f32, v: f32, bend: f32, bound: f32) -> bool {
-    let (high, low) = if u > v { (u, v) } else { (v, u) };
-    let inside = low - bend * high;
-    let square = 1.0 - bend * bend;
-    // Where the faces are almost one plane the formula says nothing, so keep it.
-    let reaches = inside * inside >= (bound - high) * (bound + high) * square || square < 1e-4;
-    (high >= bound) | ((inside >= 0.0) & reaches)
-}
+/// What is needed of eight edges of the first hull at once: the normals of both faces, the way along
+/// and the first end.
+type Edges = [[f32; 8]; 12];
 
-/// What is needed of eight edges of the first hull at once.
-#[derive(Clone, Copy)]
-struct Edges {
-    /// Normals of the two faces, unit vector along, first end; `x`, `y`, `z` each.
-    parts: [[f32; 8]; 12],
-}
-
-/// The best pair of edges. `N` is room for eight times as many of each.
+/// The best pair of edges, if one is better than `known`. `N` is room for eight times as many of the
+/// first hull.
 #[inline(always)]
 fn pairs<W: Wide, const N: usize>(
     a: &Hull,
@@ -324,94 +426,120 @@ fn pairs<W: Wide, const N: usize>(
     between: &Between,
     some_a: &Few,
     some_b: &Few,
-) -> Axis {
-    let mut best = Axis::none(AxisKind::Edges);
-    let (count_a, count_b) = (some_a.count, some_b.count);
-    if count_a == 0 || count_b == 0 {
-        return best;
+    known: f32,
+) -> Option<Axis> {
+    if some_a.count == 0 || some_b.count == 0 {
+        return None;
     }
-    let of = |hull: &Hull, e: usize| {
-        let normal = |e: usize| hull.planes[hull.edges[e].face as usize].normal;
-        let (from, to) = hull.ends(e);
-        let along = to - from;
-        (
-            normal(e),
-            normal(e + 1),
-            along * (1.0 / along.length()),
-            from,
-        )
-    };
+    let (list_a, list_b) = (some_a.list(), some_b.list());
     // Lanes that stay empty have no direction, so they never pass the test below.
-    let mut wide_a = [Edges {
-        parts: [[0.0; 8]; 12],
-    }; N];
-    for (k, &e) in some_a.edges[..count_a].iter().enumerate() {
-        let (u, v, along, from) = of(a, e as usize);
-        for (part, v) in wide_a[k / 8].parts.chunks_mut(3).zip([u, v, along, from]) {
-            for (row, v) in part.iter_mut().zip(v.to_array()) {
-                row[k % 8] = v;
-            }
+    let mut wide_a: [Edges; N] = [[[0.0; 8]; 12]; N];
+    for (k, &e) in list_a[..some_a.count].iter().enumerate() {
+        let (from, lane) = (&a.wide_edges[e as usize / 16], e as usize / 2 % 8);
+        let to = &mut wide_a[k / 8];
+        for i in 0..3 {
+            to[i][k % 8] = from.left[i][lane];
+            to[3 + i][k % 8] = from.right[i][lane];
+            to[6 + i][k % 8] = from.along[i][lane];
+            to[9 + i][k % 8] = from.from[i][lane];
         }
     }
-    let wide_a = &wide_a[..count_a.div_ceil(8)];
 
-    // Products of two cosines. Below this it is rounding.
-    let none = W::all(-1e-6);
+    let none = W::all(-ROUNDING);
     let parallel = W::all(PARALLEL_EDGES * PARALLEL_EDGES);
-    for &eb in &some_b.edges[..count_b] {
-        let (c, d, along, from) = of(b, eb as usize);
+    let mut best = Axis {
+        gap: known,
+        ..Axis::none(AxisKind::Edges)
+    };
+    for &e in &list_b[..some_b.count] {
+        let (from, lane) = (&b.wide_edges[e as usize / 16], e as usize / 2 % 8);
         // The other way around: from the first hull to the second.
-        let c = Wide3::<W>::all(-between.turn.mul_vec3(c));
-        let d = Wide3::<W>::all(-between.turn.mul_vec3(d));
-        let along_b = Wide3::<W>::all(-between.turn.mul_vec3(along));
-        let from_b = Wide3::<W>::all(between.point(from));
-        for (block, edges) in wide_a.iter().enumerate() {
-            let three = |i: usize| {
-                Wide3::new(
-                    W::from_array(edges.parts[i]),
-                    W::from_array(edges.parts[i + 1]),
-                    W::from_array(edges.parts[i + 2]),
-                )
-            };
-            let (u, v, along_a) = (three(0), three(3), three(6));
+        let c = -between.turn.mul_vec3(one_of(&from.left, lane));
+        let d = -between.turn.mul_vec3(one_of(&from.right, lane));
+        let along_b = Wide3::<W>::all(-between.turn.mul_vec3(one_of(&from.along, lane)));
+        let from_b = Wide3::<W>::all(between.point(one_of(&from.from, lane)));
+        let (c, c_to_d) = (Wide3::<W>::all(c), Wide3::<W>::all(d - c));
+        for (block, edges) in wide_a[..some_a.count.div_ceil(8)].iter().enumerate() {
             // Each edge is an arc from one face normal to the other on the ball of all directions.
             // Only where the arcs of both cross is there a way past both.
-            let (cba, dba) = (c.dot(along_a), d.dot(along_a));
-            let (adc, bdc) = (u.dot(along_b), v.dot(along_b));
+            let along_a = three::<W>(&edges[6..9]);
+            let cba = c.dot(along_a);
+            let dba = cba.add(c_to_d.dot(along_a));
+            let adc = three::<W>(&edges[..3]).dot(along_b);
+            let bdc = three::<W>(&edges[3..6]).dot(along_b);
             let cross = cba
                 .mul(dba)
                 .less(none)
                 .and(adc.mul(bdc).less(none))
-                .and(cba.mul(bdc).less(none));
-            let cross = cross.and(parallel.less(cba.mul(cba).max(dba.mul(dba))));
+                .and(cba.mul(bdc).less(none))
+                .and(parallel.less(cba.mul(cba).max(dba.mul(dba))));
             if cross.bits() == 0 {
                 continue;
             }
-            let t = cba.div(cba.sub(dba));
-            let way = c + (d - c) * t;
-            let way = way * W::all(1.0).div(way.dot(way).sqrt());
-            let gap = way.dot(from_b - three(9));
-            let better = cross.and(W::all(best.gap).less(gap)).bits();
-            if better == 0 {
-                continue;
-            }
-            let gap = gap.to_array();
-            let (x, y, z) = (way.x.to_array(), way.y.to_array(), way.z.to_array());
-            for i in 0..8 {
-                if better >> i & 1 != 0 && gap[i] > best.gap {
-                    best = Axis {
-                        normal: Vec3::new(x[i], y[i], z[i]),
-                        gap: gap[i],
-                        a: some_a.edges[8 * block + i] as usize,
-                        b: eb as usize,
-                        ..best
-                    };
+            let way = c + c_to_d * cba.div(cba.sub(dba));
+            let far = way.dot(from_b - three(&edges[9..12]));
+            let gap = far.div(way.dot(way).sqrt());
+            let gap = cross.pick(gap, W::all(f32::NEG_INFINITY));
+            let most = gap.most();
+            if most > best.gap {
+                let lane = (W::all(most).at_most(gap).bits().trailing_zeros() & 7) as usize;
+                best.gap = most;
+                best.a = list_a[8 * block + lane] as usize;
+                best.b = e as usize;
+                if most > SPECULATIVE {
+                    return edge_axis(a, b, between, best.a, best.b);
                 }
-            }
-            if best.gap > SPECULATIVE {
-                return best;
             }
         }
     }
-    best
+    if best.gap > known {
+        edge_axis(a, b, between, best.a, best.b)
+    } else {
+        None
+    }
+}
+
+#[inline(always)]
+fn one_of(rows: &[[f32; 8]], lane: usize) -> Vec3 {
+    Vec3::new(rows[0][lane], rows[1][lane], rows[2][lane])
+}
+
+/// The way past two edges, if there still is one.
+#[inline(always)]
+pub fn edge_axis(a: &Hull, b: &Hull, between: &Between, on_a: usize, on_b: usize) -> Option<Axis> {
+    if on_a + 1 >= a.edges.len() || on_b + 1 >= b.edges.len() {
+        return None;
+    }
+    let normal_a = |e: usize| a.planes[a.edges[e].face as usize].normal;
+    let normal_b = |e: usize| {
+        between
+            .turn
+            .mul_vec3(b.planes[b.edges[e].face as usize].normal)
+    };
+    let (from_a, to_a) = a.ends(on_a);
+    let (from_b, to_b) = b.ends(on_b);
+    let along_a = to_a - from_a;
+    let along_b = between.turn.mul_vec3(to_b - from_b);
+    let (c, d) = (-normal_b(on_b), -normal_b(on_b + 1));
+    let (cba, dba) = (c.dot(along_a), d.dot(along_a));
+    let (adc, bdc) = (
+        -normal_a(on_a).dot(along_b),
+        -normal_a(on_a + 1).dot(along_b),
+    );
+    let least = PARALLEL_EDGES * PARALLEL_EDGES * along_a.length_sq();
+    if cba * dba >= 0.0
+        || adc * bdc >= 0.0
+        || cba * bdc >= 0.0
+        || (cba * cba).max(dba * dba) <= least
+    {
+        return None;
+    }
+    let normal = (c + (d - c) * (cba / (cba - dba))).normalize();
+    Some(Axis {
+        kind: AxisKind::Edges,
+        normal,
+        gap: normal.dot(between.point(from_b) - from_a),
+        a: on_a,
+        b: on_b,
+    })
 }

@@ -1,12 +1,12 @@
 //! Hull against hull: the axis, then the points.
 
-use super::axis::{Axis, Between, Found, farthest, search};
+use super::axis::{Axis, Between, Found, edge_axis, face_axis, search};
 use super::one;
 use crate::hull::Hull;
 use crate::manifold::{AxisKind, Cache, Feature, LocalManifold, LocalPoint};
 use crate::math::{Pose, Vec3, square};
 use crate::simd::{Wide, on_widest};
-use crate::tuning::{PARALLEL_EDGES, POINTS, SLOP, SPECULATIVE};
+use crate::tuning::{POINTS, SLOP, SPECULATIVE};
 
 /// Overlap from which on the best axis is searched in every step.
 const DEEP: f32 = 2.0 * SPECULATIVE;
@@ -17,7 +17,7 @@ on_widest! {
 }
 
 #[inline(always)]
-fn hull_hull_wide<W: Wide>(
+pub fn hull_hull_wide<W: Wide>(
     a: &Hull,
     b: &Hull,
     b_in_a: &Pose,
@@ -94,30 +94,14 @@ fn again<W: Wide>(
     out: &mut LocalManifold,
 ) -> bool {
     let axis = match kind {
-        AxisKind::FaceA => {
-            let Some(plane) = a.planes.get(on_a) else {
-                return false;
-            };
-            let (corner, far) = farthest::<W>(b, between.back.mul_vec3(-plane.normal));
+        AxisKind::FaceA if on_a < a.planes.len() => face_axis::<W>(a, b, between, on_a),
+        AxisKind::FaceB if on_b < b.planes.len() => {
+            let axis = face_axis::<W>(b, a, &between.flipped(), on_b);
             Axis {
                 kind,
-                normal: plane.normal,
-                gap: plane.normal.dot(between.at) - plane.offset - far,
-                a: on_a,
-                b: corner,
-            }
-        }
-        AxisKind::FaceB => {
-            let Some(plane) = b.planes.get(on_b) else {
-                return false;
-            };
-            let normal = -between.turn.mul_vec3(plane.normal);
-            let (corner, far) = farthest::<W>(a, normal);
-            Axis {
-                kind,
-                normal,
-                gap: normal.dot(between.at) - plane.offset - far,
-                a: corner,
+                normal: -between.turn.mul_vec3(axis.normal),
+                gap: axis.gap,
+                a: axis.b,
                 b: on_b,
             }
         }
@@ -125,6 +109,8 @@ fn again<W: Wide>(
             Some(axis) => axis,
             None => return false,
         },
+        // Of another shape than this one has become.
+        _ => return false,
     };
     if axis.gap > SPECULATIVE {
         return true;
@@ -135,46 +121,6 @@ fn again<W: Wide>(
         face_points(a, b, between, &axis, out)
     };
     least.is_some_and(|least| (least - was).abs() < SLOP && least > -DEEP)
-}
-
-/// The way past two edges, if there still is one.
-#[inline(always)]
-fn edge_axis(a: &Hull, b: &Hull, between: &Between, on_a: usize, on_b: usize) -> Option<Axis> {
-    if on_a + 1 >= a.edges.len() || on_b + 1 >= b.edges.len() {
-        return None;
-    }
-    let normal_a = |e: usize| a.planes[a.edges[e].face as usize].normal;
-    let normal_b = |e: usize| {
-        between
-            .turn
-            .mul_vec3(b.planes[b.edges[e].face as usize].normal)
-    };
-    let (from_a, to_a) = a.ends(on_a);
-    let (from_b, to_b) = b.ends(on_b);
-    let along_a = to_a - from_a;
-    let along_b = between.turn.mul_vec3(to_b - from_b);
-    let (c, d) = (-normal_b(on_b), -normal_b(on_b + 1));
-    let (cba, dba) = (c.dot(along_a), d.dot(along_a));
-    let (adc, bdc) = (
-        -normal_a(on_a).dot(along_b),
-        -normal_a(on_a + 1).dot(along_b),
-    );
-    let least = PARALLEL_EDGES * PARALLEL_EDGES * along_a.length_sq();
-    if cba * dba >= 0.0
-        || adc * bdc >= 0.0
-        || cba * bdc >= 0.0
-        || (cba * cba).max(dba * dba) <= least
-    {
-        return None;
-    }
-    let normal = (c + (d - c) * (cba / (cba - dba))).normalize();
-    Some(Axis {
-        kind: AxisKind::Edges,
-        normal,
-        gap: normal.dot(between.point(from_b) - from_a),
-        a: on_a,
-        b: on_b,
-    })
 }
 
 /// Where the two edges pass each other. None if they do so beyond their ends.

@@ -1,5 +1,8 @@
 //! All pairs of shapes against brute force and against what a user would notice.
 
+#[cfg(target_arch = "x86_64")]
+use crate::simd::Sse2;
+use crate::simd::{Plain, Wide};
 use std::sync::Arc;
 
 use super::*;
@@ -551,4 +554,51 @@ fn a_wedge_lies_on_its_flat_side() {
     let out = touch(&cube(5.0, 0.5, 5.0), wedge, &at(0.0, 0.499, 0.0));
     assert_eq!((out.count, out.normal), (4, Vec3::Y));
     assert!(out.points().iter().all(|p| (p.gap + 0.001).abs() < 1e-6));
+}
+
+/// The answer with one kind of instructions, and what is remembered.
+fn answer_with<W: Wide>(a: &Hull, b: &Shape, pose: &Pose, cache: &mut Cache) -> String {
+    let mut out = LocalManifold::default();
+    match b {
+        Shape::Hull(b) => hulls::hull_hull_wide::<W>(a, b, pose, cache, &mut out),
+        Shape::Capsule(b) => {
+            let ends = [pose.point(b.a), pose.point(b.b)];
+            round::hull_capsule_wide::<W>(a, ends, b.radius, &mut out);
+        }
+        Shape::Sphere(b) => {
+            round::hull_sphere_wide::<W>(a, pose.point(b.centre), b.radius, &mut out);
+        }
+        _ => unreachable!("not convex"),
+    }
+    // Written out in full, so different numbers look different.
+    format!("{:?} {:?} {cache:?}", out.normal, out.points())
+}
+
+#[test]
+fn every_processor_finds_the_same_points() {
+    let mut dice = Dice::new(9);
+    let hulls = odd_hulls().into_iter().chain([cube(0.5, 0.3, 0.8)]);
+    let shapes: Vec<Shape> = hulls.chain([capsule(0.7, 0.3), ball(0.5)]).collect();
+    for a in &shapes {
+        let Shape::Hull(hull) = a else { continue };
+        for b in &shapes {
+            for _ in 0..20 {
+                let mut pose = Pose::new(dice.vec() * 1.1, dice.turn());
+                let mut caches = [Cache::Nothing; 3];
+                // Anew, and with what is remembered.
+                for _ in 0..2 {
+                    let plain = answer_with::<Plain>(hull, b, &pose, &mut caches[0]);
+                    #[cfg(target_arch = "x86_64")]
+                    let four = answer_with::<Sse2>(hull, b, &pose, &mut caches[1]);
+                    #[cfg(target_arch = "x86_64")]
+                    assert_eq!(plain, four);
+                    let mut out = LocalManifold::default();
+                    convex(a, b, &pose, &mut caches[2], &mut out);
+                    let widest = format!("{:?} {:?} {:?}", out.normal, out.points(), caches[2]);
+                    assert_eq!(plain, widest);
+                    pose.at += dice.vec() * 1e-3;
+                }
+            }
+        }
+    }
 }

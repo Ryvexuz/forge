@@ -29,6 +29,8 @@ pub trait Wide: Copy {
     fn pick(self, yes: Self, no: Self) -> Self;
     /// For answers: bit `i` is lane `i`.
     fn bits(self) -> u32;
+    /// The largest of the eight. None may be NaN.
+    fn most(self) -> f32;
     /// Rows to columns.
     fn turn(rows: [Self; 8]) -> [Self; 8];
 
@@ -213,6 +215,12 @@ impl Wide for Plain {
         (0..8).fold(0, |all, i| all | (self.0[i].to_bits() >> 31) << i)
     }
     #[inline(always)]
+    fn most(self) -> f32 {
+        self.0
+            .iter()
+            .fold(self.0[0], |m, &v| if v > m { v } else { m })
+    }
+    #[inline(always)]
     fn turn(rows: [Self; 8]) -> [Self; 8] {
         std::array::from_fn(|i| Self(std::array::from_fn(|j| rows[j].0[i])))
     }
@@ -359,6 +367,16 @@ mod x86 {
             unsafe { _mm256_movemask_ps(self.0) as u32 }
         }
         #[inline(always)]
+        fn most(self) -> f32 {
+            // SAFETY: as in `all`.
+            unsafe {
+                let high = _mm256_extractf128_ps::<1>(self.0);
+                let four = _mm_max_ps(_mm256_castps256_ps128(self.0), high);
+                let two = _mm_max_ps(four, _mm_movehl_ps(four, four));
+                _mm_cvtss_f32(_mm_max_ss(two, _mm_shuffle_ps::<1>(two, two)))
+            }
+        }
+        #[inline(always)]
         fn turn(r: [Self; 8]) -> [Self; 8] {
             // SAFETY: as in `all`.
             unsafe {
@@ -468,6 +486,15 @@ mod x86 {
         fn bits(self) -> u32 {
             // SAFETY: SSE2 belongs to x86-64.
             unsafe { (_mm_movemask_ps(self.0) | _mm_movemask_ps(self.1) << 4) as u32 }
+        }
+        #[inline(always)]
+        fn most(self) -> f32 {
+            // SAFETY: SSE2 belongs to x86-64.
+            unsafe {
+                let four = _mm_max_ps(self.0, self.1);
+                let two = _mm_max_ps(four, _mm_movehl_ps(four, four));
+                _mm_cvtss_f32(_mm_max_ss(two, _mm_shuffle_ps::<1>(two, two)))
+            }
         }
         #[inline(always)]
         fn turn(r: [Self; 8]) -> [Self; 8] {
@@ -591,6 +618,9 @@ mod tests {
             );
         }
         out.push(x.less(y).bits());
+        // Of real numbers only, and zero may have either sign.
+        let real = x.at_most(x).pick(x, W::zero());
+        out.push((real.most() + 0.0).to_bits());
         let rows = std::array::from_fn(|i| x.add(W::all(i as f32 * 16.0)));
         for row in W::turn(rows) {
             out.extend(

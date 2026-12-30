@@ -457,16 +457,15 @@ fn hull_face<W: Wide>(t: &Triangle, hull: &Hull, work: &mut Work) -> Axis {
     let first = Wide3::<W>::all(t.corners[0]);
     let (mut face, mut most) = (0, f32::MIN);
     let count = hull.planes.len();
-    for (block, normals) in hull.wide_normals.iter().enumerate() {
-        let [x, y, z] = normals.map(W::from_array);
+    for (block, planes) in hull.wide_planes.iter().enumerate() {
+        let [x, y, z, offsets] = planes.map(W::from_array);
         let normals = Wide3::new(x, y, z);
         let along = edges.map(|e| normals.dot(e));
         for (all, along) in work.along.iter_mut().zip(along) {
             all[block] = along.to_array();
         }
         let at = 8 * block;
-        let offsets = std::array::from_fn(|i| hull.planes[(at + i).min(count - 1)].offset);
-        let first = normals.dot(first).sub(W::from_array(offsets));
+        let first = normals.dot(first).sub(offsets);
         let least = first.min(first.add(along[0])).min(first.sub(along[2]));
         for (i, gap) in least.to_array().into_iter().enumerate() {
             if gap > most && at + i < count {
