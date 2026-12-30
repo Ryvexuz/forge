@@ -111,7 +111,7 @@ a commit of its own.
 | Part | Files | Offers |
 |---|---|---|
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
-| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies)` |
+| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
 | search | `tree.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
@@ -125,6 +125,11 @@ a commit of its own.
 `refresh` turns that into the world, finds the points of the last step again by their features, keeps
 their impulses, and sets `TOUCHING`, `BEGAN`, `ENDED`, `RECYCLED`. It touches one contact only, so any
 number run at once.
+
+Barrels, cones and capsules without joints are looked at two steps ahead, except on surfaces, and anew
+in each step while they roll. The solver keeps
+normals and levers for a whole step; with old ones a barrel that rocks gains energy, with later ones it
+loses some and comes to rest. On straight ways neither is so.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 

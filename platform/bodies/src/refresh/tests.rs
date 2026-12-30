@@ -146,6 +146,7 @@ impl Small {
                 &mut self.contacts[i],
                 [&self.colliders[a], &self.colliders[b]],
                 [&self.bodies[a], &self.bodies[b]],
+                0.0,
             );
             let flags = self.contacts[i].flags;
             self.recycled += usize::from(
@@ -384,6 +385,7 @@ fn a_sensor_feels_only_what_is_inside() {
             &mut contacts[0],
             [&colliders[0], &colliders[1]],
             [&bodies[0], &bodies[1]],
+            0.0,
         );
         contacts[0].flags & (flag::TOUCHING | flag::BEGAN | flag::ENDED | flag::APART)
     };

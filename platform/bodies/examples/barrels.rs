@@ -185,7 +185,7 @@ fn main() -> Any<()> {
         wide > YARD.0 || at.y < 0.0
     };
     let loose = ids.iter().zip(&scene.bodies).filter(|(_, b)| b.mass > 0.0);
-    let escaped = loose.filter(|(id, _)| world.body(**id).is_none_or(|b| outside(b.pose.at)));
+    let escaped = loose.filter(|(id, _)| world.body(**id).is_none_or(|b| outside(b.centre)));
     println!(
         "round={round} threads={threads} rest_after={:.1}s awake={} escaped={} touching={}",
         steps as f32 * scene.dt,
