@@ -15,7 +15,8 @@
 #define CELLS 708
 #define CELL 0.5f
 #define PLACES 4096
-#define RUNS 9
+#define RUNS 15
+#define PIECE 128
 
 static double Now( void )
 {
@@ -61,6 +62,27 @@ static void Tell( const char* name, const char* unit, int count, double scale )
 	printf( "%-34s %9.1f %9.1f %s\n", name, times[0] * scale, times[count / 2] * scale, unit );
 }
 
+/// Runs `WORK` for all places `RUNS` times: the best of each piece, and the middle of the runs.
+#define TIME( NAME, WORK )                                                                                             \
+	{                                                                                                                  \
+		double best[PLACES / PIECE], sum = 0;                                                                          \
+		for ( int run = 0; run < RUNS; ++run )                                                                         \
+		{                                                                                                              \
+			times[run] = 0;                                                                                            \
+			for ( int piece = 0; piece < PLACES / PIECE; ++piece )                                                     \
+			{                                                                                                          \
+				double begin = Now();                                                                                  \
+				for ( int i = piece * PIECE; i < ( piece + 1 ) * PIECE; ++i ) WORK;                                    \
+				double took = Now() - begin;                                                                           \
+				times[run] += took;                                                                                    \
+				best[piece] = run == 0 || took < best[piece] ? took : best[piece];                                     \
+			}                                                                                                          \
+		}                                                                                                              \
+		for ( int piece = 0; piece < PLACES / PIECE; ++piece ) sum += best[piece];                                     \
+		qsort( times, RUNS, sizeof( double ), Less );                                                                  \
+		printf( "%-34s %9.0f %9.0f ns\n", NAME, 1e9 * sum / PLACES, 1e9 * times[RUNS / 2] / PLACES );                 \
+	}
+
 static int found;
 
 static bool Count( b3Vec3 a, b3Vec3 b, b3Vec3 c, int index, void* context )
@@ -85,19 +107,12 @@ static void Query( const char* name, const b3Mesh* mesh, const b3HeightFieldData
 			b3Vec3 at = Place(), h = { half, half, half };
 			areas[i] = ( b3AABB ){ b3Sub( at, h ), b3Add( at, h ) };
 		}
-		for ( int run = 0; run < RUNS; ++run )
-		{
-			found = 0;
-			double begin = Now();
-			for ( int i = 0; i < PLACES; ++i )
-			{
-				if ( mesh ) b3QueryMesh( mesh, areas[i], Count, NULL );
-				else b3QueryHeightField( field, areas[i], Count, NULL );
-			}
-			times[run] = ( Now() - begin ) / PLACES;
-		}
-		snprintf( line, sizeof line, "%s: box of %g m, %.1f found", name, 2 * half, (double)found / PLACES );
-		Tell( line, "ns", RUNS, 1e9 );
+		found = 0;
+		TIME( mesh ? size ? "mesh: box of 4 m" : "mesh: box of 1 m" : size ? "heights: box of 4 m" : "heights: box of 1 m", {
+			if ( mesh ) b3QueryMesh( mesh, areas[i], Count, NULL );
+			else b3QueryHeightField( field, areas[i], Count, NULL );
+		} );
+		printf( "%.1f found\n", (double)found / PLACES / RUNS );
 	}
 	for ( int i = 0; i < PLACES; ++i )
 	{
@@ -108,19 +123,12 @@ static void Query( const char* name, const b3Mesh* mesh, const b3HeightFieldData
 		rays[i] = ( b3RayCastInput ){ .origin = from, .translation = b3MulSV( 100, b3Normalize( b3Sub( to, from ) ) ), .maxFraction = 1 };
 	}
 	int hits = 0;
-	for ( int run = 0; run < RUNS; ++run )
-	{
-		hits = 0;
-		double begin = Now();
-		for ( int i = 0; i < PLACES; ++i )
-		{
-			b3CastOutput out = mesh ? b3RayCastMesh( mesh, rays + i ) : b3RayCastHeightField( field, rays + i );
-			hits += out.hit;
-		}
-		times[run] = ( Now() - begin ) / PLACES;
-	}
-	snprintf( line, sizeof line, "%s: ray, %d of %d hit", name, hits, PLACES );
-	Tell( line, "ns", RUNS, 1e9 );
+	snprintf( line, sizeof line, "%s: ray", name );
+	TIME( line, {
+		b3CastOutput out = mesh ? b3RayCastMesh( mesh, rays + i ) : b3RayCastHeightField( field, rays + i );
+		hits += out.hit;
+	} );
+	printf( "%d of %d hit\n", hits / RUNS, PLACES );
 }
 
 static const char* names[4] = { "box", "cylinder", "capsule", "sphere" };
@@ -141,24 +149,16 @@ static void Touch( const b3Mesh* mesh, const b3HullData* hulls[2] )
 		}
 		b3Sphere sphere = { b3Vec3_zero, high[k] };
 		int manifolds = 0, points = 0;
-		for ( int run = 0; run < RUNS; ++run )
-		{
-			manifolds = points = 0;
-			double begin = Now();
-			for ( int i = 0; i < PLACES; ++i )
-			{
-				b3Manifold out[8];
-				int n = k < 2 ? b3CollideMeshAndHull( out, 8, mesh, hulls[k], poses[i], true, true )
-							  : b3CollideMeshAndSphere( out, 8, mesh, &sphere, poses[i], true, true );
-				manifolds += n;
-				for ( int m = 0; m < n; ++m ) points += out[m].pointCount;
-			}
-			times[run] = ( Now() - begin ) / PLACES;
-		}
-		printf( "%s: %.2f manifolds, %.2f points\n", names[k], (double)manifolds / PLACES, (double)points / PLACES );
 		char line[80];
 		snprintf( line, sizeof line, "mesh: %s anew", names[k] );
-		Tell( line, "ns", RUNS, 1e9 );
+		TIME( line, {
+			b3Manifold out[8];
+			int n = k < 2 ? b3CollideMeshAndHull( out, 8, mesh, hulls[k], poses[i], true, true )
+						  : b3CollideMeshAndSphere( out, 8, mesh, &sphere, poses[i], true, true );
+			manifolds += n;
+			for ( int m = 0; m < n; ++m ) points += out[m].pointCount;
+		} );
+		printf( "%s: %.2f manifolds, %.2f points\n", names[k], (double)manifolds / PLACES / RUNS, (double)points / PLACES / RUNS );
 	}
 }
 

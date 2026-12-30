@@ -122,6 +122,9 @@ impl<'a> Surface<'a> {
         found: &mut Vec<u32>,
         mut each: impl FnMut(u32, [Vec3; 3]),
     ) {
+        if let Self::Height(height) = self {
+            return height.each_triangle(area, each);
+        }
         found.clear();
         self.near(area, found);
         for &triangle in found.iter() {

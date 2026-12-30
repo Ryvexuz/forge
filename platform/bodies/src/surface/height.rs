@@ -3,11 +3,9 @@
 //! The order of the triangles and of their corners is that of Box3D's `height_field.c` (MIT,
 //! © Erin Catto), and cells are cut along the same diagonal as those of Forge's terrain.
 
-use super::mesh::keep_near;
 use super::ray::{Ray, RayHit};
 use crate::math::{Aabb, Vec3};
 use crate::shape::ShapeError;
-use crate::simd::{Wide, on_widest};
 
 /// Points and cells of a block along a side.
 const SIDE: usize = 16;
@@ -47,6 +45,19 @@ struct Block {
     /// The cells of this block, which also have points of the next ones, are between these.
     low: f32,
     high: f32,
+}
+
+impl Block {
+    /// The numbers of the lowest and of the highest point that may lie between two heights.
+    #[inline(always)]
+    fn numbers(&self, low: f32, high: f32) -> (u16, u16) {
+        if self.step == 0.0 {
+            return (0, HOLE);
+        }
+        // One more on each side for what rounding does. Too large and too small ones stop at the ends.
+        let number = |h: f32| (h - self.base) / self.step;
+        ((number(low) - 1.0) as u16, (number(high) + 2.0) as u16)
+    }
 }
 
 impl Height {
@@ -194,11 +205,50 @@ impl Height {
         (number != HOLE).then(|| block.base + block.step * f32::from(number))
     }
 
+    /// The heights at the corners of a cell: the two with the lower `z` first, each with the lower
+    /// `x` first. One that is missing is not a number.
+    #[inline(always)]
+    fn around(&self, column: usize, row: usize) -> [f32; 4] {
+        let at = |column, row| self.at(column, row).unwrap_or(f32::NAN);
+        if column % SIDE == SIDE - 1 || row % SIDE == SIDE - 1 {
+            return [
+                at(column, row),
+                at(column + 1, row),
+                at(column, row + 1),
+                at(column + 1, row + 1),
+            ];
+        }
+        let block = self.block(column, row);
+        let wide = self.columns + 1;
+        let first = &self.heights[row * wide + column..][..2];
+        let second = &self.heights[(row + 1) * wide + column..][..2];
+        [first[0], first[1], second[0], second[1]].map(|number| {
+            if number == HOLE {
+                f32::NAN
+            } else {
+                block.base + block.step * f32::from(number)
+            }
+        })
+    }
+
+    #[inline(always)]
+    fn is_open(&self, cell: usize) -> bool {
+        let bits = self.holes.get(cell / 64);
+        bits.is_some_and(|b| b >> (cell % 64) & 1 != 0)
+    }
+
+    /// Column and row of a cell.
+    #[inline(always)]
+    fn cell_at(&self, cell: usize) -> (usize, usize) {
+        // Shorter numbers divide faster.
+        let (cell, columns) = (cell as u32, self.columns as u32);
+        ((cell % columns) as usize, (cell / columns) as usize)
+    }
+
     /// The points at the corners of a triangle.
     #[inline(always)]
     fn points(&self, triangle: u32) -> [(usize, usize); 3] {
-        let cell = triangle as usize / 2;
-        let (x, z) = (cell % self.columns, cell / self.columns);
+        let (x, z) = self.cell_at(triangle as usize / 2);
         if triangle.is_multiple_of(2) {
             [(x, z), (x, z + 1), (x + 1, z)]
         } else {
@@ -209,27 +259,38 @@ impl Height {
     /// Whether it is not in a hole.
     #[inline]
     pub(super) fn is_there(&self, triangle: u32) -> bool {
-        let cell = triangle as usize / 2;
-        let open = self
-            .holes
-            .get(cell / 64)
-            .is_some_and(|b| b >> (cell % 64) & 1 != 0);
         let known = |(x, z)| self.heights[z * (self.columns + 1) + x] != HOLE;
-        !open && self.points(triangle).into_iter().all(known)
+        !self.is_open(triangle as usize / 2) && self.points(triangle).into_iter().all(known)
     }
 
     #[inline]
     pub(super) fn corners(&self, triangle: u32) -> [Vec3; 3] {
-        self.points(triangle).map(|(column, row)| {
-            let [x, z] = self.place(column, row);
-            Vec3::new(x, self.at(column, row).unwrap_or(0.0), z)
+        let (x, z) = self.cell_at(triangle as usize / 2);
+        let two = self.two(x, z, self.around(x, z));
+        // A corner that is missing belongs to no triangle that is there.
+        two[triangle as usize % 2].map(|p| {
+            if p.y.is_nan() {
+                Vec3::new(p.x, 0.0, p.z)
+            } else {
+                p
+            }
         })
+    }
+
+    /// Both triangles of a cell.
+    #[inline(always)]
+    fn two(&self, x: usize, z: usize, [a, b, c, d]: [f32; 4]) -> [[Vec3; 3]; 2] {
+        let ([left, front], [right, back]) = (self.place(x, z), self.place(x + 1, z + 1));
+        let (b, c) = (Vec3::new(right, b, front), Vec3::new(left, c, back));
+        [
+            [Vec3::new(left, a, front), c, b],
+            [Vec3::new(right, d, back), b, c],
+        ]
     }
 
     #[inline]
     pub(super) fn beyond(&self, triangle: u32, edge: usize) -> Option<(u32, usize)> {
-        let cell = triangle as usize / 2;
-        let (x, z) = (cell % self.columns, cell / self.columns);
+        let (x, z) = self.cell_at(triangle as usize / 2);
         let (inside, away) = match (edge, triangle % 2) {
             (0, 0) => (x > 0, -2),
             (0, _) => (x + 1 < self.columns, 2),
@@ -267,26 +328,89 @@ impl Height {
         (low as usize).min(count - 1)..(high as usize).min(count - 1) + 1
     }
 
+    /// Adds the numbers of the triangles whose heights meet those of a box that they are under, over
+    /// or in, in rising order.
     pub(super) fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
-        let begin = out.len();
-        if area.min.y > self.bounds.max.y || area.max.y < self.bounds.min.y {
+        self.each_cell(area, |x, z, two| {
+            let first = 2 * (z * self.columns + x) as u32;
+            match two {
+                [true, true] => out.extend_from_slice(&[first, first + 1]),
+                [true, _] => out.push(first),
+                _ => out.push(first + 1),
+            }
+        });
+    }
+
+    /// The same with their corners.
+    #[inline]
+    pub(super) fn each_triangle(&self, area: &Aabb, mut each: impl FnMut(u32, [Vec3; 3])) {
+        self.each_cell(area, |x, z, there| {
+            let first = 2 * (z * self.columns + x) as u32;
+            let two = self.two(x, z, self.around(x, z));
+            for (i, corners) in two.into_iter().enumerate().filter(|(i, _)| there[*i]) {
+                each(first + i as u32, corners);
+            }
+        });
+    }
+
+    /// Calls `each` with column and row of the cells near a box, and with which of the two triangles
+    /// is; one is at least.
+    #[inline(always)]
+    fn each_cell(&self, area: &Aabb, mut each: impl FnMut(usize, usize, [bool; 2])) {
+        let (low, high) = (area.min.y, area.max.y);
+        if low > self.bounds.max.y || high < self.bounds.min.y {
             return;
         }
+        let wide = self.columns + 1;
         let across = self.cells(0, area.min.x, area.max.x);
         for z in self.cells(1, area.min.z, area.max.z) {
-            let mut x = across.start;
-            while x < across.end {
-                let end = ((x / SIDE + 1) * SIDE).min(across.end);
-                let block = self.block(x, z);
-                if block.low <= area.max.y && area.min.y <= block.high {
-                    let row = 2 * z * self.columns;
-                    let triangles = (row + 2 * x) as u32..(row + 2 * end) as u32;
-                    out.extend(triangles.filter(|&t| self.is_there(t)));
+            let mut start = across.start;
+            while start < across.end {
+                let next = (start / SIDE + 1) * SIDE;
+                let run = start..next.min(across.end);
+                start = next;
+                let block = self.block(run.start, z);
+                if block.low > high || low > block.high {
+                    continue;
                 }
-                x = end;
+                // The last cells of a block along either side also have points of the next one.
+                let inner = if z % SIDE == SIDE - 1 {
+                    run.start
+                } else {
+                    run.end.min(next - 1)
+                };
+                if inner > run.start {
+                    let (least, most) = block.numbers(low, high);
+                    let row = |z: usize| &self.heights[z * wide + run.start..=z * wide + inner];
+                    let (front, back) = (row(z), row(z + 1));
+                    for (i, (ab, cd)) in front.windows(2).zip(back.windows(2)).enumerate() {
+                        let (b, c) = (ab[1], cd[0]);
+                        let (under, over) = (b.min(c), b.max(c));
+                        // A hole is the largest number of all.
+                        let meets = |one: u16| {
+                            let top = over.max(one);
+                            (under.min(one) <= most) & (top >= least) & (top != HOLE)
+                        };
+                        let two = [meets(ab[0]), meets(cd[1])];
+                        let x = run.start + i;
+                        if two[0] | two[1] && !self.is_open(z * self.columns + x) {
+                            each(x, z, two);
+                        }
+                    }
+                }
+                for x in inner..run.end {
+                    let [a, b, c, d] = self.around(x, z);
+                    let meets = |one: f32| {
+                        let there = !(one + b + c).is_nan();
+                        there && one.min(b).min(c) <= high && one.max(b).max(c) >= low
+                    };
+                    let two = [meets(a), meets(d)];
+                    if two != [false; 2] && !self.is_open(z * self.columns + x) {
+                        each(x, z, two);
+                    }
+                }
             }
         }
-        only_near(self, area, out, begin);
     }
 
     pub(super) fn ray(&self, from: Vec3, way: Vec3, most: f32) -> Option<RayHit> {
@@ -294,71 +418,91 @@ impl Height {
         let mut most = most;
         let mut hit = None;
         let whole = [0..self.columns.div_ceil(SIDE), 0..self.rows.div_ceil(SIDE)];
-        self.on_the_way(SIDE, whole, from, way, &mut most, |x, z, part, most| {
-            let block = self.block(x * SIDE, z * SIDE);
-            let (a, b) = (from.y + way.y * part.0, from.y + way.y * part.1);
-            let more = 1e-5 * (a.abs() + b.abs());
-            if a.min(b) - more > block.high || a.max(b) + more < block.low {
-                return;
+        // The part of the way between two heights, or a little more.
+        let more = 1e-5 * (from.y.abs() + self.bounds.min.y.abs() + self.bounds.max.y.abs());
+        let per = 1.0 / way.y;
+        let between = |low: f32, high: f32, (enter, leave): (f32, f32)| {
+            let (low, high) = (low - more - from.y, high + more - from.y);
+            if way.y == 0.0 {
+                return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
             }
-            let cells = [
-                x * SIDE..((x + 1) * SIDE).min(self.columns),
-                z * SIDE..((z + 1) * SIDE).min(self.rows),
-            ];
-            self.on_the_way(1, cells, from, way, most, |x, z, _, most| {
-                let first = 2 * (z * self.columns + x) as u32;
-                for t in [first, first + 1] {
-                    if self.is_there(t) && ray.closer(most, &self.corners(t)) {
-                        hit = Some(RayHit::new(*most, t));
+            let (a, b) = (low * per, high * per);
+            let part = (enter.max(a.min(b)), leave.min(a.max(b)));
+            (part.0 <= part.1).then_some(part)
+        };
+        let part = between(self.bounds.min.y, self.bounds.max.y, (0.0, most))?;
+        self.on_the_way(
+            SIDE,
+            whole,
+            from,
+            way,
+            part,
+            &mut most,
+            |x, z, part, most| {
+                let block = self.block(x * SIDE, z * SIDE);
+                let Some(part) = between(block.low, block.high, part) else {
+                    return;
+                };
+                let cells = [
+                    x * SIDE..((x + 1) * SIDE).min(self.columns),
+                    z * SIDE..((z + 1) * SIDE).min(self.rows),
+                ];
+                self.on_the_way(1, cells, from, way, part, most, |x, z, part, most| {
+                    let heights = self.around(x, z);
+                    let low = heights.iter().fold(f32::MAX, |m, &h| m.min(h));
+                    let high = heights.iter().fold(f32::MIN, |m, &h| m.max(h));
+                    let cell = z * self.columns + x;
+                    if between(low, high, part).is_none() || self.is_open(cell) {
+                        return;
                     }
-                }
-            });
-        });
+                    for (i, corners) in self.two(x, z, heights).iter().enumerate() {
+                        let there = corners.iter().all(|p| !p.y.is_nan());
+                        if there && ray.closer(most, corners) {
+                            hit = Some(RayHit::new(*most, (2 * cell + i) as u32));
+                        }
+                    }
+                });
+            },
+        );
         hit
     }
 
-    /// Calls `each` with those squares of `side` cells that a ray crosses, and with the part of the
-    /// way that it needs for that. Those that it only just misses are among them.
+    /// Calls `each` with those squares of `side` cells that a ray crosses in a part of its way, and
+    /// with the part that it needs for each. Those that it only just misses are among them.
+    #[inline(always)]
+    #[expect(clippy::too_many_arguments, reason = "the ray is three of them")]
     fn on_the_way(
         &self,
         side: usize,
         [across, down]: [std::ops::Range<usize>; 2],
         from: Vec3,
         way: Vec3,
+        whole: (f32, f32),
         most: &mut f32,
         mut each: impl FnMut(usize, usize, (f32, f32), &mut f32),
     ) {
-        // The part of the way between two lines across an axis.
-        let between = |axis: usize, i: usize, (enter, leave): (f32, f32)| {
-            let (from, way) = ([from.x, from.z][axis], [way.x, way.z][axis]);
-            let cell = self.cell[axis];
-            let low = self.start[axis] + cell * (i * side) as f32;
-            let far = self.start[axis].abs() + from.abs();
-            let more = 1e-3 * cell + 1e-6 * far;
-            let (low, high) = (low - more - from, low + cell * side as f32 + more - from);
-            if way == 0.0 {
-                return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
-            }
-            let (a, b) = (low / way, high / way);
-            let part = (enter.max(a.min(b)), leave.min(a.max(b)));
-            (part.0 <= part.1).then_some(part)
-        };
+        let axes = [0, 1].map(|axis| Axis {
+            from: [from.x, from.z][axis],
+            way: [way.x, way.z][axis],
+            per: 1.0 / [way.x, way.z][axis],
+            start: self.start[axis],
+            long: self.cell[axis] * side as f32,
+            each: 1.0 / (self.cell[axis] * side as f32),
+            more: 1e-3 * self.cell[axis]
+                + 1e-6 * (self.start[axis].abs() + [from.x, from.z][axis].abs()),
+        });
+        let down = axes[1].reached(&down, whole);
         for i in 0..down.len() {
             let z = if way.z < 0.0 {
                 down.end - 1 - i
             } else {
                 down.start + i
             };
-            let Some(row) = between(1, z, (0.0, *most)) else {
+            let Some(row) = axes[1].between(z, (whole.0, whole.1.min(*most))) else {
                 continue;
             };
-            // Only the columns that it gets to within this row.
-            let squares = |v: f32| (v - self.start[0]) / (self.cell[0] * side as f32);
-            let (a, b) = (from.x + way.x * row.0, from.x + way.x * row.1);
-            let first = (squares(a.min(b)) - 1.0).max(0.0) as usize;
-            let last = (squares(a.max(b)) + 1.0).max(0.0) as usize;
-            for x in across.start.max(first)..across.end.min(last.saturating_add(1)) {
-                if let Some(part) = between(0, x, row) {
+            for x in axes[0].reached(&across, row) {
+                if let Some(part) = axes[0].between(x, row) {
                     each(x, z, part, most);
                 }
             }
@@ -366,11 +510,43 @@ impl Height {
     }
 }
 
-on_widest! {
-    fn only_near(height: &Height, area: &Aabb, out: &mut Vec<u32>, begin: usize) = only_near_wide;
+/// A ray along x or z, and the squares that the ground is cut into there.
+struct Axis {
+    from: f32,
+    way: f32,
+    /// One over the way.
+    per: f32,
+    start: f32,
+    /// How long a square is, and one over that.
+    long: f32,
+    each: f32,
+    /// How far outside of a square still counts.
+    more: f32,
 }
 
-#[inline(always)]
-fn only_near_wide<W: Wide>(height: &Height, area: &Aabb, out: &mut Vec<u32>, begin: usize) {
-    keep_near::<W>(area, out, begin, |t| height.corners(t));
+impl Axis {
+    /// The part of the way that is within a square.
+    #[inline(always)]
+    fn between(&self, square: usize, (enter, leave): (f32, f32)) -> Option<(f32, f32)> {
+        let low = self.start + self.long * square as f32 - self.from;
+        let (low, high) = (low - self.more, low + self.long + self.more);
+        if self.way == 0.0 {
+            return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
+        }
+        let (a, b) = (low * self.per, high * self.per);
+        let part = (enter.max(a.min(b)), leave.min(a.max(b)));
+        (part.0 <= part.1).then_some(part)
+    }
+
+    /// The squares that it gets to in a part of its way, or that it only just misses.
+    #[inline(always)]
+    fn reached(&self, all: &std::ops::Range<usize>, part: (f32, f32)) -> std::ops::Range<usize> {
+        let (a, b) = (self.from + self.way * part.0, self.from + self.way * part.1);
+        let square = |v: f32| (v - self.start) * self.each;
+        // Twice what `between` lets through, as rounding is on top of that.
+        let more = 2.0 * self.more * self.each;
+        let first = (square(a.min(b)) - more) as usize;
+        let last = (square(a.max(b)) + more) as usize;
+        all.start.max(first)..all.end.min(last.saturating_add(1))
+    }
 }

@@ -23,7 +23,10 @@ use threads::Pool;
 const CELLS: usize = 708;
 const CELL: f32 = 0.5;
 const PLACES: usize = 4096;
-const RUNS: usize = 9;
+/// Everything is done so often, in pieces of so many places. Another program may take the core away for a
+/// while, but hardly from the same piece each time.
+const RUNS: usize = 15;
+const PIECE: usize = 128;
 
 fn height(i: usize, j: usize) -> f32 {
     let (i, j) = (i as f32, j as f32);
@@ -69,19 +72,26 @@ impl Dice {
     }
 }
 
-/// Does it `RUNS` times and says how long one of `count` took.
-fn time(name: &str, unit: &str, count: f64, mut work: impl FnMut()) {
-    let mut all: Vec<f64> = (0..RUNS)
-        .map(|_| {
+/// Does it for all places `RUNS` times and says how long one took: from the best of each piece, and in the
+/// middle of the runs.
+fn time(name: &str, mut work: impl FnMut(std::ops::Range<usize>)) {
+    let mut best = [f64::MAX; PLACES / PIECE];
+    let mut all = Vec::new();
+    for _ in 0..RUNS {
+        let mut sum = 0.0;
+        for (i, best) in best.iter_mut().enumerate() {
             let begin = Instant::now();
-            work();
-            begin.elapsed().as_secs_f64() / count
-        })
-        .collect();
+            work(i * PIECE..(i + 1) * PIECE);
+            let took = begin.elapsed().as_secs_f64();
+            *best = best.min(took);
+            sum += took;
+        }
+        all.push(sum);
+    }
     all.sort_by(f64::total_cmp);
-    let scale = if unit == "ms" { 1e3 } else { 1e9 };
-    let (best, middle) = (all[0] * scale, all[RUNS / 2] * scale);
-    println!("{name:34} {best:9.1} {middle:9.1} {unit}");
+    let each = |sum: f64| sum * 1e9 / PLACES as f64;
+    let (best, middle) = (each(best.iter().sum()), each(all[RUNS / 2]));
+    println!("{name:34} {best:9.0} {middle:9.0} ns");
 }
 
 fn build(corners: &[Vec3], triangles: &[[u32; 3]]) {
@@ -153,12 +163,10 @@ fn query(name: &str, surface: &Surface, off: Vec3) {
         let each = found as f64 / PLACES as f64;
         time(
             &format!("{name}: box of {} m, {each:.1} found", 2.0 * half),
-            "ns",
-            PLACES as f64,
-            || {
-                for area in &areas {
-                    surface.each_triangle(area, &mut list, |i, corners| {
-                        black_box((i, corners));
+            |some| {
+                for area in &areas[some] {
+                    surface.each_triangle(area, &mut list, |_, [a, b, c]| {
+                        black_box(a.x + b.x + c.x);
                     });
                 }
             },
@@ -175,8 +183,8 @@ fn query(name: &str, surface: &Surface, off: Vec3) {
         .iter()
         .filter(|r| surface.ray(r.0, r.1, 100.0).is_some());
     let name = format!("{name}: ray, {} of {PLACES} hit", hits.count());
-    time(&name, "ns", PLACES as f64, || {
-        for &(from, way) in &rays {
+    time(&name, |some| {
+        for &(from, way) in &rays[some] {
             black_box(surface.ray(from, way, 100.0));
         }
     });
@@ -215,32 +223,24 @@ fn touch(name: &str, surface: &Surface, off: Vec3) {
             per(manifolds),
             per(points)
         );
-        time(
-            &format!("{name}: {shape_name} anew"),
-            "ns",
-            PLACES as f64,
-            || {
-                for pose in &poses {
-                    let mut seen = SurfaceContact::default();
-                    collide(surface, shape, &pose[0], &mut seen, &mut out);
-                    black_box(&out);
-                }
-            },
-        );
+        time(&format!("{name}: {shape_name} anew"), |some| {
+            for pose in &poses[some] {
+                let mut seen = SurfaceContact::default();
+                collide(surface, shape, &pose[0], &mut seen, &mut out);
+                black_box(&out);
+            }
+        });
         let mut seen = vec![SurfaceContact::default(); PLACES];
         let mut step = 0;
-        time(
-            &format!("{name}: {shape_name} again"),
-            "ns",
-            PLACES as f64,
-            || {
+        time(&format!("{name}: {shape_name} again"), |some| {
+            if some.start == 0 {
                 step ^= 1;
-                for (pose, seen) in poses.iter().zip(&mut seen) {
-                    collide(surface, shape, &pose[step], seen, &mut out);
-                    black_box(&out);
-                }
-            },
-        );
+            }
+            for (pose, seen) in poses[some.clone()].iter().zip(&mut seen[some]) {
+                collide(surface, shape, &pose[step], seen, &mut out);
+                black_box(&out);
+            }
+        });
     }
 }
 
