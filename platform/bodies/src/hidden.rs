@@ -18,6 +18,7 @@ use crate::contact::{Contact, flag};
 use crate::math::{Mat3, Vec3};
 use crate::shape::Shape;
 use crate::surface::{Surface, level};
+use crate::sweep::GRAZES;
 use crate::tuning::SLOP;
 
 /// A gap that no body crosses in one step.
@@ -130,10 +131,12 @@ impl Floors {
     }
 
     /// Whether one of them hides what the body would meet at `point` of something that has these
-    /// corners, rounded by `radius`. `normal` is out of that something.
+    /// corners, rounded by `radius`. `normal` is out of that something, and `end` is where that point of
+    /// the body gets to if nothing stops it.
     pub fn hide(
         &self,
         point: DVec3,
+        end: DVec3,
         normal: DVec3,
         corners: impl Iterator<Item = DVec3> + Clone,
         radius: f64,
@@ -143,7 +146,11 @@ impl Floors {
             let above = |at: DVec3| (at - self.from).dot(up) - f64::from(side.height);
             let height = above(point) as f32;
             let limit = Limit::new(normal.into(), side.normal, height);
+            // What comes down from above lands. Only who slides along the face trips over seams.
+            let sinks = (point - end).dot(up);
+            let slides = sinks <= f64::from(FLUSH) || sinks < GRAZES * point.distance(end);
             height <= FLUSH
+                && slides
                 && corners
                     .clone()
                     .all(|at| limit.lets((above(at) + radius) as f32, (at - point).into()))
