@@ -254,6 +254,172 @@ pub fn run_with<T>(with: With, run: impl FnOnce() -> T) -> T {
     result
 }
 
+/// Four numbers in one register, where no kernel for eight pays off. Needs no choice when it runs:
+/// every x86-64 has it. `min`, `max` and comparisons answer as those of [`Wide`].
+#[derive(Clone, Copy)]
+pub struct Four(four::Inner);
+
+impl std::fmt::Debug for Four {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.to_array().fmt(f)
+    }
+}
+
+impl Four {
+    #[inline(always)]
+    pub const fn new(v: [f32; 4]) -> Self {
+        Self(four::new(v))
+    }
+    /// A vector, and what lies behind it.
+    #[inline(always)]
+    pub const fn of(v: crate::math::Vec3, last: f32) -> Self {
+        Self::new([v.x, v.y, v.z, last])
+    }
+    #[inline(always)]
+    pub fn to_array(self) -> [f32; 4] {
+        four::to_array(self.0)
+    }
+    /// With another fourth lane.
+    #[inline(always)]
+    pub fn with_last(self, last: f32) -> Self {
+        Self(four::with_last(self.0, last))
+    }
+    /// The first three.
+    #[inline(always)]
+    pub fn vec(self) -> crate::math::Vec3 {
+        let [x, y, z, _] = self.to_array();
+        crate::math::Vec3::new(x, y, z)
+    }
+    #[inline(always)]
+    pub fn min(self, o: Self) -> Self {
+        Self(four::min(self.0, o.0))
+    }
+    #[inline(always)]
+    pub fn max(self, o: Self) -> Self {
+        Self(four::max(self.0, o.0))
+    }
+    /// Bit `i` says whether lane `i` is smaller than that of `o`, or equal.
+    #[inline(always)]
+    pub fn at_most(self, o: Self) -> u32 {
+        four::at_most(self.0, o.0)
+    }
+}
+
+impl std::ops::Add for Four {
+    type Output = Self;
+    #[inline(always)]
+    fn add(self, o: Self) -> Self {
+        Self(four::add(self.0, o.0))
+    }
+}
+
+impl std::ops::Sub for Four {
+    type Output = Self;
+    #[inline(always)]
+    fn sub(self, o: Self) -> Self {
+        Self(four::sub(self.0, o.0))
+    }
+}
+
+impl std::ops::Mul for Four {
+    type Output = Self;
+    #[inline(always)]
+    fn mul(self, o: Self) -> Self {
+        Self(four::mul(self.0, o.0))
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod four {
+    use std::arch::x86_64::*;
+
+    pub type Inner = __m128;
+
+    macro_rules! each {
+        ($($name:ident = $what:ident;)*) => {$(
+            #[inline(always)]
+            pub fn $name(a: Inner, b: Inner) -> Inner {
+                // SAFETY: every x86-64 has SSE2.
+                unsafe { $what(a, b) }
+            }
+        )*};
+    }
+    each! {
+        add = _mm_add_ps;
+        sub = _mm_sub_ps;
+        mul = _mm_mul_ps;
+        min = _mm_min_ps;
+        max = _mm_max_ps;
+    }
+    #[inline(always)]
+    pub const fn new(v: [f32; 4]) -> Inner {
+        // SAFETY: both are four numbers in a row, whatever their bits.
+        unsafe { std::mem::transmute::<[f32; 4], Inner>(v) }
+    }
+    #[inline(always)]
+    pub fn with_last(v: Inner, last: f32) -> Inner {
+        // SAFETY: every x86-64 has SSE2.
+        unsafe {
+            let end = _mm_unpackhi_ps(v, _mm_set1_ps(last));
+            _mm_movelh_ps(v, end)
+        }
+    }
+    #[inline(always)]
+    pub fn to_array(v: Inner) -> [f32; 4] {
+        let mut out = [0.0; 4];
+        // SAFETY: every x86-64 has SSE2, and there is room for four.
+        unsafe { _mm_storeu_ps(out.as_mut_ptr(), v) };
+        out
+    }
+    #[inline(always)]
+    pub fn at_most(a: Inner, b: Inner) -> u32 {
+        // SAFETY: every x86-64 has SSE2.
+        unsafe { _mm_movemask_ps(_mm_cmple_ps(a, b)) as u32 }
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+use plain_four as four;
+
+/// [`four`] without any instructions of its own.
+#[cfg(any(test, not(target_arch = "x86_64")))]
+mod plain_four {
+    pub type Inner = [f32; 4];
+
+    macro_rules! each {
+        ($($name:ident = $what:expr;)*) => {$(
+            #[inline(always)]
+            pub fn $name(a: Inner, b: Inner) -> Inner {
+                let what: fn(f32, f32) -> f32 = $what;
+                std::array::from_fn(|i| what(a[i], b[i]))
+            }
+        )*};
+    }
+    each! {
+        add = |a, b| a + b;
+        sub = |a, b| a - b;
+        mul = |a, b| a * b;
+        min = |a, b| if a < b { a } else { b };
+        max = |a, b| if a > b { a } else { b };
+    }
+    #[inline(always)]
+    pub const fn new(v: [f32; 4]) -> Inner {
+        v
+    }
+    #[inline(always)]
+    pub fn with_last([x, y, z, _]: Inner, last: f32) -> Inner {
+        [x, y, z, last]
+    }
+    #[inline(always)]
+    pub fn to_array(v: Inner) -> [f32; 4] {
+        v
+    }
+    #[inline(always)]
+    pub fn at_most(a: Inner, b: Inner) -> u32 {
+        (0..4).map(|i| u32::from(a[i] <= b[i]) << i).sum()
+    }
+}
+
 /// Whether [`Avx2`] may be used.
 #[inline]
 pub fn has_avx2() -> bool {
@@ -589,6 +755,44 @@ pub(crate) use on_widest;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn four_are_the_same_with_and_without_a_register() {
+        let hard = [
+            0.0,
+            -0.0,
+            1.5,
+            -7.25e20,
+            f32::INFINITY,
+            f32::NAN,
+            3.0e-39,
+            1.0,
+        ];
+        let some = |i: usize| std::array::from_fn(|k| hard[(i * (k + 3) + k * k) % 8]);
+        let bits = |v: [f32; 4]| v.map(|v| if v.is_nan() { 1 } else { v.to_bits() });
+        type Two = (fn(Four, Four) -> Four, fn([f32; 4], [f32; 4]) -> [f32; 4]);
+        let all: [Two; 5] = [
+            (|a, b| a + b, plain_four::add),
+            (|a, b| a - b, plain_four::sub),
+            (|a, b| a * b, plain_four::mul),
+            (Four::min, plain_four::min),
+            (Four::max, plain_four::max),
+        ];
+        for i in 0..64 {
+            let (a, b) = (some(i), some(i / 8));
+            let (x, y) = (Four::new(a), Four::new(b));
+            for (quick, plain) in all {
+                let plain = plain(plain_four::new(a), plain_four::new(b));
+                assert_eq!(
+                    bits(quick(x, y).to_array()),
+                    bits(plain_four::to_array(plain))
+                );
+            }
+            assert_eq!(x.at_most(y), plain_four::at_most(a, b));
+            let (quick, plain) = (x.with_last(b[0]), plain_four::with_last(a, b[0]));
+            assert_eq!(bits(quick.to_array()), bits(plain));
+        }
+    }
 
     /// Every operation on numbers that are easy, hard and none at all.
     #[inline(always)]

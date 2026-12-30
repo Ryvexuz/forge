@@ -2,10 +2,16 @@
 //!
 //! After Box3D's `dynamic_tree.c` (MIT, © Erin Catto): two children always lie next to each other, so
 //! one read brings both, and what moved is marked up to the root, so that only marked branches are
-//! searched for new pairs and built again.
+//! searched for new pairs and built again. Unlike there, a branch knows how many leaves it has, so that
+//! several threads can build at once: each knows where in memory its part goes.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use threads::Pool;
 
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
+use crate::simd::Four;
 
 const LEAF: u32 = 1 << 31;
 /// It moved, or something below it did, since [`Tree::rebuild`] or [`Tree::forget_moves`].
@@ -13,21 +19,20 @@ const MOVED: u32 = 1 << 30;
 const INDEX: u32 = MOVED - 1;
 /// A place without a node. It counts as a leaf, and its box overlaps nothing.
 const EMPTY: Node = Node {
-    min: Vec3::splat(f32::INFINITY),
-    link: LEAF | INDEX,
-    max: Vec3::splat(f32::NEG_INFINITY),
-    item: NONE,
+    low: Four::of(Vec3::splat(f32::INFINITY), f32::from_bits(LEAF | INDEX)),
+    high: Four::of(Vec3::splat(f32::NEG_INFINITY), f32::from_bits(NONE)),
 };
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Two registers, written and read as a whole: a processor waits when it reads at once what was just
+/// written in pieces.
+#[derive(Debug, Clone, Copy)]
 #[repr(C, align(32))]
 pub(crate) struct Node {
-    min: Vec3,
-    /// The number of a leaf, or where the first of the two children is; and the two marks.
-    link: u32,
-    max: Vec3,
-    /// Of a leaf: what it stands for.
-    pub item: u32,
+    /// Behind the box: the number of a leaf, or where the first of the two children is; and the two
+    /// marks.
+    low: Four,
+    /// Behind the box: what a leaf stands for, or how many leaves a branch has.
+    high: Four,
 }
 
 const _: () = assert!(size_of::<Node>() == 32);
@@ -35,59 +40,120 @@ const _: () = assert!(size_of::<Node>() == 32);
 impl Node {
     #[inline]
     fn leaf(area: Aabb, leaf: u32, item: u32, moved: bool) -> Self {
+        let link = leaf | LEAF | if moved { MOVED } else { 0 };
         Self {
-            min: area.min,
-            link: leaf | LEAF | if moved { MOVED } else { 0 },
-            max: area.max,
-            item,
+            low: Four::of(area.min, f32::from_bits(link)),
+            high: Four::of(area.max, f32::from_bits(item)),
         }
     }
 
     /// What is above the two at `pair`.
     #[inline]
     fn above(nodes: &[Self], pair: u32) -> Self {
-        let (a, b) = (&nodes[pair as usize], &nodes[pair as usize + 1]);
+        Self::joining(&nodes[pair as usize], &nodes[pair as usize + 1], pair)
+    }
+
+    /// What is above two that are at `pair`.
+    #[inline(always)]
+    fn joining(a: &Self, b: &Self, pair: u32) -> Self {
+        let link = pair | (a.link() | b.link()) & MOVED;
+        let leaves = a.leaves() + b.leaves();
         Self {
-            min: low(a.min, b.min),
-            link: pair | (a.link | b.link) & MOVED,
-            max: high(a.max, b.max),
-            item: NONE,
+            low: a.low.min(b.low).with_last(f32::from_bits(link)),
+            high: a.high.max(b.high).with_last(f32::from_bits(leaves)),
         }
+    }
+
+    #[inline(always)]
+    fn link(&self) -> u32 {
+        self.low.to_array()[3].to_bits()
+    }
+
+    #[inline(always)]
+    fn set_link(&mut self, link: u32) {
+        self.low = self.low.with_last(f32::from_bits(link));
+    }
+
+    #[inline(always)]
+    fn mark(&mut self) {
+        self.set_link(self.link() | MOVED);
+    }
+
+    #[inline(always)]
+    fn forget(&mut self) {
+        self.set_link(self.link() & !MOVED);
+    }
+
+    /// What a leaf stands for.
+    #[inline(always)]
+    pub fn item(&self) -> u32 {
+        self.high.to_array()[3].to_bits()
+    }
+
+    #[inline(always)]
+    fn leaves(&self) -> u32 {
+        if self.is_leaf() { 1 } else { self.item() }
     }
 
     #[inline]
     pub fn area(&self) -> Aabb {
-        Aabb::new(self.min, self.max)
+        Aabb::new(self.low.vec(), self.high.vec())
+    }
+
+    #[inline(always)]
+    fn set_area(&mut self, area: &Aabb) {
+        self.low = Four::of(area.min, f32::from_bits(self.link()));
+        self.high = Four::of(area.max, f32::from_bits(self.item()));
+    }
+
+    /// Its box as one to hold others against.
+    #[inline(always)]
+    pub fn sides(&self) -> Sides {
+        Sides {
+            low: self.low,
+            high: self.high,
+        }
     }
 
     #[inline]
     pub fn is_leaf(&self) -> bool {
-        self.link & LEAF != 0
+        self.link() & LEAF != 0
     }
 
     #[inline]
     pub fn moved(&self) -> bool {
-        self.link & MOVED != 0
+        self.link() & MOVED != 0
     }
 
     #[inline]
     pub fn index(&self) -> u32 {
-        self.link & INDEX
+        self.link() & INDEX
     }
 
     fn is_empty(&self) -> bool {
-        self.link | MOVED == EMPTY.link | MOVED
+        self.link() | MOVED == EMPTY.link() | MOVED
+    }
+}
+
+/// A box, ready to be held against many others. What the fourth lanes have in them means nothing.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Sides {
+    low: Four,
+    high: Four,
+}
+
+impl Sides {
+    #[inline]
+    pub fn of(area: &Aabb) -> Self {
+        Self {
+            low: Four::of(area.min, 0.0),
+            high: Four::of(area.max, 0.0),
+        }
     }
 
-    /// All six comparisons at once: which of them fails cannot be guessed, so jumps would cost more.
     #[inline(always)]
-    pub fn overlaps(&self, o: &Aabb) -> bool {
-        (self.min.x <= o.max.x)
-            & (self.min.y <= o.max.y)
-            & (self.min.z <= o.max.z)
-            & (self.max.x >= o.min.x)
-            & (self.max.y >= o.min.y)
-            & (self.max.z >= o.min.z)
+    pub fn overlap(&self, o: &Self) -> bool {
+        self.low.at_most(o.high) & o.low.at_most(self.high) & 7 == 7
     }
 }
 
@@ -167,11 +233,10 @@ impl<T: Copy> Stack<T> {
 /// A line that boxes are tested against.
 #[derive(Debug, Clone, Copy)]
 pub struct Line {
-    from: Vec3,
+    /// Where it begins, with how far around it things are met taken off and added.
+    from: [Four; 2],
     /// One divided by each part of its direction.
-    per: Vec3,
-    /// How far around it things are met.
-    reach: Vec3,
+    per: Four,
 }
 
 impl Line {
@@ -185,20 +250,20 @@ impl Line {
                 1e30f32.copysign(d)
             }
         };
+        // As much more as is lost by rounding, so that what runs right along a side meets it.
+        let reach = reach + (from.abs() + reach) * (2.0 * f32::EPSILON) + Vec3::splat(1e-9);
         Self {
-            from,
-            per: Vec3::new(per(way.x), per(way.y), per(way.z)),
-            // As much more as is lost by rounding, so that what runs right along a side meets it.
-            reach: reach + from.abs() * (2.0 * f32::EPSILON) + Vec3::splat(1e-9),
+            from: [Four::of(from + reach, 0.0), Four::of(from - reach, 0.0)],
+            per: Four::of(Vec3::new(per(way.x), per(way.y), per(way.z)), 0.0),
         }
     }
 
     /// Where it enters the box, if it does before `most`. Zero if it begins inside.
     #[inline(always)]
-    pub fn enters(&self, min: Vec3, max: Vec3, most: f32) -> Option<f32> {
-        let a = (min - self.reach - self.from) * self.per;
-        let b = (max + self.reach - self.from) * self.per;
-        let (near, far) = (low(a, b), high(a, b));
+    pub(crate) fn enters(&self, sides: &Sides, most: f32) -> Option<f32> {
+        let a = (sides.low - self.from[0]) * self.per;
+        let b = (sides.high - self.from[1]) * self.per;
+        let (near, far) = (a.min(b).vec(), a.max(b).vec());
         let larger = |a, b| if a > b { a } else { b };
         let smaller = |a, b| if a < b { a } else { b };
         let enter = larger(larger(near.x, near.y), larger(near.z, 0.0));
@@ -217,7 +282,7 @@ pub struct Tree {
     parents: Vec<u32>,
     free_pair: Option<u32>,
     /// Which node each leaf is, or [`NONE`].
-    places: Vec<u32>,
+    places: Places,
     free_leaves: Vec<u32>,
     count: usize,
     /// Whether all children come after their parents, so that one pass from the back serves for
@@ -225,9 +290,43 @@ pub struct Tree {
     ordered: bool,
     spare: Vec<Node>,
     kept: Vec<Node>,
-    middles: Vec<(Vec3, u32)>,
-    made: Vec<u32>,
+    middles: Vec<Middle>,
 }
+
+/// Which node each leaf is. Threads that build different branches write it at once, each its own
+/// leaves.
+#[derive(Debug, Default)]
+struct Places(Vec<AtomicU32>);
+
+impl Clone for Places {
+    fn clone(&self) -> Self {
+        let all = (0..self.0.len() as u32).map(|leaf| AtomicU32::new(self.get(leaf)));
+        Self(all.collect())
+    }
+}
+
+impl Places {
+    #[inline(always)]
+    fn get(&self, leaf: u32) -> u32 {
+        self.0[leaf as usize].load(Ordering::Relaxed)
+    }
+
+    #[inline(always)]
+    fn set(&self, leaf: u32, at: u32) {
+        self.0[leaf as usize].store(at, Ordering::Relaxed);
+    }
+}
+
+/// Twice the middle of the box of a node that is kept, and which one it is.
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+struct Middle {
+    at: Vec3,
+    kept: u32,
+}
+
+/// Above so many branches and leaves two threads share the work.
+const SHARED: usize = 512;
 
 impl Tree {
     pub fn new() -> Self {
@@ -257,13 +356,13 @@ impl Tree {
     }
 
     fn place(&self, leaf: u32) -> usize {
-        let place = self.places[leaf as usize];
+        let place = self.places.get(leaf);
         debug_assert!(place != NONE, "leaf {leaf} was removed");
         place as usize
     }
 
     pub fn item(&self, leaf: u32) -> u32 {
-        self.nodes[self.place(leaf)].item
+        self.nodes[self.place(leaf)].item()
     }
 
     pub fn area_of(&self, leaf: u32) -> Aabb {
@@ -273,8 +372,8 @@ impl Tree {
     /// Adds a box that stands for `item` and gives the number of its leaf.
     pub fn insert(&mut self, area: Aabb, item: u32, moved: bool) -> u32 {
         let leaf = self.free_leaves.pop().unwrap_or_else(|| {
-            self.places.push(NONE);
-            self.places.len() as u32 - 1
+            self.places.0.push(AtomicU32::new(NONE));
+            self.places.0.len() as u32 - 1
         });
         self.hang(Node::leaf(area, leaf, item, moved), true);
         self.count += 1;
@@ -283,7 +382,7 @@ impl Tree {
 
     pub fn remove(&mut self, leaf: u32) {
         self.unhang(leaf);
-        self.places[leaf as usize] = NONE;
+        self.places.set(leaf, NONE);
         self.free_leaves.push(leaf);
         self.count -= 1;
     }
@@ -301,8 +400,8 @@ impl Tree {
     pub fn enlarge(&mut self, leaf: u32, area: Aabb) {
         let mut at = self.place(leaf);
         let node = &mut self.nodes[at];
-        (node.min, node.max) = (area.min, area.max);
-        node.link |= MOVED;
+        node.set_area(&area);
+        node.mark();
         let mut fits = false;
         while self.parents[at] != NONE {
             at = self.parents[at] as usize;
@@ -312,9 +411,9 @@ impl Tree {
                 break;
             }
             if !fits {
-                (node.min, node.max) = (low(node.min, area.min), high(node.max, area.max));
+                node.set_area(&around(&node.area(), &area));
             }
-            node.link |= MOVED;
+            node.mark();
         }
     }
 
@@ -327,8 +426,8 @@ impl Tree {
         for (leaf, area) in all {
             let at = self.place(leaf);
             let node = &mut self.nodes[at];
-            (node.min, node.max) = (area.min, area.max);
-            node.link |= MOVED;
+            node.set_area(&area);
+            node.mark();
         }
         for at in (0..self.nodes.len()).rev() {
             let node = self.nodes[at];
@@ -336,7 +435,7 @@ impl Tree {
                 continue;
             }
             let pair = node.index() as usize;
-            if (self.nodes[pair].link | self.nodes[pair + 1].link) & MOVED != 0 {
+            if self.nodes[pair].moved() | self.nodes[pair + 1].moved() {
                 self.nodes[at] = Node::above(&self.nodes, node.index());
             }
         }
@@ -346,7 +445,7 @@ impl Tree {
     pub fn mark(&mut self, leaf: u32) {
         let mut at = self.place(leaf);
         while !self.nodes[at].moved() {
-            self.nodes[at].link |= MOVED;
+            self.nodes[at].mark();
             if self.parents[at] == NONE {
                 break;
             }
@@ -364,7 +463,7 @@ impl Tree {
         while let Some(at) = left.pop() {
             let node = &mut self.nodes[at];
             if node.moved() {
-                node.link &= !MOVED;
+                node.forget();
                 if !node.is_leaf() {
                     let pair = node.index() as usize;
                     left.push(pair + 1);
@@ -391,7 +490,7 @@ impl Tree {
         let node = self.nodes[at as usize];
         if node.is_empty() {
         } else if node.is_leaf() {
-            self.places[node.index() as usize] = at;
+            self.places.set(node.index(), at);
         } else {
             let pair = node.index() as usize;
             self.parents[pair] = at;
@@ -501,7 +600,7 @@ impl Tree {
                 let middle = area.min + area.max;
                 let far = |child: u32| {
                     let node = &self.nodes[child as usize];
-                    (node.min + node.max - middle).length_sq()
+                    ((node.low + node.high).vec() - middle).length_sq()
                 };
                 far(a.0) < far(b.0)
             } else {
@@ -544,81 +643,36 @@ impl Tree {
     /// Builds again whatever has something marked below it, or `all`. What did not move stays together.
     /// Takes the marks away and puts the nodes in the order in which they are visited.
     pub fn rebuild(&mut self, all: bool) {
-        if self.count == 0 || !(all || self.has_moved() || !self.ordered) {
-            return;
+        let (_, next) = self.renew(all);
+        if let Some(next) = next {
+            next.build(&Pool::one());
+            self.take_over();
         }
-        self.kept.clear();
-        self.middles.clear();
-        self.made.clear();
-        let mut left = Stack::new(0);
-        left.push(0);
-        while let Some(at) = left.pop() {
-            let mut node = self.nodes[at as usize];
-            if !node.is_leaf() && (all || node.moved()) {
-                left.push(node.index() + 1);
-                left.push(node.index());
-                continue;
-            }
-            node.link &= !MOVED;
-            self.middles
-                .push((node.min + node.max, self.kept.len() as u32));
-            self.kept.push(node);
-        }
+    }
 
-        self.spare.clear();
-        self.parents.clear();
-        self.spare.extend([EMPTY; 2]);
-        self.parents.extend([NONE; 2]);
-        let mut left = Stack::new((0, 0, 0));
-        left.push((0, 0, self.kept.len()));
-        while let Some((at, start, end)) = left.pop() {
-            if end - start == 1 {
-                let node = self.kept[self.middles[start].1 as usize];
-                self.carry_over(node, at);
-                continue;
-            }
-            let split = start + split(&mut self.middles[start..end]);
-            let pair = self.next_pair(at);
-            self.spare[at as usize].link = pair;
-            self.made.push(at);
-            left.push((pair + 1, split, end));
-            left.push((pair, start, split));
-        }
-        for &at in self.made.iter().rev() {
-            let pair = self.spare[at as usize].link;
-            self.spare[at as usize] = Node::above(&self.spare, pair);
-        }
+    /// The first half of [`Tree::rebuild`]: the nodes as they are, for others to look at meanwhile, and
+    /// what makes the next ones out of them, if anything is to do. [`Tree::take_over`] is the other half.
+    pub(crate) fn renew(&mut self, all: bool) -> (&[Node], Option<Next<'_>>) {
+        let need = self.count > 0 && (all || self.has_moved() || !self.ordered);
+        let nodes = &self.nodes[..];
+        let next = need.then_some(Next {
+            all,
+            count: self.count,
+            nodes,
+            places: &self.places,
+            spare: &mut self.spare,
+            parents: &mut self.parents,
+            kept: &mut self.kept,
+            middles: &mut self.middles,
+        });
+        (nodes, next)
+    }
+
+    /// The nodes that [`Next::build`] made become those of the tree.
+    pub(crate) fn take_over(&mut self) {
         std::mem::swap(&mut self.nodes, &mut self.spare);
         self.free_pair = None;
         self.ordered = true;
-        if all {
-            self.forget_moves();
-        }
-    }
-
-    fn next_pair(&mut self, parent: u32) -> u32 {
-        let pair = self.spare.len() as u32;
-        self.spare.extend([EMPTY; 2]);
-        self.parents.extend([parent; 2]);
-        pair
-    }
-
-    /// Puts a branch of the old tree into the new one as it is.
-    fn carry_over(&mut self, node: Node, at: u32) {
-        let mut left = Stack::new((node, at));
-        left.push((node, at));
-        while let Some((mut node, at)) = left.pop() {
-            if node.is_leaf() {
-                self.places[node.index() as usize] = at;
-            } else {
-                let old = node.index() as usize;
-                let pair = self.next_pair(at);
-                node.link = pair;
-                left.push((self.nodes[old + 1], pair + 1));
-                left.push((self.nodes[old], pair));
-            }
-            self.spare[at as usize] = node;
-        }
     }
 
     /// Calls `each` with every item whose box overlaps `area`, until it says no. Says whether it went
@@ -628,15 +682,16 @@ impl Tree {
         if self.count == 0 {
             return true;
         }
+        let area = Sides::of(area);
         let root = &self.nodes[0];
         let mut left = Stack::new(0);
         left.push(if root.is_leaf() { 0 } else { root.index() });
         while let Some(pair) = left.pop() {
             for node in &self.nodes[pair as usize..][..2] {
-                if !node.overlaps(area) {
+                if !node.sides().overlap(&area) {
                 } else if !node.is_leaf() {
                     left.push(node.index());
-                } else if !each(node.item) {
+                } else if !each(node.item()) {
                     return false;
                 }
             }
@@ -655,8 +710,8 @@ impl Tree {
         let root = &self.nodes[0];
         if root.is_leaf() {
             // Next to it is nothing, and the box of nothing would meet every line.
-            if line.enters(root.min, root.max, most).is_some() {
-                each(root.item, most);
+            if line.enters(&root.sides(), most).is_some() {
+                each(root.item(), most);
             }
             return;
         }
@@ -667,7 +722,7 @@ impl Tree {
                 continue;
             }
             let both = &self.nodes[pair as usize..][..2];
-            let at = [0, 1].map(|i| line.enters(both[i].min, both[i].max, most));
+            let at = [0, 1].map(|i| line.enters(&both[i].sides(), most));
             let later = at[0] > at[1];
             // The nearer first: leaves at once, branches as the last that is put aside.
             for i in [usize::from(later), usize::from(!later)] {
@@ -675,7 +730,7 @@ impl Tree {
                     && both[i].is_leaf()
                     && enters <= most
                 {
-                    most = each(both[i].item, most);
+                    most = each(both[i].item(), most);
                     if most < 0.0 {
                         return;
                     }
@@ -698,12 +753,11 @@ impl Tree {
         if self.count == 0 {
             return;
         }
+        let area = Sides::of(area);
         let gap = |node: &Node| {
-            let d = high(
-                high(node.min - area.max, area.min - node.max),
-                Vec3::splat(0.0),
-            );
-            d.length_sq()
+            let sides = node.sides();
+            let apart = (sides.low - area.high).max(area.low - sides.high);
+            apart.max(Four::new([0.0; 4])).vec().length_sq()
         };
         let mut left = Stack::new((0, 0.0));
         left.push((0, gap(&self.nodes[0])));
@@ -713,7 +767,7 @@ impl Tree {
             }
             let node = &self.nodes[at as usize];
             if node.is_leaf() {
-                most = each(node.item, most);
+                most = each(node.item(), most);
                 if most < 0.0 {
                     return;
                 }
@@ -736,17 +790,169 @@ impl Tree {
     }
 }
 
+/// What makes the next nodes of a tree while others still look at those it has.
+pub(crate) struct Next<'a> {
+    all: bool,
+    count: usize,
+    nodes: &'a [Node],
+    places: &'a Places,
+    spare: &'a mut Vec<Node>,
+    parents: &'a mut Vec<u32>,
+    kept: &'a mut Vec<Node>,
+    middles: &'a mut Vec<Middle>,
+}
+
+impl Next<'_> {
+    pub fn build(self, pool: &Pool) {
+        self.kept.clear();
+        self.middles.clear();
+        let mut left = Stack::new(0);
+        left.push(0);
+        while let Some(at) = left.pop() {
+            let mut node = self.nodes[at as usize];
+            if !node.is_leaf() && (self.all || node.moved()) {
+                left.push(node.index() + 1);
+                left.push(node.index());
+                continue;
+            }
+            node.forget();
+            self.middles.push(Middle {
+                at: (node.low + node.high).vec(),
+                kept: self.kept.len() as u32,
+            });
+            self.kept.push(node);
+        }
+        // All of it is written below, but for what belongs to the root.
+        self.spare.resize(2 * self.count, EMPTY);
+        self.parents.resize(2 * self.count, NONE);
+        self.spare[1] = EMPTY;
+        self.parents[..2].fill(NONE);
+        let grower = Grower {
+            pool,
+            nodes: self.nodes,
+            places: self.places,
+            kept: self.kept,
+        };
+        let plot = Plot {
+            at: 0,
+            first: 2,
+            nodes: &mut self.spare[2..],
+            parents: &mut self.parents[2..],
+        };
+        self.spare[0] = grower.grow(self.middles, plot);
+    }
+}
+
+/// Where a branch goes: its own node, and the room for all those below it.
+struct Plot<'a> {
+    at: u32,
+    /// The number of the first node in there.
+    first: u32,
+    nodes: &'a mut [Node],
+    parents: &'a mut [u32],
+}
+
+struct Grower<'a> {
+    pool: &'a Pool,
+    nodes: &'a [Node],
+    places: &'a Places,
+    kept: &'a [Node],
+}
+
+impl Grower<'_> {
+    /// Builds a branch out of what is kept and gives the node that goes to `plot.at`.
+    fn grow(&self, middles: &mut [Middle], plot: Plot) -> Node {
+        let count = middles.len();
+        if let [one] = middles {
+            return self.carry_over(self.kept[one.kept as usize], plot);
+        }
+        let half = split(middles);
+        let (low, high) = middles.split_at_mut(half);
+        // So many leaves go to the lower side. If nothing larger is kept, they need no counting.
+        let leaves = if plot.nodes.len() == 2 * (count - 1) {
+            low.len()
+        } else {
+            let leaves = |one: &Middle| self.kept[one.kept as usize].leaves() as usize;
+            low.iter().map(leaves).sum()
+        };
+        let Plot {
+            at,
+            first,
+            nodes,
+            parents,
+        } = plot;
+        let (pair, nodes) = nodes.split_at_mut(2);
+        let (up, parents) = parents.split_at_mut(2);
+        let room = 2 * (leaves - 1);
+        let (nodes_low, nodes_high) = nodes.split_at_mut(room);
+        let (parents_low, parents_high) = parents.split_at_mut(room);
+        let one = Plot {
+            at: first,
+            first: first + 2,
+            nodes: nodes_low,
+            parents: parents_low,
+        };
+        let two = Plot {
+            at: first + 1,
+            first: first + 2 + room as u32,
+            nodes: nodes_high,
+            parents: parents_high,
+        };
+        let (one, two) = if count > SHARED {
+            (self.pool).join(|| self.grow(low, one), || self.grow(high, two))
+        } else {
+            (self.grow(low, one), self.grow(high, two))
+        };
+        up.fill(at);
+        pair.copy_from_slice(&[one, two]);
+        Node::joining(&one, &two, first)
+    }
+
+    /// A leaf, or a branch of the old tree as it is.
+    fn carry_over(&self, mut top: Node, plot: Plot) -> Node {
+        if top.is_leaf() {
+            self.places.set(top.index(), plot.at);
+            return top;
+        }
+        let mut left = Stack::new((0, 0));
+        left.push((top.index(), plot.at));
+        let mut next = plot.first;
+        while let Some((old, up)) = left.pop() {
+            let pair = next;
+            next += 2;
+            match up.checked_sub(plot.first) {
+                Some(inside) => plot.nodes[inside as usize].set_link(pair),
+                None => top.set_link(pair),
+            }
+            let to = (pair - plot.first) as usize;
+            plot.parents[to..][..2].fill(up);
+            for side in [1, 0] {
+                let node = self.nodes[old as usize + side];
+                plot.nodes[to + side] = node;
+                if node.is_leaf() {
+                    self.places.set(node.index(), pair + side as u32);
+                } else {
+                    left.push((node.index(), pair + side as u32));
+                }
+            }
+        }
+        top
+    }
+}
+
 /// Puts those on the lower side of the middle of their longest extent first and says how many they are;
 /// half of them if that would leave one side without any.
-fn split(middles: &mut [(Vec3, u32)]) -> usize {
+fn split(middles: &mut [Middle]) -> usize {
     let count = middles.len();
     if count <= 2 {
         return count / 2;
     }
-    let first = middles[0].0;
-    let (min, max) = (middles.iter()).fold((first, first), |(min, max), (m, _)| {
-        (low(min, *m), high(max, *m))
+    let lanes = |m: &Middle| Four::of(m.at, f32::from_bits(m.kept));
+    let first = lanes(&middles[0]);
+    let (min, max) = middles.iter().fold((first, first), |(min, max), m| {
+        (min.min(lanes(m)), max.max(lanes(m)))
     });
+    let (min, max) = (min.vec(), max.vec());
     let (d, c) = (max - min, (min + max) * 0.5);
     let at = if d.x >= d.y && d.x >= d.z {
         divide(middles, |m| m.x < c.x)
@@ -762,23 +968,16 @@ fn split(middles: &mut [(Vec3, u32)]) -> usize {
     }
 }
 
+/// Every one is moved, needed or not: which side it belongs to cannot be guessed, so jumps cost more.
 #[inline(always)]
-fn divide(items: &mut [(Vec3, u32)], below: impl Fn(Vec3) -> bool) -> usize {
-    let (mut a, mut b) = (0, items.len());
-    loop {
-        while a < b && below(items[a].0) {
-            a += 1;
-        }
-        while a < b && !below(items[b - 1].0) {
-            b -= 1;
-        }
-        if a >= b {
-            return a;
-        }
-        items.swap(a, b - 1);
-        a += 1;
-        b -= 1;
+fn divide(items: &mut [Middle], below: impl Fn(Vec3) -> bool) -> usize {
+    let mut end = 0;
+    for i in 0..items.len() {
+        let at = items[i].at;
+        items.swap(i, end);
+        end += usize::from(below(at));
     }
+    end
 }
 
 #[cfg(test)]
@@ -834,7 +1033,7 @@ pub(crate) mod tests {
             while let Some(at) = left.pop() {
                 let node = self.nodes[at as usize];
                 if node.is_leaf() {
-                    assert_eq!(self.places[node.index() as usize], at);
+                    assert_eq!(self.places.get(node.index()), at);
                     seen += 1;
                     continue;
                 }
@@ -842,6 +1041,7 @@ pub(crate) mod tests {
                 assert!(pair >= 2 && pair.is_multiple_of(2) && (!self.ordered || at < pair));
                 let children = &self.nodes[pair as usize..][..2];
                 assert_eq!(node.moved(), children.iter().any(Node::moved));
+                assert_eq!(node.item(), children.iter().map(Node::leaves).sum::<u32>());
                 for (i, child) in children.iter().enumerate() {
                     assert!(within(&child.area(), &node.area()));
                     assert_eq!(self.parents[pair as usize + i], at);
@@ -849,6 +1049,43 @@ pub(crate) mod tests {
                 }
             }
             assert_eq!(seen, self.count);
+        }
+    }
+
+    /// Several threads build the very same tree, from nothing and when only a part of it moved.
+    #[test]
+    fn threads_build_what_one_builds() {
+        let mut dice = Dice::new(4);
+        let pool = Pool::new(6);
+        let mut trees = [Tree::new(), Tree::new()];
+        for item in 0..6000 {
+            let area = dice.area(60.0);
+            trees.iter_mut().for_each(|tree| {
+                tree.insert(area, item, true);
+            });
+        }
+        for moving in [6000, 6000, 2500, 40, 1, 0, 3000] {
+            for _ in 0..moving {
+                let (leaf, area) = (dice.below(6000) as u32, dice.area(60.0));
+                trees.iter_mut().for_each(|tree| tree.enlarge(leaf, area));
+            }
+            let [one, many] = &mut trees;
+            one.rebuild(false);
+            if let (_, Some(next)) = many.renew(false) {
+                next.build(&pool);
+                many.take_over();
+            }
+            let bits = |tree: &Tree| -> Vec<_> {
+                let lanes = tree
+                    .nodes
+                    .iter()
+                    .map(|n| [n.low, n.high].map(Four::to_array));
+                lanes.map(|n| n.map(|v| v.map(f32::to_bits))).collect()
+            };
+            assert!(bits(one) == bits(many) && one.parents == many.parents);
+            assert!((0..6000).all(|leaf| one.place(leaf) == many.place(leaf)));
+            many.check();
+            assert!(!many.has_moved() && many.len() == 6000);
         }
     }
 
@@ -909,7 +1146,7 @@ pub(crate) mod tests {
                 found.push(item);
                 most
             });
-            let meets = |o: &&(u32, u32, Aabb)| line.enters(o.2.min, o.2.max, 30.0).is_some();
+            let meets = |o: &&(u32, u32, Aabb)| line.enters(&Sides::of(&o.2), 30.0).is_some();
             compare(found, list.iter().filter(meets).map(|o| o.1).collect());
 
             // The nearest by its box.
@@ -944,14 +1181,14 @@ pub(crate) mod tests {
             (Vec3::new(1.0, 3.0, 0.0), -Vec3::Y),
         ] {
             let line = Line::new(from, way, Vec3::ZERO);
-            assert!(line.enters(unit.min, unit.max, 10.0).is_some(), "{from:?}");
-            assert!(line.enters(unit.min, unit.max, 0.5).is_none(), "{from:?}");
+            assert!(line.enters(&Sides::of(&unit), 10.0).is_some(), "{from:?}");
+            assert!(line.enters(&Sides::of(&unit), 0.5).is_none(), "{from:?}");
         }
         let beside = Line::new(Vec3::new(-1.0, 1.001, 0.5), Vec3::X, Vec3::ZERO);
-        assert!(beside.enters(unit.min, unit.max, 10.0).is_none());
+        assert!(beside.enters(&Sides::of(&unit), 10.0).is_none());
         // One point as a line: only what it is in.
         let stands = Line::new(Vec3::splat(0.5), Vec3::ZERO, Vec3::ZERO);
-        assert_eq!(stands.enters(unit.min, unit.max, 1.0), Some(0.0));
+        assert_eq!(stands.enters(&Sides::of(&unit), 1.0), Some(0.0));
     }
 
     /// Boxes in the same place, or in a row that doubles, make the most crooked trees.

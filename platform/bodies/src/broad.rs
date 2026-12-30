@@ -3,7 +3,7 @@
 //!
 //! After Box3D's `broad_phase.c` (MIT, © Erin Catto). Instead of asking the tree about each box that
 //! moved, branches are held against each other, and only where one of the two has something in it that
-//! moved.
+//! moved. The next trees are built out of the old ones while those are searched.
 
 use threads::Pool;
 
@@ -26,9 +26,10 @@ struct Share {
     found: Vec<u64>,
 }
 
-/// So many starts go to a thread at once…
+/// So many starts within one tree go to a thread at once: most are leaves next to each other…
 const GRAIN: usize = 64;
-/// …and the two roots of different trees are divided until there are about so many.
+/// …while the roots of two trees are divided until there are about so many, and each of those can be a
+/// lot of work.
 const DIVIDED: usize = 48;
 
 const STANDS: usize = 0;
@@ -131,39 +132,59 @@ impl Broad {
     /// Makes the trees good again as well.
     pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
         self.begin();
-        let shares = self.starts.len().div_ceil(GRAIN);
-        if self.shares.len() < shares {
-            self.shares.resize_with(shares, Share::default);
-        }
-        for (i, share) in self.shares[..shares].iter_mut().enumerate() {
-            share.from = i * GRAIN;
-            share.to = (share.from + GRAIN).min(self.starts.len());
-            share.found.clear();
-        }
-        let (trees, starts) = (&self.trees, &self.starts);
-        pool.change(&mut self.shares[..shares], 1, |share| {
-            for start in &starts[share.from..share.to] {
-                let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
-                hold(a, b, start.nodes, &keep, &mut share.found);
+        let Self {
+            trees,
+            starts,
+            shares,
+            keys,
+            pairs,
+        } = self;
+        let [stands, itself, pushed] = trees;
+        let ((itself_now, itself_next), (pushed_now, pushed_next)) =
+            (itself.renew(false), pushed.renew(false));
+        let now = [stands.nodes(), itself_now, pushed_now];
+        let renewed = [itself_next.is_some(), pushed_next.is_some()];
+        let build = || {
+            for next in [pushed_next, itself_next].into_iter().flatten() {
+                next.build(pool);
             }
-        });
-        self.keys.clear();
-        for share in &self.shares[..shares] {
-            self.keys.extend_from_slice(&share.found);
+        };
+        let shares = &mut shares[..];
+        let search = || {
+            pool.change(shares, 1, |share| {
+                share.found.clear();
+                for start in &starts[share.from..share.to] {
+                    let [a, b] = start.trees.map(|tree| now[usize::from(tree)]);
+                    hold(a, b, start.nodes, &keep, &mut share.found);
+                }
+            });
+        };
+        pool.join(build, search);
+        keys.clear();
+        for share in &*shares {
+            keys.extend_from_slice(&share.found);
         }
-        self.keys.sort_unstable();
-        self.pairs.clear();
+        keys.sort_unstable();
+        pairs.clear();
         let both = |key: &u64| ((key >> 32) as u32, *key as u32);
-        self.pairs.extend(self.keys.iter().map(both));
+        pairs.extend(keys.iter().map(both));
 
-        self.trees[STANDS].forget_moves();
-        self.trees[ITSELF].rebuild(false);
-        self.trees[PUSHED].rebuild(false);
-        &self.pairs
+        stands.forget_moves();
+        for (tree, renewed) in [itself, pushed].into_iter().zip(renewed) {
+            if renewed {
+                tree.take_over();
+            }
+        }
+        pairs
     }
 
+    /// Finds out where to begin and who does what.
     fn begin(&mut self) {
         self.starts.clear();
+        for trees in [[PUSHED, STANDS], [PUSHED, ITSELF], [ITSELF, STANDS]] {
+            self.divide(trees);
+        }
+        let large = self.starts.len();
         for tree in [PUSHED, ITSELF] {
             let nodes = self.trees[tree].nodes();
             for pair in (2..nodes.len()).step_by(2) {
@@ -175,8 +196,15 @@ impl Broad {
                 }
             }
         }
-        for trees in [[PUSHED, STANDS], [PUSHED, ITSELF], [ITSELF, STANDS]] {
-            self.divide(trees);
+        let count = large + (self.starts.len() - large).div_ceil(GRAIN);
+        // Shares that are not needed stay, empty, with the memory they have.
+        if self.shares.len() < count {
+            self.shares.resize_with(count, Share::default);
+        }
+        for (i, share) in self.shares.iter_mut().enumerate() {
+            let from =
+                |i: usize| (i.min(large) + i.saturating_sub(large) * GRAIN).min(self.starts.len());
+            (share.from, share.to) = (from(i), from(i + 1));
         }
     }
 
@@ -218,7 +246,7 @@ impl Broad {
 /// Whether a pair may be found in there.
 #[inline(always)]
 fn meet(a: &Node, b: &Node) -> bool {
-    (a.moved() | b.moved()) & a.overlaps(&b.area())
+    (a.moved() | b.moved()) & a.sides().overlap(&b.sides())
 }
 
 /// Finds all pairs of a leaf below one node and a leaf below the other. As every pair of leaves has one
@@ -235,7 +263,7 @@ fn hold(
         return;
     }
     let mut leaves = |one: &Node, two: &Node| {
-        let (low, high) = (one.item.min(two.item), one.item.max(two.item));
+        let (low, high) = (one.item().min(two.item()), one.item().max(two.item()));
         if keep(low, high) {
             found.push(u64::from(low) << 32 | u64::from(high));
         }
@@ -265,12 +293,12 @@ fn hold(
 /// Finds all leaves below the children at `pair` that `leaf` makes a pair with.
 #[inline(always)]
 fn below(leaf: &Node, nodes: &[Node], pair: u32, mut each: impl FnMut(&Node)) {
-    let area = leaf.area();
+    let area = leaf.sides();
     let mut left = Stack::new(0);
     left.push(pair);
     while let Some(pair) = left.pop() {
         for node in &nodes[pair as usize..][..2] {
-            if !((leaf.moved() | node.moved()) & node.overlaps(&area)) {
+            if !((leaf.moved() | node.moved()) & node.sides().overlap(&area)) {
             } else if node.is_leaf() {
                 each(node);
             } else {
