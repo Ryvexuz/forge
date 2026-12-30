@@ -20,6 +20,7 @@ use crate::graph::Graph;
 use crate::step::Step;
 use crate::tuning::{COLOURS, SLOP, SURFACE_REST};
 use moves::Drive;
+pub(crate) use moves::free_to_turn;
 use plain::Plain;
 use sym::Sym;
 

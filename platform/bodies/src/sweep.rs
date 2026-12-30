@@ -5,11 +5,18 @@
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
-use crate::body::Body;
-use crate::distance::{Cloud, Place, cores_wide, exact};
+use threads::Pool;
+
+use crate::body::{Body, Kind, flag};
+use crate::broad::Broad;
+use crate::collider::Collider;
+use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::manifold::Cache;
-use crate::math::{Pose, Quat, Vec3, unit};
+use crate::math::{Pose, Quat, Vec3, boxed, unit};
+use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
+use crate::solver::free_to_turn;
+use crate::step::Step;
 use crate::tuning::SLOP;
 
 /// How something moves during a step: its centre straight on and evenly, and turning about it.
@@ -190,12 +197,19 @@ fn meet_wide<W: Wide>(
         }
 
         // Along this direction they are apart now. Until when?
-        let between = Between::new(a, path_a, b, path_b, &cache, place_a.way(near.normal), now);
+        let mut between = Between::new(a, path_a, b, path_b, &cache, place_a.way(near.normal), now);
         let mut then = most;
-        for _ in 0..a.count() + b.count() {
+        for _ in 0..=a.count() + b.count() {
             let (at_end, ends) = between.least::<W>(then);
             if at_end > gap + slack {
-                return None;
+                if let Direction::Fixed(_) = between.direction {
+                    return None;
+                }
+                // A direction that turned on the way may have the two in front of each other although one
+                // went through. So ask one that stays.
+                between.direction = Direction::Fixed(between.way(&place_a, &place_b));
+                then = most;
+                continue;
             }
             if at_end >= gap - slack {
                 now = then;
@@ -390,6 +404,256 @@ impl<'a> Between<'a> {
     }
 }
 
+/// Something that a fast body would have passed through.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Stop {
+    pub body: u32,
+    /// The collider of the body that met something, and what it met.
+    pub collider: u32,
+    pub against: u32,
+    /// How much of the step's way it went.
+    pub part: f32,
+    /// Of length one, from what it met to the body.
+    pub normal: Vec3,
+    pub point: Vec3,
+}
+
+/// Some of the fast bodies, for one thread, and what stops them.
+#[derive(Debug, Clone, Default)]
+struct Share {
+    from: usize,
+    to: usize,
+    stops: Vec<Stop>,
+}
+
+/// What [`stop_fast`] keeps between steps, so that it does not ask for memory in each.
+#[derive(Debug, Clone, Default)]
+pub struct Scratch {
+    shares: Vec<Share>,
+    stops: Vec<Stop>,
+}
+
+/// So many bodies go to a thread at once.
+const GRAIN: usize = 8;
+/// A body or shape is fast if a point of it moved more than this part of its inner radius.
+const FAST_PART: f32 = 0.5;
+/// The middle of a shape goes no further towards something that is as close as this already.
+const CLOSEST: f64 = 0.25 * SLOP as f64;
+
+/// Whether the last step moved a body so far for its size that it may have passed through something.
+pub fn is_fast(body: &Body) -> bool {
+    let sweep = Sweep::of(body);
+    body.kind == Kind::Dynamic && sweep.moves(body.outer) > FAST_PART * body.inner
+}
+
+impl Sweep {
+    /// The most that any point within `radius` of the centre moves.
+    fn moves(&self, radius: f32) -> f32 {
+        let [p, q] = self.turns;
+        // The sine of half the angle, from what the turn from one to the other is.
+        let by = p.conjugate() * q;
+        let sine = (by.x * by.x + by.y * by.y + by.z * by.z).sqrt();
+        self.centres[0].distance(self.centres[1]) + 2.0 * sine * radius
+    }
+}
+
+/// What [`stop_fast`] works on.
+pub struct Stopping<'a> {
+    pub pool: &'a Pool,
+    pub step: &'a Step,
+    pub bodies: &'a mut [Body],
+    /// Indices of those that [`is_fast`] says yes to.
+    pub fast: &'a [u32],
+    pub colliders: &'a [Collider],
+    pub broad: &'a Broad,
+}
+
+/// Goes through the bodies in `fast` that the last step may have moved through something and puts those
+/// that it did back to the moment at which they met it. Gives what stopped them, in the order of `fast`.
+///
+/// All are held against what stands. Those with [`flag::BULLET`] are also held against what moves,
+/// where that is at the end of the step: stop the others first and tell `broad` their boxes, then come
+/// with the bullets. `keep` says which pairs of colliders, the lower number first, meet at all; filters
+/// and sensors are looked at here.
+///
+/// What a body touches already does not stop it, or nothing could slide along the ground; contacts take
+/// care of that. But the middle of a shape never gets to the other side of anything.
+pub fn stop_fast<'s>(
+    stopping: Stopping,
+    keep: impl Fn(u32, u32) -> bool + Sync,
+    scratch: &'s mut Scratch,
+) -> &'s [Stop] {
+    let Stopping {
+        pool,
+        step,
+        bodies,
+        fast,
+        colliders,
+        broad,
+    } = stopping;
+    let count = fast.len().div_ceil(GRAIN);
+    if scratch.shares.len() < count {
+        scratch.shares.resize_with(count, Share::default);
+    }
+    let shares = &mut scratch.shares[..count];
+    for (i, share) in shares.iter_mut().enumerate() {
+        share.from = i * GRAIN;
+        share.to = (share.from + GRAIN).min(fast.len());
+        share.stops.clear();
+    }
+    let seen: &[Body] = bodies;
+    pool.change(shares, 1, |share| {
+        for &body in &fast[share.from..share.to] {
+            let stop = first_stop(body, seen, colliders, broad, &keep);
+            share.stops.extend(stop);
+        }
+    });
+    scratch.stops.clear();
+    for share in shares {
+        scratch.stops.extend_from_slice(&share.stops);
+    }
+    for stop in &scratch.stops {
+        put_back(&mut bodies[stop.body as usize], stop.part, step);
+    }
+    &scratch.stops
+}
+
+fn put_back(body: &mut Body, part: f32, step: &Step) {
+    let sweep = Sweep::of(body);
+    body.pose = sweep.at(part);
+    body.centre = sweep.centre(part);
+    body.flags |= flag::STOPPED;
+    let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
+    body.inverse_inertia = free_to_turn(inertia, body.flags);
+    // It fell for a shorter time than gravity pulled.
+    body.velocity -= step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+}
+
+fn first_stop(
+    index: u32,
+    bodies: &[Body],
+    colliders: &[Collider],
+    broad: &Broad,
+    keep: &impl Fn(u32, u32) -> bool,
+) -> Option<Stop> {
+    let body = &bodies[index as usize];
+    let bullet = body.flags & flag::BULLET != 0;
+    let sweep = Sweep::of(body);
+    let ends = [0.0, 1.0].map(|part| sweep.at(part));
+    let mut first: Option<Stop> = None;
+    for &own in &body.colliders {
+        let collider = &colliders[own as usize];
+        let bounds = collider.shape.bounds();
+        let far = (bounds.min - body.local_centre).abs();
+        let far = far.max((bounds.max - body.local_centre).abs()).length();
+        let mover = Mover::new(&collider.shape, &sweep);
+        if collider.sensor || !bullet && sweep.moves(far) <= FAST_PART * mover.inner {
+            continue;
+        }
+        let area = boxed(bounds, &ends[0]).union(boxed(bounds, &ends[1]));
+        let area = area.expand(2.0 * SLOP);
+        let [stands, itself, pushed] = broad.trees();
+        let trees = [stands, itself, pushed];
+        for tree in &trees[..if bullet { 3 } else { 1 }] {
+            tree.overlapping(&area, |other| {
+                let against = &colliders[other as usize];
+                if against.body == index
+                    || against.sensor
+                    || !against.filter.lets(&collider.filter)
+                    || !keep(own.min(other), own.max(other))
+                {
+                    return true;
+                }
+                let most = first.map_or(1.0, |stop| stop.part);
+                let place = Sweep::still(&bodies[against.body as usize].pose);
+                if let Some(hit) = mover.meets(&against.shape, &place, most) {
+                    // The lower number of two that are met at once, whatever the tree looks like.
+                    let better = first.is_none_or(|stop| {
+                        hit.part < stop.part || hit.part == stop.part && other < stop.against
+                    });
+                    if better {
+                        first = Some(Stop {
+                            body: index,
+                            collider: own,
+                            against: other,
+                            part: hit.part,
+                            normal: hit.normal,
+                            point: hit.point,
+                        });
+                    }
+                }
+                true
+            });
+        }
+    }
+    first
+}
+
+/// A shape on its way.
+struct Mover<'a> {
+    cloud: Cloud<'a>,
+    path: Path,
+    /// Its middle, and where that begins and ends.
+    middle: Vec3,
+    middles: [DVec3; 2],
+    /// Radius of a ball about the middle that is all inside.
+    inner: f32,
+}
+
+impl<'a> Mover<'a> {
+    fn new(shape: &'a Shape, sweep: &Sweep) -> Self {
+        let middle = match shape {
+            Shape::Sphere(s) => s.centre,
+            Shape::Capsule(c) => (c.a + c.b) * 0.5,
+            Shape::Hull(h) => h.centre,
+        };
+        let path = Path::from(sweep);
+        Self {
+            cloud: Cloud::of(shape),
+            middles: [0.0, 1.0].map(|part| path.at(part).point(middle.into())),
+            path,
+            middle,
+            inner: shape.inner_and_outer(middle).0,
+        }
+    }
+
+    fn meets(&self, other: &Shape, place: &Sweep, most: f32) -> Option<Impact> {
+        self.meets_convex(&Cloud::of(other), &place.into(), most)
+    }
+
+    fn meets_convex(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
+        let radii = f64::from(other.radius) + f64::from(self.cloud.radius);
+        let (slop, core) = (f64::from(SLOP), 0.5 * f64::from(self.inner));
+        let gap = [slop.max(radii), 0.25 * slop];
+        let hit = meet(other, place, &self.cloud, &self.path, most.into(), gap)?;
+        if hit.part > 0.0 {
+            // Whatever is met is all behind the plane through the point. Who only sinks a little towards
+            // it and ends well in front slides along, and has not gone through.
+            let (normal, point) = (DVec3::from(hit.normal), DVec3::from(hit.point));
+            let [begins, ends] = self.middles.map(|m| (m - point).dot(normal));
+            let slides = begins - ends < core && ends > core;
+            return (!slides).then_some(hit);
+        }
+        // They touch already. Then at least the middle must stay on its side.
+        let middle = Cloud::ball(self.middle, 0.0);
+        let place_other = place.at(0.0);
+        let start = place_other.seen(&self.path.at(0.0));
+        let near = cores(other, &middle, &start, &mut Cache::Nothing, f64::INFINITY);
+        let free = near.gap - f64::from(other.radius);
+        if free <= 0.0 {
+            return None;
+        }
+        let close = core.max(slop).min(0.5 * free);
+        let gap = [close + f64::from(other.radius), 0.25 * close];
+        let mut hit = meet(other, place, &middle, &self.path, most.into(), gap)?;
+        if free < CLOSEST {
+            // Going half of what is left again and again would end on it, once rounded.
+            hit.part = 0.0;
+        }
+        Some(hit)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +779,250 @@ mod tests {
         let gap = distance(&cloud, &cloud, &pose, &mut Cache::Nothing).gap;
         assert!((gap - SLOP).abs() < 0.3 * SLOP + 1e-3, "{gap}");
         assert!(hit.normal.approx_eq(Vec3::Y, 1e-6));
+    }
+
+    /// Bodies with one collider each, put together by hand.
+    struct Scene {
+        bodies: Vec<Body>,
+        colliders: Vec<Collider>,
+        broad: Broad,
+    }
+
+    impl Scene {
+        fn new() -> Self {
+            Self {
+                bodies: Vec::new(),
+                colliders: Vec::new(),
+                broad: Broad::new(),
+            }
+        }
+
+        fn add(&mut self, kind: Kind, shape: Shape, pose: Pose) -> usize {
+            let index = self.bodies.len() as u32;
+            let mass = shape.mass(1000.0);
+            let (inner, outer) = shape.inner_and_outer(mass.centre);
+            let fat = boxed(shape.bounds(), &pose).expand(0.05);
+            let leaf = self.broad.insert(kind, fat, index);
+            let centre = pose.point(mass.centre);
+            let inverse = crate::math::invert_or_zero(&mass.inertia);
+            self.bodies.push(Body {
+                kind,
+                flags: 0,
+                generation: 0,
+                awake: index,
+                island: crate::NONE,
+                pose,
+                centre,
+                local_centre: mass.centre,
+                velocity: Vec3::ZERO,
+                spin: Vec3::ZERO,
+                force: Vec3::ZERO,
+                torque: Vec3::ZERO,
+                inverse_mass: 1.0 / mass.mass,
+                local_inertia: mass.inertia,
+                local_inverse_inertia: inverse,
+                inverse_inertia: crate::math::outside(pose.turn, &inverse),
+                gravity_scale: 1.0,
+                linear_damping: 0.0,
+                angular_damping: 0.0,
+                last_centre: centre,
+                last_turn: pose.turn,
+                inner,
+                outer,
+                sleep_speed: 0.05,
+                sleep_after: 0.5,
+                still: 0.0,
+                colliders: vec![index],
+                contacts: Vec::new(),
+                joints: Vec::new(),
+                user: 0,
+            });
+            self.colliders.push(Collider {
+                mass,
+                shape,
+                material: Default::default(),
+                filter: Default::default(),
+                body: index,
+                generation: 0,
+                sensor: false,
+                leaf,
+                fat,
+                margin: 0.05,
+                user: 0,
+            });
+            index as usize
+        }
+
+        /// Moves a body as a step without anything in its way would.
+        fn fly(&mut self, i: usize, by: Vec3, spin: Vec3) {
+            let body = &mut self.bodies[i];
+            (body.last_centre, body.last_turn) = (body.centre, body.pose.turn);
+            body.centre += by;
+            body.pose.turn = crate::math::turned(body.pose.turn, spin);
+            body.pose.at = body.centre - body.pose.turn.rotate_vec(body.local_centre);
+        }
+
+        fn stop(&mut self, pool: &Pool, fast: &[u32]) -> Vec<Stop> {
+            let step = Step::new(1.0 / 60.0, 4, Vec3::Y * -10.0);
+            let stopping = Stopping {
+                pool,
+                step: &step,
+                bodies: &mut self.bodies,
+                fast,
+                colliders: &self.colliders,
+                broad: &self.broad,
+            };
+            stop_fast(stopping, |_, _| true, &mut Scratch::default()).to_vec()
+        }
+    }
+
+    fn cube(half: Vec3) -> Shape {
+        Shape::Hull(Hull::cube(half).expect("a box").into())
+    }
+
+    fn at(x: f32, y: f32, z: f32) -> Pose {
+        Pose::new(Vec3::new(x, y, z), Quat::IDENTITY)
+    }
+
+    /// A closed room of 8 by 8 by 8 metres with walls of 1 cm, and everything in it at 1,000 m/s, again
+    /// and again, with nobody who solves contacts and turns it back: plates, needles, crumbs, balls.
+    #[test]
+    fn nothing_leaves_a_closed_room() {
+        let mut dice = Dice::new(4);
+        let mut scene = Scene::new();
+        for side in [-4.005, 4.005] {
+            scene.add(
+                Kind::Static,
+                cube(Vec3::new(0.005, 4.01, 4.01)),
+                at(side, 0.0, 0.0),
+            );
+            scene.add(
+                Kind::Static,
+                cube(Vec3::new(4.01, 0.005, 4.01)),
+                at(0.0, side, 0.0),
+            );
+            scene.add(
+                Kind::Static,
+                cube(Vec3::new(4.01, 4.01, 0.005)),
+                at(0.0, 0.0, side),
+            );
+        }
+        let walls = scene.bodies.len();
+        for i in 0..400 {
+            let shape = match i % 8 {
+                0 => cube(Vec3::new(1.0, 0.005, 1.0)),
+                1 => cube(Vec3::new(0.005, 1.5, 0.005)),
+                2 => cube(Vec3::splat(0.01)),
+                3 => cube(Vec3::splat(0.5)),
+                4 => Shape::Sphere(crate::shape::Sphere {
+                    centre: dice.vec(0.2),
+                    radius: dice.range(0.01, 0.3),
+                }),
+                5 => Shape::Capsule(crate::shape::Capsule {
+                    a: dice.vec(0.5),
+                    b: dice.vec(0.5),
+                    radius: 0.02,
+                }),
+                6 => cube(Vec3::new(1.0, 0.3, 0.002)),
+                _ => cube(Vec3::new(0.3, 0.3, 0.003)),
+            };
+            let pose = Pose::new(dice.vec(2.0), turn(&mut dice));
+            scene.add(Kind::Dynamic, shape, pose);
+        }
+        let fast: Vec<u32> = (walls as u32..scene.bodies.len() as u32).collect();
+        let pools = [Pool::one(), Pool::new(6)];
+        let mut stopped = 0;
+        for step in 0..60 {
+            for i in walls..scene.bodies.len() {
+                let way = dice.vec(1.0).try_normalize(1e-6).unwrap_or(Vec3::X);
+                let spin = if step % 2 == 0 {
+                    Vec3::ZERO
+                } else {
+                    dice.vec(0.45)
+                };
+                scene.fly(i, way * (1000.0 / 60.0), spin);
+            }
+            let before = scene.bodies.clone();
+            let stops = scene.stop(&pools[0], &fast);
+            let one = std::mem::replace(&mut scene.bodies, before);
+            assert_eq!(stops, scene.stop(&pools[1], &fast));
+            assert_eq!(one, scene.bodies, "the same with six threads");
+            stopped += stops.len();
+            for body in &scene.bodies[walls..] {
+                let middle = body
+                    .pose
+                    .point(middle_of(&scene.colliders[body.colliders[0] as usize]));
+                let far = middle.x.abs().max(middle.y.abs()).max(middle.z.abs());
+                assert!(far < 4.0, "step {step}: {middle:?} is outside");
+            }
+        }
+        // 16 m in a room of 8 m always end at a wall.
+        assert_eq!(stopped, 60 * fast.len());
+    }
+
+    fn middle_of(collider: &Collider) -> Vec3 {
+        match &collider.shape {
+            Shape::Sphere(s) => s.centre,
+            Shape::Capsule(c) => (c.a + c.b) * 0.5,
+            Shape::Hull(h) => h.centre,
+        }
+    }
+
+    /// What slides over the ground is not held up by it, also when gravity pressed it in a little or it
+    /// is a hair above, but the kerb at the end stops it.
+    #[test]
+    fn sliding_goes_on() {
+        for up in [-0.004, 0.0, 0.004, 0.0062, 0.02] {
+            for fall in [0.0, 0.003, 0.05] {
+                let mut scene = Scene::new();
+                scene.add(
+                    Kind::Static,
+                    cube(Vec3::new(50.0, 0.5, 50.0)),
+                    at(0.0, -0.5, 0.0),
+                );
+                let i = scene.add(
+                    Kind::Dynamic,
+                    cube(Vec3::splat(0.25)),
+                    at(0.0, 0.25 + up, 0.0),
+                );
+                scene.fly(i, Vec3::new(5.0, -fall, 0.0), Vec3::ZERO);
+                assert_eq!(scene.stop(&Pool::one(), &[i as u32]), [], "{up} {fall}");
+                scene.add(
+                    Kind::Static,
+                    cube(Vec3::new(0.01, 0.1, 5.0)),
+                    at(3.0, 0.1, 0.0),
+                );
+                let stops = scene.stop(&Pool::one(), &[i as u32]);
+                assert_eq!(stops.len(), 1, "{up} {fall}");
+                assert!((stops[0].part - 2.735 / 5.0).abs() < 1e-3, "{:?}", stops[0]);
+                assert!(stops[0].normal.approx_eq(-Vec3::X, 1e-4), "{:?}", stops[0]);
+                assert_ne!(scene.bodies[i].flags & flag::STOPPED, 0);
+            }
+        }
+    }
+
+    /// Only bullets are held against what moves.
+    #[test]
+    fn bullets_meet_what_moves() {
+        for bullet in [false, true] {
+            let mut scene = Scene::new();
+            let door = scene.add(
+                Kind::Dynamic,
+                cube(Vec3::new(0.02, 1.0, 1.0)),
+                at(3.0, 0.0, 0.0),
+            );
+            let ball = Shape::Sphere(crate::shape::Sphere {
+                centre: Vec3::ZERO,
+                radius: 0.01,
+            });
+            let i = scene.add(Kind::Dynamic, ball, at(0.0, 0.0, 0.0));
+            scene.bodies[i].flags |= if bullet { flag::BULLET } else { 0 };
+            scene.fly(i, Vec3::X * 13.0, Vec3::ZERO);
+            assert!(is_fast(&scene.bodies[i]) && !is_fast(&scene.bodies[door]));
+            let stops = scene.stop(&Pool::one(), &[i as u32]);
+            assert_eq!(stops.len(), usize::from(bullet));
+            let x = scene.bodies[i].centre.x;
+            assert!((x - if bullet { 2.97 } else { 13.0 }).abs() < 2e-3, "{x}");
+        }
     }
 }
