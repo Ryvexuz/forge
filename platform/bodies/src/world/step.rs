@@ -99,6 +99,11 @@ impl Clock {
 }
 
 impl World {
+    /// The same for the parts of `solve`.
+    pub fn solver_times(&self) -> &solver::Times {
+        self.scratch.solver.times()
+    }
+
     /// Goes on by `dt` seconds. The same for every step is best.
     pub fn step(&mut self, dt: f32) -> Result<(), Error> {
         need(dt.is_finite() && dt > 0.0, "time step")?;

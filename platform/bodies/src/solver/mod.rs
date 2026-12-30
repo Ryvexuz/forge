@@ -14,6 +14,7 @@ mod tests;
 mod wide;
 
 use std::ops::Range;
+use std::time::Instant;
 
 use threads::Pool;
 
@@ -93,6 +94,56 @@ pub struct Scratch {
     overflow: Plain,
     blocks: Vec<Block>,
     marks: Vec<Mark>,
+    times: Times,
+}
+
+/// How long the parts of a step took, in milliseconds, all substeps together.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Times {
+    /// Reading the bodies, and sorting contacts into eights.
+    pub begin: f32,
+    pub prepare: f32,
+    /// Gravity and the warm start.
+    pub drive: f32,
+    pub push: f32,
+    pub advance: f32,
+    pub hold: f32,
+    pub bounce: f32,
+    /// Writing back.
+    pub store: f32,
+}
+
+impl Times {
+    pub fn all(&self) -> [(&'static str, f32); 8] {
+        [
+            ("begin", self.begin),
+            ("prepare", self.prepare),
+            ("drive", self.drive),
+            ("push", self.push),
+            ("advance", self.advance),
+            ("hold", self.hold),
+            ("bounce", self.bounce),
+            ("store", self.store),
+        ]
+    }
+}
+
+impl Scratch {
+    /// Of the last step.
+    pub fn times(&self) -> &Times {
+        &self.times
+    }
+}
+
+struct Clock(Instant);
+
+impl Clock {
+    /// Adds what has passed since the last time.
+    fn lap(&mut self, to: &mut f32) {
+        let now = Instant::now();
+        *to += (now - self.0).as_secs_f32() * 1000.0;
+        self.0 = now;
+    }
 }
 
 /// The bodies for those that prepare contacts.
@@ -467,8 +518,10 @@ pub fn solve(solving: Solving) {
         overflow,
         blocks,
         marks,
-        ..
+        times,
     } = scratch;
+    *times = Times::default();
+    let clock = Clock(Instant::now());
     let count = awake.len();
     states.resize(count + 1, State::STILL);
     states[count] = State::STILL;
@@ -544,7 +597,7 @@ pub fn solve(solving: Solving) {
     };
     let work = |kind: u8, block: usize| run.block(STAGES[kind as usize], block);
     team::together(pool, helpers, marks, &work, |lead| {
-        go(lead, &run, &plan, overflow);
+        go(lead, &run, &plan, overflow, clock, times);
     });
 }
 
@@ -557,7 +610,14 @@ const BLOCKS_EACH: usize = 4;
 
 /// The stages of a step in their order. The overflow is solved by this thread between them, before
 /// the colours, so that everything else has the last word.
-fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
+fn go(
+    lead: &mut Lead,
+    run: &Run,
+    plan: &Plan,
+    overflow: &mut Plain,
+    mut clock: Clock,
+    times: &mut Times,
+) {
     let step = run.step;
     let mut stage = |stage: Stage, blocks: &Range<usize>| lead.stage(stage as u8, blocks.clone());
     let last = &run.graph.colours()[OVERFLOW];
@@ -582,6 +642,7 @@ fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
         bounces |= colour.bounces();
         *work = colour.work();
     }
+    clock.lap(&mut times.begin);
     stage(Stage::Prepare, &plan.all);
     joints(Stage::Prepare);
     let which = last.contacts.iter().chain(&last.surfaces).copied();
@@ -594,6 +655,7 @@ fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
         };
         overflow.prepare(which, run.contacts.all(), &bodies, step)
     };
+    clock.lap(&mut times.prepare);
     // SAFETY: as above. It is only used between the stages.
     let states = || unsafe { run.states.part(0, run.states.len()) };
 
@@ -608,13 +670,17 @@ fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
             joints(Stage::Warm);
             colours().for_each(|(joints, _)| stage(Stage::Warm, joints));
         }
+        clock.lap(&mut times.drive);
         joints(Stage::Push);
         overflow.push(states(), step);
         colours().for_each(|(_, all)| stage(Stage::Push, all));
+        clock.lap(&mut times.push);
         stage(Stage::Advance, &plan.bodies);
+        clock.lap(&mut times.advance);
         joints(Stage::Hold);
         overflow.hold(states(), step);
         colours().for_each(|(_, all)| stage(Stage::Hold, all));
+        clock.lap(&mut times.hold);
     }
     if bounces {
         for _ in 0..BOUNCE_ROUNDS {
@@ -622,8 +688,10 @@ fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
             colours().for_each(|(_, all)| stage(Stage::Bounce, all));
         }
     }
+    clock.lap(&mut times.bounce);
     stage(Stage::Store, &plan.all);
     // SAFETY: as above.
     overflow.store(unsafe { run.contacts.part(0, run.contacts.len()) });
     stage(Stage::End, &plan.bodies);
+    clock.lap(&mut times.store);
 }
