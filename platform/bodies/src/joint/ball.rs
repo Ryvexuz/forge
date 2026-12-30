@@ -65,7 +65,6 @@ impl Ball {
     }
 
     pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
-        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
         if common.fixed_rotation {
             self.muscle_impulse = Vec3::ZERO;
             self.motor_impulse = Vec3::ZERO;
@@ -75,6 +74,8 @@ impl Ball {
             }
             if self.max_motor_torque == 0.0 {
                 self.motor_impulse = Vec3::ZERO;
+            } else {
+                self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
             }
         }
     }

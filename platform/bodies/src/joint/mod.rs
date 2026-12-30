@@ -12,6 +12,7 @@ mod free;
 mod hinge;
 mod slider;
 mod swing_twist;
+pub mod wide;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
@@ -528,12 +529,12 @@ impl Common {
         let inv_m_b = effective_inv_mass(b);
         let inv_i_a = effective_inv_inertia(a);
         let inv_i_b = effective_inv_inertia(b);
-        let inv_i_sum = add_mat3(&inv_i_a, &inv_i_b);
-        let fixed_rotation =
-            inv_i_sum.determinant().abs() < 1000.0 * f32::MIN_POSITIVE && is_zero_mat3(&inv_i_sum);
+        let fixed_rotation = (a.flags & flag::DYNAMIC == 0
+            || a.flags & (8 | 16 | 32) == (8 | 16 | 32))
+            && (b.flags & flag::DYNAMIC == 0 || b.flags & (8 | 16 | 32) == (8 | 16 | 32));
 
-        let q_a = unit(a.pose.turn * frames[0].turn);
-        let q_b = unit(b.pose.turn * frames[1].turn);
+        let q_a = a.pose.turn * frames[0].turn;
+        let q_b = b.pose.turn * frames[1].turn;
         let r_a = a.pose.turn.rotate_vec(frames[0].at - a.local_centre);
         let r_b = b.pose.turn.rotate_vec(frames[1].at - b.local_centre);
         let delta_centre = b.centre - a.centre;
@@ -626,12 +627,6 @@ pub(crate) fn add_mat3(a: &Mat3, b: &Mat3) -> Mat3 {
     )
 }
 
-#[inline]
-pub(crate) fn is_zero_mat3(m: &Mat3) -> bool {
-    m.cols[0].length_sq() + m.cols[1].length_sq() + m.cols[2].length_sq()
-        <= 1000.0 * f32::MIN_POSITIVE
-}
-
 /// Writes velocity and spin back to `state` only if it is dynamic.
 #[inline]
 pub(crate) fn write_back(state: &mut State, v: Vec3, w: Vec3) {
@@ -690,8 +685,12 @@ pub(crate) fn solve_point_constraint(
         );
     }
 
-    // Rank-deficient (e.g., 1 or 2 world axes locked with zero rotation): solve each active axis.
-    let k = [[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]];
+    solve_singular_3x3([[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]], rhs)
+}
+
+#[cold]
+#[inline(never)]
+fn solve_singular_3x3(k: [[f32; 3]; 3], rhs: Vec3) -> Vec3 {
     let r = rhs.to_array();
     let mut out = [0.0; 3];
     let mut active = [0usize; 3];
@@ -722,27 +721,7 @@ pub(crate) fn solve_angular_block(inv_i_sum: &Mat3, rhs: Vec3) -> Vec3 {
     if det.abs() > 1000.0 * f32::MIN_POSITIVE {
         return crate::math::solve3(inv_i_sum, rhs);
     }
-    let m = inv_i_sum.to_rows();
-    let r = rhs.to_array();
-    let mut out = [0.0; 3];
-    let mut active = [0usize; 3];
-    let mut n = 0;
-    for (i, row) in m.iter().enumerate() {
-        if row[i] > 1000.0 * f32::MIN_POSITIVE {
-            active[n] = i;
-            n += 1;
-        }
-    }
-    if n == 1 {
-        let i = active[0];
-        out[i] = r[i] / m[i][i];
-    } else if n == 2 {
-        let (i, j) = (active[0], active[1]);
-        let s = crate::math::solve2(m[i][i], m[i][j], m[j][j], [r[i], r[j]]);
-        out[i] = s[0];
-        out[j] = s[1];
-    }
-    Vec3::from_array(out)
+    solve_singular_3x3(inv_i_sum.to_rows(), rhs)
 }
 
 /// Solves a 3D rotational muscle (force-based PD controller) toward `muscle.target`, updating
