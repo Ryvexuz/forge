@@ -5,6 +5,199 @@ pub use foundation::mat::Mat3;
 pub use foundation::quat::Quat;
 pub use foundation::vec::Vec3;
 
+use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
+
+/// Threshold below which a 2×2 or 3×3 determinant counts as singular.
+const SINGULAR: f32 = 1000.0 * f32::MIN_POSITIVE;
+
+/// Wraps `radians` into `[-π, π]`. Uses only basic operations so every processor gets the same
+/// bits.
+#[inline]
+pub fn unwind(radians: f32) -> f32 {
+    const INV_TAU: f32 = 1.0 / TAU;
+    // 2π split into a 12-bit exact high part (3217 / 512) and the residual.
+    const TAU_HI: f32 = 3217.0 / 512.0;
+    const TAU_LO: f32 = -1.781_782e-5;
+    let k = (radians * INV_TAU + 0.5).floor();
+    let r = (radians - k * TAU_HI) - k * TAU_LO;
+    if r > PI {
+        r - TAU
+    } else if r < -PI {
+        r + TAU
+    } else {
+        r
+    }
+}
+
+/// Sine and cosine of `radians`, giving the same bits on every processor.
+///
+/// Reduces into `[-π/4, π/4]` and evaluates minimax polynomials using `+`, `-` and `*` only.
+#[inline]
+pub fn sin_cos(radians: f32) -> (f32, f32) {
+    const INV_HALF_PI: f32 = 2.0 / PI;
+    // π/2 split into a 12-bit exact high part (3217 / 2048) and the residual.
+    const HALF_PI_HI: f32 = 3217.0 / 2048.0;
+    const HALF_PI_LO: f32 = -4.454_455e-6;
+
+    let q_f = (radians * INV_HALF_PI + 0.5).floor();
+    let u = (radians - q_f * HALF_PI_HI) - q_f * HALF_PI_LO;
+    let u2 = u * u;
+
+    // Odd minimax polynomial for sin on [-π/4, π/4] (max error < 1.5e-7).
+    let s = u * (1.0 + u2 * (-0.166_666_67 + u2 * (0.008_333_334 + u2 * -0.000_198_412_7)));
+    // Even minimax polynomial for cos on [-π/4, π/4] (max error < 1.5e-7).
+    let c =
+        1.0 + u2 * (-0.5 + u2 * (0.041_666_668 + u2 * (-0.001_388_888_9 + u2 * 0.000_024_801_588)));
+
+    let quadrant = (q_f - 4.0 * (q_f * 0.25).floor()) as i32;
+    match quadrant & 3 {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// Sine of `radians`, giving the same bits on every processor.
+#[inline]
+pub fn sin(radians: f32) -> f32 {
+    sin_cos(radians).0
+}
+
+/// Cosine of `radians`, giving the same bits on every processor.
+#[inline]
+pub fn cos(radians: f32) -> f32 {
+    sin_cos(radians).1
+}
+
+/// Four-quadrant arctangent in `[-π, π]`, giving the same bits on every processor.
+#[inline]
+pub fn atan2(y: f32, x: f32) -> f32 {
+    if x == 0.0 && y == 0.0 {
+        return 0.0;
+    }
+    let ax = x.abs();
+    let ay = y.abs();
+    let (mn, mx, swap) = if ay > ax {
+        (ax, ay, true)
+    } else {
+        (ay, ax, false)
+    };
+    let a = mn / mx;
+
+    // Reduce [0, 1] to [-tan(π/8), tan(π/8)] via atan(a) = π/4 + atan((a - 1)/(a + 1)).
+    const TAN_PI_8: f32 = 0.414_213_56;
+    let (t, offset) = if a > TAN_PI_8 {
+        ((a - 1.0) / (a + 1.0), FRAC_PI_4)
+    } else {
+        (a, 0.0)
+    };
+    let t2 = t * t;
+    let r = offset
+        + t * (1.0
+            + t2 * (-0.333_333_34
+                + t2 * (0.2
+                    + t2 * (-0.142_857_15
+                        + t2 * (0.111_111_11 + t2 * (-0.090_909_09 + t2 * 0.076_923_08))))));
+
+    let r = if swap { FRAC_PI_2 - r } else { r };
+    let r = if x < 0.0 { PI - r } else { r };
+    if y < 0.0 { -r } else { r }
+}
+
+/// Arcsine in `[-π/2, π/2]`, giving the same bits on every processor. Inputs outside `[-1, 1]`
+/// are clamped.
+#[inline]
+pub fn asin(x: f32) -> f32 {
+    let clamped = x.clamp(-1.0, 1.0);
+    let abs = clamped.abs();
+    let cos = ((1.0 - abs) * (1.0 + abs)).max(0.0).sqrt();
+    atan2(clamped, cos)
+}
+
+/// Arccosine in `[0, π]`, giving the same bits on every processor. Inputs outside `[-1, 1]` are
+/// clamped.
+#[inline]
+pub fn acos(x: f32) -> f32 {
+    let clamped = x.clamp(-1.0, 1.0);
+    let sin = ((1.0 - clamped) * (1.0 + clamped)).max(0.0).sqrt();
+    atan2(sin, clamped)
+}
+
+/// A unit quaternion turning by `radians` about the unit vector `axis`, deterministic across
+/// processors.
+#[inline]
+pub fn quat_from_axis_angle(axis: Vec3, radians: f32) -> Quat {
+    let (s, c) = sin_cos(0.5 * radians);
+    Quat::new(c, axis.x * s, axis.y * s, axis.z * s)
+}
+
+/// A unit quaternion that turns unit vector `from` onto unit vector `to`, without trigonometry.
+#[inline]
+pub fn quat_between(from: Vec3, to: Vec3) -> Quat {
+    let mid = (from + to) * 0.5;
+    let len_sq = mid.length_sq();
+    if len_sq > 1e-10 {
+        let v = from.cross(mid);
+        let w = from.dot(mid);
+        unit(Quat::new(w, v.x, v.y, v.z))
+    } else {
+        let (perp, _) = square(from);
+        Quat::new(0.0, perp.x, perp.y, perp.z)
+    }
+}
+
+/// Solves a symmetric 2×2 system `[[a00, a01], [a01, a11]] * x = b`. Returns zero if singular.
+#[inline]
+pub fn solve2(a00: f32, a01: f32, a11: f32, b: [f32; 2]) -> [f32; 2] {
+    let det = a00 * a11 - a01 * a01;
+    if det > SINGULAR {
+        let inv = 1.0 / det;
+        [
+            inv * (a11 * b[0] - a01 * b[1]),
+            inv * (-a01 * b[0] + a00 * b[1]),
+        ]
+    } else {
+        [0.0, 0.0]
+    }
+}
+
+/// Solves `m * x = b`. Returns zero if `m` is singular.
+#[inline]
+pub fn solve3(m: &Mat3, b: Vec3) -> Vec3 {
+    let c0 = m.cols[0];
+    let c1 = m.cols[1];
+    let c2 = m.cols[2];
+    let s0 = c1.cross(c2);
+    let det = c0.dot(s0);
+    if det.abs() > SINGULAR {
+        let inv = 1.0 / det;
+        let s1 = c2.cross(c0);
+        let s2 = c0.cross(c1);
+        Vec3::new(inv * s0.dot(b), inv * s1.dot(b), inv * s2.dot(b))
+    } else {
+        Vec3::ZERO
+    }
+}
+
+/// Inverse of `m`, or zero if singular.
+#[inline]
+pub fn invert_or_zero(m: &Mat3) -> Mat3 {
+    let c0 = m.cols[0];
+    let c1 = m.cols[1];
+    let c2 = m.cols[2];
+    let r0 = c1.cross(c2);
+    let det = c0.dot(r0);
+    if det.abs() > SINGULAR {
+        let inv = 1.0 / det;
+        let r1 = c2.cross(c0);
+        let r2 = c0.cross(c1);
+        Mat3::from_cols(r0 * inv, r1 * inv, r2 * inv).transpose()
+    } else {
+        Mat3::ZERO
+    }
+}
+
 /// Where something is and how it is turned.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Pose {
@@ -177,5 +370,106 @@ mod tests {
     fn a_small_turn_turns_the_way_it_says() {
         let q = turned(Quat::IDENTITY, Vec3::new(0.0, 0.01, 0.0));
         assert!(q.rotate_vec(Vec3::Z).x > 0.0099);
+    }
+
+    #[test]
+    fn trig_matches_double_precision_closely() {
+        let mut max_sin = 0.0_f64;
+        let mut max_cos = 0.0_f64;
+        for i in -10_000..=10_000 {
+            let x = i as f32 * 0.01;
+            let (s, c) = sin_cos(x);
+            let xd = f64::from(x);
+            max_sin = max_sin.max((f64::from(s) - xd.sin()).abs());
+            max_cos = max_cos.max((f64::from(c) - xd.cos()).abs());
+            assert_eq!(s, sin(x));
+            assert_eq!(c, cos(x));
+        }
+        assert!(max_sin < 5e-6, "max sin error {max_sin}");
+        assert!(max_cos < 5e-6, "max cos error {max_cos}");
+
+        // Tighter bound on a single turn.
+        let mut turn_err = 0.0_f64;
+        for i in -4096..=4096 {
+            let x = i as f32 * (TAU / 4096.0);
+            let (s, c) = sin_cos(x);
+            let xd = f64::from(x);
+            turn_err = turn_err
+                .max((f64::from(s) - xd.sin()).abs())
+                .max((f64::from(c) - xd.cos()).abs());
+        }
+        assert!(turn_err < 1e-6, "single-turn error {turn_err}");
+    }
+
+    #[test]
+    fn atan2_asin_acos_match_double_precision() {
+        assert_eq!(atan2(0.0, 0.0), 0.0);
+        let mut max_atan2 = 0.0_f64;
+        for i in 0..7200 {
+            let theta = (i as f64 / 7200.0) * core::f64::consts::TAU - core::f64::consts::PI;
+            let y = theta.sin() as f32;
+            let x = theta.cos() as f32;
+            let got = f64::from(atan2(y, x));
+            let want = f64::from(y).atan2(f64::from(x));
+            let mut diff = (got - want).abs();
+            if diff > core::f64::consts::PI {
+                diff = core::f64::consts::TAU - diff;
+            }
+            max_atan2 = max_atan2.max(diff);
+        }
+        assert!(max_atan2 < 1e-6, "max atan2 error {max_atan2}");
+
+        let mut max_asin = 0.0_f64;
+        let mut max_acos = 0.0_f64;
+        for i in -2000..=2000 {
+            let x = i as f32 / 2000.0;
+            let xd = f64::from(x);
+            max_asin = max_asin.max((f64::from(asin(x)) - xd.asin()).abs());
+            max_acos = max_acos.max((f64::from(acos(x)) - xd.acos()).abs());
+        }
+        assert!(max_asin < 1e-6, "max asin error {max_asin}");
+        assert!(max_acos < 1e-6, "max acos error {max_acos}");
+        assert!((asin(1.5) - FRAC_PI_2).abs() < 1e-6);
+        assert!((asin(-1.5) + FRAC_PI_2).abs() < 1e-6);
+        assert!(acos(1.5).abs() < 1e-6);
+        assert!((acos(-1.5) - PI).abs() < 1e-6);
+    }
+
+    #[test]
+    fn unwind_keeps_angles_within_half_a_turn() {
+        for k in -20..=20 {
+            let a = 0.37 + k as f32 * TAU;
+            let u = unwind(a);
+            assert!((-PI..=PI).contains(&u), "{a} -> {u}");
+            assert!((u - 0.37).abs() < 1e-4, "{a} -> {u}");
+        }
+    }
+
+    #[test]
+    fn linear_solvers_and_quat_helpers_work() {
+        let x = solve2(4.0, 1.0, 3.0, [5.0, 4.0]);
+        assert!((4.0 * x[0] + x[1] - 5.0).abs() < 1e-6);
+        assert!((x[0] + 3.0 * x[1] - 4.0).abs() < 1e-6);
+        assert_eq!(solve2(0.0, 0.0, 0.0, [1.0, 2.0]), [0.0, 0.0]);
+
+        let m = Mat3::from_cols(
+            Vec3::new(3.0, 1.0, 0.0),
+            Vec3::new(1.0, 4.0, 1.0),
+            Vec3::new(0.0, 1.0, 5.0),
+        );
+        let b = Vec3::new(2.0, -3.0, 7.0);
+        let s = solve3(&m, b);
+        assert!((m * s).approx_eq(b, 1e-5));
+        let inv = invert_or_zero(&m);
+        assert!((m * inv).approx_eq(Mat3::IDENTITY, 1e-5));
+        assert_eq!(invert_or_zero(&Mat3::ZERO), Mat3::ZERO);
+
+        let a = Vec3::new(1.0, 2.0, 3.0).normalize();
+        let c = Vec3::new(-2.0, 1.0, 0.5).normalize();
+        assert!(quat_between(a, c).rotate_vec(a).approx_eq(c, 1e-5));
+        assert!(quat_between(a, -a).rotate_vec(a).approx_eq(-a, 1e-5));
+
+        let q = quat_from_axis_angle(Vec3::Y, FRAC_PI_2);
+        assert!(q.rotate_vec(Vec3::X).approx_eq(-Vec3::Z, 1e-5));
     }
 }
