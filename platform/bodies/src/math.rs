@@ -124,6 +124,47 @@ pub fn acos(x: f32) -> f32 {
     atan2(sin, clamped)
 }
 
+/// `e` to the power of `x`, giving the same bits on every processor.
+pub fn exp(x: f32) -> f32 {
+    use core::f64::consts::{LN_2, LOG2_E};
+    // Beyond these it is zero or endless.
+    let x = f64::from(x).clamp(-120.0, 120.0);
+    let twos = (x * LOG2_E).round();
+    let rest = x - twos * LN_2;
+    // The series, from its small end.
+    let near = (1..=12)
+        .rev()
+        .fold(1.0, |sum, n| 1.0 + sum * rest / f64::from(n));
+    let twos = f64::from_bits(((1023 + twos as i64) as u64) << 52);
+    (near * twos) as f32
+}
+
+/// The natural logarithm of `x`, giving the same bits on every processor. Of nothing it is endless
+/// below zero, and of less than nothing it is no number.
+pub fn ln(x: f32) -> f32 {
+    use core::f64::consts::{LN_2, SQRT_2};
+    if x <= 0.0 || !x.is_finite() {
+        return match x {
+            0.0 => f32::NEG_INFINITY,
+            f32::INFINITY => x,
+            _ => f32::NAN,
+        };
+    }
+    // In double precision no `f32` is too small to be written like this.
+    let bits = f64::from(x).to_bits();
+    let mut twos = (bits >> 52) as i64 - 1023;
+    let mut part = f64::from_bits(bits & ((1 << 52) - 1) | 1023 << 52);
+    if part > SQRT_2 {
+        part *= 0.5;
+        twos += 1;
+    }
+    let s = (part - 1.0) / (part + 1.0);
+    let sum = (0..9)
+        .rev()
+        .fold(0.0, |sum, n| sum * s * s + 1.0 / f64::from(2 * n + 1));
+    (2.0 * s * sum + twos as f64 * LN_2) as f32
+}
+
 /// A unit quaternion turning by `radians` about the unit vector `axis`, deterministic across
 /// processors.
 #[inline]
@@ -370,6 +411,25 @@ mod tests {
     fn a_small_turn_turns_the_way_it_says() {
         let q = turned(Quat::IDENTITY, Vec3::new(0.0, 0.01, 0.0));
         assert!(q.rotate_vec(Vec3::Z).x > 0.0099);
+    }
+
+    #[test]
+    fn powers_match_double_precision() {
+        for i in -8_000..=8_000 {
+            let x = i as f32 * 0.01;
+            let right = f64::from(x).exp();
+            assert!((f64::from(exp(x)) / right - 1.0).abs() < 1.2e-7, "{x}");
+            let (x, exact) = (exp(x), f64::from(exp(x)).ln());
+            let off = (f64::from(ln(x)) - exact).abs();
+            assert!(off <= 1.2e-7 * exact.abs(), "{x}: {off}");
+        }
+        assert_eq!(
+            (exp(0.0), exp(-200.0), exp(200.0)),
+            (1.0, 0.0, f32::INFINITY)
+        );
+        assert_eq!((ln(1.0), ln(0.0)), (0.0, f32::NEG_INFINITY));
+        assert!(ln(-1.0).is_nan() && ln(f32::NAN).is_nan() && exp(f32::NAN).is_nan());
+        assert!((ln(1e-44) - 1e-44f64.ln() as f32).abs() < 0.1);
     }
 
     #[test]
