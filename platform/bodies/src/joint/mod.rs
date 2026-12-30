@@ -327,7 +327,7 @@ impl Joint {
     pub fn prepare(&mut self, a: &Body, b: &Body, step: &Step) {
         self.common = Common::prepare(a, b, &self.frames, self.softness, step);
         match &mut self.kind {
-            JointKind::Fixed(j) => j.prepare(&self.common, step),
+            JointKind::Fixed(j) => j.prepare(&mut self.common, step),
             JointKind::Ball(j) => j.prepare(&self.common, step),
             JointKind::Hinge(j) => j.prepare(&mut self.common, a, b, step),
             JointKind::Slider(j) => j.prepare(&mut self.common, a, b, step),

@@ -24,6 +24,8 @@ pub struct Fixed {
     linear_spring: Soft,
     angular_spring: Soft,
     inv_i_sum: Mat3,
+    /// From where it is worked out to where the joint is.
+    pin: Vec3,
 }
 
 impl Default for Fixed {
@@ -44,6 +46,7 @@ impl Fixed {
             linear_spring: Soft::RIGID,
             angular_spring: Soft::RIGID,
             inv_i_sum: Mat3::ZERO,
+            pin: Vec3::ZERO,
         }
     }
 
@@ -65,7 +68,29 @@ impl Fixed {
         self.angular_impulse = Vec3::ZERO;
     }
 
-    pub(crate) fn prepare(&mut self, common: &Common, step: &Step) {
+    /// Where a joint without any give is does not matter to the two, only to how much it twists. So
+    /// it is worked out where little turns when it pulls: near the middle of the lighter one. Far
+    /// from both, the smallest turn would be a long way.
+    fn move_in(&mut self, common: &mut Common) {
+        let (a, b) = (common.inv_m_a, common.inv_m_b);
+        let (a, b) = (a.x.max(a.y).max(a.z), b.x.max(b.y).max(b.z));
+        if a + b == 0.0 {
+            return;
+        }
+        // From where the joint is on the first.
+        let to_b = common.delta_centre - common.r_a;
+        let to = (-common.r_a * a + to_b * b) * (1.0 / (a + b));
+        let turned = common.q_b * common.q_a.conjugate();
+        common.r_a += to;
+        common.r_b += turned.rotate_vec(to);
+        self.pin = -to;
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
+        self.pin = Vec3::ZERO;
+        if self.linear_hertz == 0.0 && self.angular_hertz == 0.0 {
+            self.move_in(common);
+        }
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
         self.linear_spring = if self.linear_hertz == 0.0 {
             common.soft
@@ -177,6 +202,7 @@ impl Fixed {
     }
 
     pub(crate) fn load(&self, inv_h: f32) -> (Vec3, Vec3) {
-        (self.linear_impulse * inv_h, self.angular_impulse * inv_h)
+        let (force, torque) = (self.linear_impulse * inv_h, self.angular_impulse * inv_h);
+        (force, torque - self.pin.cross(force))
     }
 }
