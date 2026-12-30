@@ -5,13 +5,10 @@
 //! for elliptical swing-twist limits, 6-DOF joints, gears, racks and pulleys.
 
 mod ball;
-mod coupled;
 mod distance;
 mod fixed;
-mod free;
 mod hinge;
 mod slider;
-mod swing_twist;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
@@ -19,13 +16,10 @@ use crate::math::{Mat3, Pose, Quat, Vec3, invert_or_zero, unit};
 use crate::step::{Soft, Step};
 
 pub use ball::Ball;
-pub use coupled::{Gear, Pulley, RackAndPinion};
 pub use distance::Distance;
 pub use fixed::Fixed;
-pub use free::{AxisMotion, Free};
 pub use hinge::Hinge;
 pub use slider::Slider;
-pub use swing_twist::SwingTwist;
 
 /// Why a joint or its settings could not be accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,11 +156,6 @@ pub enum JointKind {
     Hinge(Hinge),
     Slider(Slider),
     Distance(Distance),
-    SwingTwist(SwingTwist),
-    Free(Box<Free>),
-    Gear(Gear),
-    RackAndPinion(RackAndPinion),
-    Pulley(Pulley),
 }
 
 /// A constraint joining two bodies, or one body (`bodies[1]`) to the world (`bodies[0] == NONE`).
@@ -324,11 +313,6 @@ impl Joint {
             JointKind::Hinge(j) => j.prepare(&mut self.common, step),
             JointKind::Slider(j) => j.prepare(&mut self.common, step),
             JointKind::Distance(j) => j.prepare(&mut self.common, step),
-            JointKind::SwingTwist(j) => j.prepare(&self.common, step),
-            JointKind::Free(j) => j.prepare(&self.common, step),
-            JointKind::Gear(j) => j.prepare(&self.common, step),
-            JointKind::RackAndPinion(j) => j.prepare(&self.common, b.centre, step),
-            JointKind::Pulley(j) => j.prepare(&mut self.common, a.centre, b.centre),
         }
     }
 
@@ -340,11 +324,6 @@ impl Joint {
             JointKind::Hinge(j) => j.warm(&self.common, a, b),
             JointKind::Slider(j) => j.warm(&self.common, a, b),
             JointKind::Distance(j) => j.warm(&self.common, a, b),
-            JointKind::SwingTwist(j) => j.warm(&self.common, a, b),
-            JointKind::Free(j) => j.warm(&self.common, a, b),
-            JointKind::Gear(j) => j.warm(&self.common, a, b),
-            JointKind::RackAndPinion(j) => j.warm(&self.common, a, b),
-            JointKind::Pulley(j) => j.warm(&self.common, a, b),
         }
     }
 
@@ -357,11 +336,6 @@ impl Joint {
             JointKind::Hinge(j) => j.solve(&mut self.common, a, b, step, push),
             JointKind::Slider(j) => j.solve(&mut self.common, a, b, step, push),
             JointKind::Distance(j) => j.solve(&mut self.common, a, b, step, push),
-            JointKind::SwingTwist(j) => j.solve(&self.common, a, b, step, push),
-            JointKind::Free(j) => j.solve(&self.common, a, b, step, push),
-            JointKind::Gear(j) => j.solve(&self.common, a, b, step, push),
-            JointKind::RackAndPinion(j) => j.solve(&self.common, a, b, step, push),
-            JointKind::Pulley(j) => j.solve(&mut self.common, a, b, step, push),
         }
     }
 
@@ -374,11 +348,6 @@ impl Joint {
             JointKind::Hinge(j) => j.load(inv_h),
             JointKind::Slider(j) => j.load(inv_h),
             JointKind::Distance(j) => j.load(&self.common, inv_h),
-            JointKind::SwingTwist(j) => j.load(inv_h),
-            JointKind::Free(j) => j.load(inv_h),
-            JointKind::Gear(j) => j.load(inv_h),
-            JointKind::RackAndPinion(j) => j.load(inv_h),
-            JointKind::Pulley(j) => j.load(inv_h),
         }
     }
 
@@ -394,12 +363,7 @@ impl Joint {
         let fa = a.pose.then(&self.frames[0]);
         let fb = b.pose.then(&self.frames[1]);
         match &self.kind {
-            JointKind::Fixed(_)
-            | JointKind::Ball(_)
-            | JointKind::SwingTwist(_)
-            | JointKind::Free(_)
-            | JointKind::Gear(_)
-            | JointKind::RackAndPinion(_) => 0.0,
+            JointKind::Fixed(_) | JointKind::Ball(_) => 0.0,
             JointKind::Hinge(_) => {
                 let mut qb = fb.turn;
                 if fa.turn.dot(qb) < 0.0 {
@@ -412,9 +376,6 @@ impl Joint {
                 (fb.at - fa.at).dot(axis)
             }
             JointKind::Distance(_) => (fb.at - fa.at).length(),
-            JointKind::Pulley(j) => {
-                (fa.at - j.fixed_a).length() + j.ratio * (fb.at - j.fixed_b).length()
-            }
         }
     }
 
@@ -426,75 +387,6 @@ impl Joint {
             JointKind::Hinge(j) => j.reset_impulses(),
             JointKind::Slider(j) => j.reset_impulses(),
             JointKind::Distance(j) => j.reset_impulses(),
-            JointKind::SwingTwist(j) => j.reset_impulses(),
-            JointKind::Free(j) => j.reset_impulses(),
-            JointKind::Gear(j) => j.reset_impulses(),
-            JointKind::RackAndPinion(j) => j.reset_impulses(),
-            JointKind::Pulley(j) => j.reset_impulses(),
-        }
-    }
-
-    /// Sets or clears the drive of a hinge or slider.
-    pub fn set_drive(&mut self, drive: Option<Drive>) -> Result<(), JointError> {
-        if let Some(d) = &drive {
-            d.check()?;
-        }
-        match &mut self.kind {
-            JointKind::Hinge(h) => {
-                if h.drive != drive {
-                    h.drive_impulse = 0.0;
-                    h.muscle = None;
-                    h.drive = drive;
-                }
-                Ok(())
-            }
-            JointKind::Slider(s) => {
-                if s.drive != drive {
-                    s.drive_impulse = 0.0;
-                    s.drive = drive;
-                }
-                Ok(())
-            }
-            _ => Err(JointError::Invalid("joint does not take a single drive")),
-        }
-    }
-
-    /// Sets or clears the pose muscle of a ball, swing-twist, hinge, or free joint.
-    pub fn set_muscle(&mut self, muscle: Option<Muscle>) -> Result<(), JointError> {
-        if let Some(m) = &muscle {
-            m.check()?;
-        }
-        match &mut self.kind {
-            JointKind::Ball(b) => {
-                b.muscle = muscle;
-                if b.muscle.is_none() {
-                    b.muscle_impulse = Vec3::ZERO;
-                }
-                Ok(())
-            }
-            JointKind::SwingTwist(s) => {
-                s.muscle = muscle;
-                if s.muscle.is_none() {
-                    s.muscle_impulse = Vec3::ZERO;
-                }
-                Ok(())
-            }
-            JointKind::Hinge(h) => {
-                h.drive = None;
-                h.muscle = muscle;
-                if h.muscle.is_none() {
-                    h.drive_impulse = 0.0;
-                }
-                Ok(())
-            }
-            JointKind::Free(f) => {
-                f.muscle = muscle;
-                if f.muscle.is_none() {
-                    f.muscle_impulse = Vec3::ZERO;
-                }
-                Ok(())
-            }
-            _ => Err(JointError::Invalid("joint cannot have a muscle")),
         }
     }
 }
@@ -507,11 +399,6 @@ impl JointKind {
             JointKind::Hinge(j) => j.check(),
             JointKind::Slider(j) => j.check(),
             JointKind::Distance(j) => j.check(),
-            JointKind::SwingTwist(j) => j.check(),
-            JointKind::Free(j) => j.check(),
-            JointKind::Gear(j) => j.check(),
-            JointKind::RackAndPinion(j) => j.check(),
-            JointKind::Pulley(j) => j.check(),
         }
     }
 }

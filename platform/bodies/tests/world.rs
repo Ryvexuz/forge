@@ -1,0 +1,312 @@
+//! Bodies come, go, touch, sleep and wake.
+
+mod common;
+
+use bodies::body::{BodyId, Kind, flag};
+use bodies::collider::Filter;
+use bodies::events::Event;
+use bodies::math::{Pose, Vec3};
+use bodies::world::{Error, NewBody, NewCollider, Weight, World};
+use common::*;
+
+fn asleep(world: &World, body: BodyId) -> bool {
+    !world.body(body).expect("it is there").is_awake()
+}
+
+#[test]
+fn an_old_id_never_names_something_newer() {
+    let mut world = world();
+    let (first, collider) = add(&mut world, &dynamic(at(0.0, 1.0, 0.0)), ball(0.5));
+    world.remove_body(first).unwrap();
+    let (second, _) = add(&mut world, &dynamic(at(0.0, 1.0, 0.0)), ball(0.5));
+    assert_eq!(first.index(), second.index(), "its place is used again");
+    assert!(world.body(first).is_none() && world.collider(collider).is_none());
+    assert_eq!(world.remove_body(first), Err(Error::Unknown));
+    assert_eq!(world.push(first, Vec3::X, None), Err(Error::Unknown));
+    assert!(world.body(second).is_some());
+    world.check();
+}
+
+#[test]
+fn what_cannot_be_used_is_an_error() {
+    let mut world = world();
+    let nan = NewBody {
+        pose: at(f32::NAN, 0.0, 0.0),
+        ..NewBody::default()
+    };
+    assert!(matches!(world.add_body(&nan), Err(Error::Invalid(_))));
+    let body = world.add_body(&dynamic(Pose::IDENTITY)).unwrap();
+    assert!(
+        world
+            .add_collider(body, &NewCollider::new(ball(-1.0)))
+            .is_err()
+    );
+    let heavy = NewCollider {
+        weight: Weight::Mass(f32::INFINITY),
+        ..NewCollider::new(ball(1.0))
+    };
+    assert!(world.add_collider(body, &heavy).is_err());
+    assert!(world.step(0.0).is_err() && world.step(f32::NAN).is_err());
+    assert!(
+        world
+            .set_velocity(body, Vec3::splat(f32::NAN), Vec3::ZERO)
+            .is_err()
+    );
+    let floor = floor(&mut world);
+    assert!(world.push(floor, Vec3::X, None).is_err());
+    world.step(DT).unwrap();
+    world.check();
+}
+
+#[test]
+fn several_colliders_weigh_together() {
+    let mut world = world();
+    let body = world.add_body(&dynamic(Pose::IDENTITY)).unwrap();
+    let mut part = NewCollider::new(ball(0.5));
+    part.weight = Weight::Mass(1.0);
+    let light = world.add_collider(body, &part).unwrap();
+    let mut far = NewCollider::new(bodies::shape::Shape::Sphere(bodies::shape::Sphere {
+        centre: v(4.0, 0.0, 0.0),
+        radius: 0.5,
+    }));
+    far.weight = Weight::Mass(3.0);
+    world.add_collider(body, &far).unwrap();
+    let both = world.body(body).unwrap();
+    assert!((both.inverse_mass - 0.25).abs() < 1e-6);
+    assert!(both.local_centre.approx_eq(v(3.0, 0.0, 0.0), 1e-5));
+    // Two balls of 0.4 m r², and 1 kg at 3 m and 3 kg at 1 m from the middle.
+    let own = 0.4 * 4.0 * 0.25;
+    let [x, y, _] = both.local_inertia.cols;
+    assert!((x.x - own).abs() < 1e-4 && (y.y - (own + 12.0)).abs() < 1e-3);
+    world.remove_collider(light).unwrap();
+    let rest = world.body(body).unwrap();
+    assert!(rest.local_centre.approx_eq(v(4.0, 0.0, 0.0), 1e-5));
+    world.check();
+}
+
+#[test]
+fn a_box_falls_lands_and_sleeps() {
+    let mut world = world();
+    floor(&mut world);
+    let (body, _) = add(
+        &mut world,
+        &dynamic(at(0.0, 2.0, 0.0)),
+        cube(Vec3::splat(0.5)),
+    );
+    let mut began = 0;
+    for _ in 0..200 {
+        world.step(DT).unwrap();
+        world.check();
+        for event in world.events() {
+            if let Event::Began { pair, blow } = event {
+                began += 1;
+                assert!(!pair.sensor);
+                // It fell 1.5 m.
+                assert!((blow.speed - 5.4).abs() < 0.4, "{}", blow.speed);
+                assert!(blow.normal.y.abs() > 0.99 && blow.at.y.abs() < 0.05);
+                assert!(blow.impulse > 1000.0, "{}", blow.impulse);
+            }
+        }
+    }
+    assert_eq!(began, 1);
+    assert!(
+        (height(&world, body) - 0.5).abs() < 0.01,
+        "{}",
+        height(&world, body)
+    );
+    assert!(asleep(&world, body));
+    assert_eq!(world.awake().count(), 0);
+}
+
+/// A stack that sleeps, with its lowest and highest box.
+fn stack(world: &mut World, x: f32, count: usize) -> Vec<BodyId> {
+    let place = |i: usize| at(x, 0.5 + i as f32, 0.0);
+    (0..count)
+        .map(|i| add(world, &dynamic(place(i)), cube(Vec3::splat(0.5))).0)
+        .collect()
+}
+
+#[test]
+fn a_stack_sleeps_as_one_and_wakes_as_one() {
+    let mut world = world();
+    let floor = floor(&mut world);
+    let left = stack(&mut world, -3.0, 4);
+    let right = stack(&mut world, 3.0, 4);
+    steps(&mut world, 120);
+    world.check();
+    assert!(left.iter().chain(&right).all(|&b| asleep(&world, b)));
+    // A push wakes the whole stack, but not the one beside it.
+    world.push(left[3], v(0.0, 1.0, 0.0), None).unwrap();
+    world.check();
+    assert!(left.iter().all(|&b| !asleep(&world, b)));
+    assert!(right.iter().all(|&b| asleep(&world, b)));
+    steps(&mut world, 120);
+    assert!(left.iter().all(|&b| asleep(&world, b)));
+    // So does taking the lowest away, and all that was above comes down.
+    world.remove_body(right[0]).unwrap();
+    steps(&mut world, 120);
+    assert!((height(&world, right[1]) - 0.5).abs() < 0.02);
+    assert!(left.iter().all(|&b| asleep(&world, b)));
+    // And taking away the ground.
+    world.remove_body(floor).unwrap();
+    steps(&mut world, 60);
+    assert!(left.iter().all(|&b| height(&world, b) < 0.0));
+    world.check();
+}
+
+#[test]
+fn what_lands_on_a_sleeping_stack_wakes_it() {
+    let mut world = world();
+    floor(&mut world);
+    let all = stack(&mut world, 0.0, 3);
+    steps(&mut world, 120);
+    assert!(all.iter().all(|&b| asleep(&world, b)));
+    add(&mut world, &dynamic(at(0.0, 5.0, 0.0)), ball(0.3));
+    let mut woken = false;
+    for _ in 0..90 {
+        world.step(DT).unwrap();
+        world.check();
+        woken |= all.iter().all(|&b| !asleep(&world, b));
+    }
+    assert!(woken);
+}
+
+#[test]
+fn a_heap_that_fell_apart_sleeps_in_parts() {
+    let mut world = world();
+    floor(&mut world);
+    let all = stack(&mut world, 0.0, 2);
+    steps(&mut world, 10);
+    // The upper one is thrown to the side, and goes on being pushed about there.
+    world.set_pose(all[1], at(5.0, 0.5, 0.0)).unwrap();
+    for _ in 0..120 {
+        world.push(all[1], v(300.0, 0.0, 0.0), None).unwrap();
+        world.step(DT).unwrap();
+        world.check();
+    }
+    assert!(asleep(&world, all[0]) && !asleep(&world, all[1]));
+}
+
+#[test]
+fn a_moving_platform_carries_and_keeps_awake() {
+    let mut world = world();
+    let platform = NewBody {
+        kind: Kind::Kinematic,
+        velocity: v(1.0, 0.0, 0.0),
+        ..NewBody::default()
+    };
+    let (platform, _) = add(&mut world, &platform, cube(v(2.0, 0.5, 2.0)));
+    let (rider, _) = add(
+        &mut world,
+        &dynamic(at(0.0, 1.0, 0.0)),
+        cube(Vec3::splat(0.5)),
+    );
+    steps(&mut world, 120);
+    world.check();
+    let x = |b| world.body(b).unwrap().pose.at.x;
+    assert!((x(platform) - 2.0).abs() < 0.01, "{}", x(platform));
+    assert!((x(rider) - 2.0).abs() < 0.1, "{}", x(rider));
+    assert!(!asleep(&world, rider));
+    world
+        .set_velocity(platform, Vec3::ZERO, Vec3::ZERO)
+        .unwrap();
+    steps(&mut world, 120);
+    world.check();
+    assert!(asleep(&world, rider) && asleep(&world, platform));
+    // Off again, it takes along what slept on it.
+    world
+        .set_velocity(platform, v(0.0, 1.0, 0.0), Vec3::ZERO)
+        .unwrap();
+    steps(&mut world, 60);
+    assert!(
+        (height(&world, rider) - 2.0).abs() < 0.05,
+        "{}",
+        height(&world, rider)
+    );
+}
+
+#[test]
+fn a_sensor_notices_and_blocks_nothing() {
+    let mut world = world();
+    floor(&mut world);
+    let zone = NewBody {
+        pose: at(0.0, 3.0, 0.0),
+        user: 7,
+        ..NewBody::default()
+    };
+    let zone = world.add_body(&zone).unwrap();
+    let mut sensor = NewCollider::new(cube(Vec3::splat(1.0)));
+    sensor.sensor = true;
+    let sensor = world.add_collider(zone, &sensor).unwrap();
+    let falling = NewBody {
+        user: 9,
+        ..dynamic(at(0.0, 6.0, 0.0))
+    };
+    let (body, _) = add(&mut world, &falling, ball(0.25));
+    let mut told = Vec::new();
+    for _ in 0..120 {
+        world.step(DT).unwrap();
+        world.check();
+        for event in world.events() {
+            match event {
+                Event::Began { pair, .. } if pair.sensor => {
+                    assert_eq!((pair.colliders[0], pair.users), (sensor, [7, 9]));
+                    told.push(("in", height(&world, body)));
+                }
+                Event::Ended { pair } if pair.sensor => told.push(("out", height(&world, body))),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(told.len(), 2, "{told:?}");
+    assert!(
+        told[0].0 == "in" && (told[0].1 - 4.2).abs() < 0.3,
+        "{told:?}"
+    );
+    assert!(told[1].0 == "out" && told[1].1 < 1.9, "{told:?}");
+    assert!((height(&world, body) - 0.25).abs() < 0.01);
+}
+
+#[test]
+fn a_filter_lets_through_and_takes_effect_at_once() {
+    let mut world = world();
+    let floor = floor(&mut world);
+    let ground = world.colliders_of(floor).next().unwrap();
+    let (body, _) = add(
+        &mut world,
+        &dynamic(at(0.0, 0.5, 0.0)),
+        cube(Vec3::splat(0.5)),
+    );
+    steps(&mut world, 120);
+    assert!(asleep(&world, body));
+    let nobody = Filter {
+        meets: 0,
+        ..Filter::default()
+    };
+    world.set_filter(ground, nobody).unwrap();
+    steps(&mut world, 30);
+    world.check();
+    assert!(height(&world, body) < 0.0);
+    world.set_pose(body, at(0.0, 0.6, 0.0)).unwrap();
+    world.set_velocity(body, Vec3::ZERO, Vec3::ZERO).unwrap();
+    world.set_filter(ground, Filter::default()).unwrap();
+    steps(&mut world, 60);
+    assert!((height(&world, body) - 0.5).abs() < 0.01);
+}
+
+#[test]
+fn locked_axes_stay() {
+    let mut world = world();
+    floor(&mut world);
+    let mut upright = dynamic(at(0.0, 3.0, 0.0));
+    upright.locked = 1 | 8 | 16 | 32;
+    let (body, _) = add(&mut world, &upright, cube(v(0.2, 1.0, 0.2)));
+    world
+        .push(body, v(500.0, 0.0, 100.0), Some(v(0.0, 4.0, 0.0)))
+        .unwrap();
+    steps(&mut world, 120);
+    let body = world.body(body).unwrap();
+    assert_eq!((body.flags & flag::LOCKED, body.pose.at.x), (57, 0.0));
+    assert!(body.pose.at.z > 0.1);
+    assert!((body.pose.turn.w.abs() - 1.0).abs() < 1e-5);
+}

@@ -3,14 +3,17 @@
 //! Parts that read and write bodies from several threads, and the vector instructions, need
 //! `unsafe`; it lives in [`simd`], [`shared`] and the solver, and nowhere else.
 
+mod bits;
 pub mod body;
 pub mod broad;
 pub mod collide;
 pub mod collider;
 pub mod contact;
 pub mod distance;
+pub mod events;
 pub mod graph;
 pub mod hull;
+pub mod island;
 pub mod joint;
 pub mod manifold;
 pub mod math;
@@ -23,6 +26,7 @@ pub mod step;
 pub mod sweep;
 pub mod tree;
 pub mod tuning;
+pub mod world;
 
 /// No body, contact, collider, island…: indices are `u32`, and this one is never used.
 pub const NONE: u32 = u32::MAX;

@@ -1,0 +1,442 @@
+//! Adding, removing and changing bodies and colliders.
+
+use super::*;
+use crate::math::{outside, unit};
+
+impl World {
+    pub fn add_body(&mut self, new: &NewBody) -> Result<BodyId, Error> {
+        check_pose(&new.pose)?;
+        need(new.velocity.is_finite() && new.spin.is_finite(), "velocity")?;
+        need(new.gravity_scale.is_finite(), "gravity scale")?;
+        none_below_zero([new.linear_damping, new.angular_damping], "damping")?;
+        none_below_zero([new.sleep_speed, new.sleep_after], "sleep")?;
+        need(new.locked & !flag::LOCKED == 0, "locked axes")?;
+        let pose = Pose::new(new.pose.at, unit(new.pose.turn));
+        let mut flags = new.locked;
+        set(&mut flags, flag::DYNAMIC, new.kind == Kind::Dynamic);
+        set(&mut flags, flag::MAY_SLEEP, new.may_sleep);
+        set(&mut flags, flag::BULLET, new.bullet);
+        let old = self.free_bodies.last();
+        let generation = old.map_or(1, |&i| self.bodies[i as usize].generation + 1);
+        let moves = new.kind != Kind::Static;
+        let body = Body {
+            kind: new.kind,
+            flags,
+            generation,
+            awake: NONE,
+            island: NONE,
+            pose,
+            centre: pose.at,
+            local_centre: Vec3::ZERO,
+            velocity: if moves { new.velocity } else { Vec3::ZERO },
+            spin: if moves { new.spin } else { Vec3::ZERO },
+            force: Vec3::ZERO,
+            torque: Vec3::ZERO,
+            inverse_mass: 0.0,
+            local_inertia: Mat3::ZERO,
+            local_inverse_inertia: Mat3::ZERO,
+            inverse_inertia: Mat3::ZERO,
+            gravity_scale: new.gravity_scale,
+            linear_damping: new.linear_damping,
+            angular_damping: new.angular_damping,
+            last_centre: pose.at,
+            last_turn: pose.turn,
+            inner: 0.0,
+            outer: 0.0,
+            sleep_speed: new.sleep_speed,
+            sleep_after: new.sleep_after,
+            still: 0.0,
+            colliders: Vec::new(),
+            contacts: Vec::new(),
+            joints: Vec::new(),
+            user: new.user,
+        };
+        let index = place(&mut self.bodies, &mut self.free_bodies, body)?;
+        self.enter(index);
+        Ok(self.body_id(index))
+    }
+
+    /// Removes a body with its colliders and joints. What rested on it wakes.
+    pub fn remove_body(&mut self, id: BodyId) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        self.drop_joints(index);
+        while let Some(&collider) = self.bodies[index as usize].colliders.last() {
+            self.take_collider(collider);
+        }
+        self.leave(index);
+        let body = &mut self.bodies[index as usize];
+        body.generation += 1;
+        // A place whose numbers are used up is never given away again.
+        if body.generation < u32::MAX - 1 {
+            self.free_bodies.push(index);
+        }
+        Ok(())
+    }
+
+    pub fn add_collider(&mut self, body: BodyId, new: &NewCollider) -> Result<ColliderId, Error> {
+        let owner = self.find_body(body)?;
+        new.shape.check()?;
+        check_material(&new.material)?;
+        let mass = weigh(&new.shape, new.weight)?;
+        let old = self.free_colliders.last();
+        let generation = old.map_or(1, |&i| self.colliders[i as usize].generation + 1);
+        let collider = Collider {
+            shape: new.shape.clone(),
+            mass,
+            material: new.material,
+            filter: new.filter,
+            body: owner,
+            generation,
+            sensor: new.sensor,
+            leaf: NONE,
+            fat: Aabb::EMPTY,
+            margin: 0.0,
+            user: new.user,
+        };
+        let index = place(&mut self.colliders, &mut self.free_colliders, collider)?;
+        self.bodies[owner as usize].colliders.push(index);
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        self.show(index);
+        Ok(self.collider_id(index))
+    }
+
+    /// Takes a collider off its body, which then weighs less. What rested on it wakes.
+    pub fn remove_collider(&mut self, id: ColliderId) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        let owner = self.colliders[index as usize].body;
+        self.take_collider(index);
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        Ok(())
+    }
+
+    fn take_collider(&mut self, index: u32) {
+        let owner = self.colliders[index as usize].body;
+        self.drop_contacts(owner, |contact| contact.colliders.contains(&index));
+        self.hide(index);
+        self.bodies[owner as usize]
+            .colliders
+            .retain(|&c| c != index);
+        let collider = &mut self.colliders[index as usize];
+        collider.generation += 1;
+        if collider.generation < u32::MAX - 1 {
+            self.free_colliders.push(index);
+        }
+    }
+
+    /// Puts a body somewhere else at once, without touching what lies between.
+    pub fn set_pose(&mut self, id: BodyId, pose: Pose) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        check_pose(&pose)?;
+        self.wake_touching(index);
+        self.wake_body(index);
+        let body = &mut self.bodies[index as usize];
+        body.pose = Pose::new(pose.at, unit(pose.turn));
+        body.centre = body.pose.point(body.local_centre);
+        body.last_centre = body.centre;
+        body.last_turn = body.pose.turn;
+        body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
+        self.show_again(index);
+        Ok(())
+    }
+
+    /// Sets the speed of the centre of mass and the rate of turning. A kinematic body keeps them.
+    pub fn set_velocity(&mut self, id: BodyId, velocity: Vec3, spin: Vec3) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        need(velocity.is_finite() && spin.is_finite(), "velocity")?;
+        let body = &self.bodies[index as usize];
+        need(body.kind != Kind::Static, "velocity of something static")?;
+        if body.kind == Kind::Kinematic && (velocity, spin) != (body.velocity, body.spin) {
+            self.wake_touching(index);
+        }
+        self.wake_body(index);
+        let body = &mut self.bodies[index as usize];
+        (body.velocity, body.spin) = (velocity, spin);
+        Ok(())
+    }
+
+    pub fn set_kind(&mut self, id: BodyId, kind: Kind) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        let body = &self.bodies[index as usize];
+        let moved = (body.velocity, body.spin);
+        if body.kind == kind {
+            return Ok(());
+        }
+        // Whom it collides with depends on what it is.
+        self.drop_contacts(index, |_| true);
+        self.hide_all(index);
+        for i in 0..self.bodies[index as usize].joints.len() {
+            self.let_go_joint(self.bodies[index as usize].joints[i]);
+        }
+        self.leave(index);
+        let body = &mut self.bodies[index as usize];
+        body.kind = kind;
+        set(&mut body.flags, flag::DYNAMIC, kind == Kind::Dynamic);
+        if kind != Kind::Static {
+            (body.velocity, body.spin) = moved;
+        }
+        self.weigh_body(index);
+        self.enter(index);
+        self.show_all(index);
+        self.hold_joints(index);
+        Ok(())
+    }
+
+    /// Which axes of the world it may not move along or turn about, as in [`NewBody::locked`].
+    pub fn set_locked(&mut self, id: BodyId, locked: u32) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        need(locked & !flag::LOCKED == 0, "locked axes")?;
+        let body = &mut self.bodies[index as usize];
+        body.flags = body.flags & !flag::LOCKED | locked;
+        self.weigh_body(index);
+        self.wake_body(index);
+        Ok(())
+    }
+
+    /// Whether it may sleep, and when. It does not wake it unless it may no longer sleep.
+    pub fn set_sleep(
+        &mut self,
+        id: BodyId,
+        may: bool,
+        speed: f32,
+        after: f32,
+    ) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        none_below_zero([speed, after], "sleep")?;
+        let body = &mut self.bodies[index as usize];
+        (body.sleep_speed, body.sleep_after) = (speed, after);
+        set(&mut body.flags, flag::MAY_SLEEP, may);
+        if !may {
+            self.wake_body(index);
+        }
+        Ok(())
+    }
+
+    /// How much the air brakes it. It does not wake it.
+    pub fn set_damping(&mut self, id: BodyId, linear: f32, angular: f32) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        none_below_zero([linear, angular], "damping")?;
+        let body = &mut self.bodies[index as usize];
+        (body.linear_damping, body.angular_damping) = (linear, angular);
+        Ok(())
+    }
+
+    pub fn set_gravity_scale(&mut self, id: BodyId, scale: f32) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        need(scale.is_finite(), "gravity scale")?;
+        self.bodies[index as usize].gravity_scale = scale;
+        self.wake_body(index);
+        Ok(())
+    }
+
+    /// Whether it is swept against what moves too.
+    pub fn set_bullet(&mut self, id: BodyId, bullet: bool) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        set(&mut self.bodies[index as usize].flags, flag::BULLET, bullet);
+        Ok(())
+    }
+
+    pub fn set_user(&mut self, id: BodyId, user: u64) -> Result<(), Error> {
+        let index = self.find_body(id)?;
+        self.bodies[index as usize].user = user;
+        Ok(())
+    }
+
+    pub fn set_material(&mut self, id: ColliderId, material: Material) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        check_material(&material)?;
+        self.colliders[index as usize].material = material;
+        let owner = self.colliders[index as usize].body;
+        // Contacts that are kept would go on with the old one.
+        self.forget_contacts(owner);
+        self.wake_touching(owner);
+        self.wake_body(owner);
+        Ok(())
+    }
+
+    /// Whom it collides with from now on.
+    pub fn set_filter(&mut self, id: ColliderId, filter: Filter) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        let owner = self.colliders[index as usize].body;
+        self.drop_contacts(owner, |contact| contact.colliders.contains(&index));
+        self.hide(index);
+        self.colliders[index as usize].filter = filter;
+        self.show(index);
+        self.wake_body(owner);
+        Ok(())
+    }
+
+    pub fn set_weight(&mut self, id: ColliderId, weight: Weight) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        let collider = &mut self.colliders[index as usize];
+        collider.mass = weigh(&collider.shape, weight)?;
+        let owner = collider.body;
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        Ok(())
+    }
+
+    /// Pushes a dynamic body all through the next step, in newtons, at a point of the world or else at
+    /// the centre of mass.
+    pub fn add_force(&mut self, id: BodyId, force: Vec3, at: Option<Vec3>) -> Result<(), Error> {
+        let body = self.pushed(id, force, at)?;
+        body.force += force;
+        if let Some(at) = at {
+            body.torque += (at - body.centre).cross(force);
+        }
+        Ok(())
+    }
+
+    /// Turns a dynamic body all through the next step, in newton metres.
+    pub fn add_torque(&mut self, id: BodyId, torque: Vec3) -> Result<(), Error> {
+        self.pushed(id, torque, None)?.torque += torque;
+        Ok(())
+    }
+
+    /// Pushes a dynamic body at once, in newton seconds, at a point of the world or else at the centre
+    /// of mass.
+    pub fn push(&mut self, id: BodyId, impulse: Vec3, at: Option<Vec3>) -> Result<(), Error> {
+        let body = self.pushed(id, impulse, at)?;
+        body.velocity += impulse * body.inverse_mass;
+        if let Some(at) = at {
+            let turn = (at - body.centre).cross(impulse);
+            body.spin += body.inverse_inertia.mul_vec3(turn);
+        }
+        Ok(())
+    }
+
+    /// Turns a dynamic body at once, in newton metre seconds.
+    pub fn turn(&mut self, id: BodyId, impulse: Vec3) -> Result<(), Error> {
+        let body = self.pushed(id, impulse, None)?;
+        body.spin += body.inverse_inertia.mul_vec3(impulse);
+        Ok(())
+    }
+
+    /// A dynamic body that is about to be pushed, awake.
+    fn pushed(&mut self, id: BodyId, by: Vec3, at: Option<Vec3>) -> Result<&mut Body, Error> {
+        let index = self.find_body(id)?;
+        need(by.is_finite() && at.is_none_or(Vec3::is_finite), "push")?;
+        let dynamic = self.bodies[index as usize].kind == Kind::Dynamic;
+        need(dynamic, "push of something that is not dynamic")?;
+        self.wake_body(index);
+        Ok(&mut self.bodies[index as usize])
+    }
+
+    /// Adds up what the colliders weigh.
+    fn weigh_body(&mut self, index: u32) {
+        let body = &mut self.bodies[index as usize];
+        let parts = body.colliders.iter().map(|&c| &self.colliders[c as usize]);
+        let (mut mass, mut centre) = (0.0, Vec3::ZERO);
+        if body.kind == Kind::Dynamic {
+            for part in parts.clone() {
+                mass += part.mass.mass;
+                centre += part.mass.centre * part.mass.mass;
+            }
+        }
+        let had_mass = body.inverse_mass > 0.0;
+        body.inverse_mass = if mass > 0.0 { 1.0 / mass } else { 0.0 };
+        body.local_centre = centre * body.inverse_mass;
+        body.local_inertia = Mat3::ZERO;
+        (body.inner, body.outer) = (f32::INFINITY, 0.0);
+        for part in parts {
+            let (inner, outer) = part.shape.inner_and_outer(body.local_centre);
+            body.inner = body.inner.min(inner);
+            body.outer = body.outer.max(outer);
+            if mass > 0.0 {
+                let away = part.mass.centre - body.local_centre;
+                let inertia = add(&part.mass.inertia, &at_distance(part.mass.mass, away));
+                body.local_inertia = add(&body.local_inertia, &inertia);
+            }
+        }
+        if body.colliders.is_empty() {
+            body.inner = 0.0;
+        }
+        let may_turn = body.flags & TURNS != TURNS;
+        let inverse = body.local_inertia.inverse().filter(|_| may_turn);
+        body.local_inverse_inertia = inverse.unwrap_or(Mat3::ZERO);
+        body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
+        let tumbles = inverse.is_some() && uneven(&body.local_inertia);
+        set(&mut body.flags, flag::GYROSCOPIC, tumbles);
+        let old = std::mem::replace(&mut body.centre, body.pose.point(body.local_centre));
+        body.last_centre = body.centre;
+        if had_mass {
+            // The same movement, told of another point.
+            body.velocity += body.spin.cross(body.centre - old);
+        }
+        // Points are kept by how far they are from the centre.
+        self.forget_contacts(index);
+    }
+}
+
+/// The locks that together leave nothing to turn about.
+const TURNS: u32 = 0b11_1000;
+
+fn set(flags: &mut u32, bit: u32, on: bool) {
+    *flags = if on { *flags | bit } else { *flags & !bit };
+}
+
+fn check_pose(pose: &Pose) -> Result<(), Error> {
+    let turn = pose.turn.norm_sq();
+    need(pose.at.is_finite(), "position")?;
+    need(turn.is_finite() && turn > 1e-12, "rotation")
+}
+
+fn none_below_zero(all: [f32; 2], what: &'static str) -> Result<(), Error> {
+    need(all.iter().all(|x| x.is_finite() && *x >= 0.0), what)
+}
+
+fn check_material(material: &Material) -> Result<(), Error> {
+    none_below_zero([material.friction, material.rolling], "friction")?;
+    need((0.0..=1.0).contains(&material.bounce), "bounce")?;
+    need(material.belt.is_finite(), "belt")
+}
+
+fn weigh(shape: &Shape, weight: Weight) -> Result<Mass, Error> {
+    let mass = match weight {
+        Weight::Density(density) => {
+            none_below_zero([density, 0.0], "density")?;
+            shape.mass(density)
+        }
+        Weight::Mass(mass) => {
+            none_below_zero([mass, 0.0], "mass")?;
+            let solid = shape.mass(1.0).mass;
+            need(
+                solid > 0.0 || mass == 0.0,
+                "mass of something without a volume",
+            )?;
+            shape.mass(if mass > 0.0 { mass / solid } else { 0.0 })
+        }
+        Weight::Exact(mass) => mass,
+    };
+    let [a, b, c] = mass.inertia.cols;
+    let finite = [a, b, c, mass.centre].iter().all(|v| v.is_finite()) && mass.mass.is_finite();
+    let fine = finite && [mass.mass, a.x, b.y, c.z].iter().all(|&v| v >= 0.0);
+    need(fine, "mass").map(|()| mass)
+}
+
+fn add(a: &Mat3, b: &Mat3) -> Mat3 {
+    Mat3 {
+        cols: std::array::from_fn(|i| a.cols[i] + b.cols[i]),
+    }
+}
+
+/// The inertia of a point that far from the axes.
+fn at_distance(mass: f32, away: Vec3) -> Mat3 {
+    let whole = Mat3::from_diagonal(Vec3::splat(away.length_sq()));
+    let parts = [away.x, away.y, away.z];
+    Mat3 {
+        cols: std::array::from_fn(|i| (whole.cols[i] - away * parts[i]) * mass),
+    }
+}
+
+/// Whether the three moments differ by more than a fifth or so, after Box3D. Below that nobody sees
+/// how a spinning body tumbles by itself, and it is work for the solver.
+fn uneven(inertia: &Mat3) -> bool {
+    let [a, b, c] = inertia.cols;
+    let mean = (a.x + b.y + c.z) / 3.0;
+    let off = b.x * b.x + c.x * c.x + c.y * c.y;
+    let along = [a.x, b.y, c.z].map(|v| (v - mean) * (v - mean));
+    let apart = along[0] + along[1] + along[2] + 2.0 * off;
+    2.0 * apart > 3.0 * 0.04 * mean * mean
+}

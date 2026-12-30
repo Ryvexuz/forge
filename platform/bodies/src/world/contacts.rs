@@ -1,0 +1,298 @@
+//! Contacts: from two boxes that overlap to bodies that hold each other, and back.
+
+use super::joints::held_apart;
+use super::*;
+use crate::contact::flag;
+use crate::events::{Blow, Pair};
+use crate::manifold::{Cache, Manifold};
+use crate::math::{Quat, boxed};
+
+/// The box that a collider needs in the tree: whoever comes that near gets a contact.
+pub(super) fn near(shape: &Shape, pose: &Pose) -> Aabb {
+    boxed(shape.bounds(), pose).expand(tuning::SPECULATIVE)
+}
+
+impl World {
+    /// Puts a collider into the tree.
+    pub(super) fn show(&mut self, index: u32) {
+        let collider = &mut self.colliders[index as usize];
+        let body = &self.bodies[collider.body as usize];
+        let bounds = collider.shape.bounds();
+        let size = (bounds.max - bounds.min).length() * 0.5;
+        // What stands never moves out of its box. A little is needed for sweeping.
+        collider.margin = match body.kind {
+            Kind::Static => tuning::SPECULATIVE,
+            _ => tuning::BOX_MARGIN.min(tuning::BOX_MARGIN_PART * size),
+        };
+        collider.fat = near(&collider.shape, &body.pose).expand(collider.margin);
+        collider.leaf = self.broad.insert(body.kind, collider.fat, index);
+    }
+
+    pub(super) fn hide(&mut self, index: u32) {
+        let leaf = std::mem::replace(&mut self.colliders[index as usize].leaf, NONE);
+        self.broad.remove(leaf);
+    }
+
+    pub(super) fn show_all(&mut self, body: u32) {
+        for i in 0..self.bodies[body as usize].colliders.len() {
+            self.show(self.bodies[body as usize].colliders[i]);
+        }
+    }
+
+    pub(super) fn hide_all(&mut self, body: u32) {
+        for i in 0..self.bodies[body as usize].colliders.len() {
+            self.hide(self.bodies[body as usize].colliders[i]);
+        }
+    }
+
+    /// Another place in the tree for a body that is somewhere else now.
+    pub(super) fn show_again(&mut self, body: u32) {
+        let body = &self.bodies[body as usize];
+        for &index in &body.colliders {
+            let collider = &mut self.colliders[index as usize];
+            collider.fat = near(&collider.shape, &body.pose).expand(collider.margin);
+            self.broad.set(collider.leaf, collider.fat);
+        }
+    }
+
+    /// Makes contacts for the pairs that are new. Looks at boxes only.
+    pub(super) fn find_pairs(&mut self) {
+        let (colliders, bodies, contacts) = (&self.colliders, &self.bodies, &self.contacts);
+        let joints = &self.joints;
+        let pairs = self.broad.pairs(&self.config.pool, |a, b| {
+            let owners = [a, b].map(|c| colliders[c as usize].body);
+            wanted(a, b, colliders, bodies)
+                && !known(a, b, colliders, bodies, contacts)
+                && !held_apart(owners[0], owners[1], bodies, joints)
+        });
+        for &(a, b) in pairs {
+            let contact = new_contact(a, b, &self.colliders, &self.bodies);
+            let index = match self.free_contacts.pop() {
+                Some(index) => {
+                    self.contacts[index as usize] = contact;
+                    index
+                }
+                None => {
+                    self.contacts.push(contact);
+                    self.contacts.len() as u32 - 1
+                }
+            };
+            let contact = &mut self.contacts[index as usize];
+            let mut awake = false;
+            for (side, body) in contact.bodies.into_iter().enumerate() {
+                let body = &mut self.bodies[body as usize];
+                contact.in_body[side] = body.contacts.len() as u32;
+                body.contacts.push(index);
+                awake |= body.is_awake();
+            }
+            if awake {
+                self.awake_contacts.add(index);
+            }
+        }
+    }
+
+    /// Ends all contacts of a body that `which` picks, and wakes whom they touched.
+    pub(super) fn drop_contacts(&mut self, body: u32, which: impl Fn(&Contact) -> bool) {
+        let mut i = self.bodies[body as usize].contacts.len();
+        while i > 0 {
+            i -= 1;
+            let index = self.bodies[body as usize].contacts[i];
+            let contact = &self.contacts[index as usize];
+            if which(contact) {
+                let held = contact.is_touching() && contact.flags & flag::SENSOR == 0;
+                let bodies = contact.bodies;
+                if let Some(ended) = self.drop_contact(index) {
+                    self.waiting.push(ended);
+                }
+                if held {
+                    bodies.into_iter().for_each(|body| self.stir(body));
+                }
+            }
+        }
+    }
+
+    /// Ends a contact for good. Wakes nobody.
+    pub(super) fn drop_contact(&mut self, index: u32) -> Option<Event> {
+        let ended = self.contacts[index as usize].is_touching().then(|| {
+            self.part(index);
+            Event::Ended {
+                pair: self.pair(index),
+            }
+        });
+        let contact = &mut self.contacts[index as usize];
+        contact.flags = 0;
+        contact.surface = None;
+        let (bodies, places) = (contact.bodies, contact.in_body);
+        contact.colliders = [NONE; 2];
+        for (body, place) in bodies.into_iter().zip(places) {
+            let list = &mut self.bodies[body as usize].contacts;
+            list.swap_remove(place as usize);
+            if let Some(&moved) = list.get(place as usize) {
+                let moved = &mut self.contacts[moved as usize];
+                let side = usize::from(moved.bodies[0] != body);
+                moved.in_body[side] = place;
+            }
+        }
+        self.awake_contacts.remove(index);
+        self.free_contacts.push(index);
+        ended
+    }
+
+    /// The two began to touch: they wake each other, and are one island from now on.
+    pub(super) fn join(&mut self, index: u32) {
+        let contact = &self.contacts[index as usize];
+        if contact.flags & flag::SENSOR != 0 {
+            return;
+        }
+        let bodies = contact.bodies;
+        for body in bodies {
+            if !self.bodies[body as usize].is_awake() {
+                self.stir(body);
+            }
+        }
+        let [a, b] = bodies.map(|body| self.bodies[body as usize].island);
+        if a != NONE && b != NONE {
+            self.islands.join(a, b, &mut self.bodies);
+        }
+        self.hold(index);
+    }
+
+    /// The two no longer touch.
+    pub(super) fn part(&mut self, index: u32) {
+        self.let_go(index);
+        let contact = &self.contacts[index as usize];
+        let [a, b] = contact.bodies.map(|body| self.bodies[body as usize].island);
+        if contact.flags & flag::SENSOR == 0 && a != NONE && b != NONE {
+            self.islands.part(a);
+        }
+    }
+
+    /// Gives a contact to the solver, if it touches and is not there.
+    pub(super) fn hold(&mut self, index: u32) {
+        let contact = &self.contacts[index as usize];
+        if contact.is_touching() && contact.flags & flag::SENSOR == 0 && contact.colour == NONE {
+            (self.graph).add_contact(&mut self.contacts, index, &self.bodies);
+        }
+    }
+
+    /// Takes it back.
+    pub(super) fn let_go(&mut self, index: u32) {
+        (self.graph).remove_contact(&mut self.contacts, index, &self.bodies);
+    }
+
+    /// Has all points of a body worked out anew.
+    pub(super) fn forget_contacts(&mut self, body: u32) {
+        for &contact in &self.bodies[body as usize].contacts {
+            self.contacts[contact as usize].flags &= !flag::KNOWN;
+        }
+    }
+
+    pub(super) fn pair(&self, index: u32) -> Pair {
+        let contact = &self.contacts[index as usize];
+        let sensor = contact.flags & flag::SENSOR != 0;
+        let [a, b] = contact.colliders;
+        let second = sensor && !self.colliders[a as usize].sensor;
+        let colliders = if second { [b, a] } else { [a, b] };
+        Pair {
+            colliders: colliders.map(|c| self.collider_id(c)),
+            users: colliders.map(|c| {
+                let owner = self.colliders[c as usize].body;
+                self.bodies[owner as usize].user
+            }),
+            sensor,
+        }
+    }
+
+    /// Goes through what `changed` says of the contacts in `which`, in the order of their numbers.
+    pub(super) fn settle(&mut self, which: &[u32], changed: &[u8]) {
+        self.begun.clear();
+        for (&index, &changed) in which.iter().zip(changed) {
+            if changed == 0 {
+                continue;
+            }
+            let flags = self.contacts[index as usize].flags;
+            if flags & flag::BEGAN != 0 {
+                self.join(index);
+                self.begun.push((self.events.len() as u32, index));
+                let (pair, blow) = (self.pair(index), Blow::default());
+                self.events.push(Event::Began { pair, blow });
+            } else if flags & flag::ENDED != 0 {
+                self.part(index);
+                let pair = self.pair(index);
+                self.events.push(Event::Ended { pair });
+            }
+            if flags & flag::APART != 0 {
+                self.drop_contact(index);
+            }
+        }
+    }
+
+    /// Once the solver was there, how hard those met that began to touch.
+    pub(super) fn tell_blows(&mut self) {
+        for &(event, contact) in &self.begun {
+            let contact = &self.contacts[contact as usize];
+            if let Event::Began { pair, blow } = &mut self.events[event as usize]
+                && !pair.sensor
+            {
+                *blow = Blow::of(contact, &self.bodies);
+            }
+        }
+    }
+}
+
+/// Whether two colliders would do anything if they touched.
+fn wanted(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> bool {
+    let [a, b] = [a, b].map(|c| &colliders[c as usize]);
+    let kinds = [a, b].map(|c| bodies[c.body as usize].kind);
+    let sensor = a.sensor || b.sensor;
+    a.body != b.body
+        && !(a.sensor && b.sensor)
+        // Two of which neither can be pushed only matter to a sensor.
+        && (sensor || kinds.contains(&Kind::Dynamic))
+        && a.filter.lets(&b.filter)
+}
+
+/// Whether there is a contact between them already.
+fn known(a: u32, b: u32, colliders: &[Collider], bodies: &[Body], contacts: &[Contact]) -> bool {
+    let [one, two] = [a, b].map(|c| &bodies[colliders[c as usize].body as usize].contacts);
+    let fewer = if one.len() < two.len() { one } else { two };
+    fewer.iter().any(|&contact| {
+        let pair = contacts[contact as usize].colliders;
+        pair == [a, b] || pair == [b, a]
+    })
+}
+
+fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Contact {
+    // `a` is the lower one. See `shape.rs` for who is first.
+    let ranks = [a, b].map(|c| colliders[c as usize].shape.rank());
+    let pair = if ranks[1] > ranks[0] { [b, a] } else { [a, b] };
+    let [first, second] = pair.map(|c| &colliders[c as usize]);
+    let owners = [first.body, second.body];
+    let mut flags = 0;
+    if first.sensor || second.sensor {
+        flags |= flag::SENSOR;
+    }
+    if owners
+        .iter()
+        .any(|&b| bodies[b as usize].kind != Kind::Dynamic)
+    {
+        flags |= flag::FIXED;
+    }
+    Contact {
+        colliders: pair,
+        bodies: owners,
+        flags,
+        colour: NONE,
+        place: NONE,
+        in_body: [NONE; 2],
+        friction: 0.0,
+        bounce: 0.0,
+        rolling: 0.0,
+        belt: Vec3::ZERO,
+        then: Pose::IDENTITY,
+        turns: [Quat::IDENTITY; 2],
+        cache: Cache::Nothing,
+        manifold: Manifold::default(),
+        surface: None,
+    }
+}

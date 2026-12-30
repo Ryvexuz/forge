@@ -1,0 +1,66 @@
+//! What a step tells the game.
+
+use crate::body::Body;
+use crate::collider::ColliderId;
+use crate::contact::Contact;
+use crate::math::Vec3;
+use crate::world::JointId;
+
+/// Two colliders, and what the game calls their bodies. Of a sensor and what it noticed, the sensor
+/// is first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pair {
+    pub colliders: [ColliderId; 2],
+    pub users: [u64; 2],
+    pub sensor: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Event {
+    /// They touch since this step.
+    Began { pair: Pair, blow: Blow },
+    /// They no longer do, or one of them is gone.
+    Ended { pair: Pair },
+    /// It held more than it can, with so many newtons and newton metres, and is gone.
+    Broke {
+        joint: JointId,
+        user: u64,
+        force: f32,
+        torque: f32,
+    },
+}
+
+/// How two met. All zero for sensors.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Blow {
+    /// Where they pushed most, in the world.
+    pub at: Vec3,
+    /// Of length one, from the first to the second.
+    pub normal: Vec3,
+    /// Newton seconds along the normal in the whole step.
+    pub impulse: f32,
+    /// How fast they closed in along the normal before the step, in metres per second. Zero if they
+    /// did not.
+    pub speed: f32,
+}
+
+impl Blow {
+    /// After the solver was there.
+    pub fn of(contact: &Contact, bodies: &[Body]) -> Self {
+        let mut blow = Self::default();
+        let mut most = -1.0;
+        let centre = bodies[contact.bodies[0] as usize].last_centre;
+        for manifold in contact.manifolds() {
+            for point in manifold.points() {
+                blow.impulse += point.total;
+                blow.speed = blow.speed.max(-point.speed);
+                if point.total > most {
+                    most = point.total;
+                    blow.at = centre + point.a;
+                    blow.normal = manifold.normal;
+                }
+            }
+        }
+        blow
+    }
+}

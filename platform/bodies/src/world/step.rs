@@ -1,0 +1,364 @@
+//! One step, in the order of `DESIGN.md`.
+
+use std::time::Instant;
+
+use super::contacts::near;
+use super::*;
+use crate::contact::flag as contact;
+use crate::refresh::refresh;
+use crate::shared::each_of;
+use crate::solver::{self, Solving};
+use crate::step::Step;
+
+/// Contacts and bodies that go to a thread at once.
+const CONTACTS: usize = 32;
+const BODIES: usize = 64;
+/// Bodies of islands that are looked through in one step for whether they fell apart. One island is
+/// looked through however large it is.
+const SPLIT: usize = 1000;
+
+/// What a step needs and the next one can use again.
+#[derive(Debug, Default)]
+pub(super) struct Scratch {
+    contacts: Vec<u32>,
+    changed: Vec<u8>,
+    bodies: Vec<Finished>,
+    left: Vec<u32>,
+    done: Vec<()>,
+    boxes: Vec<(u32, Aabb)>,
+    islands: Vec<Resting>,
+    could_split: Vec<(f32, u32)>,
+    solver: solver::Scratch,
+}
+
+/// None of it matters to the result.
+impl Clone for Scratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// How one body came out of the step.
+#[derive(Debug, Clone, Copy, Default)]
+struct Finished {
+    /// For how long it was still, or below zero if not long enough to sleep.
+    still: f32,
+    island: u32,
+    /// One of its colliders left its box in the tree.
+    left: bool,
+}
+
+/// What the bodies of an island say about sleeping.
+#[derive(Debug, Clone, Copy)]
+struct Resting {
+    all: bool,
+    longest: f32,
+}
+
+/// Milliseconds of each part of the last step.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Times {
+    pub pairs: f32,
+    pub collide: f32,
+    pub settle: f32,
+    pub solve: f32,
+    pub finish: f32,
+    pub sweep: f32,
+    pub boxes: f32,
+    pub sleep: f32,
+}
+
+impl Times {
+    pub fn all(&self) -> [(&'static str, f32); 8] {
+        [
+            ("pairs", self.pairs),
+            ("collide", self.collide),
+            ("settle", self.settle),
+            ("solve", self.solve),
+            ("finish", self.finish),
+            ("sweep", self.sweep),
+            ("boxes", self.boxes),
+            ("sleep", self.sleep),
+        ]
+    }
+}
+
+struct Clock(Instant);
+
+impl Clock {
+    fn lap(&mut self) -> f32 {
+        let now = Instant::now();
+        let ms = (now - self.0).as_secs_f32() * 1000.0;
+        self.0 = now;
+        ms
+    }
+}
+
+impl World {
+    /// Goes on by `dt` seconds. The same for every step is best.
+    pub fn step(&mut self, dt: f32) -> Result<(), Error> {
+        need(dt.is_finite() && dt > 0.0, "time step")?;
+        let pool = self.config.pool.clone();
+        if pool.size() > 1 {
+            // All of it on one of its threads, so that the others need not be called from outside
+            // for each part.
+            pool.run(|| self.advance(dt));
+        } else {
+            self.advance(dt);
+        }
+        Ok(())
+    }
+
+    /// How long the last step took, part by part.
+    pub fn times(&self) -> &Times {
+        &self.times
+    }
+
+    fn advance(&mut self, dt: f32) {
+        let step = Step::new(dt, self.config.substeps, self.config.gravity);
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let mut clock = Clock(Instant::now());
+        self.events.clear();
+        self.events.append(&mut self.waiting);
+
+        self.find_pairs();
+        self.times.pairs = clock.lap();
+        self.collide(&mut scratch);
+        self.times.collide = clock.lap();
+        self.settle(&scratch.contacts, &scratch.changed);
+        self.sort_awake();
+        self.times.settle = clock.lap();
+        solver::solve(Solving {
+            step: &step,
+            pool: &self.config.pool,
+            bodies: &mut self.bodies,
+            awake: &self.awake,
+            contacts: &mut self.contacts,
+            graph: &self.graph,
+            scratch: &mut scratch.solver,
+        });
+        self.tell_blows();
+        self.break_joints(&step);
+        self.times.solve = clock.lap();
+        self.finish(dt, &mut scratch);
+        self.times.finish = clock.lap();
+        self.move_boxes(&mut scratch);
+        self.times.boxes = clock.lap();
+        self.fall_asleep(&mut scratch);
+        self.times.sleep = clock.lap();
+        self.scratch = scratch;
+    }
+
+    /// Finds the points of all awake contacts.
+    fn collide(&mut self, scratch: &mut Scratch) {
+        scratch.contacts.clear();
+        scratch.contacts.extend(self.awake_contacts.iter());
+        let (colliders, bodies) = (&self.colliders, &self.bodies);
+        each_of(
+            &self.config.pool,
+            &mut self.contacts,
+            &scratch.contacts,
+            &mut scratch.changed,
+            CONTACTS,
+            |one| {
+                let pair = one.colliders.map(|c| &colliders[c as usize]);
+                refresh(one, pair, one.bodies.map(|b| &bodies[b as usize]));
+                let changed = contact::BEGAN | contact::ENDED | contact::APART;
+                u8::from(one.flags & changed != 0)
+            },
+        );
+    }
+
+    /// Looks at each body once after it moved: does it rest, is it fast, did it leave its boxes?
+    fn finish(&mut self, dt: f32, scratch: &mut Scratch) {
+        let colliders = &self.colliders;
+        let (may_sleep, sweep) = (self.config.sleep, self.config.sweep);
+        each_of(
+            &self.config.pool,
+            &mut self.bodies,
+            &self.awake,
+            &mut scratch.bodies,
+            BODIES,
+            |body| {
+                (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
+                let turn = body.pose.turn * body.last_turn.conjugate();
+                let turned = 2.0 * Vec3::new(turn.x, turn.y, turn.z).length() * body.outer;
+                let way = body.centre.distance(body.last_centre) + turned;
+                let speed = body.velocity.length() + body.spin.length() * body.outer;
+                // An overlap that is pushed apart counts half: it is no speed that stays.
+                let restless = speed.max(0.5 * way / dt) > body.sleep_speed;
+                let may_sleep = may_sleep && body.flags & flag::MAY_SLEEP != 0;
+                body.still = if may_sleep && !restless {
+                    body.still + dt
+                } else {
+                    0.0
+                };
+                let fast = sweep
+                    && body.still == 0.0
+                    && body.kind == Kind::Dynamic
+                    && way.max(speed * dt) > 0.5 * body.inner;
+                body.flags &= !(flag::FAST | flag::STOPPED);
+                body.flags |= if fast { flag::FAST } else { 0 };
+                let enough = body.still > 0.0 && body.still >= body.sleep_after;
+                Finished {
+                    still: if enough { body.still } else { -1.0 },
+                    island: body.island,
+                    left: body.colliders.iter().any(|&c| {
+                        let collider = &colliders[c as usize];
+                        !holds(&collider.fat, &near(&collider.shape, &body.pose))
+                    }),
+                }
+            },
+        );
+    }
+
+    /// New boxes for all that left theirs.
+    fn move_boxes(&mut self, scratch: &mut Scratch) {
+        scratch.left.clear();
+        for (&body, finished) in self.awake.iter().zip(&scratch.bodies) {
+            if finished.left {
+                let body = &self.bodies[body as usize];
+                scratch.left.extend(&body.colliders);
+            }
+        }
+        scratch.left.sort_unstable();
+        let bodies = &self.bodies;
+        each_of(
+            &self.config.pool,
+            &mut self.colliders,
+            &scratch.left,
+            &mut scratch.done,
+            BODIES,
+            |collider| {
+                let pose = &bodies[collider.body as usize].pose;
+                collider.fat = near(&collider.shape, pose).expand(collider.margin);
+            },
+        );
+        scratch.boxes.clear();
+        for &index in &scratch.left {
+            let collider = &self.colliders[index as usize];
+            match self.bodies[collider.body as usize].kind {
+                Kind::Dynamic => scratch.boxes.push((collider.leaf, collider.fat)),
+                _ => self.broad.set(collider.leaf, collider.fat),
+            }
+        }
+        (self.broad).set_all(Kind::Dynamic, scratch.boxes.iter().copied());
+    }
+
+    /// Puts islands to sleep in which everything was still for long enough.
+    fn fall_asleep(&mut self, scratch: &mut Scratch) {
+        scratch.left.clear();
+        for place in 0..self.awake.len() {
+            if scratch.bodies[place].island == NONE {
+                let index = self.awake[place];
+                let body = &self.bodies[index as usize];
+                if (body.velocity, body.spin) == (Vec3::ZERO, Vec3::ZERO) {
+                    scratch.left.push(index);
+                } else {
+                    self.keep_awake(index, &mut scratch.bodies);
+                }
+            }
+        }
+        if self.config.sleep {
+            self.rest_islands(scratch);
+        }
+        for &index in &scratch.left {
+            self.rest_kinematic(index);
+        }
+    }
+
+    fn rest_islands(&mut self, scratch: &mut Scratch) {
+        let islands = &mut scratch.islands;
+        islands.clear();
+        islands.resize(
+            self.islands.end(),
+            Resting {
+                all: true,
+                longest: -1.0,
+            },
+        );
+        for finished in &scratch.bodies {
+            if finished.island != NONE {
+                let island = &mut islands[finished.island as usize];
+                island.all &= finished.still >= 0.0;
+                island.longest = island.longest.max(finished.still);
+            }
+        }
+        scratch.could_split.clear();
+        for (id, resting) in islands.iter().enumerate() {
+            let island = self.islands.get(id as u32);
+            if resting.longest < 0.0 || !island.awake || island.bodies.is_empty() {
+                continue;
+            }
+            if island.parted && island.bodies.len() > 1 {
+                scratch.could_split.push((resting.longest, id as u32));
+            } else if resting.all {
+                self.rest_island(id as u32);
+            }
+        }
+        // Those first that waited longest.
+        let split = &mut scratch.could_split;
+        split.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut looked = 0;
+        for &(_, id) in scratch.could_split.iter() {
+            looked += self.islands.get(id).bodies.len();
+            self.split_island(id);
+            if looked >= SPLIT {
+                break;
+            }
+        }
+    }
+
+    fn split_island(&mut self, id: u32) {
+        let (contacts, joints) = (&self.contacts, &self.joints);
+        self.islands
+            .split(id, &mut self.bodies, |bodies, body, other| {
+                for &index in &bodies[body as usize].contacts {
+                    let one = &contacts[index as usize];
+                    // Each has two sides, and one is enough.
+                    if one.bodies[0] == body
+                        && one.is_touching()
+                        && one.flags & contact::SENSOR == 0
+                    {
+                        other(one.bodies[1]);
+                    }
+                }
+                for &joint in &bodies[body as usize].joints {
+                    let joint = &joints[joint as usize];
+                    if joint.bodies[0] == body {
+                        other(joint.bodies[1]);
+                    }
+                }
+            });
+    }
+
+    /// What touches something that moves by itself, or hangs on it, stays awake.
+    fn keep_awake(&self, index: u32, finished: &mut [Finished]) {
+        let mut keep = |bodies: [u32; 2]| {
+            let other = self
+                .bodies
+                .get(bodies[usize::from(bodies[0] == index)] as usize);
+            if let Some(finished) = other.and_then(|b| finished.get_mut(b.awake as usize)) {
+                finished.still = -1.0;
+            }
+        };
+        let body = &self.bodies[index as usize];
+        for &touched in &body.contacts {
+            let touched = &self.contacts[touched as usize];
+            if touched.is_touching() && touched.flags & contact::SENSOR == 0 {
+                keep(touched.bodies);
+            }
+        }
+        for &joint in &body.joints {
+            keep(self.joints[joint as usize].bodies);
+        }
+    }
+}
+
+/// Whether `inner` is all inside.
+fn holds(outer: &Aabb, inner: &Aabb) -> bool {
+    let (low, high) = (inner.min - outer.min, outer.max - inner.max);
+    [low.x, low.y, low.z, high.x, high.y, high.z]
+        .iter()
+        .all(|&d| d >= 0.0)
+}
