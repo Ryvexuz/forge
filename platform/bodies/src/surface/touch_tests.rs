@@ -304,3 +304,63 @@ fn what_comes_nearer_step_by_step_is_seen_in_time() {
     }
     assert!(felt > 150 * bodies().len(), "{felt}");
 }
+
+/// A mesh with a scale is felt like one whose corners were scaled before, also if it is mirrored, and not
+/// the same along each axis.
+#[test]
+fn a_scale_is_the_same_as_other_corners() {
+    let mut dice = Dice::new(11);
+    let hills = |x: f32, z: f32| 0.4 * (1.1 * x).sin() * (0.8 * z).cos();
+    let (vertices, triangles) = ground(12, &mut dice, hills);
+    let one = Arc::new(Mesh::new(&vertices, &triangles).unwrap());
+    let mut touched = 0;
+    for scale in [
+        Vec3::new(2.0, 2.0, 2.0),
+        Vec3::new(-1.0, 1.0, 1.0),
+        Vec3::new(0.7, 1.6, 1.3),
+        Vec3::new(1.5, 0.5, -0.8),
+        Vec3::new(-0.9, 1.2, -1.4),
+        Vec3::new(1.3, -1.1, 0.8),
+        Vec3::new(-1.2, -0.6, -0.9),
+    ] {
+        let shape = Shape::Mesh {
+            mesh: one.clone(),
+            scale,
+        };
+        // Mirrored corners go around the other way.
+        let turns = scale.x * scale.y * scale.z < 0.0;
+        let other = |t: &[u32; 3]| if turns { [t[0], t[2], t[1]] } else { *t };
+        let scaled: Vec<Vec3> = vertices.iter().map(|&p| p * scale).collect();
+        let plain = mesh(&scaled, &triangles.iter().map(other).collect::<Vec<_>>());
+        let (a, b) = (Surface::of(&shape).unwrap(), Surface::of(&plain).unwrap());
+        let up = scale.y.signum();
+        for body in bodies() {
+            for _ in 0..150 {
+                let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.1));
+                let side = Vec3::new(dice.range(-4.0, 4.0), 0.0, dice.range(-4.0, 4.0)) * scale;
+                let mut pose = Pose::new(side + Vec3::Y * (4.0 * up), turn);
+                for _ in 0..60 {
+                    let gap = gap(&b, &body, &pose);
+                    if gap < 0.012 {
+                        break;
+                    }
+                    pose.at.y -= up * (gap - 0.01).min(0.3);
+                }
+                let (one, two) = (touch(&a, &body, &pose), touch(&b, &body, &pose));
+                let tell = || format!("{scale:?} {body:?} {pose:?}\n{one:#?}\n{two:#?}");
+                assert_eq!(one.is_empty(), two.is_empty(), "{}", tell());
+                if one.is_empty() {
+                    continue;
+                }
+                touched += 1;
+                assert!((least(&one) - least(&two)).abs() < 1e-3, "{}", tell());
+                for m in &one {
+                    assert!(m.normal.y * up > 0.0, "{}", tell());
+                    let same = |o: &LocalManifold| o.normal.dot(m.normal) > 0.999;
+                    assert!(two.iter().any(same), "{}", tell());
+                }
+            }
+        }
+    }
+    assert!(touched > 3000, "{touched}");
+}
