@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use crate::hull::Hull;
 use crate::math::{Aabb, Mat3, Vec3};
+use crate::surface::{Height, Mesh, Surface};
 
 /// Why something cannot be a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,6 +21,8 @@ pub enum ShapeError {
     TooManyCorners,
     /// Its faces do not close.
     Broken,
+    /// An index that names nothing, lists whose lengths do not fit each other, or too many entries.
+    WrongLists,
 }
 
 impl std::fmt::Display for ShapeError {
@@ -29,6 +32,7 @@ impl std::fmt::Display for ShapeError {
             Self::TooThin => "a shape has no thickness",
             Self::TooManyCorners => "a hull has too many corners",
             Self::Broken => "a hull has faces that do not close",
+            Self::WrongLists => "a surface has lists that do not fit each other",
         })
     }
 }
@@ -41,6 +45,15 @@ pub enum Shape {
     Capsule(Capsule),
     /// Boxes and cylinders are hulls as well.
     Hull(Arc<Hull>),
+    /// Many bodies can share a mesh, each with its own scale. A negative one mirrors it.
+    ///
+    /// Surfaces have no volume and no mass, so only bodies that no force moves can have them.
+    Mesh {
+        mesh: Arc<Mesh>,
+        scale: Vec3,
+    },
+    /// Ground.
+    Height(Arc<Height>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -74,6 +87,7 @@ impl Shape {
             Self::Sphere(_) => 0,
             Self::Capsule(_) => 1,
             Self::Hull(_) => 2,
+            Self::Mesh { .. } | Self::Height(_) => 3,
         }
     }
 
@@ -89,15 +103,22 @@ impl Shape {
                 max: c.a.max(c.b) + Vec3::splat(c.radius),
             },
             Self::Hull(h) => h.bounds,
+            Self::Mesh { mesh, scale } => Surface::Mesh(mesh, *scale).bounds(),
+            Self::Height(height) => height.bounds(),
         }
     }
 
-    /// Whether it can be simulated. Hulls have been checked when they were built.
+    /// Whether it can be simulated. Hulls and surfaces have been checked when they were built, except
+    /// for the scale.
     pub fn check(&self) -> Result<(), ShapeError> {
         let (finite, radius) = match self {
             Self::Sphere(s) => (s.centre.is_finite(), s.radius),
             Self::Capsule(c) => (c.a.is_finite() && c.b.is_finite(), c.radius),
-            Self::Hull(_) => return Ok(()),
+            Self::Mesh { scale, .. } => {
+                let thinnest = scale.x.abs().min(scale.y.abs()).min(scale.z.abs());
+                (scale.is_finite(), thinnest)
+            }
+            Self::Hull(_) | Self::Height(_) => return Ok(()),
         };
         if !finite || !radius.is_finite() {
             Err(ShapeError::NotFinite)
@@ -108,7 +129,7 @@ impl Shape {
         }
     }
 
-    /// With `density` in kilograms for each cubic metre.
+    /// With `density` in kilograms for each cubic metre. A surface has none.
     pub fn mass(&self, density: f32) -> Mass {
         match self {
             Self::Sphere(s) => {
@@ -147,6 +168,11 @@ impl Shape {
                     cols: h.inertia.cols.map(|c| c * density),
                 },
             },
+            Self::Mesh { .. } | Self::Height(_) => Mass {
+                mass: 0.0,
+                centre: Vec3::ZERO,
+                inertia: Mat3::from_diagonal(Vec3::ZERO),
+            },
         }
     }
 
@@ -165,6 +191,11 @@ impl Shape {
                     .iter()
                     .fold(0f32, |m, p| m.max((*p - centre).length_sq()));
                 (h.inner, far.sqrt())
+            }
+            Self::Mesh { .. } | Self::Height(_) => {
+                let area = self.bounds();
+                let far = (area.min - centre).abs().max((area.max - centre).abs());
+                (0.0, far.length())
             }
         }
     }

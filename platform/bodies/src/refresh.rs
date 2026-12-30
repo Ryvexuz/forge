@@ -229,8 +229,7 @@ fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
             Shape::Capsule(s) => s.radius,
             // They roll little by themselves.
             Shape::Hull(h) => 0.25 * h.inner,
-            #[allow(unreachable_patterns)]
-            _ => 0.0,
+            Shape::Mesh { .. } | Shape::Height(_) => 0.0,
         };
         rolling * radius(colliders[0]).max(radius(colliders[1]))
     } else {

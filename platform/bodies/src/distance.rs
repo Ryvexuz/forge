@@ -109,11 +109,13 @@ impl<'a> Cloud<'a> {
         }
     }
 
-    pub fn of(shape: &'a Shape) -> Self {
+    /// `None` for a surface: its triangles are clouds, one by one.
+    pub fn of(shape: &'a Shape) -> Option<Self> {
         match shape {
-            Shape::Sphere(s) => Self::ball(s.centre, s.radius),
-            Shape::Capsule(c) => Self::line(c.a, c.b, c.radius),
-            Shape::Hull(h) => Self::hull(h),
+            Shape::Sphere(s) => Some(Self::ball(s.centre, s.radius)),
+            Shape::Capsule(c) => Some(Self::line(c.a, c.b, c.radius)),
+            Shape::Hull(h) => Some(Self::hull(h)),
+            Shape::Mesh { .. } | Shape::Height(_) => None,
         }
     }
 
