@@ -31,6 +31,9 @@ pub struct Toy {
     pub hits: usize,
     pub pool: Pool,
     pub scratch: Scratch,
+    pub joints: Vec<Joint>,
+    /// Solves one after the other, as the measure for all else.
+    pub plain: bool,
     awake: Vec<u32>,
     graph: Graph,
 }
@@ -50,6 +53,8 @@ impl Toy {
             hits: 0,
             pool: Pool::one(),
             scratch: Scratch::default(),
+            joints: Vec::new(),
+            plain: false,
             awake: Vec::new(),
             graph: Graph::default(),
         }
@@ -132,15 +137,21 @@ impl Toy {
             }
         }
         let step = Step::new(1.0 / self.per_second, 4, self.gravity);
-        solve(Solving {
+        let solving = Solving {
             step: &step,
             pool: &self.pool,
             bodies: &mut self.bodies,
             awake: &self.awake,
             contacts: &mut self.contacts,
+            joints: &mut self.joints,
             graph: &self.graph,
             scratch: &mut self.scratch,
-        });
+        };
+        if self.plain {
+            solve_plainly(solving);
+        } else {
+            solve(solving);
+        }
     }
 
     fn touch(&mut self) {
@@ -306,5 +317,68 @@ impl Toy {
             sum.2 += 0.5 * (body.velocity.dot(push) + body.spin.dot(turn));
         }
         sum
+    }
+}
+
+/// A step as it is meant, without colours at once, eights, threads or any other haste.
+pub fn solve_plainly(solving: Solving) {
+    let Solving {
+        step,
+        bodies,
+        awake,
+        contacts,
+        graph,
+        ..
+    } = solving;
+    let (mut states, mut weights, mut drives) = (Vec::new(), Vec::new(), Vec::new());
+    let mut places = vec![NONE; bodies.len()];
+    for (place, &body) in awake.iter().enumerate() {
+        let (state, weight, drive) = moves::begin(&bodies[body as usize], step);
+        states.push(state);
+        weights.push(weight);
+        drives.push(drive);
+        places[body as usize] = place as u32;
+    }
+    let all = graph.colours();
+    let first = &all[OVERFLOW];
+    assert!(
+        all.iter().all(|c| c.joints.is_empty()),
+        "joints are not for this"
+    );
+    let known = Bodies {
+        states: &states,
+        weights: &weights,
+        places: &places,
+    };
+    let mut colours: Vec<Plain> = std::iter::once(first)
+        .chain(&all[..OVERFLOW])
+        .map(|c| {
+            let mut plain = Plain::default();
+            let which = c.contacts.iter().chain(&c.surfaces).copied();
+            plain.prepare(which, contacts, &known, step);
+            plain
+        })
+        .collect();
+    for _ in 0..step.substeps {
+        for (place, state) in states.iter_mut().enumerate() {
+            moves::drive(state, &drives[place]);
+            if state.flags & flag::GYROSCOPIC != 0 {
+                let body = &bodies[awake[place] as usize];
+                moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
+            }
+        }
+        colours.iter().for_each(|c| c.warm(&mut states));
+        colours.iter_mut().for_each(|c| c.push(&mut states, step));
+        for state in &mut states {
+            moves::advance(state, step, moves::most_spin(step));
+        }
+        colours.iter_mut().for_each(|c| c.hold(&mut states, step));
+    }
+    for _ in 0..BOUNCE_ROUNDS {
+        colours.iter_mut().for_each(|c| c.bounce(&mut states, step));
+    }
+    colours.iter().for_each(|c| c.store(contacts));
+    for (state, &body) in states.iter().zip(awake) {
+        moves::end(&mut bodies[body as usize], state);
     }
 }

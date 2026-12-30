@@ -86,7 +86,7 @@ The solver takes what it needs and owns the threads while it runs:
         pub bodies: &'a mut [Body],
         pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
         pub contacts: &'a mut [Contact],
-        pub joints: &'a mut [Joint],   // comes with the joints
+        pub joints: &'a mut [Joint],   // `bodies[0]` may be `NONE`, the world
         pub graph: &'a Graph,          // every contact and joint that is to be solved
         pub scratch: &'a mut Scratch,  // everything it keeps between steps
     }

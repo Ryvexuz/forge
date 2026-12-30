@@ -134,6 +134,7 @@ impl World {
             bodies: &mut self.bodies,
             awake: &self.awake,
             contacts: &mut self.contacts,
+            joints: &mut self.joints,
             graph: &self.graph,
             scratch: &mut scratch.solver,
         });

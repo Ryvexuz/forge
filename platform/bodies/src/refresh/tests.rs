@@ -157,6 +157,7 @@ impl Small {
         }
         let step = Step::new(1.0 / 60.0, 4, Vec3::new(0.0, -10.0, 0.0));
         solve(Solving {
+            joints: &mut [],
             step: &step,
             pool: &self.pool,
             bodies: &mut self.bodies,

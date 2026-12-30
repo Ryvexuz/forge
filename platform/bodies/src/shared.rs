@@ -29,6 +29,13 @@ unsafe impl<T: Send + Sync> Send for Shared<'_, T> {}
 // SAFETY: as above.
 unsafe impl<T: Send + Sync> Sync for Shared<'_, T> {}
 
+impl<T> Default for Shared<'_, T> {
+    /// Nothing at all.
+    fn default() -> Self {
+        Self::new(&mut [])
+    }
+}
+
 impl<'a, T> Shared<'a, T> {
     pub fn new(slice: &'a mut [T]) -> Self {
         Self {
@@ -65,6 +72,16 @@ impl<'a, T> Shared<'a, T> {
         debug_assert!(i < self.len);
         // SAFETY: the caller promises both that it is there and that it is theirs alone.
         unsafe { &mut *(*self.start.add(i)).get() }
+    }
+
+    /// All of them, to read.
+    ///
+    /// # Safety
+    /// Nobody changes one while the reference lives.
+    #[inline(always)]
+    pub unsafe fn all(&self) -> &'a [T] {
+        // SAFETY: the caller promises that they stay; `UnsafeCell<T>` lies in memory as `T` does.
+        unsafe { std::slice::from_raw_parts(self.start.cast(), self.len) }
     }
 
     /// The elements from `start` on, `len` of them.

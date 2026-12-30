@@ -218,9 +218,41 @@ impl Wide for Plain {
     }
 }
 
+/// Which instructions a test wants for what this thread does, see [`run_with`].
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum With {
+    Widest,
+    /// Without AVX2.
+    Less,
+    /// Plain Rust.
+    None,
+}
+
+#[cfg(test)]
+thread_local!(static WITH: std::cell::Cell<With> = const { std::cell::Cell::new(With::Widest) });
+
+#[cfg(test)]
+pub fn with() -> With {
+    WITH.get()
+}
+
+/// Lets all kernels that `run` calls on this thread use other instructions than the widest.
+#[cfg(test)]
+pub fn run_with<T>(with: With, run: impl FnOnce() -> T) -> T {
+    let before = WITH.replace(with);
+    let result = run();
+    WITH.set(before);
+    result
+}
+
 /// Whether [`Avx2`] may be used.
 #[inline]
 pub fn has_avx2() -> bool {
+    #[cfg(test)]
+    if with() != With::Widest {
+        return false;
+    }
     #[cfg(target_arch = "x86_64")]
     return std::arch::is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
@@ -470,11 +502,42 @@ mod x86 {
 /// ```
 ///
 /// The choice costs a load and a jump, so make it once for many, not for each contact.
-#[allow(unused_macros)] // Until the first kernel is in.
 macro_rules! on_widest {
+    ($(#[$about:meta])* $vis:vis unsafe fn $name:ident($($arg:ident: $of:ty),* $(,)?) $(-> $out:ty)? = $kernel:ident;) => {
+        $(#[$about])*
+        $vis unsafe fn $name($($arg: $of),*) $(-> $out)? {
+            #[cfg(test)]
+            if $crate::simd::with() == $crate::simd::With::None {
+                // SAFETY: passed on to the caller.
+                return unsafe { $kernel::<$crate::simd::Plain>($($arg),*) };
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx2")]
+                unsafe fn avx2($($arg: $of),*) $(-> $out)? {
+                    // SAFETY: passed on to the caller.
+                    unsafe { $kernel::<$crate::simd::Avx2>($($arg),*) }
+                }
+                if $crate::simd::has_avx2() {
+                    // SAFETY: the processor has just said that it can. The rest is the caller's.
+                    unsafe { avx2($($arg),*) }
+                } else {
+                    // SAFETY: passed on to the caller.
+                    unsafe { $kernel::<$crate::simd::Sse2>($($arg),*) }
+                }
+            }
+            // SAFETY: passed on to the caller.
+            #[cfg(not(target_arch = "x86_64"))]
+            unsafe { $kernel::<$crate::simd::Plain>($($arg),*) }
+        }
+    };
     ($(#[$about:meta])* $vis:vis fn $name:ident($($arg:ident: $of:ty),* $(,)?) $(-> $out:ty)? = $kernel:ident;) => {
         $(#[$about])*
         $vis fn $name($($arg: $of),*) $(-> $out)? {
+            #[cfg(test)]
+            if $crate::simd::with() == $crate::simd::With::None {
+                return $kernel::<$crate::simd::Plain>($($arg),*);
+            }
             #[cfg(target_arch = "x86_64")]
             {
                 #[target_feature(enable = "avx2")]

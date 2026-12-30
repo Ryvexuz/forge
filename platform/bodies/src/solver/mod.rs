@@ -8,21 +8,29 @@
 mod moves;
 mod plain;
 mod sym;
+mod team;
 #[cfg(test)]
 mod tests;
+mod wide;
+
+use std::ops::Range;
 
 use threads::Pool;
 
 use crate::NONE;
-use crate::body::{Body, State};
+use crate::body::{Body, State, flag};
 use crate::contact::Contact;
-use crate::graph::Graph;
+use crate::graph::{Graph, OVERFLOW};
+use crate::joint::{Joint, world_body};
+use crate::math::Vec3;
+use crate::shared::Shared;
 use crate::step::Step;
-use crate::tuning::{COLOURS, SLOP, SURFACE_REST};
+use crate::tuning::{SLOP, SURFACE_REST};
 use moves::Drive;
 pub(crate) use moves::free_to_turn;
 use plain::Plain;
 use sym::Sym;
+use team::{Lead, Mark};
 
 /// A body that was stopped on its way in stands this far off what stopped it, so that it is held but
 /// not pushed back…
@@ -43,6 +51,7 @@ pub struct Solving<'a> {
     /// Indices of bodies; [`Body::awake`] is the place in here.
     pub awake: &'a [u32],
     pub contacts: &'a mut [Contact],
+    pub joints: &'a mut [Joint],
     /// Has every contact and joint that is to be solved.
     pub graph: &'a Graph,
     pub scratch: &'a mut Scratch,
@@ -51,22 +60,39 @@ pub struct Solving<'a> {
 /// What pushing a body does to it. Kept beside the states because the many contacts of a body share
 /// it and it stays the same through the step.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-#[repr(C)]
+#[repr(C, align(32))]
 struct Weight {
     inverse_inertia: Sym,
     inverse_mass: f32,
     flags: u32,
 }
 
+/// How a body moved before contacts pushed it in this substep. What it moves otherwise at the end is
+/// from them, and the next substep begins with giving it just that again: a warm start that does not
+/// have to go through the contacts.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(32))]
+struct Before {
+    velocity: Vec3,
+    spin: Vec3,
+}
+
 /// What the solver keeps between steps, so that it does not ask for memory in each.
 #[derive(Debug, Default)]
 pub struct Scratch {
+    /// One for each awake body, and [`State::STILL`] behind them for all that stands.
     states: Vec<State>,
     weights: Vec<Weight>,
     drives: Vec<Drive>,
+    before: Vec<Before>,
     /// Places among the awake, by the index of the body. [`NONE`] outside of a step.
     places: Vec<u32>,
-    colours: Vec<Plain>,
+    /// By the index of the contact, see [`wide::brief`].
+    briefs: Vec<u32>,
+    colours: Vec<wide::Colour>,
+    overflow: Plain,
+    blocks: Vec<Block>,
+    marks: Vec<Mark>,
 }
 
 /// The bodies for those that prepare contacts.
@@ -93,18 +119,337 @@ impl Bodies<'_> {
     }
 }
 
+/// What is done with a block, and in which kind of block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum Stage {
+    // Bodies.
+    Begin,
+    Drive,
+    /// The same, with the push that contacts gave in the last substep.
+    DriveOn,
+    Advance,
+    End,
+    // Contacts as they lie in a list of the graph.
+    Brief,
+    // A whole colour.
+    Arrange,
+    // Joints or contacts of a colour.
+    Prepare,
+    Warm,
+    Push,
+    Hold,
+    Bounce,
+    Store,
+}
+
+const STAGES: [Stage; 13] = [
+    Stage::Begin,
+    Stage::Drive,
+    Stage::DriveOn,
+    Stage::Advance,
+    Stage::End,
+    Stage::Brief,
+    Stage::Arrange,
+    Stage::Prepare,
+    Stage::Warm,
+    Stage::Push,
+    Stage::Hold,
+    Stage::Bounce,
+    Stage::Store,
+];
+
+/// Some things that lie next to each other and are done in one go.
+#[derive(Debug, Clone, Copy)]
+struct Block {
+    of: Of,
+    colour: u8,
+    start: u32,
+    end: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Bodies,
+    /// Places in one of the lists of a colour.
+    Contacts,
+    Surfaces,
+    /// Everything of a colour.
+    Colour,
+    Joints,
+    /// Eights of contacts.
+    Heads,
+}
+
+/// Appends blocks for `count` things, each of at least `least`, and at most `most` blocks.
+fn cut(
+    blocks: &mut Vec<Block>,
+    of: Of,
+    colour: usize,
+    count: usize,
+    least: usize,
+    most: usize,
+) -> Range<usize> {
+    let first = blocks.len();
+    let size = least.max(count.div_ceil(most)).max(1);
+    for start in (0..count).step_by(size) {
+        blocks.push(Block {
+            of,
+            colour: colour as u8,
+            start: start as u32,
+            end: (start + size).min(count) as u32,
+        });
+    }
+    first..blocks.len()
+}
+
+/// Everything that the threads of a step share.
+struct Run<'a> {
+    step: &'a Step,
+    most_spin: f32,
+    graph: &'a Graph,
+    awake: &'a [u32],
+    bodies: Shared<'a, Body>,
+    contacts: Shared<'a, Contact>,
+    joints: Shared<'a, Joint>,
+    states: Shared<'a, State>,
+    weights: Shared<'a, Weight>,
+    drives: Shared<'a, Drive>,
+    before: Shared<'a, Before>,
+    places: Shared<'a, u32>,
+    briefs: Shared<'a, u32>,
+    colours: Shared<'a, wide::Colour>,
+    /// What the colours hold, once it is arranged.
+    works: Shared<'a, wide::Work<'a>>,
+    blocks: &'a [Block],
+    /// What joints that hold on to the world are given as a body.
+    world: Body,
+}
+
+impl Run<'_> {
+    fn block(&self, stage: Stage, block: usize) {
+        let block = self.blocks[block];
+        let range = block.start as usize..block.end as usize;
+        // SAFETY: the stages come one after another, and in each every block is given to one thread.
+        // Blocks of bodies and lists have elements of their own. Those of a colour have joints and
+        // contacts of their own, and the graph sees to it that no two of a colour push the same body;
+        // others are only read then.
+        unsafe {
+            match (block.of, stage) {
+                (Of::Bodies, _) => self.bodies(stage, range),
+                (Of::Contacts | Of::Surfaces, _) => {
+                    let colour = &self.graph.colours()[block.colour as usize];
+                    let list = if block.of == Of::Contacts {
+                        &colour.contacts
+                    } else {
+                        &colour.surfaces
+                    };
+                    for i in range.clone() {
+                        if let Some(&later) = list.get(i + 8) {
+                            fetch(self.contacts.get(later as usize));
+                        }
+                        let contact = list[i] as usize;
+                        *self.briefs.get_mut(contact) = wide::brief(self.contacts.get(contact));
+                    }
+                }
+                (Of::Colour, _) => {
+                    let lists = &self.graph.colours()[block.colour as usize];
+                    let briefs = self.briefs.all();
+                    self.colours.get_mut(block.colour as usize).arrange(
+                        &lists.contacts,
+                        &lists.surfaces,
+                        briefs,
+                    );
+                }
+                (Of::Joints, _) => {
+                    let list = &self.graph.colours()[block.colour as usize].joints;
+                    for &joint in &list[range] {
+                        self.joint(stage, joint);
+                    }
+                }
+                (Of::Heads, _) => {
+                    let work = *self.works.get(block.colour as usize);
+                    let weights = self.weights.all();
+                    let (states, step) = (self.states, self.step);
+                    match stage {
+                        Stage::Prepare => {
+                            let bodies = Bodies {
+                                states: self.states.all(),
+                                weights,
+                                places: self.places.all(),
+                            };
+                            wide::prepare(work, range, self.contacts, &bodies, states);
+                        }
+                        Stage::Warm => wide::warm(work, range, states, weights),
+                        Stage::Push => wide::push(work, range, states, weights, step),
+                        Stage::Hold => wide::hold(work, range, states, weights, step),
+                        Stage::Bounce => wide::bounce(work, range, states, weights, step),
+                        Stage::Store => wide::store(work, range, self.contacts),
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Nobody else has these bodies.
+    unsafe fn bodies(&self, stage: Stage, range: Range<usize>) {
+        for place in range {
+            let index = self.awake[place] as usize;
+            // SAFETY: the awake are all different, so what the caller promises holds for all arrays.
+            unsafe {
+                let state = self.states.get_mut(place);
+                match stage {
+                    Stage::Begin => {
+                        if let Some(&later) = self.awake.get(place + 4) {
+                            fetch(self.bodies.get(later as usize));
+                        }
+                        let new = moves::begin(self.bodies.get(index), self.step);
+                        *state = new.0;
+                        *self.weights.get_mut(place) = new.1;
+                        *self.drives.get_mut(place) = new.2;
+                        *self.places.get_mut(index) = place as u32;
+                    }
+                    Stage::Drive | Stage::DriveOn => {
+                        let before = self.before.get_mut(place);
+                        let gained = if stage == Stage::DriveOn {
+                            [state.velocity - before.velocity, state.spin - before.spin]
+                        } else {
+                            [Vec3::ZERO; 2]
+                        };
+                        moves::drive(state, self.drives.get(place));
+                        if state.flags & flag::GYROSCOPIC != 0 {
+                            let body = self.bodies.get(index);
+                            moves::gyroscope(
+                                state,
+                                body.pose.turn,
+                                &body.local_inertia,
+                                self.step.h,
+                            );
+                        }
+                        *before = Before {
+                            velocity: state.velocity,
+                            spin: state.spin,
+                        };
+                        state.velocity += gained[0];
+                        state.spin += gained[1];
+                    }
+                    Stage::Advance => {
+                        let (velocity, spin) = (state.velocity, state.spin);
+                        moves::advance(state, self.step, self.most_spin);
+                        // What a limit takes away was not taken by contacts.
+                        let before = self.before.get_mut(place);
+                        before.velocity += state.velocity - velocity;
+                        before.spin += state.spin - spin;
+                    }
+                    Stage::End => {
+                        moves::end(self.bodies.get_mut(index), state);
+                        *self.places.get_mut(index) = NONE;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// # Safety
+    /// Nobody else has the joint or its bodies, unless these cannot be pushed.
+    unsafe fn joint(&self, stage: Stage, index: u32) {
+        // SAFETY: the caller promises it for what is pushed. The rest is only read.
+        unsafe {
+            let joint = self.joints.get_mut(index as usize);
+            if stage == Stage::Prepare {
+                let [a, b] = joint.bodies.map(|body| {
+                    if body == NONE {
+                        &self.world
+                    } else {
+                        self.bodies.get(body as usize)
+                    }
+                });
+                joint.prepare(a, b, self.step);
+                return;
+            }
+            let places = joint.bodies.map(|body| {
+                if body == NONE {
+                    NONE
+                } else {
+                    *self.places.get(body as usize)
+                }
+            });
+            let still = self.states.len() - 1;
+            let old = places.map(|p| *self.states.get((p as usize).min(still)));
+            let [mut a, mut b] = old;
+            match stage {
+                Stage::Warm => joint.warm(&mut a, &mut b),
+                Stage::Push => joint.solve(&mut a, &mut b, self.step, true),
+                Stage::Hold => joint.solve(&mut a, &mut b, self.step, false),
+                _ => return,
+            }
+            for ((place, new), old) in places.into_iter().zip([a, b]).zip(old) {
+                if new.flags & flag::DYNAMIC != 0 {
+                    let state = self.states.get_mut(place as usize);
+                    state.velocity = new.velocity;
+                    state.spin = new.spin;
+                    // A joint has a warm start of its own, so this is not from contacts.
+                    let before = self.before.get_mut(place as usize);
+                    before.velocity += new.velocity - old.velocity;
+                    before.spin += new.spin - old.spin;
+                }
+            }
+        }
+    }
+}
+
+/// Asks for a body that is needed soon.
+#[inline(always)]
+fn fetch<T>(thing: &T) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+        let start: *const i8 = std::ptr::from_ref(thing).cast();
+        for line in 0..size_of::<T>().div_ceil(64) {
+            // SAFETY: SSE belongs to x86-64, and asking for memory in advance does nothing else.
+            unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(64 * line)) };
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = thing;
+}
+
+/// Makes a list as long as `len`, whatever is in it.
+fn resize<T: Clone + Default>(list: &mut Vec<T>, len: usize) {
+    list.resize(len, T::default());
+}
+
+/// Where the blocks of each kind are.
+#[derive(Default)]
+struct Plan {
+    bodies: Range<usize>,
+    lists: Range<usize>,
+    colours: Range<usize>,
+    /// Joints and contacts of all colours, one colour after the other…
+    all: Range<usize>,
+    /// …and of each that has any, those of its joints and all of them.
+    each: [(Range<usize>, Range<usize>); OVERFLOW],
+    used: usize,
+}
+
 /// Moves the awake bodies through one step.
 ///
 /// It leaves new velocities, centres, poses and inertias in the bodies, where they were before in
-/// `last_centre` and `last_turn`, and what was pushed in the contacts. Forces and torques are used
-/// up. Boxes, sweeping and sleep are left to the world.
+/// `last_centre` and `last_turn`, and what was pushed in the contacts and joints. Forces and torques
+/// are used up. Boxes, sweeping and sleep are left to the world.
+///
+/// The result does not depend on how many threads the pool has.
 pub fn solve(solving: Solving) {
     let Solving {
         step,
-        pool: _,
+        pool,
         bodies,
         awake,
         contacts,
+        joints,
         graph,
         scratch,
     } = solving;
@@ -115,70 +460,170 @@ pub fn solve(solving: Solving) {
         states,
         weights,
         drives,
+        before,
         places,
+        briefs,
         colours,
+        overflow,
+        blocks,
+        marks,
+        ..
     } = scratch;
-    states.clear();
-    weights.clear();
-    drives.clear();
+    let count = awake.len();
+    states.resize(count + 1, State::STILL);
+    states[count] = State::STILL;
+    resize(weights, count + 1);
+    weights[count] = Weight::default();
+    resize(drives, count);
+    resize(before, count);
     places.resize(places.len().max(bodies.len()), NONE);
-    for (place, &body) in awake.iter().enumerate() {
-        let (state, weight, drive) = moves::begin(&bodies[body as usize], step);
-        states.push(state);
-        weights.push(weight);
-        drives.push(drive);
-        places[body as usize] = place as u32;
-    }
-    colours.resize_with(COLOURS, Plain::default);
+    resize(briefs, contacts.len());
+    colours.resize_with(OVERFLOW, wide::Colour::default);
 
-    let known = Bodies {
-        states,
-        weights,
-        places,
+    let work: usize = count
+        + (graph.colours().iter())
+            .map(|c| c.contacts.len() + 4 * c.surfaces.len() + 4 * c.joints.len())
+            .sum::<usize>();
+    // Waking others takes longer than doing so little.
+    let helpers = if work < LEAST_SHARED {
+        0
+    } else {
+        (pool.size() - 1).min(MOST_HELPERS)
+    };
+    let most = BLOCKS_EACH * (helpers + 1);
+    blocks.clear();
+    let mut plan = Plan {
+        bodies: cut(blocks, Of::Bodies, 0, count, 32, most),
+        ..Plan::default()
+    };
+    let start = blocks.len();
+    for (i, colour) in graph.colours()[..OVERFLOW].iter().enumerate() {
+        cut(blocks, Of::Contacts, i, colour.contacts.len(), 64, most);
+        cut(blocks, Of::Surfaces, i, colour.surfaces.len(), 32, most);
+    }
+    plan.lists = start..blocks.len();
+    let start = blocks.len();
+    for (i, colour) in graph.colours()[..OVERFLOW].iter().enumerate() {
+        if !colour.is_empty() {
+            cut(blocks, Of::Colour, i, 1, 1, 1);
+        }
+    }
+    plan.colours = start..blocks.len();
+    let start = blocks.len();
+    for (i, colour) in graph.colours()[..OVERFLOW].iter().enumerate() {
+        if !colour.is_empty() {
+            let joints = cut(blocks, Of::Joints, i, colour.joints.len(), 4, most);
+            let heads = wide::heads(&colour.contacts, &colour.surfaces);
+            let heads = cut(blocks, Of::Heads, i, heads, 4, most);
+            plan.each[plan.used] = (joints.clone(), joints.start..heads.end);
+            plan.used += 1;
+        }
+    }
+    plan.all = start..blocks.len();
+    marks.resize_with(marks.len().max(blocks.len()), Mark::default);
+
+    let mut works = [wide::Work::default(); OVERFLOW];
+    let run = Run {
+        step,
+        most_spin: moves::most_spin(step),
+        graph,
+        awake,
+        bodies: Shared::new(bodies),
+        contacts: Shared::new(contacts),
+        joints: Shared::new(joints),
+        states: Shared::new(states),
+        weights: Shared::new(weights),
+        drives: Shared::new(drives),
+        before: Shared::new(before),
+        places: Shared::new(places),
+        briefs: Shared::new(briefs),
+        colours: Shared::new(colours),
+        works: Shared::new(&mut works),
+        blocks,
+        world: world_body(),
+    };
+    let work = |kind: u8, block: usize| run.block(STAGES[kind as usize], block);
+    team::together(pool, helpers, marks, &work, |lead| {
+        go(lead, &run, &plan, overflow);
+    });
+}
+
+/// Fewer bodies, contacts and joints than this are solved by the thread that asks.
+const LEAST_SHARED: usize = 256;
+/// More threads than this only wait for each other.
+const MOST_HELPERS: usize = 31;
+/// Blocks for each thread, so that who is done early finds something to take over.
+const BLOCKS_EACH: usize = 4;
+
+/// The stages of a step in their order. The overflow is solved by this thread between them, before
+/// the colours, so that everything else has the last word.
+fn go(lead: &mut Lead, run: &Run, plan: &Plan, overflow: &mut Plain) {
+    let step = run.step;
+    let mut stage = |stage: Stage, blocks: &Range<usize>| lead.stage(stage as u8, blocks.clone());
+    let last = &run.graph.colours()[OVERFLOW];
+    let joints = |stage: Stage| {
+        for &joint in &last.joints {
+            // SAFETY: this thread is the only one that does something between the stages.
+            unsafe { run.joint(stage, joint) };
+        }
+    };
+    let colours = || plan.each[..plan.used].iter();
+
+    stage(Stage::Begin, &plan.bodies);
+    stage(Stage::Brief, &plan.lists);
+    stage(Stage::Arrange, &plan.colours);
+    // SAFETY: this thread is the only one that does something between the stages.
+    let (arranged, works) = unsafe {
+        let colours = run.colours.part(0, OVERFLOW);
+        (colours, run.works.part(0, OVERFLOW))
     };
     let mut bounces = false;
-    // The overflow is solved first, so everything else has the last word.
-    let order = || (0..COLOURS).map(|i| (i + COLOURS - 1) % COLOURS);
-    for i in order() {
-        let from = &graph.colours()[i];
-        let which = from.contacts.iter().chain(&from.surfaces).copied();
-        bounces |= colours[i].prepare(which, contacts, &known, step);
+    for (work, colour) in works.iter_mut().zip(arranged) {
+        bounces |= colour.bounces();
+        *work = colour.work();
     }
+    stage(Stage::Prepare, &plan.all);
+    joints(Stage::Prepare);
+    let which = last.contacts.iter().chain(&last.surfaces).copied();
+    // SAFETY: as above, here and below.
+    bounces |= unsafe {
+        let bodies = Bodies {
+            states: run.states.all(),
+            weights: run.weights.all(),
+            places: run.places.all(),
+        };
+        overflow.prepare(which, run.contacts.all(), &bodies, step)
+    };
+    // SAFETY: as above. It is only used between the stages.
+    let states = || unsafe { run.states.part(0, run.states.len()) };
 
-    let most_spin = moves::most_spin(step);
-    for _ in 0..step.substeps {
-        for (place, state) in states.iter_mut().enumerate() {
-            moves::drive(state, &drives[place]);
-            if state.flags & crate::body::flag::GYROSCOPIC != 0 {
-                let body = &bodies[awake[place] as usize];
-                moves::gyroscope(state, body.pose.turn, &body.local_inertia, step.h);
-            }
+    for substep in 0..step.substeps {
+        if substep == 0 {
+            stage(Stage::Drive, &plan.bodies);
+            joints(Stage::Warm);
+            overflow.warm(states());
+            colours().for_each(|(_, all)| stage(Stage::Warm, all));
+        } else {
+            stage(Stage::DriveOn, &plan.bodies);
+            joints(Stage::Warm);
+            colours().for_each(|(joints, _)| stage(Stage::Warm, joints));
         }
-        for i in order() {
-            colours[i].warm(states);
-        }
-        for i in order() {
-            colours[i].push(states, step);
-        }
-        for state in states.iter_mut() {
-            moves::advance(state, step, most_spin);
-        }
-        for i in order() {
-            colours[i].hold(states, step);
-        }
+        joints(Stage::Push);
+        overflow.push(states(), step);
+        colours().for_each(|(_, all)| stage(Stage::Push, all));
+        stage(Stage::Advance, &plan.bodies);
+        joints(Stage::Hold);
+        overflow.hold(states(), step);
+        colours().for_each(|(_, all)| stage(Stage::Hold, all));
     }
     if bounces {
         for _ in 0..BOUNCE_ROUNDS {
-            for i in order() {
-                colours[i].bounce(states, step);
-            }
+            overflow.bounce(states(), step);
+            colours().for_each(|(_, all)| stage(Stage::Bounce, all));
         }
     }
-    for colour in colours.iter() {
-        colour.store(contacts);
-    }
-    for (state, &body) in states.iter().zip(awake) {
-        moves::end(&mut bodies[body as usize], state);
-        places[body as usize] = NONE;
-    }
+    stage(Stage::Store, &plan.all);
+    // SAFETY: as above.
+    overflow.store(unsafe { run.contacts.part(0, run.contacts.len()) });
+    stage(Stage::End, &plan.bodies);
 }
