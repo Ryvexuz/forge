@@ -14,9 +14,10 @@ use std::time::Instant;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Material;
 use bodies::hull::Hull;
-use bodies::joint::{Hinge, JointKind};
+use bodies::joint::{Hinge, JointKind, SwingTwist};
 use bodies::math::{Pose, Quat, Vec3};
 use bodies::shape::{Capsule, Shape};
+use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 use scene::{FRICTION, GRAVITY, Joint, Q4, Scene, V3};
 use threads::Pool;
@@ -56,7 +57,10 @@ fn build(scene: &Scene, threads: usize, substeps: u32) -> Any<Sim> {
                 b: Vec3::Y * *half_height,
                 radius: *radius,
             }),
-            scene::Shape::Hull(_) => return Err("hulls of any points are not in yet".into()),
+            scene::Shape::Hull(points) => {
+                let points: Vec<Vec3> = points.iter().copied().map(v).collect();
+                Shape::Hull(Arc::new(Hull::of(&points)?))
+            }
         });
     }
     let material = Material {
@@ -75,7 +79,8 @@ fn build(scene: &Scene, threads: usize, substeps: u32) -> Any<Sim> {
             pose: Pose::new(v(body.position), Quat::from_xyzw(body.rotation)),
             velocity: v(body.velocity),
             spin: v(body.spin),
-            sleep_speed,
+            // Rapier sleeps below twice its sleep speed, and the others do so here too.
+            sleep_speed: 2.0 * sleep_speed,
             sleep_after,
             ..NewBody::default()
         })?;
@@ -90,12 +95,27 @@ fn build(scene: &Scene, threads: usize, substeps: u32) -> Any<Sim> {
         ids.push(id);
     }
     if !scene.mesh_vertices.is_empty() {
-        return Err("surfaces of triangles are not in the engine yet".into());
+        let vertices: Vec<Vec3> = scene.mesh_vertices.iter().copied().map(v).collect();
+        let ground = Shape::Mesh {
+            mesh: Arc::new(Mesh::new(&vertices, &scene.mesh_triangles)?),
+            scale: Vec3::ONE,
+        };
+        let id = world.add_body(&NewBody::default())?;
+        let ground = NewCollider {
+            material,
+            ..NewCollider::new(ground)
+        };
+        world.add_collider(id, &ground)?;
     }
     for joint in &scene.joints {
         let (a, b, anchor) = joint.bodies();
         let (axis, kind) = match *joint {
-            Joint::Swing { .. } => return Err("limits of swing and twist are not in yet".into()),
+            Joint::Swing {
+                axis, swing, twist, ..
+            } => (
+                axis,
+                JointKind::SwingTwist(SwingTwist::circular(swing, twist)),
+            ),
             Joint::Hinge { axis, limits, .. } => {
                 let mut hinge = Hinge::new();
                 hinge.limits = Some(limits);
@@ -171,7 +191,7 @@ fn main() -> Any<()> {
     };
     let threads: usize = threads.parse()?;
     let scene = if name.ends_with(".scene") {
-        Scene::read(&std::fs::read_to_string(name)?).ok_or("not a scene of boxes and hulls")?
+        Scene::read(&std::fs::read_to_string(name)?).ok_or("not a scene")?
     } else {
         Scene::build(name).ok_or("no such scene")?
     };
