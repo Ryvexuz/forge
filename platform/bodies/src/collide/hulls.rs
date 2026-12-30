@@ -191,18 +191,13 @@ fn edge_point(
     let along_a = to_a - from_a;
     let (from_b, along_b) = (between.point(from_b), between.turn.mul_vec3(to_b - from_b));
     let r = from_a - from_b;
-    let (aa, ab, bb) = (
-        along_a.length_sq(),
-        along_a.dot(along_b),
-        along_b.length_sq(),
-    );
-    let (ar, br) = (along_a.dot(r), along_b.dot(r));
-    let under = aa * bb - ab * ab;
-    if under <= 0.0 {
+    let cross = along_a.cross(along_b);
+    let across = cross.length_sq();
+    if across <= 0.0 {
         return None;
     }
-    let s = (ab * br - ar * bb) / under;
-    let t = (aa * br - ab * ar) / under;
+    let s = cross.dot(along_b.cross(r)) / across;
+    let t = cross.dot(along_a.cross(r)) / across;
     if !(0.0..=1.0).contains(&s) || !(0.0..=1.0).contains(&t) {
         return None;
     }

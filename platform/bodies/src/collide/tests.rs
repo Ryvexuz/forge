@@ -200,14 +200,67 @@ fn shapes() -> Vec<Shape> {
     ]
 }
 
+fn hull(points: &[Vec3]) -> Shape {
+    Shape::Hull(Arc::new(Hull::of(points).unwrap()))
+}
+
+/// Hulls that are no boxes, from few corners to many.
+fn odd_hulls() -> Vec<Shape> {
+    let mut dice = Dice::new(20);
+    let mut some =
+        |count: usize, size: Vec3| hull(&(0..count).map(|_| dice.way() * size).collect::<Vec<_>>());
+    let round =
+        |radius, half, sides| Shape::Hull(Arc::new(Hull::cylinder(radius, half, sides).unwrap()));
+    vec![
+        some(4, Vec3::ONE),
+        some(9, Vec3::new(1.0, 0.3, 0.7)),
+        some(20, Vec3::splat(0.7)),
+        some(200, Vec3::splat(0.6)),
+        // A wedge.
+        hull(&[
+            Vec3::new(-0.5, 0.0, -0.8),
+            Vec3::new(-0.5, 0.0, 0.8),
+            Vec3::new(0.7, 0.0, -0.8),
+            Vec3::new(0.7, 0.0, 0.8),
+            Vec3::new(0.7, 0.2, -0.8),
+            Vec3::new(0.7, 0.2, 0.8),
+        ]),
+        round(0.5, 0.4, 6),
+        round(0.6, 0.1, 42),
+    ]
+}
+
 #[test]
 fn every_pair_agrees_with_all_directions_tried() {
+    let (touching, deep) = try_pairs(&shapes(), 1500);
+    assert!(touching > 5000 && deep > 1000, "{touching} {deep}");
+}
+
+#[test]
+fn odd_hulls_agree_with_all_directions_tried() {
+    let mut shapes = odd_hulls();
+    // The one with most corners has a test of its own.
+    shapes.remove(3);
+    shapes.extend([cube(0.5, 0.3, 0.4), capsule(0.7, 0.3), ball(0.5)]);
+    let (touching, deep) = try_pairs(&shapes, 60);
+    assert!(touching > 800 && deep > 200, "{touching} {deep}");
+}
+
+#[test]
+fn a_hull_of_many_corners_agrees_with_all_directions_tried() {
+    let big = odd_hulls().remove(3);
+    let (touching, _) = try_pairs(&[big, cube(0.5, 0.3, 0.4), capsule(0.7, 0.3)], 60);
+    assert!(touching > 100, "{touching}");
+}
+
+/// Every pair in `rounds` random poses, checked against [`best_gap`]. Says how many touched, and how
+/// many of them deep.
+fn try_pairs(shapes: &[Shape], rounds: usize) -> (usize, usize) {
     let mut dice = Dice::new(1);
-    let shapes = shapes();
     let (mut touching, mut deep) = (0, 0);
-    for a in &shapes {
+    for a in shapes {
         for b in shapes.iter().filter(|b| b.rank() <= a.rank()) {
-            for _ in 0..1500 {
+            for _ in 0..rounds {
                 let pose = Pose::new(dice.vec() * 1.3, dice.turn());
                 let out = touch(a, b, &pose);
                 check(a, b, &pose, &out, 2.0);
@@ -236,30 +289,37 @@ fn every_pair_agrees_with_all_directions_tried() {
             }
         }
     }
-    assert!(touching > 5000 && deep > 1000, "{touching} {deep}");
+    (touching, deep)
 }
 
 #[test]
 fn round_things_near_a_hull_find_its_closest_point() {
     let mut dice = Dice::new(2);
-    let hull = cube(0.5, 0.3, 0.8);
     let mut near = 0;
-    for i in 0..20000 {
+    let mut hulls = odd_hulls();
+    hulls.push(cube(0.5, 0.3, 0.8));
+    for i in 0..40000 {
+        let hull = &hulls[i / 2 % hulls.len()];
         let b = if i % 2 == 0 {
             ball(0.5)
         } else {
             capsule(0.4, 0.5)
         };
         let pose = Pose::new(dice.vec() * 1.7, dice.turn());
-        let out = touch(&hull, &b, &pose);
+        let out = touch(hull, &b, &pose);
         if out.count != 1 || out.points[0].gap < -0.49 {
             continue;
         }
         near += 1;
-        // The closest points are where a plane fits between.
         let gap = out.points[0].gap;
-        let along = gap_along(&hull, &b, &pose, out.normal);
-        assert!((gap - along).abs() < 1e-5, "{gap} {along} {b:?} {pose:?}");
+        if i % 20 < 2 {
+            let best = best_gap(hull, &b, &pose);
+            assert!((gap - best).abs() < 1e-5, "{gap} {best} {b:?} {pose:?}");
+        }
+        // The closest points are where a plane fits between. Where a hull is nearly flat, points a
+        // little apart are equally close but for rounding, so the plane may lean by that much.
+        let along = gap_along(hull, &b, &pose, out.normal);
+        assert!((gap - along).abs() < 5e-4, "{gap} {along} {b:?} {pose:?}");
     }
     assert!(near > 2000, "{near}");
 }
@@ -458,4 +518,37 @@ fn huge_and_tiny_boxes_work_alike() {
             assert!(out.count > 0 || best > -1e-4 * scale, "{best}");
         }
     }
+}
+
+#[test]
+fn many_sided_things_rest_on_four_points_far_out() {
+    let ground = cube(5.0, 0.5, 5.0);
+    for (sides, scale) in [(6, 1.0), (12, 1.0), (42, 1.0), (42, 0.02), (20, 50.0)] {
+        let b = Shape::Hull(Arc::new(
+            Hull::cylinder(0.5 * scale, 0.5 * scale, sides).unwrap(),
+        ));
+        for (a, up) in [(&ground, 0.5), (&b, 0.5 * scale)] {
+            let pose = Pose::new(Vec3::Y * (up + 0.5 * scale - 0.001), about(Vec3::Y, 7.0));
+            let out = touch(a, &b, &pose);
+            assert_eq!(out.count, 4, "{sides} {scale}");
+            assert!(out.normal.approx_eq(Vec3::Y, 1e-5));
+            // The middle is well between them, so nothing tips over.
+            for i in 0..16 {
+                let (s, c) = (i as f32 * 0.4).sin_cos();
+                let far = out
+                    .points()
+                    .iter()
+                    .fold(f32::MIN, |m, p| m.max(p.at.x * c + p.at.z * s));
+                assert!(far > 0.2 * scale.min(10.0), "{sides} {scale} {i} {out:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_wedge_lies_on_its_flat_side() {
+    let wedge = &odd_hulls()[4];
+    let out = touch(&cube(5.0, 0.5, 5.0), wedge, &at(0.0, 0.499, 0.0));
+    assert_eq!((out.count, out.normal), (4, Vec3::Y));
+    assert!(out.points().iter().all(|p| (p.gap + 0.001).abs() < 1e-6));
 }

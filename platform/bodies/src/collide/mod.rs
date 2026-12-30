@@ -9,7 +9,7 @@ mod axis;
 mod hulls;
 mod round;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 use crate::manifold::{Cache, Feature, LocalManifold, LocalPoint};
 use crate::math::{Pose, Vec3};
@@ -89,10 +89,12 @@ pub(crate) fn closest_of_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (f32, f32) {
             0.0
         }
     };
-    // Where they are parallel any point will do, so the first end stands.
-    let across = aa * bb - ab * ab;
-    let s = if across > 1e-6 * aa * bb {
-        part(ab * br - ar * bb, across)
+    // The same as `aa bb - ab²` and `ab br - ar bb`, but exact when they are nearly parallel. When they
+    // are, any point will do, so the first end stands.
+    let cross = along_a.cross(along_b);
+    let across = cross.length_sq();
+    let s = if across > 1e-12 * aa * bb {
+        part(cross.dot(along_b.cross(r)), across)
     } else {
         0.0
     };

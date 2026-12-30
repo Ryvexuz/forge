@@ -115,15 +115,8 @@ fn cut_to_face(hull: &Hull, face: usize, ends: &mut [Vec3; 2]) -> bool {
 }
 
 /// Start and end of each edge of a face.
-fn sides(hull: &Hull, face: usize) -> impl Iterator<Item = (Vec3, Vec3)> {
-    let first = hull.faces[face];
-    let mut edge = Some(first);
-    std::iter::from_fn(move || {
-        let e = edge?;
-        let next = hull.edges[e as usize].next;
-        edge = (next != first).then_some(next);
-        Some(hull.ends(e as usize))
-    })
+fn sides(hull: &Hull, face: usize) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
+    hull.around(hull.faces[face]).map(|e| hull.ends(e as usize))
 }
 
 /// Whether the foot of `p` on the plane of a face is inside of it.
@@ -261,8 +254,8 @@ pub fn hull_capsule(hull: &Hull, ends: [Vec3; 2], radius: f32, out: &mut LocalMa
     }
 }
 
-/// Two points where the part of a capsule above a face starts and ends. False if there is none, or
-/// the gap of both is more than `most`.
+/// Two points where the part of a capsule above a face starts and ends. False if one point does as
+/// well, or the gap of both is more than `most`.
 fn lying(
     hull: &Hull,
     face: usize,
@@ -280,6 +273,12 @@ fn lying(
     if gaps[0].min(gaps[1]) > most {
         return false;
     }
+    // Standing on one end, the other is of no use before the points are found anew.
+    if gaps[0].max(gaps[1]) > SPECULATIVE + RECYCLE_DISTANCE
+        || (cut[1] - cut[0]).length_sq() < SLOP * SLOP
+    {
+        return false;
+    }
     out.normal = plane.normal;
     for i in 0..2 {
         out.points[i] = LocalPoint {
@@ -289,14 +288,6 @@ fn lying(
         };
     }
     out.count = 2;
-    // Standing on one end, the other is of no use before the points are found anew.
-    let lower = usize::from(gaps[1] < gaps[0]);
-    if gaps[1 - lower] > SPECULATIVE + RECYCLE_DISTANCE
-        || (cut[1] - cut[0]).length_sq() < SLOP * SLOP
-    {
-        out.points[0] = out.points[lower];
-        out.count = 1;
-    }
     true
 }
 

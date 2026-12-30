@@ -1,9 +1,13 @@
 //! Convex hulls: what they are made of. How they are built is in the same module, below.
 //! Mass and the half-edges follow Box3D's `hull.c` (MIT, © Erin Catto).
 
+mod build;
+#[cfg(test)]
+mod tests;
+
 use foundation::vec::DVec3;
 
-use crate::math::{Aabb, Mat3, Vec3};
+use crate::math::{Aabb, Mat3, Pose, Vec3, sin_cos};
 use crate::shape::ShapeError;
 use crate::tuning::MOST_HULL;
 
@@ -97,6 +101,18 @@ impl Hull {
         best
     }
 
+    /// The half-edges of a face, beginning with this one.
+    #[inline]
+    pub fn around(&self, first: u8) -> impl Iterator<Item = u8> + '_ {
+        let mut edge = Some(first);
+        std::iter::from_fn(move || {
+            let e = edge?;
+            let next = self.edges[e as usize].next;
+            edge = (next != first).then_some(next);
+            Some(e)
+        })
+    }
+
     /// Where a half-edge starts and ends.
     #[inline]
     pub fn ends(&self, edge: usize) -> (Vec3, Vec3) {
@@ -166,6 +182,134 @@ impl Hull {
         Ok(hull)
     }
 
+    /// The smallest convex shape with all of `points` in it, in any order and with any of them twice
+    /// or inside.
+    ///
+    /// Faces within rounding of one plane become one. If it would have more than [`MOST_HULL`]
+    /// corners, faces or edges, it keeps the points that matter most and lies a little inside of the
+    /// others.
+    pub fn of(points: &[Vec3]) -> Result<Self, ShapeError> {
+        let (corners, faces) = build::build(points)?;
+        Self::from_faces(corners, &faces)
+    }
+
+    /// An upright prism around the y axis with its corners on a circle. It rolls in steps; a shape
+    /// that is really round is better where that matters. At most 42 sides.
+    pub fn cylinder(radius: f32, half_height: f32, sides: usize) -> Result<Self, ShapeError> {
+        if !radius.is_finite() || !half_height.is_finite() {
+            return Err(ShapeError::NotFinite);
+        }
+        if radius < LEAST_THICKNESS || half_height < LEAST_THICKNESS || sides < 3 {
+            return Err(ShapeError::TooThin);
+        }
+        if 3 * sides > MOST_HULL {
+            return Err(ShapeError::TooManyCorners);
+        }
+        let part = 2.0 * std::f32::consts::PI / sides as f32;
+        let corners = (0..2 * sides)
+            .map(|i| {
+                let (sin, cos) = sin_cos((i / 2) as f32 * part);
+                let y = if i % 2 == 0 {
+                    -half_height
+                } else {
+                    half_height
+                };
+                Vec3::new(radius * cos, y, -radius * sin)
+            })
+            .collect();
+        let low = |i: usize| (2 * (i % sides)) as u8;
+        let mut faces: Vec<Vec<u8>> = (0..sides)
+            .map(|i| vec![low(i), low(i + 1), low(i + 1) + 1, low(i) + 1])
+            .collect();
+        faces.push((0..sides).map(|i| low(i) + 1).collect());
+        faces.push((0..sides).rev().map(low).collect());
+        Self::from_faces(corners, &faces)
+    }
+
+    /// The same hull stretched by `scale` along its axes, where negative numbers mirror it, and then
+    /// put into `pose`.
+    pub fn scaled(&self, scale: Vec3, pose: &Pose) -> Result<Self, ShapeError> {
+        let place = |p: Vec3| pose.point(p * scale);
+        let mirrored = scale.x * scale.y * scale.z < 0.0;
+        let faces: Vec<Vec<u8>> = self
+            .faces
+            .iter()
+            .map(|&first| {
+                let mut around: Vec<u8> = self
+                    .around(first)
+                    .map(|e| self.edges[e as usize].from)
+                    .collect();
+                if mirrored {
+                    around.reverse();
+                }
+                around
+            })
+            .collect();
+        if let Some(half) = self.cube
+            && *pose == Pose::IDENTITY
+        {
+            return Self::cube((half * scale).abs());
+        }
+        Self::from_faces(self.corners.iter().map(|&p| place(p)).collect(), &faces)
+    }
+
+    /// From the corners of each face, against the clock seen from outside.
+    fn from_faces(corners: Vec<Vec3>, faces: &[Vec<u8>]) -> Result<Self, ShapeError> {
+        if corners.iter().any(|p| !p.is_finite()) {
+            return Err(ShapeError::NotFinite);
+        }
+        if corners.len() > MOST_HULL || faces.len() > MOST_HULL {
+            return Err(ShapeError::TooManyCorners);
+        }
+        if let Some(half) = centred_box(&corners) {
+            return Self::cube(half);
+        }
+        let mut planes = Vec::with_capacity(faces.len());
+        // Which face has an edge from the one corner to the other.
+        let mut left = vec![u8::MAX; MOST_HULL * MOST_HULL];
+        let sides = |around: &[u8]| {
+            let next = around.iter().cycle().skip(1);
+            let pairs: Vec<(u8, u8)> = around.iter().copied().zip(next.copied()).collect();
+            pairs
+        };
+        for (f, around) in faces.iter().enumerate() {
+            let at = |i: u8| DVec3::from(corners[i as usize]);
+            let first = at(around[0]);
+            let (mut square, mut middle) = (DVec3::ZERO, DVec3::ZERO);
+            for (a, b) in sides(around) {
+                square += (at(a) - first).cross(at(b) - first);
+                middle += at(a) - first;
+                left[a as usize * MOST_HULL + b as usize] = f as u8;
+            }
+            let length = square.length();
+            if length.is_nan() || length <= 0.0 {
+                return Err(ShapeError::TooThin);
+            }
+            let normal = square * (1.0 / length);
+            let middle = first + middle * (1.0 / around.len() as f64);
+            planes.push(Plane {
+                normal: Vec3::from(normal),
+                offset: normal.dot(middle) as f32,
+            });
+        }
+        let mut pairs = Vec::new();
+        for (f, around) in faces.iter().enumerate() {
+            for (a, b) in sides(around) {
+                let right = left[b as usize * MOST_HULL + a as usize];
+                if right == u8::MAX {
+                    return Err(ShapeError::Broken);
+                }
+                if a < b {
+                    pairs.push(Pair {
+                        ends: [a, b],
+                        faces: [f as u8, right],
+                    });
+                }
+            }
+        }
+        Self::finish(corners, planes, &pairs)
+    }
+
     /// Puts together what is known once corners, faces and edges are.
     fn finish(corners: Vec<Vec3>, planes: Vec<Plane>, pairs: &[Pair]) -> Result<Self, ShapeError> {
         if corners.len() > MOST_HULL || planes.len() > MOST_HULL || pairs.len() > MOST_HULL {
@@ -202,7 +346,6 @@ impl Hull {
             && !starts.contains(&u8::MAX)
             && !faces.contains(&u8::MAX)
             && corners.len() + planes.len() == pairs.len() + 2;
-        debug_assert!(sound, "not a closed surface");
         if !sound {
             return Err(ShapeError::Broken);
         }
@@ -303,6 +446,20 @@ impl Hull {
 /// Thinner than this cannot be simulated: half a side, in metres.
 const LEAST_THICKNESS: f32 = 0.2 * crate::tuning::SLOP;
 
+/// Half of the sides if these are the corners of a box around zero with its sides along the axes.
+fn centred_box(corners: &[Vec3]) -> Option<Vec3> {
+    let half = corners.first()?.abs();
+    let mut seen = 0u32;
+    for corner in corners {
+        if corner.abs() != half {
+            return None;
+        }
+        let side = |v: f32, bit: u32| if v > 0.0 { bit } else { 0 };
+        seen |= 1 << (side(corner.x, 1) + side(corner.y, 2) + side(corner.z, 4));
+    }
+    (corners.len() == 8 && seen == 0xff).then_some(half)
+}
+
 /// An edge between two corners. The first face is on the left of the way from the first end to the
 /// second, seen from outside.
 struct Pair {
@@ -318,81 +475,4 @@ fn in_eights(all: &[Vec3]) -> Vec<[[f32; 8]; 3]> {
             std::array::from_fn(|axis| std::array::from_fn(|i| at(i)[axis]))
         })
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Every rule that the rest of the engine relies on.
-    pub fn check(hull: &Hull) {
-        let size = (hull.bounds.max - hull.bounds.min).length();
-        for (i, e) in hull.edges.iter().enumerate() {
-            assert_eq!(e.twin as usize, i ^ 1);
-            let next = &hull.edges[e.next as usize];
-            assert_eq!(next.face, e.face);
-            assert_eq!(next.from, hull.edges[e.twin as usize].from);
-        }
-        for (f, &first) in hull.faces.iter().enumerate() {
-            assert_eq!(hull.edges[first as usize].face as usize, f);
-        }
-        for (c, &first) in hull.starts.iter().enumerate() {
-            assert_eq!(hull.edges[first as usize].from as usize, c);
-        }
-        for (f, plane) in hull.planes.iter().enumerate() {
-            assert!((plane.normal.length() - 1.0).abs() < 1e-5);
-            let farthest = hull
-                .corners
-                .iter()
-                .map(|&c| plane.distance(c))
-                .fold(f32::MIN, f32::max);
-            assert!(farthest.abs() < 1e-4 * size, "{farthest} of {size}");
-            // Against the clock seen from outside.
-            let mut e = hull.edges[hull.faces[f] as usize];
-            let mut around = Vec3::ZERO;
-            let first = hull.corners[e.from as usize];
-            for _ in 0..hull.edges.len() {
-                let next = hull.edges[e.next as usize];
-                around += (hull.corners[e.from as usize] - first)
-                    .cross(hull.corners[next.from as usize] - first);
-                e = next;
-            }
-            assert!(around.dot(plane.normal) > 0.0);
-        }
-    }
-
-    #[test]
-    fn a_box_has_what_it_should() {
-        let half = Vec3::new(0.5, 1.0, 2.0);
-        let hull = Hull::cube(half).unwrap();
-        check(&hull);
-        assert_eq!((hull.corners.len(), hull.edges.len()), (8, 24));
-        assert_eq!((hull.bounds.min, hull.bounds.max), (-half, half));
-        for i in 0..24 {
-            let e = hull.edges[i];
-            let way = hull.corners[hull.edges[i ^ 1].from as usize] - hull.corners[e.from as usize];
-            let length = way.to_array()[i / 8] * if i & 1 == 0 { 0.5 } else { -0.5 };
-            assert_eq!(length, half.to_array()[i / 8]);
-        }
-        // The general way gives the same mass as the formula for boxes.
-        let mut other = hull.clone();
-        other.weigh().unwrap();
-        assert!((other.volume - hull.volume).abs() < 1e-5);
-        assert!(other.centre.approx_eq(hull.centre, 1e-6));
-        assert!(other.inertia.approx_eq(hull.inertia, 1e-4));
-        assert_eq!(other.inner, hull.inner);
-    }
-
-    #[test]
-    fn a_box_without_thickness_is_an_error() {
-        for half in [
-            Vec3::new(0.0, 1.0, 1.0),
-            Vec3::new(1.0, -1.0, 1.0),
-            Vec3::new(1.0, 1.0, 1e-9),
-        ] {
-            assert_eq!(Hull::cube(half), Err(ShapeError::TooThin));
-        }
-        let endless = Vec3::new(1.0, f32::INFINITY, 1.0);
-        assert_eq!(Hull::cube(endless), Err(ShapeError::NotFinite));
-    }
 }
