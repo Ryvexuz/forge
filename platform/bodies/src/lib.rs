@@ -4,6 +4,7 @@
 //! `unsafe`; it lives in [`simd`], [`shared`] and the solver, and nowhere else.
 
 pub mod body;
+pub mod broad;
 pub mod collider;
 pub mod contact;
 pub mod hull;
@@ -13,6 +14,7 @@ pub mod shape;
 pub mod shared;
 pub mod simd;
 pub mod step;
+pub mod tree;
 pub mod tuning;
 
 /// No body, contact, collider, island…: indices are `u32`, and this one is never used.

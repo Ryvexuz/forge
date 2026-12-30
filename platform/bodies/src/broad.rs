@@ -1,0 +1,392 @@
+//! Which colliders are near each other: a tree for what stands, one for what moves by itself and one
+//! for what is pushed.
+//!
+//! After Box3D's `broad_phase.c` (MIT, © Erin Catto). Instead of asking the tree about each box that
+//! moved, branches are held against each other, and only where one of the two has something in it that
+//! moved.
+
+use threads::Pool;
+
+use crate::body::Kind;
+use crate::math::Aabb;
+use crate::tree::{Node, Stack, Tree};
+
+/// Places where two branches are to be held against each other: which trees, and which nodes.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    trees: [u8; 2],
+    nodes: [u32; 2],
+}
+
+/// Some of the starts, for one thread, and what it finds.
+#[derive(Debug, Clone, Default)]
+struct Share {
+    from: usize,
+    to: usize,
+    found: Vec<u64>,
+}
+
+/// So many starts go to a thread at once…
+const GRAIN: usize = 64;
+/// …and the two roots of different trees are divided until there are about so many.
+const DIVIDED: usize = 48;
+
+const STANDS: usize = 0;
+const ITSELF: usize = 1;
+const PUSHED: usize = 2;
+
+fn place(kind: Kind) -> usize {
+    match kind {
+        Kind::Static => STANDS,
+        Kind::Kinematic => ITSELF,
+        Kind::Dynamic => PUSHED,
+    }
+}
+
+/// See the top of the file. A leaf stands for a collider and says which tree it is in.
+#[derive(Debug, Clone, Default)]
+pub struct Broad {
+    trees: [Tree; 3],
+    starts: Vec<Start>,
+    shares: Vec<Share>,
+    keys: Vec<u64>,
+    pairs: Vec<(u32, u32)>,
+}
+
+fn leaf(tree: usize, leaf: u32) -> u32 {
+    leaf << 2 | tree as u32
+}
+
+fn split(leaf: u32) -> (usize, u32) {
+    ((leaf & 3) as usize, leaf >> 2)
+}
+
+impl Broad {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn tree(&self, kind: Kind) -> &Tree {
+        &self.trees[place(kind)]
+    }
+
+    /// All three: what stands, what moves by itself, what is pushed.
+    pub fn trees(&self) -> &[Tree; 3] {
+        &self.trees
+    }
+
+    /// Adds a collider with a box somewhat larger than it is. It counts as moved, so that whatever is
+    /// there already is found.
+    pub fn insert(&mut self, kind: Kind, area: Aabb, collider: u32) -> u32 {
+        let tree = place(kind);
+        leaf(tree, self.trees[tree].insert(area, collider, true))
+    }
+
+    pub fn remove(&mut self, leaf: u32) {
+        let (tree, leaf) = split(leaf);
+        self.trees[tree].remove(leaf);
+    }
+
+    /// Another box for a collider that moved out of its last one. Searches see it at once.
+    pub fn set(&mut self, leaf: u32, area: Aabb) {
+        let (tree, leaf) = split(leaf);
+        if tree == STANDS {
+            // This tree is not built again, so the leaf has to find its place now.
+            self.trees[tree].replace(leaf, area, true);
+        } else {
+            self.trees[tree].enlarge(leaf, area);
+        }
+    }
+
+    /// [`Broad::set`] for many of one kind, which is quicker than one by one.
+    pub fn set_all(&mut self, kind: Kind, all: impl ExactSizeIterator<Item = (u32, Aabb)>) {
+        let own = place(kind);
+        if own == STANDS {
+            return all.for_each(|(leaf, area)| self.set(leaf, area));
+        }
+        self.trees[own].enlarge_all(all.map(|(leaf, area)| {
+            let (tree, leaf) = split(leaf);
+            debug_assert_eq!(tree, own, "all of them are of one kind");
+            (leaf, area)
+        }));
+    }
+
+    /// Finds the pairs of this collider again the next time, although it did not move: after its filter
+    /// changed or a joint went.
+    pub fn again(&mut self, leaf: u32) {
+        let (tree, leaf) = split(leaf);
+        self.trees[tree].mark(leaf);
+    }
+
+    pub fn area(&self, leaf: u32) -> Aabb {
+        let (tree, leaf) = split(leaf);
+        self.trees[tree].area_of(leaf)
+    }
+
+    /// Every pair of colliders whose boxes overlap, of which at least one moved or was added since the
+    /// last time, and that `keep` wants: the lower number first, in ascending order, each once. `keep`
+    /// is asked from several threads, and says no to pairs that are known already. Two that stand are no
+    /// pair.
+    ///
+    /// Makes the trees good again as well.
+    pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
+        self.begin();
+        let shares = self.starts.len().div_ceil(GRAIN);
+        if self.shares.len() < shares {
+            self.shares.resize_with(shares, Share::default);
+        }
+        for (i, share) in self.shares[..shares].iter_mut().enumerate() {
+            share.from = i * GRAIN;
+            share.to = (share.from + GRAIN).min(self.starts.len());
+            share.found.clear();
+        }
+        let (trees, starts) = (&self.trees, &self.starts);
+        pool.change(&mut self.shares[..shares], 1, |share| {
+            for start in &starts[share.from..share.to] {
+                let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
+                hold(a, b, start.nodes, &keep, &mut share.found);
+            }
+        });
+        self.keys.clear();
+        for share in &self.shares[..shares] {
+            self.keys.extend_from_slice(&share.found);
+        }
+        self.keys.sort_unstable();
+        self.pairs.clear();
+        let both = |key: &u64| ((key >> 32) as u32, *key as u32);
+        self.pairs.extend(self.keys.iter().map(both));
+
+        self.trees[STANDS].forget_moves();
+        self.trees[ITSELF].rebuild(false);
+        self.trees[PUSHED].rebuild(false);
+        &self.pairs
+    }
+
+    fn begin(&mut self) {
+        self.starts.clear();
+        for tree in [PUSHED, ITSELF] {
+            let nodes = self.trees[tree].nodes();
+            for pair in (2..nodes.len()).step_by(2) {
+                if nodes[pair].moved() || nodes[pair + 1].moved() {
+                    self.starts.push(Start {
+                        trees: [tree as u8; 2],
+                        nodes: [pair as u32, pair as u32 + 1],
+                    });
+                }
+            }
+        }
+        for trees in [[PUSHED, STANDS], [PUSHED, ITSELF], [ITSELF, STANDS]] {
+            self.divide(trees);
+        }
+    }
+
+    /// Goes down from the roots of two trees until there is work for everybody.
+    fn divide(&mut self, trees: [usize; 2]) {
+        let [a, b] = trees.map(|tree| self.trees[tree].nodes());
+        if a.is_empty() || b.is_empty() {
+            return;
+        }
+        let first = self.starts.len();
+        let mut next = first;
+        let add = |starts: &mut Vec<Start>, x: u32, y: u32| {
+            if meet(&a[x as usize], &b[y as usize]) {
+                starts.push(Start {
+                    trees: trees.map(|tree| tree as u8),
+                    nodes: [x, y],
+                });
+            }
+        };
+        add(&mut self.starts, 0, 0);
+        while next < self.starts.len() && self.starts.len() - first < DIVIDED {
+            let [x, y] = self.starts[next].nodes;
+            let (one, two) = (&a[x as usize], &b[y as usize]);
+            if one.is_leaf() || two.is_leaf() {
+                next += 1;
+                continue;
+            }
+            // Its four parts instead of it.
+            self.starts.swap_remove(next);
+            for i in 0..2 {
+                for j in 0..2 {
+                    add(&mut self.starts, one.index() + i, two.index() + j);
+                }
+            }
+        }
+    }
+}
+
+/// Whether a pair may be found in there.
+#[inline(always)]
+fn meet(a: &Node, b: &Node) -> bool {
+    (a.moved() | b.moved()) & a.overlaps(&b.area())
+}
+
+/// Finds all pairs of a leaf below one node and a leaf below the other. As every pair of leaves has one
+/// node above both where they part, none is found twice.
+fn hold(
+    a: &[Node],
+    b: &[Node],
+    [x, y]: [u32; 2],
+    keep: &(impl Fn(u32, u32) -> bool + Sync),
+    found: &mut Vec<u64>,
+) {
+    let (one, two) = (&a[x as usize], &b[y as usize]);
+    if !meet(one, two) {
+        return;
+    }
+    let mut leaves = |one: &Node, two: &Node| {
+        let (low, high) = (one.item.min(two.item), one.item.max(two.item));
+        if keep(low, high) {
+            found.push(u64::from(low) << 32 | u64::from(high));
+        }
+    };
+    let mut left = Stack::new([0; 2]);
+    let mut visit = |one: &Node, two: &Node, left: &mut Stack<[u32; 2]>| {
+        if !meet(one, two) {
+            return;
+        }
+        match (one.is_leaf(), two.is_leaf()) {
+            (true, true) => leaves(one, two),
+            (true, false) => below(one, b, two.index(), |other| leaves(one, other)),
+            (false, true) => below(two, a, one.index(), |other| leaves(other, two)),
+            (false, false) => left.push([one.index(), two.index()]),
+        }
+    };
+    visit(one, two, &mut left);
+    while let Some([x, y]) = left.pop() {
+        for one in &a[x as usize..][..2] {
+            for two in &b[y as usize..][..2] {
+                visit(one, two, &mut left);
+            }
+        }
+    }
+}
+
+/// Finds all leaves below the children at `pair` that `leaf` makes a pair with.
+#[inline(always)]
+fn below(leaf: &Node, nodes: &[Node], pair: u32, mut each: impl FnMut(&Node)) {
+    let area = leaf.area();
+    let mut left = Stack::new(0);
+    left.push(pair);
+    while let Some(pair) = left.pop() {
+        for node in &nodes[pair as usize..][..2] {
+            if !((leaf.moved() | node.moved()) & node.overlaps(&area)) {
+            } else if node.is_leaf() {
+                each(node);
+            } else {
+                left.push(node.index());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Vec3;
+    use crate::tree::tests::Dice;
+    use std::collections::BTreeSet;
+
+    struct Thing {
+        kind: Kind,
+        leaf: u32,
+        area: Aabb,
+    }
+
+    const KINDS: [Kind; 3] = [Kind::Static, Kind::Kinematic, Kind::Dynamic];
+
+    /// Things come, go and move for a while. Whoever keeps what is given and drops what parts has
+    /// exactly the pairs that overlap, for any number of threads.
+    #[test]
+    fn every_new_pair_comes_once() {
+        let pools = [Pool::one(), Pool::new(2), Pool::new(6)];
+        let mut dice = Dice::new(9);
+        let mut broads = [Broad::new(), Broad::new(), Broad::new()];
+        let mut things: Vec<Option<Thing>> = Vec::new();
+        let mut known: BTreeSet<(u32, u32)> = BTreeSet::new();
+        for step in 0..120 {
+            for _ in 0..if step == 0 { 1500 } else { 10 } {
+                let (kind, area) = (KINDS[dice.below(3)], dice.area(18.0));
+                let place = things.iter().position(Option::is_none);
+                let place = place.unwrap_or_else(|| {
+                    things.push(None);
+                    things.len() - 1
+                });
+                let leaves = (broads.each_mut()).map(|b| b.insert(kind, area, place as u32));
+                assert!(leaves[0] == leaves[1] && leaves[1] == leaves[2]);
+                let leaf = leaves[0];
+                things[place] = Some(Thing { kind, leaf, area });
+            }
+            for _ in 0..10 {
+                let i = dice.below(things.len());
+                if let Some(thing) = things[i].take() {
+                    broads.iter_mut().for_each(|b| b.remove(thing.leaf));
+                    known.retain(|&(a, b)| a != i as u32 && b != i as u32);
+                }
+            }
+            let mut moved = Vec::new();
+            for thing in things.iter_mut().flatten() {
+                let moves = match thing.kind {
+                    Kind::Static => dice.below(100) == 0,
+                    Kind::Kinematic => dice.below(3) == 0,
+                    Kind::Dynamic => dice.below(3) == 0,
+                };
+                if !moves {
+                    continue;
+                }
+                let by = dice.vec(0.7);
+                thing.area = Aabb::new(thing.area.min + by, thing.area.max + by);
+                if thing.kind == Kind::Dynamic && step % 2 == 0 {
+                    moved.push((thing.leaf, thing.area));
+                } else {
+                    (broads.iter_mut()).for_each(|b| b.set(thing.leaf, thing.area));
+                }
+            }
+            for broad in &mut broads {
+                broad.set_all(Kind::Dynamic, moved.iter().copied());
+            }
+
+            let overlap = |a: u32, b: u32| {
+                let [a, b] = [a, b].map(|i| things[i as usize].as_ref().expect("it is there"));
+                a.area.overlaps(b.area)
+            };
+            known.retain(|&(a, b)| overlap(a, b));
+            let new: Vec<_> = (broads.iter_mut().zip(&pools))
+                .map(|(broad, pool)| broad.pairs(pool, |a, b| !known.contains(&(a, b))).to_vec())
+                .collect();
+            assert!(new[0] == new[1] && new[1] == new[2]);
+            assert!(new[0].is_sorted_by(|a, b| a < b), "sorted, and none twice");
+            for pair in &new[0] {
+                assert!(overlap(pair.0, pair.1) && known.insert(*pair));
+            }
+
+            let mut expected = BTreeSet::new();
+            for (i, a) in things.iter().enumerate() {
+                for (j, b) in things.iter().enumerate().skip(i + 1) {
+                    if let (Some(a), Some(b)) = (a, b)
+                        && a.area.overlaps(b.area)
+                        && (a.kind != Kind::Static || b.kind != Kind::Static)
+                    {
+                        expected.insert((i as u32, j as u32));
+                    }
+                }
+            }
+            assert_eq!(known, expected, "step {step}");
+        }
+    }
+
+    #[test]
+    fn what_did_not_move_is_found_again_only_when_asked() {
+        let mut broad = Broad::new();
+        let area = Aabb::new(Vec3::ZERO, Vec3::splat(1.0));
+        broad.insert(Kind::Static, area, 7);
+        let leaf = broad.insert(Kind::Dynamic, area, 3);
+        let pool = Pool::one();
+        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
+        assert!(broad.pairs(&pool, |_, _| true).is_empty());
+        broad.again(leaf);
+        assert!(broad.pairs(&pool, |_, _| false).is_empty());
+        broad.again(leaf);
+        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
+    }
+}
