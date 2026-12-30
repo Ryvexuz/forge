@@ -353,7 +353,13 @@ impl World {
     /// Adds up what the colliders weigh.
     fn weigh_body(&mut self, index: u32) {
         let body = &mut self.bodies[index as usize];
-        let parts = body.colliders.iter().map(|&c| &self.colliders[c as usize]);
+        // What never moves has no use for any of this, and can be a level of thousands of parts.
+        let weighed: &[u32] = if body.kind == Kind::Static {
+            &[]
+        } else {
+            &body.colliders
+        };
+        let parts = weighed.iter().map(|&c| &self.colliders[c as usize]);
         let (mut mass, mut centre) = (0.0, Vec3::ZERO);
         if body.kind == Kind::Dynamic {
             for part in parts.clone() {
@@ -363,7 +369,7 @@ impl World {
         }
         let had_mass = body.inverse_mass > 0.0;
         body.inverse_mass = if mass > 0.0 { 1.0 / mass } else { 0.0 };
-        body.local_centre = centre * body.inverse_mass;
+        let old_centre = std::mem::replace(&mut body.local_centre, centre * body.inverse_mass);
         body.local_inertia = Mat3::ZERO;
         (body.inner, body.outer) = (f32::INFINITY, 0.0);
         for part in parts {
@@ -376,7 +382,7 @@ impl World {
                 body.local_inertia = add(&body.local_inertia, &inertia);
             }
         }
-        if body.colliders.is_empty() {
+        if weighed.is_empty() {
             body.inner = 0.0;
         }
         let may_turn = body.flags & TURNS != TURNS;
@@ -392,7 +398,9 @@ impl World {
             body.velocity += body.spin.cross(body.centre - old);
         }
         // Points are kept by how far they are from the centre.
-        self.forget_contacts(index);
+        if body.local_centre != old_centre {
+            self.forget_contacts(index);
+        }
     }
 }
 

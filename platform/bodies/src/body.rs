@@ -85,7 +85,7 @@ pub struct Body {
     /// Where it was before the last step, for finding out what it met on the way.
     pub last_centre: Vec3,
     pub last_turn: Quat,
-    /// Radius of a ball about the centre that is all inside.
+    /// Radius of a ball about the centre that is all inside. Zero for what never moves, as `outer` is.
     pub inner: f32,
     /// How far its points may still move before one of its boxes in the tree has to be looked at.
     pub roam: f32,
