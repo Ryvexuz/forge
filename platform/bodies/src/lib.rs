@@ -9,6 +9,7 @@ pub mod collider;
 pub mod contact;
 pub mod graph;
 pub mod hull;
+pub mod joint;
 pub mod manifold;
 pub mod math;
 pub mod shape;

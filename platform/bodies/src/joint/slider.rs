@@ -1,0 +1,358 @@
+//! Slider (prismatic) joint: slides along local `+X` with locked rotation, optional travel limits,
+//! and motor or spring drive.
+//! Follows Box3D's `prismatic_joint.c` (MIT, © Erin Catto).
+
+use crate::body::State;
+use crate::joint::{
+    Common, Drive, JointError, add_mat3, delta_quat_to_rotation, solve_angular_block, write_back,
+};
+use crate::math::{Mat3, Quat, Vec3, solve2};
+use crate::step::{Soft, Step};
+
+/// Slider joint along local `+X`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Slider {
+    /// Optional `[lower, upper]` travel limits in metres.
+    pub limits: Option<[f32; 2]>,
+    /// Optional velocity motor or frequency-based spring drive.
+    pub drive: Option<Drive>,
+
+    pub(crate) perp_impulse: [f32; 2],
+    pub(crate) angular_impulse: Vec3,
+    pub(crate) drive_impulse: f32,
+    pub(crate) lower_impulse: f32,
+    pub(crate) upper_impulse: f32,
+
+    axis: Vec3,
+    perp_y: Vec3,
+    perp_z: Vec3,
+    last_axis: Vec3,
+    last_perp_y: Vec3,
+    last_perp_z: Vec3,
+    inv_i_sum: Mat3,
+    spring_soft: Soft,
+}
+
+impl Default for Slider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Slider {
+    pub fn new() -> Self {
+        Self {
+            limits: None,
+            drive: None,
+            perp_impulse: [0.0; 2],
+            angular_impulse: Vec3::ZERO,
+            drive_impulse: 0.0,
+            lower_impulse: 0.0,
+            upper_impulse: 0.0,
+            axis: Vec3::X,
+            perp_y: Vec3::Y,
+            perp_z: Vec3::Z,
+            last_axis: Vec3::X,
+            last_perp_y: Vec3::Y,
+            last_perp_z: Vec3::Z,
+            inv_i_sum: Mat3::ZERO,
+            spring_soft: Soft::default(),
+        }
+    }
+
+    pub fn check(&self) -> Result<(), JointError> {
+        if let Some([low, high]) = self.limits
+            && (!low.is_finite() || !high.is_finite() || low > high)
+        {
+            return Err(JointError::Invalid("slider limits"));
+        }
+        if let Some(d) = &self.drive {
+            d.check()?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reset_impulses(&mut self) {
+        self.perp_impulse = [0.0; 2];
+        self.angular_impulse = Vec3::ZERO;
+        self.drive_impulse = 0.0;
+        self.lower_impulse = 0.0;
+        self.upper_impulse = 0.0;
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
+        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        let rot = common.q_a.to_mat3();
+        self.axis = rot.cols[0];
+        self.perp_y = rot.cols[1];
+        self.perp_z = rot.cols[2];
+        self.last_axis = self.axis;
+        self.last_perp_y = self.perp_y;
+        self.last_perp_z = self.perp_z;
+
+        let d = (common.r_b - common.r_a) + common.delta_centre;
+        common.position = d.dot(self.axis);
+
+        self.spring_soft = match self.drive {
+            Some(Drive::Spring { hertz, damping, .. }) => Soft::new(hertz, damping, step.h),
+            _ => Soft::default(),
+        };
+
+        if common.fixed_rotation {
+            self.angular_impulse = Vec3::ZERO;
+        }
+        if self.limits.is_none() {
+            self.lower_impulse = 0.0;
+            self.upper_impulse = 0.0;
+        }
+        if self.drive.is_none() {
+            self.drive_impulse = 0.0;
+        }
+    }
+
+    pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
+        let (r_a, r_b) = common.anchors(a, b);
+        let d = common.separation(a, b, r_a, r_b);
+        let r_ad = r_a + d;
+        let turn_a = a.turn();
+
+        let axis = turn_a.rotate_vec(self.axis);
+        let perp_y = turn_a.rotate_vec(self.perp_y);
+        let perp_z = turn_a.rotate_vec(self.perp_z);
+
+        let axial = self.drive_impulse + self.lower_impulse - self.upper_impulse;
+        let p = axis * axial + perp_y * self.perp_impulse[0] + perp_z * self.perp_impulse[1];
+
+        let l_a = r_ad.cross(p) + self.angular_impulse;
+        let l_b = r_b.cross(p) + self.angular_impulse;
+
+        let v_a = a.velocity - common.inv_m_a * p;
+        let w_a = a.spin - common.inv_i_a * l_a;
+        let v_b = b.velocity + common.inv_m_b * p;
+        let w_b = b.spin + common.inv_i_b * l_b;
+
+        write_back(a, v_a, w_a);
+        write_back(b, v_b, w_b);
+    }
+
+    pub(crate) fn solve(
+        &mut self,
+        common: &mut Common,
+        a: &mut State,
+        b: &mut State,
+        step: &Step,
+        push: bool,
+    ) {
+        let mut v_a = a.velocity;
+        let mut w_a = a.spin;
+        let mut v_b = b.velocity;
+        let mut w_b = b.spin;
+
+        let (r_a, r_b) = common.anchors(a, b);
+        let d = common.separation(a, b, r_a, r_b);
+        let r_ad = r_a + d;
+        let turn_a = a.turn();
+
+        let axis = turn_a.rotate_vec(self.axis);
+        self.last_axis = axis;
+        let s_ax = r_ad.cross(axis);
+        let s_bx = r_b.cross(axis);
+        let translation = d.dot(axis);
+        common.position = translation;
+
+        let m_axis = axis.dot((common.inv_m_a + common.inv_m_b) * axis);
+        let ka = m_axis + s_ax.dot(common.inv_i_a * s_ax) + s_bx.dot(common.inv_i_b * s_bx);
+        let axial_mass = if ka > 0.0 { 1.0 / ka } else { 0.0 };
+
+        // Drive (spring or motor) along axis.
+        if let Some(drive) = self.drive {
+            let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
+            let cdot = v_rel.dot(axis);
+            let delta = match drive {
+                Drive::Motor { speed, max_force } => {
+                    let old = self.drive_impulse;
+                    let max_imp = max_force * step.h;
+                    let next = (old - axial_mass * (cdot - speed)).clamp(-max_imp, max_imp);
+                    self.drive_impulse = next;
+                    next - old
+                }
+                Drive::Spring {
+                    target, max_force, ..
+                } => {
+                    let c = translation - target;
+                    let bias = self.spring_soft.bias * c;
+                    let old = self.drive_impulse;
+                    let mut delta = -self.spring_soft.mass * axial_mass * (cdot + bias)
+                        - self.spring_soft.impulse * old;
+                    let mut next = old + delta;
+                    if let Some(max_f) = max_force {
+                        let max_imp = max_f * step.h;
+                        next = next.clamp(-max_imp, max_imp);
+                        delta = next - old;
+                    }
+                    self.drive_impulse = next;
+                    delta
+                }
+            };
+            let p = axis * delta;
+            v_a -= common.inv_m_a * p;
+            w_a -= common.inv_i_a * (s_ax * delta);
+            v_b += common.inv_m_b * p;
+            w_b += common.inv_i_b * (s_bx * delta);
+        }
+
+        // Travel limits along axis.
+        if let Some([low, high]) = self.limits {
+            let spec_dist = 0.25 * (high - low).max(0.04);
+
+            // Lower limit: translation >= low.
+            {
+                let c = translation - low;
+                if c < spec_dist {
+                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
+                        (c * step.per_h, 1.0, 0.0)
+                    } else if push {
+                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
+                    } else {
+                        (0.0, 1.0, 0.0)
+                    };
+                    let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
+                    let cdot = v_rel.dot(axis);
+                    let old = self.lower_impulse;
+                    let next =
+                        (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old)
+                            .max(0.0);
+                    let delta = next - old;
+                    self.lower_impulse = next;
+
+                    let p = axis * delta;
+                    v_a -= common.inv_m_a * p;
+                    w_a -= common.inv_i_a * (s_ax * delta);
+                    v_b += common.inv_m_b * p;
+                    w_b += common.inv_i_b * (s_bx * delta);
+                } else {
+                    self.lower_impulse = 0.0;
+                }
+            }
+
+            // Upper limit: translation <= high.
+            {
+                let c = high - translation;
+                if c < spec_dist {
+                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
+                        (c * step.per_h, 1.0, 0.0)
+                    } else if push {
+                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
+                    } else {
+                        (0.0, 1.0, 0.0)
+                    };
+                    let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
+                    let cdot = -v_rel.dot(axis);
+                    let old = self.upper_impulse;
+                    let next =
+                        (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old)
+                            .max(0.0);
+                    let neg_delta = old - next;
+                    self.upper_impulse = next;
+
+                    let p = axis * neg_delta;
+                    v_a -= common.inv_m_a * p;
+                    w_a -= common.inv_i_a * (s_ax * neg_delta);
+                    v_b += common.inv_m_b * p;
+                    w_b += common.inv_i_b * (s_bx * neg_delta);
+                } else {
+                    self.upper_impulse = 0.0;
+                }
+            }
+        }
+
+        // Rotation lock (3D).
+        if !common.fixed_rotation {
+            let (bias, mass_scale, impulse_scale) = if push {
+                let (quat_a, mut quat_b) = common.rotations(a, b);
+                if quat_a.dot(quat_b) < 0.0 {
+                    quat_b = -quat_b;
+                }
+                let rel_q = quat_a.conjugate() * quat_b;
+                let delta_rot = delta_quat_to_rotation(rel_q, Quat::IDENTITY);
+                let c = -quat_a.rotate_vec(delta_rot);
+                (c * common.soft.bias, common.soft.mass, common.soft.impulse)
+            } else {
+                (Vec3::ZERO, 1.0, 0.0)
+            };
+
+            let cdot = w_b - w_a;
+            let sol = solve_angular_block(&self.inv_i_sum, cdot + bias);
+            let impulse = sol * (-mass_scale) - self.angular_impulse * impulse_scale;
+            self.angular_impulse += impulse;
+
+            w_a -= common.inv_i_a * impulse;
+            w_b += common.inv_i_b * impulse;
+        }
+
+        // Point-to-line constraint (2x2 block perpendicular to axis).
+        {
+            let perp_y = turn_a.rotate_vec(self.perp_y);
+            let perp_z = turn_a.rotate_vec(self.perp_z);
+            self.last_perp_y = perp_y;
+            self.last_perp_z = perp_z;
+
+            let (bias, mass_scale, impulse_scale) = if push {
+                (
+                    [
+                        common.soft.bias * perp_y.dot(d),
+                        common.soft.bias * perp_z.dot(d),
+                    ],
+                    common.soft.mass,
+                    common.soft.impulse,
+                )
+            } else {
+                ([0.0, 0.0], 1.0, 0.0)
+            };
+
+            let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
+            let cdot = [perp_y.dot(v_rel), perp_z.dot(v_rel)];
+
+            let s_ay = r_ad.cross(perp_y);
+            let s_by = r_b.cross(perp_y);
+            let s_az = r_ad.cross(perp_z);
+            let s_bz = r_b.cross(perp_z);
+
+            let m = common.inv_m_a + common.inv_m_b;
+            let kyy = perp_y.dot(m * perp_y)
+                + s_ay.dot(common.inv_i_a * s_ay)
+                + s_by.dot(common.inv_i_b * s_by);
+            let kyz = perp_y.dot(m * perp_z)
+                + s_ay.dot(common.inv_i_a * s_az)
+                + s_by.dot(common.inv_i_b * s_bz);
+            let kzz = perp_z.dot(m * perp_z)
+                + s_az.dot(common.inv_i_a * s_az)
+                + s_bz.dot(common.inv_i_b * s_bz);
+
+            let sol = solve2(kyy, kyz, kzz, [cdot[0] + bias[0], cdot[1] + bias[1]]);
+            let delta = [
+                -mass_scale * sol[0] - impulse_scale * self.perp_impulse[0],
+                -mass_scale * sol[1] - impulse_scale * self.perp_impulse[1],
+            ];
+            self.perp_impulse[0] += delta[0];
+            self.perp_impulse[1] += delta[1];
+
+            let p = perp_y * delta[0] + perp_z * delta[1];
+            v_a -= common.inv_m_a * p;
+            w_a -= common.inv_i_a * (s_ay * delta[0] + s_az * delta[1]);
+            v_b += common.inv_m_b * p;
+            w_b += common.inv_i_b * (s_by * delta[0] + s_bz * delta[1]);
+        }
+
+        write_back(a, v_a, w_a);
+        write_back(b, v_b, w_b);
+    }
+
+    pub(crate) fn load(&self, inv_h: f32) -> (Vec3, Vec3) {
+        let axial = self.drive_impulse + self.lower_impulse - self.upper_impulse;
+        let linear = self.last_axis * axial
+            + self.last_perp_y * self.perp_impulse[0]
+            + self.last_perp_z * self.perp_impulse[1];
+        (linear * inv_h, self.angular_impulse * inv_h)
+    }
+}

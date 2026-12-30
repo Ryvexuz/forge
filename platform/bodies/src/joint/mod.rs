@@ -1,0 +1,717 @@
+//! Joints that hold two bodies (or a body and the world) together.
+//!
+//! Follows Box3D's soft-step joint formulations (MIT, © Erin Catto) for fixed, ball, hinge,
+//! slider, distance, motor and lock joints, and Jolt's constraint parts (MIT, © Jorrit Rouwe)
+//! for elliptical swing-twist limits, 6-DOF joints, gears, racks and pulleys.
+
+mod ball;
+mod distance;
+mod fixed;
+mod hinge;
+mod slider;
+
+use crate::NONE;
+use crate::body::{Body, State, flag};
+use crate::math::{Mat3, Pose, Quat, Vec3, invert_or_zero, unit};
+use crate::step::{Soft, Step};
+
+pub use ball::Ball;
+pub use distance::Distance;
+pub use fixed::Fixed;
+pub use hinge::Hinge;
+pub use slider::Slider;
+
+/// Why a joint or its settings could not be accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JointError {
+    /// A number was NaN, infinite, negative where it cannot be, or out of order.
+    Invalid(&'static str),
+    /// Both ends named the same body.
+    SameBody,
+}
+
+impl std::fmt::Display for JointError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JointError::Invalid(what) => write!(f, "invalid {what}"),
+            JointError::SameBody => write!(f, "joint between a body and itself"),
+        }
+    }
+}
+
+impl std::error::Error for JointError {}
+
+/// What drives a single axis (hinge angle, slider travel, distance length, or a 6-DOF axis).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Drive {
+    /// Holds a target speed (rad/s or m/s) up to `max_force` (N·m or N).
+    Motor { speed: f32, max_force: f32 },
+    /// Pulls toward `target` (rad or m) like a damped spring, optionally capped at `max_force`.
+    Spring {
+        target: f32,
+        /// Natural frequency in hertz, independent of mass.
+        hertz: f32,
+        /// Damping ratio: 0 never calms down, 1 does not overshoot.
+        damping: f32,
+        /// Optional maximum torque (N·m) or force (N).
+        max_force: Option<f32>,
+    },
+}
+
+impl Drive {
+    pub fn check(&self) -> Result<(), JointError> {
+        match *self {
+            Drive::Motor { speed, max_force } => {
+                if speed.is_finite() && max_force.is_finite() && max_force >= 0.0 {
+                    Ok(())
+                } else {
+                    Err(JointError::Invalid("motor drive"))
+                }
+            }
+            Drive::Spring {
+                target,
+                hertz,
+                damping,
+                max_force,
+            } => {
+                let force_ok = max_force.is_none_or(|f| f.is_finite() && f >= 0.0);
+                if target.is_finite()
+                    && hertz.is_finite()
+                    && hertz > 0.0
+                    && damping.is_finite()
+                    && damping >= 0.0
+                    && force_ok
+                {
+                    Ok(())
+                } else {
+                    Err(JointError::Invalid("spring drive"))
+                }
+            }
+        }
+    }
+}
+
+/// Pulls a turning joint (ball, swing-twist, or hinge) toward a relative pose with force-based
+/// stiffness, damping, and maximum torque.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Muscle {
+    /// Target rotation of frame B in frame A (`frame_a^-1 * frame_b`).
+    pub target: Quat,
+    /// Torque per radian away from `target`, in N·m/rad.
+    pub stiffness: f32,
+    /// Torque per radian per second, in N·m·s/rad.
+    pub damping: f32,
+    /// Maximum torque in N·m.
+    pub max_torque: f32,
+}
+
+impl Muscle {
+    /// Builds a muscle targeting the relative turn between two world body orientations `pose_a`
+    /// and `pose_b`, given the joint's local frames.
+    pub fn from_poses(
+        pose_a: Quat,
+        pose_b: Quat,
+        frame_a: Quat,
+        frame_b: Quat,
+        stiffness: f32,
+        damping: f32,
+        max_torque: f32,
+    ) -> Result<Self, JointError> {
+        let ok = |q: Quat| q.is_finite() && (q.norm() - 1.0).abs() < 1e-3;
+        if !ok(pose_a) || !ok(pose_b) {
+            return Err(JointError::Invalid("muscle pose"));
+        }
+        let target = unit((pose_a * frame_a).conjugate() * (pose_b * frame_b));
+        let muscle = Self {
+            target,
+            stiffness,
+            damping,
+            max_torque,
+        };
+        muscle.check()?;
+        Ok(muscle)
+    }
+
+    pub fn check(&self) -> Result<(), JointError> {
+        let valid = |v: f32| v.is_finite() && v >= 0.0;
+        if self.target.is_finite()
+            && (self.target.norm() - 1.0).abs() < 1e-3
+            && valid(self.stiffness)
+            && valid(self.damping)
+            && valid(self.max_torque)
+            && self.stiffness + self.damping > 0.0
+        {
+            Ok(())
+        } else {
+            Err(JointError::Invalid("muscle"))
+        }
+    }
+}
+
+/// Which kind of constraint a [`Joint`] enforces, together with its settings and cached impulses.
+#[derive(Debug, Clone, PartialEq)]
+pub enum JointKind {
+    Fixed(Fixed),
+    Ball(Ball),
+    Hinge(Hinge),
+    Slider(Slider),
+    Distance(Distance),
+}
+
+/// A constraint joining two bodies, or one body (`bodies[1]`) to the world (`bodies[0] == NONE`).
+///
+/// The joint's primary axis (hinge rotation axis, slider travel axis, twist axis) is local `+X` of
+/// `frames[0]` and `frames[1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Joint {
+    /// Indices of the two bodies (`NONE` stands for the immobile world at [`Pose::IDENTITY`]).
+    pub bodies: [u32; 2],
+    /// Anchor and orientation in each body's local space (or world space when the body is `NONE`).
+    pub frames: [Pose; 2],
+    /// Constraint kind, settings, and accumulated impulses.
+    pub kind: JointKind,
+    /// Whether the two bodies may collide with each other.
+    pub collide: bool,
+    /// Reaction force in newtons above which the joint breaks (`f32::INFINITY` never breaks).
+    pub break_force: f32,
+    /// Reaction torque in newton metres above which the joint breaks (`f32::INFINITY` never breaks).
+    pub break_torque: f32,
+    /// Optional custom `(hertz, damping)` for hard constraints. `None` uses [`Step::joint`].
+    pub softness: Option<(f32, f32)>,
+    /// Where it sits in the constraint graph, if it is awake.
+    pub colour: u32,
+    pub place: u32,
+    /// Its slot in each body's `joints` list.
+    pub in_body: [u32; 2],
+    pub generation: u32,
+    /// Caller's own tag.
+    pub user: u64,
+    pub(crate) common: Common,
+}
+
+/// Per-step quantities computed in [`Joint::prepare`] and read in `warm` and `solve`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Common {
+    /// Per-axis linear inverse mass in world space (zero on static, kinematic, or locked axes).
+    pub inv_m_a: Vec3,
+    pub inv_m_b: Vec3,
+    /// Effective world-space inverse inertia (zero on static, kinematic, or locked axes).
+    pub inv_i_a: Mat3,
+    pub inv_i_b: Mat3,
+    /// True when neither body can rotate about any axis.
+    pub fixed_rotation: bool,
+    /// Initial frame orientation in world space (`body.pose.turn * local_frame.turn`).
+    pub q_a: Quat,
+    pub q_b: Quat,
+    /// Initial anchor offset from each body's centre of mass, in world space.
+    pub r_a: Vec3,
+    pub r_b: Vec3,
+    /// `body_b.centre - body_a.centre` at the start of the step.
+    pub delta_centre: Vec3,
+    /// Softness for hard constraint rows during this step.
+    pub soft: Soft,
+    /// Last measured joint coordinate (hinge angle, slider travel, distance length).
+    pub position: f32,
+}
+
+impl Default for Common {
+    fn default() -> Self {
+        Self {
+            inv_m_a: Vec3::ZERO,
+            inv_m_b: Vec3::ZERO,
+            inv_i_a: Mat3::ZERO,
+            inv_i_b: Mat3::ZERO,
+            fixed_rotation: true,
+            q_a: Quat::IDENTITY,
+            q_b: Quat::IDENTITY,
+            r_a: Vec3::ZERO,
+            r_b: Vec3::ZERO,
+            delta_centre: Vec3::ZERO,
+            soft: Soft::RIGID,
+            position: 0.0,
+        }
+    }
+}
+
+/// A static body at the origin representing the immobile world when `bodies[0] == NONE`.
+pub fn world_body() -> Body {
+    Body {
+        kind: crate::body::Kind::Static,
+        flags: 0,
+        generation: 0,
+        awake: NONE,
+        island: NONE,
+        pose: Pose::IDENTITY,
+        centre: Vec3::ZERO,
+        local_centre: Vec3::ZERO,
+        velocity: Vec3::ZERO,
+        spin: Vec3::ZERO,
+        force: Vec3::ZERO,
+        torque: Vec3::ZERO,
+        inverse_mass: 0.0,
+        local_inertia: Mat3::ZERO,
+        local_inverse_inertia: Mat3::ZERO,
+        inverse_inertia: Mat3::ZERO,
+        gravity_scale: 0.0,
+        linear_damping: 0.0,
+        angular_damping: 0.0,
+        last_centre: Vec3::ZERO,
+        last_turn: Quat::IDENTITY,
+        inner: 0.0,
+        outer: 0.0,
+        sleep_speed: 0.0,
+        sleep_after: 0.0,
+        still: 0.0,
+        colliders: Vec::new(),
+        contacts: Vec::new(),
+        joints: Vec::new(),
+        user: 0,
+    }
+}
+
+impl Joint {
+    /// Creates a new joint with default settings (no self-collision, unbreakable).
+    pub fn new(bodies: [u32; 2], frames: [Pose; 2], kind: JointKind) -> Result<Self, JointError> {
+        if bodies[0] != NONE && bodies[0] == bodies[1] {
+            return Err(JointError::SameBody);
+        }
+        for frame in &frames {
+            if !frame.at.is_finite()
+                || !frame.turn.is_finite()
+                || (frame.turn.norm() - 1.0).abs() > 1e-2
+            {
+                return Err(JointError::Invalid("joint frame"));
+            }
+        }
+        kind.check()?;
+        Ok(Self {
+            bodies,
+            frames: [
+                Pose::new(frames[0].at, unit(frames[0].turn)),
+                Pose::new(frames[1].at, unit(frames[1].turn)),
+            ],
+            kind,
+            collide: false,
+            break_force: f32::INFINITY,
+            break_torque: f32::INFINITY,
+            softness: None,
+            colour: NONE,
+            place: NONE,
+            in_body: [NONE; 2],
+            generation: 0,
+            user: 0,
+            common: Common::default(),
+        })
+    }
+
+    /// Reads the bodies' poses and masses once per step, before substeps begin.
+    pub fn prepare(&mut self, a: &Body, b: &Body, step: &Step) {
+        self.common = Common::prepare(a, b, &self.frames, self.softness, step);
+        match &mut self.kind {
+            JointKind::Fixed(j) => j.prepare(&self.common, step),
+            JointKind::Ball(j) => j.prepare(&self.common, step),
+            JointKind::Hinge(j) => j.prepare(&mut self.common, step),
+            JointKind::Slider(j) => j.prepare(&mut self.common, step),
+            JointKind::Distance(j) => j.prepare(&mut self.common, step),
+        }
+    }
+
+    /// Applies the previous substep's accumulated impulses to the body velocities.
+    pub fn warm(&mut self, a: &mut State, b: &mut State) {
+        match &mut self.kind {
+            JointKind::Fixed(j) => j.warm(&self.common, a, b),
+            JointKind::Ball(j) => j.warm(&self.common, a, b),
+            JointKind::Hinge(j) => j.warm(&self.common, a, b),
+            JointKind::Slider(j) => j.warm(&self.common, a, b),
+            JointKind::Distance(j) => j.warm(&self.common, a, b),
+        }
+    }
+
+    /// Solves the constraint for one substep. When `push` is true, position error is corrected;
+    /// when false (the relax pass after moving), only velocity error is removed.
+    pub fn solve(&mut self, a: &mut State, b: &mut State, step: &Step, push: bool) {
+        match &mut self.kind {
+            JointKind::Fixed(j) => j.solve(&self.common, a, b, step, push),
+            JointKind::Ball(j) => j.solve(&self.common, a, b, step, push),
+            JointKind::Hinge(j) => j.solve(&mut self.common, a, b, step, push),
+            JointKind::Slider(j) => j.solve(&mut self.common, a, b, step, push),
+            JointKind::Distance(j) => j.solve(&mut self.common, a, b, step, push),
+        }
+    }
+
+    /// Reaction force (newtons) and torque (newton metres) held in the last step, in world space.
+    pub fn load(&self, step: &Step) -> (Vec3, Vec3) {
+        let inv_h = step.per_h;
+        match &self.kind {
+            JointKind::Fixed(j) => j.load(inv_h),
+            JointKind::Ball(j) => j.load(inv_h),
+            JointKind::Hinge(j) => j.load(inv_h),
+            JointKind::Slider(j) => j.load(inv_h),
+            JointKind::Distance(j) => j.load(&self.common, inv_h),
+        }
+    }
+
+    /// Current joint coordinate (hinge angle in radians, slider travel in metres, or distance
+    /// between anchor points in metres; zero for kinds without a single scalar coordinate).
+    pub fn position(&self) -> f32 {
+        self.common.position
+    }
+
+    /// Exact joint coordinate computed directly from the bodies' current poses, useful even before
+    /// the first step.
+    pub fn position_of(&self, a: &Body, b: &Body) -> f32 {
+        let fa = a.pose.then(&self.frames[0]);
+        let fb = b.pose.then(&self.frames[1]);
+        match &self.kind {
+            JointKind::Fixed(_) | JointKind::Ball(_) => 0.0,
+            JointKind::Hinge(_) => {
+                let mut qb = fb.turn;
+                if fa.turn.dot(qb) < 0.0 {
+                    qb = -qb;
+                }
+                twist_angle_x(fa.turn.conjugate() * qb)
+            }
+            JointKind::Slider(_) => {
+                let axis = fa.turn.rotate_vec(Vec3::X);
+                (fb.at - fa.at).dot(axis)
+            }
+            JointKind::Distance(_) => (fb.at - fa.at).length(),
+        }
+    }
+
+    /// Clears all warm-start impulses (for example after teleporting a body or changing limits).
+    pub fn reset_impulses(&mut self) {
+        match &mut self.kind {
+            JointKind::Fixed(j) => j.reset_impulses(),
+            JointKind::Ball(j) => j.reset_impulses(),
+            JointKind::Hinge(j) => j.reset_impulses(),
+            JointKind::Slider(j) => j.reset_impulses(),
+            JointKind::Distance(j) => j.reset_impulses(),
+        }
+    }
+}
+
+impl JointKind {
+    pub fn check(&self) -> Result<(), JointError> {
+        match self {
+            JointKind::Fixed(j) => j.check(),
+            JointKind::Ball(j) => j.check(),
+            JointKind::Hinge(j) => j.check(),
+            JointKind::Slider(j) => j.check(),
+            JointKind::Distance(j) => j.check(),
+        }
+    }
+}
+
+impl Common {
+    pub(crate) fn prepare(
+        a: &Body,
+        b: &Body,
+        frames: &[Pose; 2],
+        softness: Option<(f32, f32)>,
+        step: &Step,
+    ) -> Self {
+        let inv_m_a = effective_inv_mass(a);
+        let inv_m_b = effective_inv_mass(b);
+        let inv_i_a = effective_inv_inertia(a);
+        let inv_i_b = effective_inv_inertia(b);
+        let inv_i_sum = add_mat3(&inv_i_a, &inv_i_b);
+        let fixed_rotation =
+            inv_i_sum.determinant().abs() < 1000.0 * f32::MIN_POSITIVE && is_zero_mat3(&inv_i_sum);
+
+        let q_a = unit(a.pose.turn * frames[0].turn);
+        let q_b = unit(b.pose.turn * frames[1].turn);
+        let r_a = a.pose.turn.rotate_vec(frames[0].at - a.local_centre);
+        let r_b = b.pose.turn.rotate_vec(frames[1].at - b.local_centre);
+        let delta_centre = b.centre - a.centre;
+
+        let soft = match softness {
+            Some((hertz, damping)) if hertz > 0.0 => Soft::new(hertz, damping, step.h),
+            _ => step.joint,
+        };
+
+        Self {
+            inv_m_a,
+            inv_m_b,
+            inv_i_a,
+            inv_i_b,
+            fixed_rotation,
+            q_a,
+            q_b,
+            r_a,
+            r_b,
+            delta_centre,
+            soft,
+            position: 0.0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn anchors(&self, a: &State, b: &State) -> (Vec3, Vec3) {
+        (a.turn().rotate_vec(self.r_a), b.turn().rotate_vec(self.r_b))
+    }
+
+    #[inline]
+    pub(crate) fn rotations(&self, a: &State, b: &State) -> (Quat, Quat) {
+        (a.turn() * self.q_a, b.turn() * self.q_b)
+    }
+
+    #[inline]
+    pub(crate) fn separation(&self, a: &State, b: &State, r_a: Vec3, r_b: Vec3) -> Vec3 {
+        (b.moved - a.moved) + (r_b - r_a) + self.delta_centre
+    }
+}
+
+/// Per-axis linear inverse mass in world space, zeroing locked or non-dynamic axes.
+#[inline]
+pub(crate) fn effective_inv_mass(body: &Body) -> Vec3 {
+    if body.flags & flag::DYNAMIC == 0 {
+        return Vec3::ZERO;
+    }
+    let m = body.inverse_mass;
+    Vec3::new(
+        if body.flags & 1 != 0 { 0.0 } else { m },
+        if body.flags & 2 != 0 { 0.0 } else { m },
+        if body.flags & 4 != 0 { 0.0 } else { m },
+    )
+}
+
+/// World-space inverse inertia with locked world rotation axes masked out (`M * I^-1 * M`).
+#[inline]
+pub(crate) fn effective_inv_inertia(body: &Body) -> Mat3 {
+    if body.flags & flag::DYNAMIC == 0 {
+        return Mat3::ZERO;
+    }
+    let lock = body.flags & (8 | 16 | 32);
+    if lock == 0 {
+        return body.inverse_inertia;
+    }
+    if lock == (8 | 16 | 32) {
+        return Mat3::ZERO;
+    }
+    let m = Vec3::new(
+        if body.flags & 8 != 0 { 0.0 } else { 1.0 },
+        if body.flags & 16 != 0 { 0.0 } else { 1.0 },
+        if body.flags & 32 != 0 { 0.0 } else { 1.0 },
+    );
+    let i = body.inverse_inertia;
+    Mat3::from_cols(
+        i.cols[0] * m * m.x,
+        i.cols[1] * m * m.y,
+        i.cols[2] * m * m.z,
+    )
+}
+
+#[inline]
+pub(crate) fn add_mat3(a: &Mat3, b: &Mat3) -> Mat3 {
+    Mat3::from_cols(
+        a.cols[0] + b.cols[0],
+        a.cols[1] + b.cols[1],
+        a.cols[2] + b.cols[2],
+    )
+}
+
+#[inline]
+pub(crate) fn is_zero_mat3(m: &Mat3) -> bool {
+    m.cols[0].length_sq() + m.cols[1].length_sq() + m.cols[2].length_sq()
+        <= 1000.0 * f32::MIN_POSITIVE
+}
+
+/// Writes velocity and spin back to `state` only if it is dynamic.
+#[inline]
+pub(crate) fn write_back(state: &mut State, v: Vec3, w: Vec3) {
+    if state.flags & flag::DYNAMIC != 0 {
+        state.velocity = v;
+        state.spin = w;
+    }
+}
+
+/// Solves `K * x = rhs` for a 3D point-to-point constraint:
+/// `K = diag(mA + mB) - skew(rA) * iA * skew(rA) - skew(rB) * iB * skew(rB)`.
+#[inline]
+pub(crate) fn solve_point_constraint(
+    m_a: Vec3,
+    m_b: Vec3,
+    i_a: &Mat3,
+    i_b: &Mat3,
+    r_a: Vec3,
+    r_b: Vec3,
+    rhs: Vec3,
+) -> Vec3 {
+    let axy = r_a.z * i_a.cols[1].y - r_a.y * i_a.cols[2].y;
+    let axz = r_a.z * i_a.cols[1].z - r_a.y * i_a.cols[2].z;
+    let ay = i_a.cols[2] * r_a.x - i_a.cols[0] * r_a.z;
+    let az = i_a.cols[0] * r_a.y - i_a.cols[1] * r_a.x;
+
+    let bxy = r_b.z * i_b.cols[1].y - r_b.y * i_b.cols[2].y;
+    let bxz = r_b.z * i_b.cols[1].z - r_b.y * i_b.cols[2].z;
+    let by = i_b.cols[2] * r_b.x - i_b.cols[0] * r_b.z;
+    let bz = i_b.cols[0] * r_b.y - i_b.cols[1] * r_b.x;
+
+    let m = m_a + m_b;
+    let kxx = (axy * r_a.z - axz * r_a.y) + (bxy * r_b.z - bxz * r_b.y) + m.x;
+    let kyy = (ay.z * r_a.x - ay.x * r_a.z) + (by.z * r_b.x - by.x * r_b.z) + m.y;
+    let kzz = (az.x * r_a.y - az.y * r_a.x) + (bz.x * r_b.y - bz.y * r_b.x) + m.z;
+    let kxy = (ay.y * r_a.z - ay.z * r_a.y) + (by.y * r_b.z - by.z * r_b.y);
+    let kxz = (az.y * r_a.z - az.z * r_a.y) + (bz.y * r_b.z - bz.z * r_b.y);
+    let kyz = (az.z * r_a.x - az.x * r_a.z) + (bz.z * r_b.x - bz.x * r_b.z);
+
+    // Handle partially locked linear axes (where some diagonal entries may be zero):
+    // compute 3x3 cofactor solve; if singular, fall back to solving active rows cleanly.
+    let cxx = kyy * kzz - kyz * kyz;
+    let cyy = kxx * kzz - kxz * kxz;
+    let czz = kxx * kyy - kxy * kxy;
+    let cxy = kxz * kyz - kxy * kzz;
+    let cxz = kxy * kyz - kyy * kxz;
+    let cyz = kxy * kxz - kxx * kyz;
+
+    let det = kxx * cxx + kxy * cxy + kxz * cxz;
+    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
+        let inv = 1.0 / det;
+        return Vec3::new(
+            inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
+            inv * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
+            inv * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
+        );
+    }
+
+    // Rank-deficient (e.g., 1 or 2 world axes locked with zero rotation): solve each active axis.
+    let k = [[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]];
+    let r = rhs.to_array();
+    let mut out = [0.0; 3];
+    let mut active = [0usize; 3];
+    let mut n = 0;
+    for (i, row) in k.iter().enumerate() {
+        if row[i] > 1000.0 * f32::MIN_POSITIVE {
+            active[n] = i;
+            n += 1;
+        }
+    }
+    if n == 1 {
+        let i = active[0];
+        out[i] = r[i] / k[i][i];
+    } else if n == 2 {
+        let (i, j) = (active[0], active[1]);
+        let s = crate::math::solve2(k[i][i], k[i][j], k[j][j], [r[i], r[j]]);
+        out[i] = s[0];
+        out[j] = s[1];
+    }
+    Vec3::from_array(out)
+}
+
+/// Solves a 3D symmetric angular block `(i_a + i_b) * x = rhs`, handling locked rotation axes
+/// cleanly without singular blow-up.
+#[inline]
+pub(crate) fn solve_angular_block(inv_i_sum: &Mat3, rhs: Vec3) -> Vec3 {
+    let det = inv_i_sum.determinant();
+    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
+        return crate::math::solve3(inv_i_sum, rhs);
+    }
+    let m = inv_i_sum.to_rows();
+    let r = rhs.to_array();
+    let mut out = [0.0; 3];
+    let mut active = [0usize; 3];
+    let mut n = 0;
+    for (i, row) in m.iter().enumerate() {
+        if row[i] > 1000.0 * f32::MIN_POSITIVE {
+            active[n] = i;
+            n += 1;
+        }
+    }
+    if n == 1 {
+        let i = active[0];
+        out[i] = r[i] / m[i][i];
+    } else if n == 2 {
+        let (i, j) = (active[0], active[1]);
+        let s = crate::math::solve2(m[i][i], m[i][j], m[j][j], [r[i], r[j]]);
+        out[i] = s[0];
+        out[j] = s[1];
+    }
+    Vec3::from_array(out)
+}
+
+/// Solves a 3D rotational muscle (force-based PD controller) toward `muscle.target`, updating
+/// `impulse`, `w_a`, and `w_b`.
+#[inline]
+pub(crate) fn solve_muscle_3d(
+    muscle: &Muscle,
+    common: &Common,
+    quat_a: Quat,
+    rel_q: Quat,
+    h: f32,
+    impulse: &mut Vec3,
+    w: &mut [Vec3; 2],
+) {
+    let denom = muscle.stiffness * h + muscle.damping;
+    if denom <= 0.0 || muscle.max_torque <= 0.0 {
+        *impulse = Vec3::ZERO;
+        return;
+    }
+    let gamma = 1.0 / (h * denom);
+    let beta = muscle.stiffness / denom;
+
+    // Error vector in world space: positive when B must rotate negatively to reach target.
+    let delta_rot = delta_quat_to_rotation(rel_q, muscle.target);
+    let c = -quat_a.rotate_vec(delta_rot);
+
+    let k = Mat3::from_cols(
+        common.inv_i_a.cols[0] + common.inv_i_b.cols[0] + Vec3::new(gamma, 0.0, 0.0),
+        common.inv_i_a.cols[1] + common.inv_i_b.cols[1] + Vec3::new(0.0, gamma, 0.0),
+        common.inv_i_a.cols[2] + common.inv_i_b.cols[2] + Vec3::new(0.0, 0.0, gamma),
+    );
+    let k_inv = invert_or_zero(&k);
+
+    let cdot = w[1] - w[0];
+    let rhs = cdot + c * beta + *impulse * gamma;
+    let delta = -(k_inv * rhs);
+
+    let old = *impulse;
+    let mut next = old + delta;
+    let max_imp = muscle.max_torque * h;
+    let len_sq = next.length_sq();
+    if len_sq > max_imp * max_imp {
+        next *= max_imp / len_sq.sqrt();
+    }
+    let applied = next - old;
+    *impulse = next;
+
+    w[0] -= common.inv_i_a * applied;
+    w[1] += common.inv_i_b * applied;
+}
+
+/// Pseudo angular velocity from `q` to `target`: `2 * ((target - s) * conj(s)).v`.
+/// Follows Box3D's `b3DeltaQuatToRotation`.
+#[inline]
+pub(crate) fn delta_quat_to_rotation(q: Quat, target: Quat) -> Vec3 {
+    let s = if q.dot(target) < 0.0 { -q } else { q };
+    let diff = Quat::new(
+        target.w - s.w,
+        target.x - s.x,
+        target.y - s.y,
+        target.z - s.z,
+    );
+    let prod = diff * s.conjugate();
+    Vec3::new(2.0 * prod.x, 2.0 * prod.y, 2.0 * prod.z)
+}
+
+/// Twist angle around local `+X` in `[-π, π]`.
+#[inline]
+pub(crate) fn twist_angle_x(q: Quat) -> f32 {
+    let twist = if q.w < 0.0 {
+        crate::math::atan2(-q.x, -q.w)
+    } else {
+        crate::math::atan2(q.x, q.w)
+    };
+    2.0 * twist
+}
+
+/// Normalizes a vector, returning [`Vec3::ZERO`] when it is nearly zero.
+#[inline]
+pub(crate) fn normalize_or_zero(v: Vec3) -> Vec3 {
+    let len_sq = v.length_sq();
+    if len_sq > 1000.0 * f32::MIN_POSITIVE {
+        v * (1.0 / len_sq.sqrt())
+    } else {
+        Vec3::ZERO
+    }
+}
