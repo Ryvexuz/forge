@@ -6,7 +6,6 @@
 
 use foundation::vec::DVec3;
 
-use super::Surface;
 use super::seams::LEAN;
 use crate::collide::opposite_face;
 use crate::distance::{Cloud, Cores, Place, cores};
@@ -45,11 +44,10 @@ pub struct Triangle {
 }
 
 impl Triangle {
-    /// `corners` are already in the space of the convex shape.
+    /// With the corners in the space of the surface and in that of the convex shape.
     #[inline]
-    pub fn new(surface: &Surface, between: &Between, number: u32, corners: [Vec3; 3]) -> Self {
-        let there = surface.corners(number);
-        let normal = exact_normal(&there);
+    pub fn new(between: &Between, number: u32, there: &[Vec3; 3], corners: [Vec3; 3]) -> Self {
+        let normal = exact_normal(there);
         // Measured from the convex shape, which is near, instead of from the middle of the surface.
         let offset = (DVec3::from(there[0]) - DVec3::from(between.at)).dot(normal);
         Self {
@@ -273,6 +271,11 @@ pub fn capsule(
         return None;
     }
     let most = radius + SPECULATIVE;
+    match capsule_beside(t, ends, most) {
+        Beside::Away => return None,
+        Beside::Above => return capsule_on_front(t, ends, radius, out),
+        Beside::Unclear => {}
+    }
     let cloud = Cloud::line(ends[0], ends[1], 0.0);
     let (found, part) = nearest(t, &cloud, cache, most);
     if found.gap > most.into() {
@@ -323,6 +326,38 @@ pub fn capsule(
         }
     }
     front
+}
+
+/// How a line lies to a triangle, as far as that is quickly seen.
+enum Beside {
+    /// Farther than what counts.
+    Away,
+    /// All of it is straight above the triangle.
+    Above,
+    Unclear,
+}
+
+#[inline]
+fn capsule_beside(t: &Triangle, ends: [Vec3; 2], most: f32) -> Beside {
+    let heights = ends.map(|p| t.plane.distance(p));
+    if heights[0].min(heights[1]) > most {
+        return Beside::Away;
+    }
+    let mut above = heights[0].min(heights[1]) > 1e-5;
+    for e in 0..3 {
+        let outward = t.edge(e).cross(t.plane.normal);
+        let outside = ends.map(|p| outward.dot(p - t.corners[e]));
+        let least = outside[0].min(outside[1]);
+        if least > 0.0 && least * least > most * most * outward.length_sq() {
+            return Beside::Away;
+        }
+        above &= outside[0].max(outside[1]) <= 0.0;
+    }
+    if above {
+        Beside::Above
+    } else {
+        Beside::Unclear
+    }
 }
 
 /// The part of the capsule above the triangle, with the triangle's normal.
