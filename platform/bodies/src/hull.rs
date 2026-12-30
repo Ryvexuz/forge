@@ -125,11 +125,20 @@ impl Hull {
         })
     }
 
+    /// The normal of the face that a half-edge belongs to.
+    #[inline(always)]
+    pub fn normal_beside(&self, edge: usize) -> Vec3 {
+        self.planes[self.edges[edge].face as usize].normal
+    }
+
     /// Where a half-edge starts and ends.
-    #[inline]
+    #[inline(always)]
     pub fn ends(&self, edge: usize) -> (Vec3, Vec3) {
-        let from = |e: usize| self.corners[self.edges[e].from as usize];
-        (from(edge), from(edge ^ 1))
+        let (first, other) = (self.edges[edge], self.edges[edge ^ 1]);
+        (
+            self.corners[first.from as usize],
+            self.corners[other.from as usize],
+        )
     }
 
     /// A box around zero with these half sides.

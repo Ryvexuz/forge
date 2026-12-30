@@ -510,21 +510,18 @@ pub fn edge_axis(a: &Hull, b: &Hull, between: &Between, on_a: usize, on_b: usize
     if on_a + 1 >= a.edges.len() || on_b + 1 >= b.edges.len() {
         return None;
     }
-    let normal_a = |e: usize| a.planes[a.edges[e].face as usize].normal;
-    let normal_b = |e: usize| {
-        between
-            .turn
-            .mul_vec3(b.planes[b.edges[e].face as usize].normal)
-    };
     let (from_a, to_a) = a.ends(on_a);
     let (from_b, to_b) = b.ends(on_b);
     let along_a = to_a - from_a;
     let along_b = between.turn.mul_vec3(to_b - from_b);
-    let (c, d) = (-normal_b(on_b), -normal_b(on_b + 1));
+    let (c, d) = (
+        -between.turn.mul_vec3(b.normal_beside(on_b)),
+        -between.turn.mul_vec3(b.normal_beside(on_b + 1)),
+    );
     let (cba, dba) = (c.dot(along_a), d.dot(along_a));
     let (adc, bdc) = (
-        -normal_a(on_a).dot(along_b),
-        -normal_a(on_a + 1).dot(along_b),
+        -a.normal_beside(on_a).dot(along_b),
+        -a.normal_beside(on_a + 1).dot(along_b),
     );
     let least = PARALLEL_EDGES * PARALLEL_EDGES * along_a.length_sq();
     if cba * dba >= 0.0

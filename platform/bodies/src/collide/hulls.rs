@@ -1,12 +1,13 @@
 //! Hull against hull: the axis, then the points.
 
 use super::axis::{Axis, Between, Found, edge_axis, face_axis, search};
+use super::clip::{clipped, part};
 use super::one;
 use crate::hull::Hull;
-use crate::manifold::{AxisKind, Cache, Feature, LocalManifold, LocalPoint};
-use crate::math::{Pose, Vec3, square};
+use crate::manifold::{AxisKind, Cache, LocalManifold};
+use crate::math::{Pose, Vec3};
 use crate::simd::{Wide, on_widest};
-use crate::tuning::{POINTS, SLOP, SPECULATIVE};
+use crate::tuning::{SLOP, SPECULATIVE};
 
 /// Overlap from which on the best axis is searched in every step.
 const DEEP: f32 = 2.0 * SPECULATIVE;
@@ -51,7 +52,7 @@ pub fn hull_hull_wide<W: Wide>(
         }
         Found::Near { face, edges } => (face, edges),
     };
-    let mut least = face_points(a, b, &between, &face, out);
+    let mut least = face_points::<W>(a, b, &between, &face, out);
     if let Some(gap) = least {
         remember(cache, &face, gap);
     }
@@ -118,7 +119,7 @@ fn again<W: Wide>(
     let least = if kind == AxisKind::Edges {
         edge_point(a, b, between, &axis, out)
     } else {
-        face_points(a, b, between, &axis, out)
+        face_points::<W>(a, b, between, &axis, out)
     };
     least.is_some_and(|least| (least - was).abs() < SLOP && least > -DEEP)
 }
@@ -155,27 +156,10 @@ fn edge_point(
     Some(gap)
 }
 
-/// A corner of the polygon that is left of a face. It lies between two edges, each of one of the
-/// hulls, and their names together make its feature.
-#[derive(Clone, Copy, Default)]
-struct Corner {
-    at: Vec3,
-    gap: f32,
-    /// The edges of the polygon that end and begin here, see [`part`].
-    into: Feature,
-    away: Feature,
-}
-
-/// One half of a feature: an edge of the first or the second hull.
-#[inline(always)]
-fn part(of_second: bool, edge: usize) -> Feature {
-    (of_second as u32) << 8 | edge as u32
-}
-
 /// The points on a face of one hull: the part of the most opposite face of the other hull that lies
 /// above it. None if nothing does; otherwise the least gap.
 #[inline(always)]
-fn face_points(
+fn face_points<W: Wide>(
     a: &Hull,
     b: &Hull,
     between: &Between,
@@ -183,48 +167,18 @@ fn face_points(
     out: &mut LocalManifold,
 ) -> Option<f32> {
     if axis.kind == AxisKind::FaceB {
-        let least = clipped(b, a, &between.flipped(), axis.b, axis.a, true, out)?;
+        let flipped = between.flipped();
+        let faces = (axis.b, opposite_face(a, -axis.normal, axis.a));
+        let least = clipped::<W>(b, a, &flipped, faces, true, out)?;
         out.normal = axis.normal;
         for p in &mut out.points[..out.count] {
             p.at = between.point(p.at);
         }
         Some(least)
     } else {
-        clipped(a, b, between, axis.a, axis.b, false, out)
-    }
-}
-
-/// `base` has the face, `top` stands on it with the corner `lowest`. `flip` if `base` is the second
-/// of the pair.
-#[inline(always)]
-fn clipped(
-    base: &Hull,
-    top: &Hull,
-    between: &Between,
-    face: usize,
-    lowest: usize,
-    flip: bool,
-    out: &mut LocalManifold,
-) -> Option<f32> {
-    let normal = base.planes[face].normal;
-    let opposite = opposite_face(top, between.back.mul_vec3(normal), lowest);
-    let sides = |hull: &Hull, face: usize| {
-        let first = hull.faces[face];
-        let (mut e, mut n) = (hull.edges[first as usize].next, 1);
-        while e != first {
-            (e, n) = (hull.edges[e as usize].next, n + 1);
-        }
-        n
-    };
-    // Each side of one can add a corner to the other.
-    let most = sides(base, face) + sides(top, opposite);
-    let faces = (face, opposite);
-    if most <= 12 {
-        clip::<12>(base, top, between, faces, flip, out)
-    } else if most <= 40 {
-        clip::<40>(base, top, between, faces, flip, out)
-    } else {
-        clip::<192>(base, top, between, faces, flip, out)
+        let normal = between.back.mul_vec3(axis.normal);
+        let faces = (axis.a, opposite_face(b, normal, axis.b));
+        clipped::<W>(a, b, between, faces, false, out)
     }
 }
 
@@ -233,16 +187,26 @@ fn clipped(
 /// one that lies on the ground.
 #[inline(always)]
 pub(crate) fn opposite_face(hull: &Hull, normal: Vec3, corner: usize) -> usize {
+    if hull.cube.is_some() {
+        // Of a box it is the one that looks most against it.
+        let size = normal.abs();
+        let axis = if size.x >= size.y && size.x >= size.z {
+            0
+        } else {
+            1 + usize::from(size.y < size.z)
+        };
+        return 2 * axis + usize::from(normal.to_array()[axis] < 0.0);
+    }
     let first = hull.starts[corner] as usize;
     let from = hull.corners[corner];
-    let (mut flattest, mut least) = (first, f32::MAX);
+    // The square of the sine of each slope as a fraction: how far up, over how long.
+    let (mut flattest, mut least) = (first, (f32::MAX, 1.0));
     let mut edge = first;
     loop {
         let along = hull.corners[hull.edges[edge ^ 1].from as usize] - from;
-        // The square of the sine of its slope, with its sign lost.
         let up = along.dot(normal);
-        let slope = up * up / along.length_sq();
-        if slope < least {
+        let slope = (up * up, along.length_sq());
+        if slope.0 * least.1 < least.0 * slope.1 {
             (flattest, least) = (edge, slope);
         }
         edge = hull.edges[edge ^ 1].next as usize;
@@ -259,171 +223,4 @@ pub(crate) fn opposite_face(hull: &Hull, normal: Vec3, corner: usize) -> usize {
     } else {
         g
     }
-}
-
-#[inline(always)]
-fn clip<const N: usize>(
-    base: &Hull,
-    top: &Hull,
-    between: &Between,
-    (face, opposite): (usize, usize),
-    flip: bool,
-    out: &mut LocalManifold,
-) -> Option<f32> {
-    let plane = base.planes[face];
-    let mut from = [Corner::default(); N];
-    let mut to = [Corner::default(); N];
-    let mut count = 0;
-    let first = top.faces[opposite];
-    let mut edge = first;
-    loop {
-        let next = top.edges[edge as usize].next;
-        let at = between.point(top.corners[top.edges[next as usize].from as usize]);
-        from[count] = Corner {
-            at,
-            gap: plane.distance(at),
-            into: part(!flip, edge as usize),
-            away: part(!flip, next as usize),
-        };
-        count += 1;
-        edge = next;
-        if edge == first || count == N {
-            break;
-        }
-    }
-
-    let first = base.faces[face];
-    let mut edge = first;
-    loop {
-        let next = base.edges[edge as usize].next;
-        let start = base.corners[base.edges[edge as usize].from as usize];
-        let end = base.corners[base.edges[next as usize].from as usize];
-        // Not of length one, which only the sign and the ratio of two of them would not notice.
-        let outward = (end - start).cross(plane.normal);
-        let offset = outward.dot(start);
-        let outside = |c: &Corner| outward.dot(c.at) - offset;
-
-        let mut kept = 0;
-        let mut last = from[count - 1];
-        let mut last_out = outside(&last);
-        for this in &from[..count] {
-            let this_out = outside(this);
-            if last_out * this_out < 0.0 && kept < N {
-                // Where the polygon crosses this side of the face.
-                let t = last_out / (last_out - this_out);
-                let at = last.at + (this.at - last.at) * t;
-                let side = part(flip, edge as usize);
-                to[kept] = Corner {
-                    at,
-                    gap: plane.distance(at),
-                    // It lies on the edge that ran from the one to the other.
-                    into: if this_out > 0.0 { this.into } else { side },
-                    away: if this_out > 0.0 { side } else { this.into },
-                };
-                kept += 1;
-            }
-            if this_out <= 0.0 && kept < N {
-                to[kept] = *this;
-                kept += 1;
-            }
-            (last, last_out) = (*this, this_out);
-        }
-        std::mem::swap(&mut from, &mut to);
-        count = kept;
-        if count < 3 {
-            return None;
-        }
-        edge = next;
-        if edge == first {
-            break;
-        }
-    }
-
-    let corners = &mut from[..count];
-    let least = corners.iter().fold(f32::MAX, |m, c| m.min(c.gap));
-    if least >= SPECULATIVE {
-        return None;
-    }
-    let count = if count > POINTS {
-        most_useful(corners, plane.normal)
-    } else {
-        count
-    };
-    out.normal = plane.normal;
-    out.count = count;
-    for (point, corner) in out.points.iter_mut().zip(&from[..count]) {
-        // The same edge pair must give the same feature whichever hull has the face, and seen from the
-        // other one the polygon runs the other way around.
-        let (first, second) = if flip {
-            (corner.away, corner.into)
-        } else {
-            (corner.into, corner.away)
-        };
-        *point = LocalPoint {
-            at: corner.at - plane.normal * (0.5 * corner.gap),
-            gap: corner.gap,
-            feature: 1 << 31 | first << 16 | second,
-        };
-    }
-    Some(least)
-}
-
-/// Moves up to [`POINTS`] that hold best to the front and says how many: one that is deep and far
-/// out, the one farthest from it, the one that makes the largest triangle with them, and the one that
-/// adds most to that. Near ones go before those that are still high above the face.
-fn most_useful(all: &mut [Corner], normal: Vec3) -> usize {
-    // Those that are about as good must not take turns.
-    const CLEARLY: f32 = 0.05;
-    let middle = all.iter().fold(Vec3::ZERO, |m, c| m + c.at) * (1.0 / all.len() as f32);
-    let size = all
-        .iter()
-        .fold(0f32, |m, c| m.max((c.at - middle).length_sq()));
-    // Squares of lengths, and areas. Closer together they would be of no use.
-    let least = (SPECULATIVE * SPECULATIVE).min(0.01 * size);
-    let near = |c: &Corner| c.gap <= SPECULATIVE;
-    let take = |all: &mut [Corner], at: usize, score: &dyn Fn(&Corner) -> f32| {
-        for only_near in [true, false] {
-            let (mut best, mut most) = (None, if at == 0 { f32::MIN } else { least });
-            for (i, corner) in all.iter().enumerate().skip(at) {
-                if near(corner) == only_near {
-                    let score = score(corner);
-                    if score > most + CLEARLY * most.abs() {
-                        (best, most) = (Some(i), score);
-                    }
-                }
-            }
-            if let Some(best) = best {
-                all.swap(at, best);
-                return true;
-            }
-        }
-        false
-    };
-    let side = square(normal).0;
-    let mut count = 0;
-    count += usize::from(take(all, 0, &|c| (c.at - middle).dot(side) - c.gap));
-    let a = all[0].at;
-    if !take(all, 1, &|c| {
-        let d = c.at - a;
-        let up = d.dot(normal);
-        d.length_sq() - up * up + 4.0 * c.gap.min(0.0) * c.gap.min(0.0)
-    }) {
-        return count;
-    }
-    count += 1;
-    let b = all[1].at;
-    let area = |p: Vec3, q: Vec3, r: Vec3| normal.dot((q - p).cross(r - p));
-    if !take(all, 2, &|c| area(a, b, c.at).abs()) {
-        return count;
-    }
-    count += 1;
-    let c = all[2].at;
-    let sign = if area(a, b, c) < 0.0 { -1.0 } else { 1.0 };
-    count += usize::from(take(all, 3, &|p| {
-        let p = p.at;
-        // How much lies outside of each side of the triangle.
-        let outside = [area(b, a, p), area(c, b, p), area(a, c, p)];
-        outside.iter().fold(f32::MIN, |m, &o| m.max(sign * o))
-    }));
-    count
 }

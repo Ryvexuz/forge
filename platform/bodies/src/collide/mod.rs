@@ -6,6 +6,7 @@
 //! Points exist from [`crate::tuning::SPECULATIVE`] on, before the shapes touch.
 
 mod axis;
+mod clip;
 mod hulls;
 mod round;
 #[cfg(test)]
@@ -77,6 +78,13 @@ pub(crate) fn closest_on_segment(a: Vec3, b: Vec3, p: Vec3) -> Vec3 {
 
 /// The closest points of two segments, as parts of the way from their first end to the second.
 pub(crate) fn closest_of_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (f32, f32) {
+    closest_and_cross(a, b).0
+}
+
+/// The same, and the way that is square to both and as long as both lengths and the sine between
+/// them.
+#[inline(always)]
+fn closest_and_cross(a: [Vec3; 2], b: [Vec3; 2]) -> ((f32, f32), Vec3) {
     let (along_a, along_b, r) = (a[1] - a[0], b[1] - b[0], a[0] - b[0]);
     let (aa, ab, bb) = (
         along_a.length_sq(),
@@ -101,11 +109,12 @@ pub(crate) fn closest_of_segments(a: [Vec3; 2], b: [Vec3; 2]) -> (f32, f32) {
         0.0
     };
     let t = ab * s + br;
-    if t <= 0.0 {
+    let places = if t <= 0.0 {
         (part(-ar, aa), 0.0)
     } else if t >= bb {
         (part(ab - ar, aa), 1.0)
     } else {
         (s, t / bb)
-    }
+    };
+    (places, cross)
 }

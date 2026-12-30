@@ -12,7 +12,7 @@
 #include <time.h>
 
 #define PAIRS 256
-#define RUNS 15
+#define RUNS 9
 
 typedef struct
 {
@@ -135,7 +135,7 @@ static void Measure( int again, double* best, double* middle, int* points )
 	{
 		double start = Now();
 		int rounds = 0;
-		while ( Now() - start < 8e6 ) *points = Round( rounds++, again );
+		while ( Now() - start < 4e6 ) *points = Round( rounds++, again );
 		times[r] = ( Now() - start ) / ( (double)rounds * PAIRS );
 	}
 	qsort( times, RUNS, sizeof( double ), Compare );

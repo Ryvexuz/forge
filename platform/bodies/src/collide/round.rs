@@ -1,7 +1,7 @@
 //! Spheres and capsules, with each other and with hulls.
 
 use super::axis::{Largest, heights, three};
-use super::{closest_of_segments, closest_on_segment, one};
+use super::{closest_and_cross, closest_of_segments, closest_on_segment, one};
 use crate::hull::Hull;
 use crate::manifold::{LocalManifold, LocalPoint};
 use crate::math::{Vec3, square};
@@ -30,7 +30,7 @@ pub fn balls(a: Vec3, radius_a: f32, b: Vec3, radius_b: f32, out: &mut LocalMani
 }
 
 pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifold) {
-    let (s, t) = closest_of_segments([a.a, a.b], b);
+    let ((s, t), cross) = closest_and_cross([a.a, a.b], b);
     let (along_a, along_b) = (a.b - a.a, b[1] - b[0]);
     let (on_a, on_b) = (a.a + along_a * s, b[0] + along_b * t);
     let radius = a.radius + radius_b;
@@ -40,7 +40,6 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
         return;
     }
     let (long_a, long_b) = (along_a.length_sq(), along_b.length_sq());
-    let cross = along_a.cross(along_b);
     // Below 3°. Something without length is not parallel to anything.
     let parallel = cross.length_sq() < 0.0025 * long_a * long_b;
 

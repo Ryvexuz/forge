@@ -161,10 +161,10 @@ fn place(a: &Shape, b: &Shape, to: Vec3, turn: Quat, gap: f32) -> Pose {
 
 /// Nanoseconds for each pair, best and middle of several runs.
 fn measure(mut round: impl FnMut(usize)) -> (f64, f64) {
-    let mut times: Vec<f64> = (0..15)
+    let mut times: Vec<f64> = (0..9)
         .map(|_| {
             let (start, mut rounds) = (Instant::now(), 0);
-            while start.elapsed().as_micros() < 8000 {
+            while start.elapsed().as_micros() < 4000 {
                 round(rounds);
                 rounds += 1;
             }
