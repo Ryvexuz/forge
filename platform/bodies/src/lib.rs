@@ -4,6 +4,10 @@
 //! `unsafe`; it lives in [`simd`], [`shared`] and the solver, and nowhere else.
 
 mod bits;
+// Tests in here and in `tests/` share the scenes of the benchmark, which say `bodies`.
+#[cfg(test)]
+extern crate self as bodies;
+
 pub mod body;
 pub mod broad;
 pub mod cast;

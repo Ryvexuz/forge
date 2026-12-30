@@ -10,6 +10,8 @@ mod contacts;
 mod joints;
 mod sleep;
 mod step;
+#[cfg(test)]
+mod tests;
 
 use threads::Pool;
 

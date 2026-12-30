@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bodies::body::BodyId;
 use bodies::math::Vec3;
+use bodies::world::World;
 use common::*;
+use threads::Pool;
 
 /// Counts what is asked for, by all threads.
 struct Counting;
@@ -32,18 +34,37 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static COUNTING: Counting = Counting;
 
+fn asked_by(world: &mut World, count: usize) -> usize {
+    let before = ASKED.load(Ordering::Relaxed);
+    steps(world, count);
+    ASKED.load(Ordering::Relaxed) - before
+}
+
+/// One test for all, because two at once would count each other.
 #[test]
 fn a_step_like_the_last_asks_for_no_memory() {
-    let mut world = world();
-    heap(&mut world, 300, Vec3::ZERO);
-    // Nothing may sleep, so that it has all its work to do.
-    let all: Vec<BodyId> = world.bodies().map(|(id, _)| id).collect();
-    for id in all {
-        world.set_sleep(id, false, 0.05, 0.5).unwrap();
+    for threads in [1, 4] {
+        let mut world = world_with(if threads > 1 {
+            Pool::new(threads)
+        } else {
+            Pool::one()
+        });
+        heap(&mut world, 300, Vec3::ZERO);
+        // Nothing may sleep, so that it has all its work to do.
+        let all: Vec<BodyId> = world.bodies().map(|(id, _)| id).collect();
+        for id in all {
+            world.set_sleep(id, false, 0.05, 0.5).unwrap();
+        }
+        steps(&mut world, 500);
+        let asked = asked_by(&mut world, 128);
+        // Calling a helper of the solver takes three small pieces, and all of them share one. The
+        // queue of a pool asks for 63 places at a time. Nothing depends on how much there is to do.
+        let helpers = threads - 1;
+        let calls = if helpers > 0 {
+            128 * (3 * helpers + 1) + 8
+        } else {
+            0
+        };
+        assert!(asked <= calls, "{asked} times on {threads} threads");
     }
-    steps(&mut world, 500);
-    let before = ASKED.load(Ordering::Relaxed);
-    steps(&mut world, 20);
-    let asked = ASKED.load(Ordering::Relaxed) - before;
-    assert_eq!(asked, 0);
 }
