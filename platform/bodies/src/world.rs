@@ -43,7 +43,8 @@ pub struct Config {
     /// Whether anything ever sleeps.
     pub sleep: bool,
     /// Whether single bodies rest in a heap in which others still move, and only those near a hit wake
-    /// when it sleeps. Without it a heap sleeps and wakes as one.
+    /// when it sleeps. Without it a heap sleeps and wakes as one, and one piece that never comes to rest
+    /// keeps all of it awake.
     pub rest_alone: bool,
     /// Whether what is fast for its size is stopped at what stands in its way.
     pub sweep: bool,
@@ -56,7 +57,7 @@ impl Default for Config {
             pool: Pool::one(),
             substeps: 4,
             sleep: true,
-            rest_alone: false,
+            rest_alone: true,
             sweep: true,
         }
     }

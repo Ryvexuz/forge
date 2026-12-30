@@ -12,7 +12,8 @@ use super::*;
 use crate::contact::flag as contact;
 
 impl World {
-    /// Wakes a body and whatever it holds or is held by.
+    /// Wakes a body and whatever it holds or is held by, or what of that is near if single bodies may
+    /// rest.
     pub fn wake(&mut self, id: BodyId) -> Result<(), Error> {
         let index = self.find_body(id)?;
         self.wake_body(index);
@@ -20,7 +21,7 @@ impl World {
     }
 
     /// Puts a dynamic body to sleep at once, with everything that it holds or is held by. The next
-    /// thing that touches one of them wakes them all. If something that moves by itself touches one
+    /// thing that touches one of them wakes them as [`World::wake`] does. If something that moves by itself touches one
     /// already, nothing happens.
     pub fn sleep(&mut self, id: BodyId) -> Result<(), Error> {
         let index = self.find_body(id)?;
