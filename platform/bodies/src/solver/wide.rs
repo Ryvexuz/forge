@@ -260,6 +260,8 @@ pub struct Colour {
     spots: Vec<Spot>,
     rolls: Vec<Roll>,
     flies: Vec<Fly>,
+    /// A bit for each contact of the world. None is set between uses.
+    members: Vec<u64>,
     bounces: bool,
 }
 
@@ -275,6 +277,7 @@ impl Default for Colour {
             spots: Vec::with_capacity(FEW * POINTS),
             rolls: Vec::new(),
             flies: Vec::new(),
+            members: Vec::with_capacity(FEW * FEW),
             bounces: false,
         }
     }
@@ -311,7 +314,8 @@ impl Colour {
     /// Decides which contacts are solved together and where everything goes. `briefs` has one for
     /// each contact of the world.
     ///
-    /// Within a colour nothing depends on the order, so contacts of a kind stay together.
+    /// Within a colour nothing depends on the order, so contacts of a kind stay together, and those
+    /// that are neighbours in memory follow each other: they are too many for the cache.
     pub fn arrange(&mut self, contacts: &[u32], surfaces: &[u32], briefs: &[u32]) {
         self.order.clear();
         self.heads.clear();
@@ -351,10 +355,19 @@ impl Colour {
         self.order
             .resize(first + list.len().div_ceil(LANES), [NONE; LANES]);
         let order = &mut self.order[first..];
+        // Going up through the bits visits them in the order in which they lie in memory.
+        grow(&mut self.members, briefs.len().div_ceil(64));
         for &i in list {
-            let place = &mut starts[kind(briefs[i as usize])];
-            order[*place / LANES][*place % LANES] = i;
-            *place += 1;
+            self.members[i as usize / 64] |= 1 << (i % 64);
+        }
+        for (start, bits) in self.members.iter_mut().enumerate() {
+            while *bits != 0 {
+                let i = start as u32 * 64 + bits.trailing_zeros();
+                *bits &= *bits - 1;
+                let place = &mut starts[kind(briefs[i as usize])];
+                order[*place / LANES][*place % LANES] = i;
+                *place += 1;
+            }
         }
         for lanes in &self.order[first..] {
             let mut most = [0u32; MOST_MANIFOLDS];
