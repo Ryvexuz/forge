@@ -653,8 +653,15 @@ impl Tree {
             return;
         }
         let root = &self.nodes[0];
+        if root.is_leaf() {
+            // Next to it is nothing, and the box of nothing would meet every line.
+            if line.enters(root.min, root.max, most).is_some() {
+                each(root.item, most);
+            }
+            return;
+        }
         let mut left = Stack::new((0, 0.0));
-        left.push((if root.is_leaf() { 0 } else { root.index() }, 0.0));
+        left.push((root.index(), 0.0));
         while let Some((pair, enters)) = left.pop() {
             if enters > most {
                 continue;
