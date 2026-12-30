@@ -1,28 +1,67 @@
-//! Level shapes to Rapier colliders.
+//! Level shapes to those of the engine.
 
 use crate::types::{BodySpec, BodyType, Error, Shape};
+use bodies::hull::Hull;
+use bodies::math::{Aabb, Mat3, Pose, Quat, boxed, unit};
+use bodies::round::Round;
+use bodies::shape::{Capsule, Mass, Shape as Solid, ShapeError, Sphere};
+use bodies::surface::Height;
 use foundation::vec::Vec3;
-use rapier3d::parry::shape::{HeightFieldFlags, SharedShape, TriMeshFlags};
-use rapier3d::parry::utils::Array2;
-use rapier3d::prelude::{Pose, Rotation, Vector};
 use std::sync::Arc;
 
-pub(crate) fn vector(v: Vec3) -> Vector {
-    Vector::new(v.x, v.y, v.z)
+/// A shape of the engine, and where it is in what it is a part of.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Part {
+    pub pose: Pose,
+    pub solid: Solid,
 }
 
-pub(crate) fn vec3(v: Vector) -> Vec3 {
-    Vec3::new(v.x, v.y, v.z)
+/// One part for everything but a compound.
+#[derive(Debug, Clone)]
+pub(crate) struct Built(pub Arc<[Part]>);
+
+impl Built {
+    fn one(solid: Solid) -> Self {
+        let pose = Pose::IDENTITY;
+        Self([Part { pose, solid }].into())
+    }
+
+    /// Kilograms, their middle and how hard they are to turn, for one kilogram in each cubic metre.
+    pub fn weigh(&self) -> Mass {
+        let each = || {
+            self.0.iter().map(|part| {
+                let own = part.solid.mass(1.0);
+                Mass {
+                    mass: own.mass,
+                    centre: part.pose.point(own.centre),
+                    inertia: bodies::math::outside(part.pose.turn, &own.inertia),
+                }
+            })
+        };
+        let mass: f32 = each().map(|part| part.mass).sum();
+        let centre = each().fold(Vec3::ZERO, |sum, part| sum + part.centre * part.mass);
+        let centre = centre * (1.0 / mass);
+        let mut cols = [Vec3::ZERO; 3];
+        for part in each() {
+            let away = part.centre - centre;
+            let far = away.length_sq();
+            for (i, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+                let moved = (axis * far - away * away.dot(axis)) * part.mass;
+                cols[i] += part.inertia.cols[i] + moved;
+            }
+        }
+        Mass {
+            mass,
+            centre,
+            inertia: Mat3 { cols },
+        }
+    }
 }
 
 /// A shape already built, for any number of bodies to share. Building a convex
 /// hull is far dearer than adding a body that has one.
 #[derive(Clone)]
-pub struct ReadyShape(SharedShape);
-
-// A built shape is never changed, so a panic cannot leave one half-changed.
-impl std::panic::UnwindSafe for ReadyShape {}
-impl std::panic::RefUnwindSafe for ReadyShape {}
+pub struct ReadyShape(Built);
 
 impl ReadyShape {
     /// Builds a box, sphere, capsule, cylinder or convex hull.
@@ -38,14 +77,21 @@ impl ReadyShape {
 
 impl std::fmt::Debug for ReadyShape {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "ReadyShape({:?})", self.0.shape_type())
+        let kind = match self.0.0[0].solid {
+            Solid::Sphere(_) => "ball",
+            Solid::Capsule(_) => "capsule",
+            Solid::Hull(_) => "hull",
+            Solid::Round(_) => "cylinder",
+            Solid::Mesh { .. } | Solid::Height(_) => "surface",
+        };
+        write!(f, "ReadyShape({kind})")
     }
 }
 
 /// The same built shape, not merely the same measurements.
 impl PartialEq for ReadyShape {
     fn eq(&self, other: &Self) -> bool {
-        std::ptr::addr_eq(Arc::as_ptr(&self.0.0), Arc::as_ptr(&other.0.0))
+        Arc::ptr_eq(&self.0.0, &other.0.0)
     }
 }
 
@@ -57,27 +103,15 @@ impl Shape {
     }
 }
 
-pub(crate) fn rotation(q: foundation::quat::Quat) -> Rotation {
-    let [x, y, z, w] = q.to_xyzw();
-    let turn = Rotation::from_xyzw(x, y, z, w);
-    // One that came out of a world goes back in bit for bit, so that a loaded game runs like
-    // the saved one.
-    if (turn.length_squared() - 1.0).abs() < 1e-6 {
-        return turn;
-    }
-    turn.normalize()
-}
-
-pub(crate) fn quat(q: Rotation) -> foundation::quat::Quat {
-    foundation::quat::Quat::from_xyzw([q.x, q.y, q.z, q.w])
-}
-
-pub(crate) fn pose(position: Vec3, turn: foundation::quat::Quat) -> Pose {
-    Pose::from_parts(vector(position), rotation(turn))
+/// With a turn of length one. One that came out of a world goes back in bit for bit, so that a
+/// loaded game runs like the saved one.
+pub(crate) fn pose(position: Vec3, turn: Quat) -> Pose {
+    let is_one = (turn.norm_sq() - 1.0).abs() < 1e-6;
+    Pose::new(position, if is_one { turn } else { unit(turn) })
 }
 
 pub(crate) fn finite(v: Vec3) -> bool {
-    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+    v.is_finite()
 }
 
 pub(crate) fn positive(value: f32) -> Result<f32, Error> {
@@ -88,64 +122,70 @@ pub(crate) fn positive(value: f32) -> Result<f32, Error> {
     }
 }
 
-fn points(source: &[Vec3], scale: Vec3) -> Result<Vec<Vector>, Error> {
-    source
-        .iter()
-        .map(|p| {
-            let p = Vec3::new(p.x * scale.x, p.y * scale.y, p.z * scale.z);
-            finite(p)
-                .then(|| vector(p))
-                .ok_or(Error::Invalid("shape vertex"))
+fn hull(vertices: &[Vec3], scale: Vec3) -> Result<Solid, Error> {
+    let points: Vec<Vec3> = vertices.iter().map(|&p| p * scale).collect();
+    Hull::of(&points)
+        .map(|hull| Solid::Hull(hull.into()))
+        .map_err(|error| match error {
+            ShapeError::NotFinite => Error::Invalid("shape vertex"),
+            _ => Error::Invalid("convex hull"),
         })
-        .collect()
 }
 
-fn hull(vertices: &[Vec3], scale: Vec3) -> Result<SharedShape, Error> {
-    SharedShape::convex_hull(&points(vertices, scale)?).ok_or(Error::Invalid("convex hull"))
+fn unusable(_: ShapeError) -> Error {
+    Error::Invalid("shape size")
 }
 
-/// Triangles without volume.
-pub(crate) fn surface(
-    vertices: &[Vec3],
-    indices: &[[u32; 3]],
-    scale: Vec3,
-) -> Result<SharedShape, Error> {
-    let vertices = points(vertices, scale)?;
-    let mut corners = indices.iter().flatten();
-    if corners.any(|&i| i as usize >= vertices.len()) {
-        return Err(Error::Invalid("triangle index"));
-    }
-    // Fixing internal edges stops bodies catching on the seams between
-    // triangles.
-    let flags = TriMeshFlags::FIX_INTERNAL_EDGES;
-    SharedShape::trimesh_with_flags(vertices, indices.to_vec(), flags)
-        .map_err(|_| Error::Invalid("triangle mesh"))
+/// Round about y, with `half` from the middle to where its ends begin.
+pub(crate) fn capsule(half: f32, radius: f32) -> Capsule {
+    let (a, b) = (Vec3::Y * -half, Vec3::Y * half);
+    Capsule { a, b, radius }
 }
 
 /// Builds the shape at `scale`. `hollow` allows a surface without volume.
-pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedShape, Error> {
-    let s = Vec3::new(scale.x.abs(), scale.y.abs(), scale.z.abs());
-    Ok(match shape {
-        Shape::Box(size) => SharedShape::cuboid(
-            positive(size.x * s.x / 2.0)?,
-            positive(size.y * s.y / 2.0)?,
-            positive(size.z * s.z / 2.0)?,
-        ),
+pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<Built, Error> {
+    let s = scale.abs();
+    let solid = match shape {
+        Shape::Box(size) => {
+            let half = Vec3::new(
+                positive(size.x * s.x / 2.0)?,
+                positive(size.y * s.y / 2.0)?,
+                positive(size.z * s.z / 2.0)?,
+            );
+            Solid::Hull(Hull::cube(half).map_err(unusable)?.into())
+        }
         // Round shapes cannot be squashed, so they take the largest scale that
         // applies to their radius.
-        Shape::Sphere { radius } => SharedShape::ball(positive(radius * s.x.max(s.y).max(s.z))?),
+        Shape::Sphere { radius } => Solid::Sphere(Sphere {
+            centre: Vec3::ZERO,
+            radius: positive(radius * s.x.max(s.y).max(s.z))?,
+        }),
         Shape::Capsule { radius, height } => {
             let r = positive(radius * s.x.max(s.z))?;
             let half = (positive(height * s.y)? / 2.0 - r).max(0.0);
-            SharedShape::capsule_y(half, r)
+            Solid::Capsule(capsule(half, r))
         }
-        Shape::Cylinder { radius, height } => SharedShape::cylinder(
-            positive(height * s.y / 2.0)?,
-            positive(radius * s.x.max(s.z))?,
-        ),
+        Shape::Cylinder { radius, height } => {
+            let half = positive(height * s.y / 2.0)?;
+            let radius = positive(radius * s.x.max(s.z))?;
+            let round = Round::cylinder(radius, half, Pose::IDENTITY);
+            Solid::Round(round.map_err(unusable)?.into())
+        }
         Shape::ConvexHull(vertices) => hull(vertices, scale)?,
-        Shape::TriMesh { vertices, indices } if hollow => surface(vertices, indices, scale)?,
-        Shape::Mesh(mesh) if hollow => mesh.at(scale)?,
+        Shape::TriMesh { vertices, indices } if hollow => {
+            let mesh = crate::mesh::surface(vertices, indices)?;
+            let solid = Solid::Mesh { mesh, scale };
+            solid.check().map_err(unusable)?;
+            solid
+        }
+        Shape::Mesh(mesh) if hollow => {
+            let solid = Solid::Mesh {
+                mesh: mesh.surface()?,
+                scale,
+            };
+            solid.check().map_err(unusable)?;
+            solid
+        }
         Shape::TriMesh { vertices, .. } => hull(vertices, scale)?,
         Shape::Mesh(mesh) => hull(&mesh.triangles().vertices, scale)?,
         Shape::Heightfield {
@@ -153,28 +193,17 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
             columns,
             size,
         } => {
-            let columns = *columns;
-            let rows = heights.len().checked_div(columns).unwrap_or(0);
-            if !hollow || rows < 2 || columns < 2 || rows * columns != heights.len() {
+            if !hollow || heights.iter().any(|h| !h.is_finite()) {
                 return Err(Error::Invalid("heightfield"));
             }
-            if heights.iter().any(|h| !h.is_finite()) {
-                return Err(Error::Invalid("heightfield"));
-            }
-            // Rapier stores the grid column by column.
-            let data = (0..columns)
-                .flat_map(|c| (0..rows).map(move |r| heights[r * columns + c]))
-                .collect();
-            let scale = Vector::new(
+            let size = Vec3::new(
                 positive(size.x * s.x)?,
                 positive(size.y * s.y)?,
                 positive(size.z * s.z)?,
             );
-            SharedShape::heightfield_with_flags(
-                Array2::new(rows, columns, data),
-                scale,
-                HeightFieldFlags::FIX_INTERNAL_EDGES,
-            )
+            let ground = Height::new(heights, *columns, size);
+            let ground = ground.map_err(|_| Error::Invalid("heightfield"))?;
+            Solid::Height(ground.into())
         }
         Shape::Compound(parts) => {
             if parts.is_empty() {
@@ -182,41 +211,69 @@ pub(crate) fn build(shape: &Shape, scale: Vec3, hollow: bool) -> Result<SharedSh
             }
             let mut built = Vec::with_capacity(parts.len());
             for (position, turn, part) in parts {
-                if matches!(
+                let place = *position * scale;
+                let hollow = matches!(
                     part,
                     Shape::Compound(_)
                         | Shape::TriMesh { .. }
                         | Shape::Mesh(_)
                         | Shape::Heightfield { .. }
-                ) {
+                );
+                if hollow || !finite(place) || !turn.is_finite() {
                     return Err(Error::Invalid("compound part"));
                 }
-                let place = Vec3::new(
-                    position.x * scale.x,
-                    position.y * scale.y,
-                    position.z * scale.z,
-                );
-                built.push((pose(place, *turn), build(part, scale, false)?));
+                let pose = pose(place, *turn);
+                let part = build(part, scale, false)?;
+                built.extend(part.0.iter().map(|part| Part {
+                    pose,
+                    solid: part.solid.clone(),
+                }));
             }
-            SharedShape::compound(built)
+            return Ok(Built(built.into()));
         }
         Shape::Ready(ready) => {
             if s != Vec3::ONE {
                 return Err(Error::Invalid("scale of a ready shape"));
             }
-            ready.0.clone()
+            return Ok(ready.0.clone());
+        }
+    };
+    Ok(Built::one(solid))
+}
+
+/// The same solid somewhere else in its space. Surfaces stay where they are.
+pub(crate) fn moved(solid: &Solid, to: &Pose) -> Result<Solid, Error> {
+    if *to == Pose::IDENTITY {
+        return Ok(solid.clone());
+    }
+    Ok(match solid {
+        Solid::Sphere(ball) => Solid::Sphere(Sphere {
+            centre: to.point(ball.centre),
+            ..*ball
+        }),
+        Solid::Capsule(capsule) => Solid::Capsule(Capsule {
+            a: to.point(capsule.a),
+            b: to.point(capsule.b),
+            ..*capsule
+        }),
+        Solid::Hull(hull) => {
+            let hull = hull.scaled(Vec3::ONE, to).map_err(unusable)?;
+            Solid::Hull(hull.into())
+        }
+        Solid::Round(round) => {
+            let pose = to.then(&round.pose);
+            let round = Round::new(round.bottom, round.top, round.half_height, pose);
+            Solid::Round(round.map_err(unusable)?.into())
+        }
+        Solid::Mesh { .. } | Solid::Height(_) => {
+            return Err(Error::Invalid("surface inside of a body"));
         }
     })
 }
 
-/// The collider's place in its body: the offset in entity space, scaled.
-pub(crate) fn offset(spec: &BodySpec) -> Vec3 {
-    let s = spec.transform.scale;
-    Vec3::new(
-        spec.offset.x * s.x,
-        spec.offset.y * s.y,
-        spec.offset.z * s.z,
-    )
+/// The box around a shape that stands somewhere.
+pub(crate) fn around(solid: &Solid, pose: &Pose) -> Aabb {
+    boxed(solid.bounds(), pose)
 }
 
 pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
@@ -254,4 +311,32 @@ pub(crate) fn validate(spec: &BodySpec) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two halves of a box weigh and turn like the whole of it, wherever they are.
+    #[test]
+    fn parts_weigh_what_the_whole_does() {
+        let cube = |size| Shape::Box(size);
+        let turn = bodies::math::quat_from_axis_angle(Vec3::Z, 0.7);
+        let half = |x: f32| {
+            let at = Vec3::new(3.0, 1.0, 0.0) + turn.rotate_vec(Vec3::X * x);
+            (at, turn, cube(Vec3::new(1.0, 2.0, 0.5)))
+        };
+        let halves = build(
+            &Shape::Compound(vec![half(-0.5), half(0.5)]),
+            Vec3::ONE,
+            false,
+        );
+        let halves = halves.unwrap().weigh();
+        let whole = build(&cube(Vec3::new(2.0, 2.0, 0.5)), Vec3::ONE, false);
+        let whole = whole.unwrap().weigh();
+        assert!((halves.mass - whole.mass).abs() < 1e-5);
+        assert!(halves.centre.approx_eq(Vec3::new(3.0, 1.0, 0.0), 1e-5));
+        let turned = bodies::math::outside(turn, &whole.inertia);
+        assert!(halves.inertia.approx_eq(turned, 1e-5));
+    }
 }

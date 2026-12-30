@@ -1,11 +1,11 @@
 //! What the ground is like from place to place.
 
 use crate::types::{BodySpec, BodyType, Error, Shape};
+use crate::world::material;
+use bodies::body::BodyId;
+use bodies::collider::Material;
 use foundation::vec::Vec3;
-use rapier3d::prelude::{
-    ActiveHooks, ColliderBuilder, ColliderHandle, ContactModificationContext, PhysicsHooks,
-};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 /// Tyres hold this well on what has the usual friction, which is where their own grip counts as it
@@ -86,14 +86,38 @@ impl Cover {
         })
     }
 
-    /// Says to Rapier what it has to know about the collider. Only a tile that is not the same
-    /// everywhere is asked about at each contact.
-    pub fn onto(&self, collider: ColliderBuilder) -> ColliderBuilder {
-        match self {
-            Self::Even(surface) => collider
-                .friction(surface.friction)
-                .restitution(surface.bounce),
-            Self::Grid { .. } => collider.active_hooks(ActiveHooks::MODIFY_SOLVER_CONTACTS),
+    /// What the engine has to know: the materials, and which of them each point is of. No points if
+    /// it is the same everywhere.
+    pub fn materials(&self) -> (Vec<Material>, usize, Vec<u16>) {
+        let (columns, points) = match self {
+            Self::Even(surface) => {
+                let one = material(surface.friction, surface.bounce);
+                return (vec![one], 0, Vec::new());
+            }
+            Self::Grid { columns, points } => (*columns, points),
+        };
+        // Rounded only if there are more different ones than can be told apart.
+        let mut fine: Option<f32> = None;
+        loop {
+            let mut known = BTreeMap::new();
+            let mut materials = Vec::new();
+            let numbers = points.iter().map(|surface| {
+                let round = |value: f32| match fine {
+                    Some(fine) => (value * fine).round() / fine,
+                    None => value,
+                };
+                let [friction, bounce] = [surface.friction, surface.bounce].map(round);
+                *(known.entry([friction, bounce].map(f32::to_bits))).or_insert_with(|| {
+                    materials.push(material(friction, bounce));
+                    materials.len() - 1
+                })
+            });
+            let numbers: Vec<usize> = numbers.collect();
+            if materials.len() <= usize::from(u16::MAX) + 1 {
+                let numbers = numbers.into_iter().map(|n| n as u16).collect();
+                return (materials, columns, numbers);
+            }
+            fine = Some(fine.map_or(256.0, |fine| fine * 0.5));
         }
     }
 
@@ -137,38 +161,32 @@ impl Laid {
     }
 }
 
-/// Every tile of ground, by its collider. Only ever looked up.
-pub(crate) type Covers = HashMap<ColliderHandle, Laid>;
+/// Every tile of ground, by its body. Only ever looked up.
+pub(crate) type Covers = HashMap<BodyId, Laid>;
 
-/// Tells Rapier what the ground is like right where something touches it.
-pub(crate) struct Touches<'a>(pub &'a Covers);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl PhysicsHooks for Touches<'_> {
-    fn modify_solver_contacts(&self, context: &mut ContactModificationContext) {
-        let pair = [context.collider1, context.collider2];
-        let found = pair.map(|collider| self.0.get(&collider));
-        let (laid, other) = match found {
-            [Some(laid), _] => (laid, pair[1]),
-            [None, Some(laid)] => (laid, pair[0]),
-            [None, None] => return,
+    #[test]
+    fn points_that_are_alike_share_a_material() {
+        let like = |friction: f32| Surface {
+            friction,
+            ..Surface::default()
         };
-        let Some(other) = context.colliders.get(other) else {
-            return;
-        };
-        let (friction, bounce) = (other.friction(), other.restitution());
-        let Some(touch) = context.rigid_mut() else {
-            return;
-        };
-        let count = touch.solver_contacts.len();
-        if count == 0 {
-            return;
+        let (ice, rock) = (like(0.0), like(1.0));
+        let cover = Cover::new(3, vec![ice, ice, rock, ice, ice, rock]).unwrap();
+        let (materials, columns, points) = cover.materials();
+        assert_eq!((columns, points), (3, vec![0, 0, 1, 0, 0, 1]));
+        let frictions: Vec<f32> = materials.iter().map(|m| m.friction).collect();
+        assert_eq!(frictions, [0.0, 1.0]);
+        // More of them than there are numbers for.
+        let points = (0..80_000).map(|i| like(i as f32 * 1e-5)).collect();
+        let (materials, _, points) = Cover::new(400, points).unwrap().materials();
+        assert!(materials.len() < 300);
+        for (i, &number) in points.iter().enumerate() {
+            let friction = materials[usize::from(number)].friction;
+            assert!((friction - i as f32 * 1e-5).abs() < 0.0021);
         }
-        let (x, z) = (touch.solver_contacts.iter()).fold((0.0, 0.0), |(x, z), contact| {
-            (x + contact.anchor1.x, z + contact.anchor1.z)
-        });
-        let surface = laid.at(x / count as f32, z / count as f32);
-        // As Rapier does it by itself for two bodies.
-        *touch.friction = (surface.friction + friction) * 0.5;
-        *touch.restitution = (surface.bounce + bounce) * 0.5;
     }
 }

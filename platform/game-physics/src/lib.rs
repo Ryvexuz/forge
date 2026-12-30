@@ -1,13 +1,10 @@
-//! Rigid-body simulation for games, on Rapier.
+//! Rigid-body simulation for games, on our own engine in `platform/bodies`.
 //!
 //! The game names every object with its own `u64` entity id. Bodies, sensors,
-//! characters and vehicles share that id space, one collider each. Only ground
-//! has one for each of its tiles, and a static body made with
-//! [`World::add_parts`] one per part.
+//! characters and vehicles share that id space, whatever they are made of.
 //!
-//! The same calls in the same order give the same results, bit for bit, on the
-//! same build and for any thread count. With the `cross-platform-determinism`
-//! feature they also match between operating systems and processors.
+//! The same calls in the same order give the same results, bit for bit, for any
+//! thread count and on every operating system and processor.
 //!
 //! ```
 //! use foundation::vec::Vec3;
@@ -31,9 +28,7 @@ mod cover;
 mod gap;
 mod ground;
 mod joint;
-mod load;
 mod mesh;
-mod narrow;
 mod query;
 mod shape;
 mod sweep;

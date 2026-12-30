@@ -577,7 +577,7 @@ pub struct Muscle {
     pub stiffness: f32,
     /// For each radian per second.
     pub damping: f32,
-    /// The most that it has, about each of its axes.
+    /// The most that it has.
     pub torque: f32,
 }
 
@@ -629,3 +629,16 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
+
+impl From<bodies::world::Error> for Error {
+    fn from(error: bodies::world::Error) -> Self {
+        use bodies::joint::JointError;
+        use bodies::world::Error as Engine;
+        Self::Invalid(match error {
+            Engine::Unknown => "body",
+            Engine::Invalid(what) | Engine::Joint(JointError::Invalid(what)) => what,
+            Engine::Shape(_) => "shape",
+            Engine::Joint(JointError::SameBody) => "joint between a body and itself",
+        })
+    }
+}

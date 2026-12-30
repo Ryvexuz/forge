@@ -9,12 +9,14 @@ mod engine;
 mod tyre;
 
 use crate::cover::grip_on;
-use crate::shape::{finite, vec3, vector};
+use crate::shape::finite;
 use crate::types::{
     Error, Id, VehicleInput, VehicleMotion, VehicleSpec, VehicleState, WheelSpec, WheelState,
 };
-use crate::world::{Kind, World};
-use rapier3d::prelude::*;
+use crate::world::{World, velocity_at};
+use bodies::body::{Body, BodyId, Kind as Moves};
+use bodies::math::{Mat3, Pose, atan2, outside, quat_from_axis_angle, sin_cos};
+use foundation::vec::Vec3;
 use tyre::{Touch, Ways};
 
 /// Smaller steps in each step.
@@ -54,11 +56,12 @@ struct Wheel {
 
 #[derive(Clone, Debug)]
 struct Ground {
-    collider: ColliderHandle,
-    at: Vector,
-    normal: Vector,
+    body: BodyId,
+    id: Id,
+    at: Vec3,
+    normal: Vec3,
     /// How the ground moves there.
-    moves: Vector,
+    moves: Vec3,
     /// In newtons.
     load: f32,
     /// How the tyre slides over the ground, along and across.
@@ -82,34 +85,36 @@ fn facing(spec: &VehicleSpec) -> f32 {
 
 /// The velocity of the chassis while the wheels act on it.
 struct Chassis {
-    velocity: Vector,
-    spin: Vector,
-    centre: Vector,
+    velocity: Vec3,
+    spin: Vec3,
+    centre: Vec3,
     inv_mass: f32,
-    inv_inertia: AngularInertia,
+    inv_inertia: Mat3,
 }
 
 impl Chassis {
-    fn at(&self, point: Vector) -> Vector {
+    fn at(&self, point: Vec3) -> Vec3 {
         self.velocity + self.spin.cross(point - self.centre)
     }
 
-    fn push(&mut self, impulse: Vector, point: Vector) {
+    fn push(&mut self, impulse: Vec3, point: Vec3) {
         self.velocity += impulse * self.inv_mass;
-        self.spin += self.inv_inertia * (point - self.centre).cross(impulse);
+        self.spin += self
+            .inv_inertia
+            .mul_vec3((point - self.centre).cross(impulse));
     }
 
     /// How much faster it gets there for one newton second in some direction.
-    fn answers(&self, way: Vector, point: Vector) -> f32 {
+    fn answers(&self, way: Vec3, point: Vec3) -> f32 {
         let arm = (point - self.centre).cross(way);
-        self.inv_mass + arm.dot(self.inv_inertia * arm)
+        self.inv_mass + arm.dot(self.inv_inertia.mul_vec3(arm))
     }
 }
 
 /// How fast the wheels turn that roll along with a body.
-fn rolling(body: &RigidBody, spec: &VehicleSpec) -> Vec<f32> {
-    let ahead = body.position().rotation * Vector::Z * facing(spec);
-    let speed = body.linvel().dot(ahead);
+fn rolling(body: &Body, spec: &VehicleSpec) -> Vec<f32> {
+    let ahead = body.pose.way(Vec3::Z) * facing(spec);
+    let speed = body.velocity.dot(ahead);
     spec.wheels
         .iter()
         .map(|wheel| speed / wheel.radius)
@@ -118,14 +123,13 @@ fn rolling(body: &RigidBody, spec: &VehicleSpec) -> Vec<f32> {
 
 /// Whether something under the wheels went away or moves. Nothing else touches it there, so nothing
 /// else would wake it.
-fn ground_moves(wheels: &[Wheel], rapier: &PhysicsWorld) -> bool {
+fn ground_moves(wheels: &[Wheel], engine: &bodies::world::World) -> bool {
     let mut below = wheels.iter().filter_map(|wheel| wheel.ground.as_ref());
     below.any(|ground| {
-        let Some(ground) = rapier.colliders.get(ground.collider) else {
-            return true;
-        };
-        let body = ground.parent().and_then(|body| rapier.bodies.get(body));
-        body.is_some_and(|body| !body.is_fixed() && !body.is_sleeping() && body.is_moving())
+        engine.body(ground.body).is_none_or(|body| {
+            let moves = body.velocity != Vec3::ZERO || body.spin != Vec3::ZERO;
+            body.kind != Moves::Static && body.is_awake() && moves
+        })
     })
 }
 
@@ -139,12 +143,7 @@ impl World {
     /// Puts wheels on the dynamic body `chassis`. It faces its +z, with its
     /// right hand side at -x, unless `backwards` turns that around.
     pub fn add_vehicle(&mut self, chassis: Id, spec: &VehicleSpec) -> Result<(), Error> {
-        let body = self
-            .entities
-            .get(&chassis)
-            .filter(|e| e.kind == Kind::Dynamic)
-            .and_then(|e| self.rapier.bodies.get(e.body))
-            .ok_or(Error::Unknown(chassis))?;
+        let (_, body) = self.dynamic(chassis)?;
         // It may be on its way already.
         let wheels = rolling(body, spec);
         if self.vehicles.contains_key(&chassis) {
@@ -224,10 +223,7 @@ impl World {
         };
         if vehicle.input != input {
             vehicle.input = input;
-            let body = self.entities.get(&chassis).map(|entity| entity.body);
-            if let Some(body) = body.and_then(|body| self.rapier.bodies.get_mut(body)) {
-                body.wake_up(true);
-            }
+            self.wake(chassis);
         }
         Ok(())
     }
@@ -240,14 +236,11 @@ impl World {
     /// Lets a vehicle go on from there. Together with the body and the input that is all of it.
     /// Without speeds for its wheels they turn as fast as the body moves now.
     pub fn set_vehicle_motion(&mut self, chassis: Id, motion: &VehicleMotion) -> Result<(), Error> {
-        let vehicle = self
-            .vehicles
-            .get_mut(&chassis)
-            .ok_or(Error::Unknown(chassis))?;
-        let body = self.entities.get(&chassis).map(|entity| entity.body);
-        let body = body.and_then(|body| self.rapier.bodies.get(body));
+        let body = self.dynamic(chassis).map(|(_, body)| body);
+        let vehicle = self.vehicles.get(&chassis);
+        let vehicle = vehicle.ok_or(Error::Unknown(chassis))?;
         let mut motion = motion.clone();
-        if let Some(body) = body.filter(|_| motion.wheels.is_empty()) {
+        if let Some(body) = body.ok().filter(|_| motion.wheels.is_empty()) {
             motion.wheels = rolling(body, &vehicle.spec);
         }
         let fits = motion.wheels.len() == vehicle.wheels.len()
@@ -257,33 +250,37 @@ impl World {
         if !fits {
             return Err(Error::Invalid("vehicle motion"));
         }
-        vehicle.motion = motion;
+        if let Some(vehicle) = self.vehicles.get_mut(&chassis) {
+            vehicle.motion = motion;
+        }
         Ok(())
     }
 
     pub fn vehicle(&self, chassis: Id) -> Option<VehicleState> {
         let vehicle = self.vehicles.get(&chassis)?;
-        let body = self.rapier.bodies.get(self.entities.get(&chassis)?.body)?;
+        let (_, body) = self.dynamic(chassis).ok()?;
         let spec = &vehicle.spec;
-        let forward = body.position().rotation * Vector::Z * facing(spec);
+        let forward = body.pose.way(Vec3::Z) * facing(spec);
         let wheels = vehicle.wheels.iter().zip(&spec.wheels);
         let state = |(wheel, spec): (&Wheel, &WheelSpec)| {
-            let middle = vector(spec.attach) - Vector::Y * wheel.length;
+            let middle = spec.attach - Vec3::Y * wheel.length;
             let ground = wheel.ground.as_ref();
             WheelState {
-                position: vec3(body.position() * middle),
+                position: body.pose.point(middle),
                 spin: wheel.angle,
                 steer: -wheel.steer,
                 on_ground: ground.is_some(),
-                ground: ground.and_then(|ground| self.owners.get(&ground.collider).copied()),
-                contact: ground.map(|ground| (vec3(ground.at), vec3(ground.normal))),
+                ground: ground
+                    .map(|ground| ground.id)
+                    .filter(|&id| self.contains(id)),
+                contact: ground.map(|ground| (ground.at, ground.normal)),
                 load: ground.map_or(0.0, |ground| ground.load),
                 slides: ground.map_or([0.0; 2], |g| [g.slides.along, g.slides.across]),
             }
         };
         let gas = vehicle.input.throttle;
         Some(VehicleState {
-            speed: body.linvel().dot(forward),
+            speed: body.velocity.dot(forward),
             wheels: wheels.map(state).collect(),
             gear: vehicle.motion.gear,
             turns: engine::turns(spec, &vehicle.motion, gas, vehicle.rims()),
@@ -299,108 +296,89 @@ impl World {
     }
 
     fn step_vehicle(&mut self, id: Id, vehicle: &mut Vehicle, dt: f32) {
-        let Some(entity) = self.entities.get(&id) else {
-            return;
-        };
-        let Some(layer) =
-            (self.rapier.colliders.get(entity.collider)).map(Collider::collision_groups)
-        else {
-            return;
-        };
         vehicle.steer();
-        let own = entity.body;
-        let carried_off = ground_moves(&vehicle.wheels, &self.rapier);
-        let gravity = self.rapier.gravity;
-        let Some(body) = self.rapier.bodies.get_mut(own) else {
+        // With the brake on it may come to rest, on a slope as well.
+        if ground_moves(&vehicle.wheels, &self.engine)
+            || vehicle.input.throttle != 0.0 && vehicle.input.brake == 0.0
+        {
+            self.wake(id);
+        }
+        let Ok((own, body)) = self.dynamic(id) else {
             return;
         };
-        // With the brake on it may come to rest, on a slope as well.
-        if carried_off || vehicle.input.throttle != 0.0 && vehicle.input.brake == 0.0 {
-            body.wake_up(true);
-        }
-        if body.is_sleeping() {
+        if !body.is_awake() {
             vehicle.motion.wheels.fill(0.0);
             return;
         }
-        let pose = *body.position();
-        let mass = body.mass();
-        let properties = &body.mass_properties().local_mprops;
+        let pose = body.pose;
+        let mass = 1.0 / body.inverse_mass;
         let mut chassis = Chassis {
-            velocity: body.linvel(),
-            spin: body.angvel(),
-            centre: properties.world_com(&pose),
-            inv_mass: properties.inv_mass,
-            inv_inertia: properties.world_inv_inertia(&pose.rotation),
+            velocity: body.velocity,
+            spin: body.spin,
+            centre: body.centre,
+            inv_mass: body.inverse_mass,
+            inv_inertia: body.inverse_inertia,
         };
-        let gravity = gravity * body.gravity_scale();
-        self.find_ground(own, layer, vehicle, &pose);
+        let (velocity, spin) = (body.velocity, body.spin);
+        let inertia = outside(pose.turn, &body.local_inertia);
+        let gravity = self.config.gravity * body.gravity_scale;
+        self.find_ground(id, own, vehicle, &pose);
         let pushes = vehicle.roll_on(&mut chassis, &pose, gravity, mass, dt);
-        if let Some(body) = self.rapier.bodies.get_mut(own) {
-            body.set_linvel(chassis.velocity, false);
-            body.set_angvel(chassis.spin, false);
-        }
+        // The engine spreads it over its own small steps, and one that only stands there by this
+        // can fall asleep.
+        let force = (chassis.velocity - velocity) * (mass / dt);
+        let torque = inertia.mul_vec3((chassis.spin - spin) * (1.0 / dt));
+        let mut done = self.engine.press(own, force, torque);
         // What the wheels stand on feels the weight, and is thrown back by tyres that spin.
         for (wheel, push) in vehicle.wheels.iter().zip(pushes) {
             let Some(ground) = &wheel.ground else {
                 continue;
             };
-            let body = self.rapier.colliders.get(ground.collider);
-            let body = body.and_then(Collider::parent);
-            let body = body.and_then(|body| self.rapier.bodies.get_mut(body));
-            if let Some(body) = body.filter(|body| body.is_dynamic()) {
-                body.apply_impulse_at_point(-push, ground.at, true);
+            let body = self.engine.body(ground.body);
+            if body.is_some_and(|body| body.kind == Moves::Dynamic) {
+                done = done.and(self.engine.push(ground.body, -push, Some(ground.at)));
             }
         }
+        debug_assert!(done.is_ok(), "{done:?}");
     }
 
     /// Looks for what is under each wheel.
-    fn find_ground(
-        &self,
-        own: RigidBodyHandle,
-        layer: InteractionGroups,
-        vehicle: &mut Vehicle,
-        pose: &Pose,
-    ) {
-        let filter = QueryFilter::default()
-            .exclude_rigid_body(own)
-            .exclude_sensors()
-            .groups(layer);
-        let queries = self.rapier.broad_phase.as_query_pipeline(
-            self.rapier.narrow_phase.query_dispatcher(),
-            &self.rapier.bodies,
-            &self.rapier.colliders,
-            filter,
-        );
-        let up = pose.rotation * Vector::Y;
+    fn find_ground(&self, id: Id, own: BodyId, vehicle: &mut Vehicle, pose: &Pose) {
+        let first = self.engine.colliders_of(own).next();
+        let Some(filter) = first.and_then(|one| Some(self.engine.collider(one)?.filter)) else {
+            return;
+        };
+        let space = self.engine.space();
+        let solid = |_, other: &bodies::collider::Collider| {
+            !other.sensor && filter.lets(&other.filter) && self.owner(other) != id
+        };
+        let up = pose.way(Vec3::Y);
         for (wheel, spec) in vehicle.wheels.iter_mut().zip(&vehicle.spec.wheels) {
-            let ray = Ray::new(pose * vector(spec.attach), -up);
             let reach = spec.rest_length + spec.radius;
-            let hit = queries.cast_ray_and_get_normal(&ray, reach, true);
-            wheel.ground = hit.and_then(|(collider, hit)| {
-                wheel.length = hit.time_of_impact - spec.radius;
-                let at = ray.point_at(hit.time_of_impact);
+            let found = space.ray(pose.point(spec.attach), -up, reach, solid);
+            wheel.length = found.map_or(spec.rest_length, |found| found.hit.part - spec.radius);
+            wheel.ground = found.and_then(|found| {
+                let collider = &space.colliders[found.collider as usize];
+                let (at, id) = (found.hit.point, self.owner(collider));
                 // Ground has two sides, and there is none for a ray that begins inside of it.
-                let normal = hit.normal * hit.normal.dot(up).signum();
-                let known = self.rapier.colliders.get(collider)?;
-                let body = known.parent().and_then(|body| self.rapier.bodies.get(body));
+                let normal = found.hit.normal;
+                let normal = normal * normal.dot(up).signum();
+                let owner = self.engine.owner(self.engine.collider_id(found.collider))?;
                 Some(Ground {
-                    collider,
+                    body: owner,
+                    id,
                     at,
-                    normal: normal.try_normalize().unwrap_or(up),
-                    moves: body.map_or(Vector::ZERO, |body| body.velocity_at_point(at)),
+                    normal: normal.try_normalize(0.0).unwrap_or(up),
+                    moves: velocity_at(&space.bodies[collider.body as usize], at),
                     load: 0.0,
                     slides: Ways::default(),
-                    grip: match self.covers.get(&collider) {
+                    grip: match self.covers.get(&owner) {
                         Some(cover) => cover.at(at.x, at.z).grip,
-                        None => (self.owners.get(&collider))
-                            .and_then(|id| self.grips.get(id).copied())
-                            .unwrap_or_else(|| grip_on(known.friction())),
+                        None => (self.grips.get(&id).copied())
+                            .unwrap_or_else(|| grip_on(collider.material.friction)),
                     },
                 })
             });
-            if wheel.ground.is_none() {
-                wheel.length = spec.rest_length;
-            }
         }
     }
 }
@@ -435,8 +413,9 @@ impl Vehicle {
                 (true, Some(front), Some(rear)) if wanted.abs() > 1e-4 => {
                     let base = (front - rear).abs();
                     // The left is +x of what faces +z.
-                    let around = base / wanted.tan() - spec.attach.x * side;
-                    let angle = (base / around).atan();
+                    let (sin, cos) = sin_cos(wanted);
+                    let around = base * cos / sin - spec.attach.x * side;
+                    let angle = atan2(base * around.signum(), around.abs());
                     // A point between the wheels is no bend but a turn on the spot.
                     if base > AXLE && angle * wanted > 0.0 {
                         angle
@@ -455,15 +434,15 @@ impl Vehicle {
         &mut self,
         chassis: &mut Chassis,
         pose: &Pose,
-        gravity: Vector,
+        gravity: Vec3,
         mass: f32,
         dt: f32,
-    ) -> Vec<Vector> {
+    ) -> Vec<Vec3> {
         let part = dt / PARTS as f32;
-        let up = pose.rotation * Vector::Y;
-        let ahead = pose.rotation * Vector::Z * facing(&self.spec);
+        let up = pose.way(Vec3::Y);
+        let ahead = pose.way(Vec3::Z) * facing(&self.spec);
         let count = self.wheels.len();
-        let mut pushes = vec![Vector::ZERO; count];
+        let mut pushes = vec![Vec3::ZERO; count];
 
         let speed = chassis.velocity.length();
         chassis.velocity *= 1.0 / (1.0 + self.spec.drag * speed * chassis.inv_mass * dt);
@@ -488,7 +467,7 @@ impl Vehicle {
                 (0.5 * WHEEL_MASS + turned) * mass * wheel.radius * wheel.radius
             })
             .collect();
-        let lock = self.spec.lock.powi(3);
+        let lock = self.spec.lock * self.spec.lock * self.spec.lock;
         let mut travelled = vec![0.0; count];
 
         for turn in 0..PARTS {
@@ -584,11 +563,11 @@ impl Vehicle {
     fn spring(
         &mut self,
         chassis: &mut Chassis,
-        up: Vector,
+        up: Vec3,
         mass: f32,
         (part, to): (f32, bool),
         travelled: &mut [f32],
-        pushes: &mut [Vector],
+        pushes: &mut [Vec3],
     ) {
         let count = self.wheels.len();
         for index in 0..count {
@@ -649,24 +628,24 @@ impl Vehicle {
         &mut self,
         chassis: &mut Chassis,
         index: usize,
-        (up, ahead): (Vector, Vector),
+        (up, ahead): (Vec3, Vec3),
         inertia: f32,
         brake: f32,
         part: f32,
-    ) -> Vector {
+    ) -> Vec3 {
         let spec = &self.spec.wheels[index];
         let speed = &mut self.motion.wheels[index];
         let wheel = &mut self.wheels[index];
         let slows = |speed: f32, by: f32| speed - speed.clamp(-by / inertia, by / inertia);
         let Some(ground) = &mut wheel.ground else {
             *speed = slows(*speed, brake);
-            return Vector::ZERO;
+            return Vec3::ZERO;
         };
         let brake = brake + ROLLS * ground.load * spec.radius * part;
-        let turned = Rotation::from_axis_angle(up, wheel.steer) * ahead;
+        let turned = quat_from_axis_angle(up, wheel.steer).rotate_vec(ahead);
         let along = turned - ground.normal * turned.dot(ground.normal);
-        let Some(along) = along.try_normalize() else {
-            return Vector::ZERO;
+        let Some(along) = along.try_normalize(0.0) else {
+            return Vec3::ZERO;
         };
         let across = ground.normal.cross(along);
         // The chassis leans less than it would if the tyres pulled right at the ground.

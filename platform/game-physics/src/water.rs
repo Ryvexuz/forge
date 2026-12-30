@@ -6,11 +6,13 @@
 
 use std::sync::Arc;
 
+use bodies::hull::Hull;
+use bodies::math::{Pose, exp, ln, outside, quat_between, sin_cos};
+use bodies::shape::Shape;
 use foundation::vec::Vec3;
-use rapier3d::parry::shape::{Shape, SharedShape, TypedShape};
-use rapier3d::prelude::{Pose, Vector};
 
-use crate::shape::{finite, vec3, vector};
+use crate::gap::triangles;
+use crate::shape::finite;
 use crate::types::{Error, Id};
 use crate::world::{Kind, World};
 
@@ -64,32 +66,30 @@ pub struct Swim {
     pub flow: Vec3,
 }
 
-/// Closed surfaces that hold the volume of a collider.
+/// Closed surfaces that hold the volume of an entity.
 pub(crate) struct Volume {
-    /// What it was made from.
-    shape: SharedShape,
     parts: Vec<Part>,
     whole: f32,
 }
 
 struct Part {
-    points: Vec<Vector>,
+    points: Vec<Vec3>,
     triangles: Vec<[u32; 3]>,
     /// The real volume in parts of the one between these triangles.
     more: f32,
 }
 
 /// Volume, and volume times its middle.
-type Sum = (f32, Vector);
+type Sum = (f32, Vec3);
 
 fn plus(a: Sum, b: Sum) -> Sum {
     (a.0 + b.0, a.1 + b.1)
 }
 
 /// A capsule along Y, or a ball without any length between its ends.
-fn round(radius: f32, half: f32) -> (Vec<Vector>, Vec<[u32; 3]>) {
-    let mut points = vec![Vector::new(0.0, half + radius, 0.0)];
-    let turn = |part: usize, of: usize, whole: f32| (part as f32 / of as f32 * whole).sin_cos();
+fn round(radius: f32, half: f32) -> (Vec<Vec3>, Vec<[u32; 3]>) {
+    let mut points = vec![Vec3::new(0.0, half + radius, 0.0)];
+    let turn = |part: usize, of: usize, whole: f32| sin_cos(part as f32 / of as f32 * whole);
     let quarter = std::f32::consts::FRAC_PI_2;
     let rings = (1..=RINGS).map(|ring| (ring, half, 1.0));
     let below = (0..RINGS).map(|ring| (RINGS - ring, -half, -1.0));
@@ -98,11 +98,11 @@ fn round(radius: f32, half: f32) -> (Vec<Vector>, Vec<[u32; 3]>) {
         for k in 0..SIDES {
             let (z, x) = turn(k, SIDES, 4.0 * quarter);
             let y = middle + side * radius * up;
-            points.push(Vector::new(x * out * radius, y, z * out * radius));
+            points.push(Vec3::new(x * out * radius, y, z * out * radius));
         }
     }
     let last = points.len() as u32;
-    points.push(Vector::new(0.0, -half - radius, 0.0));
+    points.push(Vec3::new(0.0, -half - radius, 0.0));
     let mut triangles = Vec::new();
     let sides = SIDES as u32;
     let rows = 2 * RINGS as u32;
@@ -120,52 +120,44 @@ fn round(radius: f32, half: f32) -> (Vec<Vector>, Vec<[u32; 3]>) {
     (points, triangles)
 }
 
-fn parts_of(shape: &dyn Shape, at: &Pose, out: &mut Vec<Part>) {
-    let ball = |radius: f32| std::f32::consts::PI * radius * radius;
-    let (made, real) = match shape.as_typed_shape() {
-        TypedShape::Cuboid(cuboid) => (cuboid.to_trimesh(), None),
-        TypedShape::ConvexPolyhedron(hull) => (hull.to_trimesh(), None),
-        TypedShape::Ball(b) => {
-            let volume = ball(b.radius) * b.radius * 4.0 / 3.0;
-            (round(b.radius, 0.0), Some(volume))
-        }
-        TypedShape::Capsule(c) if c.segment.a.x == c.segment.b.x => {
-            let half = c.half_height();
-            let volume = ball(c.radius) * (c.radius * 4.0 / 3.0 + 2.0 * half);
-            (round(c.radius, half), Some(volume))
-        }
-        TypedShape::Cylinder(c) => {
-            let volume = ball(c.radius) * 2.0 * c.half_height;
-            (c.to_trimesh(2 * SIDES as u32), Some(volume))
-        }
-        TypedShape::Compound(all) => {
-            for (place, part) in all.shapes() {
-                parts_of(&**part, &(*at * *place), out);
-            }
-            return;
-        }
-        // Surfaces have no inside.
-        _ => return,
-    };
-    let (points, triangles) = made;
-    let mut part = Part {
-        points: points.into_iter().map(|point| *at * point).collect(),
-        triangles,
-        more: 1.0,
-    };
-    let (volume, _) = part.sum(&vec![1.0; part.points.len()], part.points[0]);
-    if let Some(real) = real.filter(|_| volume > 0.0) {
-        part.more = real / volume;
-    }
-    out.push(part);
-}
-
 impl Part {
+    /// `None` for surfaces, which have no inside.
+    fn of(shape: &Shape, at: &Pose) -> Option<Self> {
+        let hull = |hull: &Hull| (hull.corners.clone(), triangles(hull));
+        let (points, triangles) = match shape {
+            Shape::Hull(own) => hull(own),
+            Shape::Round(own) => hull(&own.hull),
+            Shape::Sphere(ball) => {
+                let (mut points, triangles) = round(ball.radius, 0.0);
+                points.iter_mut().for_each(|point| *point += ball.centre);
+                (points, triangles)
+            }
+            Shape::Capsule(own) => {
+                let along = own.b - own.a;
+                let (mut points, triangles) = round(own.radius, 0.5 * along.length());
+                let turn = quat_between(Vec3::Y, along.try_normalize(0.0).unwrap_or(Vec3::Y));
+                let place = Pose::new((own.a + own.b) * 0.5, turn);
+                points.iter_mut().for_each(|p| *p = place.point(*p));
+                (points, triangles)
+            }
+            Shape::Mesh { .. } | Shape::Height(_) => return None,
+        };
+        let mut part = Self {
+            points: points.into_iter().map(|point| at.point(point)).collect(),
+            triangles,
+            more: 1.0,
+        };
+        // Round ones are cut a little small.
+        let (volume, _) = part.sum(&vec![1.0; part.points.len()], part.points[0]);
+        part.more = shape.mass(1.0).mass / volume;
+        Some(part)
+    }
+
     /// What is below the surface. `depth` is how far each point is below it, and `on` a place on it.
     /// Seen from there the cut has no volume of its own.
-    fn sum(&self, depth: &[f32], on: Vector) -> Sum {
-        let mut sum = (0.0, Vector::ZERO);
-        let mut add = |a: Vector, b: Vector, c: Vector| {
+    fn sum(&self, depth: &[f32], on: Vec3) -> Sum {
+        let mut sum = (0.0, Vec3::ZERO);
+        let mut add = |a: Vec3, b: Vec3, c: Vec3| {
             let six = (a - on).dot((b - on).cross(c - on));
             sum = plus(sum, (six, (a + b + c + on) * (six * 0.25)));
         };
@@ -202,24 +194,18 @@ impl Part {
 }
 
 impl Volume {
-    fn new(shape: &SharedShape) -> Self {
-        let mut parts = Vec::new();
-        parts_of(&**shape, &Pose::IDENTITY, &mut parts);
+    fn new(parts: Vec<Part>) -> Self {
         let whole = parts
             .iter()
             .map(|part| part.sum(&vec![1.0; part.points.len()], part.points[0]).0)
             .sum();
-        Self {
-            shape: shape.clone(),
-            parts,
-            whole,
-        }
+        Self { parts, whole }
     }
 
     /// What is below a plane, which is in the space of the shape as well.
-    fn below(&self, at: Vector, normal: Vector) -> Sum {
+    fn below(&self, at: Vec3, normal: Vec3) -> Sum {
         let mut depth = Vec::new();
-        let mut sum = (0.0, Vector::ZERO);
+        let mut sum = (0.0, Vec3::ZERO);
         for part in &self.parts {
             depth.clear();
             depth.extend(part.points.iter().map(|point| (at - *point).dot(normal)));
@@ -239,56 +225,50 @@ impl World {
     pub fn falling(&self) -> impl Iterator<Item = (Id, bool)> + '_ {
         let all = self.entities.iter();
         all.filter(|(_, entity)| entity.kind == Kind::Dynamic)
-            .filter_map(|(id, entity)| {
-                Some((*id, self.rapier.bodies.get(entity.body)?.is_sleeping()))
-            })
+            .filter_map(|(id, entity)| Some((*id, !self.engine.body(entity.body)?.is_awake())))
     }
 
     /// Lets something that is at rest move again.
     pub fn wake(&mut self, id: Id) {
-        let entity = self.entities.get(&id);
-        if let Some(body) = entity.and_then(|e| self.rapier.bodies.get_mut(e.body)) {
-            body.wake_up(true);
+        if let Ok((body, _)) = self.dynamic(id) {
+            // It was found just now.
+            let _ = self.engine.wake(body);
         }
     }
 
     /// Smallest and largest corner of a box around an entity.
     pub fn bounds(&self, id: Id) -> Option<[Vec3; 2]> {
-        let entity = self.entities.get(&id)?;
-        let bounds = self.rapier.colliders.get(entity.collider)?.compute_aabb();
-        Some([vec3(bounds.mins), vec3(bounds.maxs)])
+        self.around(id).map(|bounds| [bounds.min, bounds.max])
     }
 
     /// How much of a body or character is below a surface. `None` for what is not below it at all,
     /// and for surfaces, which have no volume.
     pub fn wet(&mut self, id: Id, surface: &WaterSurface) -> Option<Wet> {
         let (volume, place) = self.volume(id)?;
-        let turned = place.rotation.inverse() * vector(surface.normal);
-        let at = place.inverse_transform_point(vector(surface.at));
+        let turned = place.way_in(surface.normal);
+        let at = place.point_in(surface.at);
         let (below, moment) = volume.below(at, turned);
         let share = (below / volume.whole).clamp(0.0, 1.0);
         (share > 0.0).then(|| Wet {
             share,
-            middle: vec3(place.transform_point(moment / below)),
+            middle: place.point(moment * (1.0 / below)),
         })
     }
 
-    /// The volume of an entity, and where its collider is.
+    /// The volume of an entity, and where that is.
     fn volume(&mut self, id: Id) -> Option<(Arc<Volume>, Pose)> {
         let entity = self.entities.get(&id)?;
-        let collider = self.rapier.colliders.get(entity.collider)?;
-        let place = match collider.position_wrt_parent() {
-            // The collider itself follows only in the next step.
-            Some(offset) => *self.rapier.bodies.get(entity.body)?.position() * *offset,
-            None => *collider.position(),
-        };
-        let shape = collider.shared_shape();
-        let known = self.volumes.get(&id);
-        let known = known.filter(|known| Arc::ptr_eq(&known.shape.0, &shape.0));
-        let volume = match known {
+        let place = self.place(entity);
+        let volume = match self.volumes.get(&id) {
             Some(known) => known.clone(),
             None => {
-                let made = Arc::new(Volume::new(shape));
+                let mut parts = Vec::new();
+                for (body, shift) in entity.bodies() {
+                    let colliders = self.engine.colliders_of(body);
+                    let colliders = colliders.filter_map(|one| self.engine.collider(one));
+                    parts.extend(colliders.filter_map(|one| Part::of(&one.shape, &shift)));
+                }
+                let made = Arc::new(Volume::new(parts));
                 self.volumes.insert(id, made.clone());
                 made
             }
@@ -312,41 +292,39 @@ impl World {
             return Ok(None);
         };
         let whole = self.volumes.get(&id).map_or(0.0, |volume| volume.whole);
-        let gravity = vector(self.config.gravity);
-        let entity = self.entities.get(&id).filter(|e| e.kind == Kind::Dynamic);
-        let entity = entity.ok_or(Error::Unknown(id))?;
-        let body = (self.rapier.bodies.get_mut(entity.body)).ok_or(Error::Unknown(id))?;
-        if body.is_sleeping() {
+        let gravity = self.config.gravity;
+        let (number, body) = self.dynamic(id)?;
+        if !body.is_awake() {
             return Ok(Some(wet));
         }
         let below = whole * wet.share;
-        let (mass, pushed) = (body.mass(), surface.density * below);
+        let (mass, pushed) = (1.0 / body.inverse_mass, surface.density * below);
         // Light things would shoot out of the water if none of it had to come along.
         let moved = surface.density * (below * whole).sqrt();
         let along = moved * ALONG;
         let part = mass / (mass + along);
-        let weight = gravity * (mass * body.gravity_scale());
-        let force = (weight - gravity * pushed) * part - weight;
-        body.add_force_at_point(force, vector(wet.middle), false);
-        self.forced.insert(id);
+        let weight = gravity * (mass * body.gravity_scale);
+        let lift = (weight - gravity * pushed) * part - weight;
 
         // Worked out for the end of the step, so that it never throws anything back.
-        let flow = vector(surface.flow);
-        let speed = body.linvel() - flow;
-        let area = below.cbrt().powi(2);
+        let before = body.velocity - surface.flow;
+        // The side of a cube with that volume, squared.
+        let area = exp(ln(below) * (2.0 / 3.0));
         let held = moved / (mass + along);
-        let rate = 0.5 * surface.density * DRAG * area * speed.length() / (mass + along);
-        let mut speed = speed * slowed(rate + HOLD * held, dt);
-        let up = vector(surface.normal);
+        let rate = 0.5 * surface.density * DRAG * area * before.length() / (mass + along);
+        let mut speed = before * slowed(rate + HOLD * held, dt);
+        let up = surface.normal;
         let bob = HOLD_BOB * held * (1.0 - wet.share);
         speed -= up * (speed.dot(up) * (1.0 - slowed(bob, dt)));
-        body.set_linvel(flow + speed, false);
-        let turn = body.angvel();
-        let turn = turn * slowed((HOLD_TURN + 0.5 * turn.length()) * held, dt);
-        body.set_angvel(turn, false);
-        if (flow + speed).length().max(turn.length()) > CALM {
-            body.activation_mut().time_since_can_sleep = 0.0;
+        let spin = body.spin * slowed((HOLD_TURN + 0.5 * body.spin.length()) * held, dt);
+        let inertia = outside(body.pose.turn, &body.local_inertia);
+        let force = lift + (speed - before) * (mass / dt);
+        let torque = (wet.middle - body.centre).cross(lift)
+            + inertia.mul_vec3((spin - body.spin) * (1.0 / dt));
+        if (surface.flow + speed).length().max(spin.length()) > CALM {
+            self.engine.wake(number)?;
         }
+        self.engine.press(number, force, torque)?;
         Ok(Some(wet))
     }
 

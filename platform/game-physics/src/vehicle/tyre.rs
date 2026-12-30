@@ -4,6 +4,8 @@
 //! and is less once it slides. Along and across share what the load allows. A tyre that stands or
 //! crawls holds like one that is glued on, or a parked car would creep down every slope.
 
+use bodies::math::exp;
+
 /// Slip along at which it holds best, as part of the speed.
 const BEST_ALONG: f32 = 0.1;
 /// The same across: the tangent of eight degrees.
@@ -27,7 +29,7 @@ pub(super) struct Ways {
 
 impl Ways {
     fn length(self) -> f32 {
-        self.along.hypot(self.across)
+        (self.along * self.along + self.across * self.across).sqrt()
     }
 
     fn within(self, most: f32) -> Self {
@@ -48,7 +50,7 @@ fn grips(slip: f32) -> f32 {
     if slip < 1.0 {
         slip * (2.0 - slip)
     } else {
-        SLIDES + (1.0 - SLIDES) * ((1.0 - slip) / FADES).exp()
+        SLIDES + (1.0 - SLIDES) * exp((1.0 - slip) / FADES)
     }
 }
 

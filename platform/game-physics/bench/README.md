@@ -1,9 +1,10 @@
-# Rapier and Jolt on the same scenes
+# Our engine, Jolt, Box3D and Rapier on the same scenes
 
-`scene.rs` defines each scene once. The Rapier harness
-(`../examples/parity_bench.rs`) builds it directly and writes it out as text for
-the Jolt harness (`jolt_bench.cpp`). One Rust analyser judges both engines'
-poses, so penetration, joint error and drift are measured the same way.
+`scene.rs` defines each scene once. The harness of our engine
+(`../../bodies/examples/parity_bodies.rs`) builds it directly, and
+`../examples/parity_bench.rs` writes it out as text for the others. One
+analyser there judges the poses of all engines, so penetration, joint error and
+drift are measured the same way.
 
 | Scene | Contents | Step | Simulated |
 | --- | --- | --- | --- |
@@ -15,21 +16,20 @@ poses, so penetration, joint error and drift are measured the same way.
 | vehicle | one four-wheeled vehicle on a triangle mesh | 1/60 s | 10 s |
 
 A run stops after 60 s of wall time and reports how many steps it reached.
-Sleeping is off and damping is zero in both engines.
+Sleeping is off and damping is zero in all engines.
 
 ## The blown-wall pile
 
 Ten walls of 1,000 pieces each, blown apart at once, as `destruction-kit` leaves
-them. It is written to a file, which both harnesses read in place of a named
+them. It is written to a file, which every harness reads in place of a named
 scene:
 
     cargo run --release -p destruction-kit --example pile_scene -- pile.scene
-    parity_bench run pile.scene <threads> 0 <poses-file>
+    parity_bodies pile.scene <threads> 4 <poses-file>
     jolt_bench pile.scene <threads> 10 2 0.02 <poses-file>
     parity_bench judge pile.scene <poses-file>
 
-The file sets what the game sets: Rapier's length unit and when pieces fall
-asleep (Jolt gets the same sleep speed and time). Six seconds in, a blow throws
+The file sets when pieces fall asleep, as the game does. Six seconds in, a blow throws
 what lies in the middle. A `phases` line gives mean, 99th-percentile and worst
 step in ms while the walls settle, in the two seconds from the blow, and in the
 last second at rest.
@@ -58,26 +58,31 @@ It has no ray-cast vehicle, so it leaves out that scene.
 walkers and rolling balls through `game-physics`, and prints every step's time and a fingerprint
 of where things ended up.
 
+## Rapier
+
+`game-physics` ran on Rapier 0.36.1 until our own engine took its place. The
+harness for it is `parity_bench` of the last version before that, which is
+branch `linux/w36/start-2`; `compare.py` calls it `parity_rapier`.
+Its `run <scene> <threads> 0 <poses-file>` keeps Rapier's own settings.
+
 ## Running
 
     cargo build --release -p game-physics --example parity_bench
+    cargo build --release -p bodies --example parity_bodies
     cmake -S platform/game-physics/bench -B <build> -DCMAKE_BUILD_TYPE=Release -DJOLT_DIR=<jolt>
     cmake --build <build> -j 6
 
     parity_bench dump <scenes>
-    parity_bench run <scene> <threads> <solver-iterations> <poses-file>
+    parity_bodies <scene> <threads> 4 <poses-file>
     jolt_bench <scenes>/<scene>.scene <threads> 10 2 <slop> <poses-file>
     parity_bench judge <scene> <poses-file>
 
-`<solver-iterations>` 0 keeps Rapier's defaults. Jolt's 10 velocity and 2
+Ours and Box3D take 4 sub-steps. Jolt's 10 velocity and 2
 position iterations and 0.02 m penetration slop are its defaults.
 
-The column falls over in both engines: a single stack 1 km tall does not stand
+The column falls over in Rapier and Jolt: a single stack 1 km tall does not stand
 with these settings. Its penetration and drift show how it fell, not how well
 either engine stacks; the pyramid is the stacking comparison.
 
-Variants measured: `--features rapier3d/simd8` with
-`RUSTFLAGS="-C target-feature=+avx2,+fma"` (needs AVX2, and cannot be combined
-with cross-platform determinism),
-`--features cross-platform-determinism`, and Jolt with
-`-DCROSS_PLATFORM_DETERMINISTIC=ON`.
+Ours gives the same bits on every processor and with any number of threads. Jolt
+does only with `-DCROSS_PLATFORM_DETERMINISTIC=ON`, which was measured as well.

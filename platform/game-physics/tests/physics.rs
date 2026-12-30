@@ -991,7 +991,8 @@ fn the_same_calls_give_the_same_state_on_any_thread_count() {
 }
 
 /// CI runs this on Linux and Windows against the same recorded value.
-#[cfg(feature = "cross-platform-determinism")]
+/// The value belongs to the engine as it is: whoever changes how `bodies` solves
+/// or finds contacts records it anew, after the test above has passed.
 #[test]
 fn the_state_matches_the_recorded_cross_platform_value() {
     let recorded = include_str!("fixtures/cross_platform.hash").trim();
@@ -1329,36 +1330,40 @@ fn only_a_continuous_body_is_swept_against_what_moves() {
     }
 }
 
-/// Rapier's sweep casts every part of a compound at all the whole body passes,
-/// so the world keeps compounds out of it and sends a ray from the middle of
-/// each part instead, which a thin post at a part's side slips by. A single
-/// shape is Rapier's to sweep and meets the post. This also notices an upgrade
-/// of Rapier that judges which bodies are fast some other way.
+/// What is swept is every part with its real shape and nothing else: a thin post
+/// at a part's side holds the whole, and one that fits between two parts does
+/// not, even though it stands right in the way of the body's middle.
 #[test]
-fn a_fast_compound_is_left_to_the_rays_from_its_parts() {
+fn a_fast_compound_is_held_by_what_its_parts_meet() {
     let mut w = weightless();
     // Beside the middle of the single cube, and of the compounds' parts.
-    for (id, height, aside) in [(1, 0.0, 0.09), (2, 3.0, 0.23), (3, 6.0, 0.35)] {
+    for (id, height, aside) in [
+        (1, 0.0, 0.09),
+        (2, 3.0, 0.23),
+        (3, 6.0, 0.35),
+        (4, 9.0, 0.0),
+    ] {
         let post = cube(v(0.02, 1.0, 0.02));
         w.add(id, &fixed(post, v(0.0, height, aside))).unwrap();
     }
     for (id, height, shape) in [
-        (4, 0.0, cube(v(0.2, 0.2, 0.2))),
-        (5, 3.0, pair()),
-        (6, 6.0, pair()),
+        (5, 0.0, cube(v(0.2, 0.2, 0.2))),
+        (6, 3.0, pair()),
+        (7, 6.0, pair()),
+        (8, 9.0, pair()),
     ] {
         let mut spec = dynamic(shape, 1.0, v(-1.0, height, 0.0));
         spec.velocity = v(100.0, 0.0, 0.0);
         w.add(id, &spec).unwrap();
     }
-    // A compound rebuilt at another size is still left out.
-    w.set_scale(6, v(1.5, 1.5, 1.5)).unwrap();
+    // At another size its parts are elsewhere.
+    w.set_scale(7, v(1.5, 1.5, 1.5)).unwrap();
     run(&mut w, 0.1);
-    // Unhindered, each would be 9 m on. The cube hits the post with its edge.
-    assert!(at(&w, 4).x < 1.0, "the cube flew past, to {}", at(&w, 4).x);
-    for id in [5, 6] {
-        assert!(at(&w, id).x > 8.0, "{id} was swept, to {}", at(&w, id).x);
+    // Unhindered, each would be 9 m on. They hit the post with an edge.
+    for id in [5, 6, 7] {
+        assert!(at(&w, id).x < 2.0, "{id} flew past, to {}", at(&w, id).x);
     }
+    assert!(at(&w, 8).x > 8.0, "held at {} by nothing", at(&w, 8).x);
 }
 
 #[test]
@@ -1378,12 +1383,10 @@ fn being_continuous_does_not_change_how_a_slow_body_moves() {
     assert_eq!(after(false), after(true));
 }
 
-/// Rapier lets a body drift twice its sleep speed. The limit must not move
-/// with the unit it counts lengths in.
 #[test]
-fn a_body_sleeps_below_twice_its_sleep_speed_and_not_above() {
+fn a_body_sleeps_below_its_sleep_speed_and_not_above() {
     let mut w = weightless();
-    for (id, part) in [(1, 1.5), (2, 2.5)] {
+    for (id, part) in [(1, 0.9), (2, 1.1)] {
         let mut spec = dynamic(ball(0.1), 1.0, v(0.0, id as f32, 0.0));
         spec.velocity = v(spec.sleep_speed * part, 0.0, 0.0);
         w.add(id, &spec).unwrap();

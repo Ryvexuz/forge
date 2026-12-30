@@ -2,8 +2,8 @@
 
     compare.py <folder> <rounds> <scene,scene,…> <threads,threads,…> <engine> …
 
-<folder> has `bin/` with parity_bench (Rapier and the judge), box3d_bench, jolt_bench and
-parity_bodies (ours), whichever are asked for, and `scenes/` as `parity_bench dump` writes them. A round
+<folder> has `bin/` with parity_bench (the judge) and, whichever are asked for, parity_bodies (ours),
+box3d_bench, jolt_bench and parity_rapier (parity_bench of the last version on Rapier, see README.md), and `scenes/` as `parity_bench dump` writes them. A round
 takes each engine once, every second one in the reverse order. Each number is the middle of the rounds,
 with the best of them in brackets, and the worst step is the best of them: what the machine did meanwhile is
 in the others. An engine
@@ -37,7 +37,7 @@ def command(engine, scene, threads, poses):
     # Names for the scenes that the harness builds itself, a file for others.
     name = file if scene.startswith("pile") else scene
     if engine == "rapier":
-        return [program("parity_bench"), "run", name, threads, "0", poses]
+        return [program("parity_rapier"), "run", name, threads, "0", poses]
     if engine == "jolt":
         return [program("jolt_bench"), file, threads, "10", "2", "0.02", poses]
     if engine == "box3d":

@@ -12,11 +12,5 @@ game-physics = { path = "../game-physics" }
 mesh-kernel = { path = "../../core/mesh-kernel" }
 threads = { path = "../../core/threads" }
 
-[features]
-default = ["parallel"]
-parallel = ["game-physics/parallel"]
-# Bit-identical results across platforms.
-cross-platform-determinism = ["game-physics/cross-platform-determinism"]
-
 [lints]
 workspace = true

@@ -3,6 +3,8 @@
 //! Both follow from the force that a vehicle has from standing still and its top speed. The first
 //! gear gives that force, the last one ends at that speed, and the steps between are even.
 
+use bodies::math::{exp, ln};
+
 use crate::types::{VehicleInput, VehicleMotion, VehicleSpec};
 
 /// Seconds without force while it changes gear.
@@ -33,7 +35,7 @@ pub(super) fn ratio(gears: u8, gear: i8) -> f32 {
     }
     let last = f32::from(gears.max(2) - 1);
     let above = f32::from(gears) - f32::from(gear.max(1));
-    spread(gears).powf((above / last).max(0.0))
+    exp(ln(spread(gears)) * (above / last).max(0.0))
 }
 
 /// The part of the greatest force at a part of the most turns.
@@ -134,7 +136,8 @@ pub(super) fn flywheel(spec: &VehicleSpec, motion: &VehicleMotion) -> f32 {
     if spec.gears == 0 || motion.shift > 0.0 {
         return 0.0;
     }
-    FLYWHEEL * ratio(spec.gears, motion.gear).powi(2)
+    let short = ratio(spec.gears, motion.gear);
+    FLYWHEEL * short * short
 }
 
 /// The gear, and how fast the engine turns, of a vehicle of which nothing but this is known.

@@ -1,35 +1,38 @@
 //! Joints and ragdolls.
 
-use crate::load::{held, inertia};
-use crate::shape::{finite, pose, rotation, vector};
+use crate::shape::{finite, pose};
 use crate::types::{
     BrokenJoint, Error, Id, Joining, JointDrive, JointId, JointSettings, JointSpec, JointState,
     Muscle, RagdollSpec,
 };
 use crate::world::World;
+use bodies::body::{BodyId, Kind as Moves};
+use bodies::events::Event;
+use bodies::joint::{
+    Ball, Distance, Drive, Fixed, Free, Hinge, Joint as Held, JointKind, Muscle as Pull, Slider,
+    SwingTwist, world_body,
+};
+use bodies::math::{Pose, quat_between};
+use bodies::world::{JointId as HeldId, NewJoint};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use rapier3d::prelude::*;
-use std::f32::consts::TAU;
+use std::f32::consts::PI;
 
-/// How firmly a motor keeps its speed as long as its force allows it.
-const FIRM: f32 = 1.0e5;
 /// A pose that changes by less than this many radians does not wake anything up.
 const TWITCH: f32 = 2.0e-3;
-/// What a joint can turn about.
-const TURNS: [JointAxis; 3] = [JointAxis::AngX, JointAxis::AngY, JointAxis::AngZ];
 
 pub(crate) struct Joint {
-    handle: ImpulseJointHandle,
+    /// What holds the two, if one of them can be pushed.
+    held: Option<HeldId>,
+    /// Without one there is nothing to hold, but where the two are to each other can still be asked.
+    idle: Option<Box<Held>>,
+    /// The bodies that it holds on to. `None` is the world.
+    ends: [Option<BodyId>; 2],
+    /// These hold nothing, but keep all bodies of the one from colliding with those of the other.
+    apart: Vec<HeldId>,
+    collide: bool,
     a: Option<Id>,
     b: Id,
-    /// A body without a shape that stands for the world.
-    world: Option<RigidBodyHandle>,
-    /// What can move by itself, and what `JointState::position` is about.
-    free: Option<JointAxis>,
-    turned_round: bool,
-    break_force: f32,
-    break_torque: f32,
 }
 
 impl Joint {
@@ -66,43 +69,28 @@ fn swings(hertz: f32, damping: f32) -> bool {
     hertz.is_finite() && hertz > 0.0 && damping.is_finite() && damping >= 0.0
 }
 
-/// Stiffness and damping per kilogram.
-fn per_mass(hertz: f32, damping: f32) -> (f32, f32) {
-    let rate = TAU * hertz;
-    (rate * rate, 2.0 * damping * rate)
+/// Endless is not a number to compute with.
+fn most(force: f32) -> f32 {
+    force.min(f32::MAX)
 }
 
-/// `weight` is how hard the joint is to turn, for hinges.
-fn drive(
-    joint: &mut GenericJoint,
-    axis: JointAxis,
-    drive: Option<&JointDrive>,
-    weight: Option<f32>,
-) {
-    joint.motor_axes = JointAxesMask::empty();
-    match drive {
-        None => {}
-        Some(&JointDrive::Motor { speed, force }) => {
-            joint.set_motor(axis, 0.0, speed, 0.0, FIRM);
-            joint.set_motor_max_force(axis, force);
-            joint.set_motor_model(axis, MotorModel::AccelerationBased);
-        }
-        Some(&JointDrive::Spring {
+fn drive(drive: &JointDrive) -> Drive {
+    match *drive {
+        JointDrive::Motor { speed, force } => Drive::Motor {
+            speed,
+            max_force: most(force),
+        },
+        JointDrive::Spring {
             target,
             hertz,
             damping,
             force,
-        }) => {
-            let (stiffness, damping) = per_mass(hertz, damping);
-            // Left to itself Rapier takes a door for one that hangs in its middle.
-            let (model, weight) = match weight {
-                Some(weight) => (MotorModel::ForceBased, weight),
-                None => (MotorModel::AccelerationBased, 1.0),
-            };
-            joint.set_motor(axis, target, 0.0, stiffness * weight, damping * weight);
-            joint.set_motor_model(axis, model);
-            joint.set_motor_max_force(axis, force.unwrap_or(f32::MAX));
-        }
+        } => Drive::Spring {
+            target,
+            hertz,
+            damping,
+            max_force: force.map(most),
+        },
     }
 }
 
@@ -114,34 +102,10 @@ fn muscle_ok(muscle: &Muscle) -> bool {
         && muscle.pose.iter().all(turn)
 }
 
-/// Sets what pulls a joint into a pose about each axis that it turns about.
-fn flex(joint: &mut GenericJoint, turned_round: bool, muscle: Option<&Muscle>) {
-    joint.motor_axes = JointAxesMask::empty();
-    let Some(muscle) = muscle else {
-        return;
-    };
-    let [mut a, mut b] = muscle.pose.map(rotation);
-    if turned_round {
-        std::mem::swap(&mut a, &mut b);
-    }
-    let first = a * joint.local_frame1.rotation;
-    let second = b * joint.local_frame2.rotation;
-    let turn = first.inverse() * second;
-    let turn = [turn.x, turn.y, turn.z].map(|part| part * 1_f32.copysign(turn.w));
-    for (axis, part) in TURNS.into_iter().zip(turn) {
-        if joint.locked_axes.contains(axis.into()) {
-            continue;
-        }
-        // Rapier measures each axis like this.
-        let mut target = 2.0 * part.clamp(-1.0, 1.0).asin();
-        if joint.limit_axes.contains(axis.into()) {
-            let limits = joint.limits[axis as usize];
-            target = target.clamp(limits.min, limits.max);
-        }
-        joint.set_motor(axis, target, 0.0, muscle.stiffness, muscle.damping);
-        joint.set_motor_model(axis, MotorModel::ForceBased);
-        joint.set_motor_max_force(axis, muscle.torque);
-    }
+/// The angle between two turns.
+fn between(a: Quat, b: Quat) -> f32 {
+    let turn = a.conjugate() * b;
+    2.0 * Vec3::new(turn.x, turn.y, turn.z).length()
 }
 
 fn check(spec: &JointSpec) -> Result<(), Error> {
@@ -191,74 +155,56 @@ fn check(spec: &JointSpec) -> Result<(), Error> {
     }
 }
 
-/// Builds the joint as seen by bodies standing at `a` and `b`.
-fn build(spec: &JointSpec, a: &Pose, b: &Pose) -> GenericJoint {
-    // The same world frame, expressed in each body.
-    let local = |body: &Pose, anchor: Vec3, turn: Rotation| {
-        Pose::from_parts(
-            body.inverse_transform_point(vector(anchor)),
-            body.rotation.inverse() * turn,
-        )
+/// What a joint does, and where it sits in bodies that stand at these places.
+fn build(spec: &JointSpec, places: &[Pose; 2]) -> (JointKind, [Pose; 2]) {
+    // The same frame of the world, seen from each body.
+    let framed =
+        |anchor: Vec3, turn: Quat| places.map(|place| place.seen(&Pose::new(anchor, turn)));
+    let straight = |anchor| framed(anchor, Quat::IDENTITY);
+    let along = |anchor, axis: Vec3| framed(anchor, quat_between(Vec3::X, axis.normalize()));
+    let ends = |a: Vec3, b: Vec3| {
+        let [one, other] = places;
+        [one.point_in(a), other.point_in(b)].map(|at| Pose::new(at, Quat::IDENTITY))
     };
-    let along = |axis: Vec3| Rotation::from_rotation_arc(Vector::X, vector(axis).normalize());
-    let framed = |mask, anchor, turn| {
-        GenericJointBuilder::new(mask)
-            .local_frame1(local(a, anchor, turn))
-            .local_frame2(local(b, anchor, turn))
-    };
-    let mut joint: GenericJoint = match *spec {
-        JointSpec::Fixed { anchor } => {
-            framed(JointAxesMask::LOCKED_FIXED_AXES, anchor, Rotation::IDENTITY).build()
-        }
-        JointSpec::Ball { anchor } => framed(
-            JointAxesMask::LOCKED_SPHERICAL_AXES,
-            anchor,
-            Rotation::IDENTITY,
-        )
-        .build(),
-        // Swing is limited separately about the two axes across the bone,
-        // which makes a rounded-square cone. See `turned_round` for the twist.
+    match *spec {
+        JointSpec::Fixed { anchor } => (JointKind::Fixed(Fixed::new()), straight(anchor)),
+        JointSpec::Ball { anchor } => (JointKind::Ball(Ball::new()), straight(anchor)),
         JointSpec::SwingTwist {
             anchor,
             axis,
             swing,
             twist,
-        } => framed(JointAxesMask::LOCKED_SPHERICAL_AXES, anchor, along(axis))
-            .limits(JointAxis::AngX, [-twist[1], -twist[0]])
-            .limits(JointAxis::AngY, [-swing, swing])
-            .limits(JointAxis::AngZ, [-swing, swing])
-            .build(),
+        } => {
+            let twist = twist.map(|angle| angle.clamp(-PI, PI));
+            let kind = SwingTwist::circular(swing.min(PI), twist);
+            (JointKind::SwingTwist(kind), along(anchor, axis))
+        }
         JointSpec::Hinge {
             anchor,
             axis,
             limits,
         } => {
-            let mut joint = framed(JointAxesMask::LOCKED_REVOLUTE_AXES, anchor, along(axis));
-            if let Some(limits) = limits {
-                joint = joint.limits(JointAxis::AngX, limits);
-            }
-            joint.build()
+            let mut hinge = Hinge::new();
+            hinge.limits = limits;
+            (JointKind::Hinge(hinge), along(anchor, axis))
         }
         JointSpec::Slider {
             anchor,
             axis,
             limits,
         } => {
-            let mut joint = framed(JointAxesMask::LOCKED_PRISMATIC_AXES, anchor, along(axis));
-            if let Some(limits) = limits {
-                joint = joint.limits(JointAxis::LinX, limits);
-            }
-            joint.build()
+            let mut slider = Slider::new();
+            slider.limits = limits;
+            (JointKind::Slider(slider), along(anchor, axis))
         }
         JointSpec::Rope {
             anchor_a,
             anchor_b,
             length,
-        } => RopeJointBuilder::new(length)
-            .local_anchor1(a.inverse_transform_point(vector(anchor_a)))
-            .local_anchor2(b.inverse_transform_point(vector(anchor_b)))
-            .build()
-            .into(),
+        } => {
+            let kind = JointKind::Distance(Distance::rope(length));
+            (kind, ends(anchor_a, anchor_b))
+        }
         JointSpec::Spring {
             anchor_a,
             anchor_b,
@@ -266,35 +212,9 @@ fn build(spec: &JointSpec, a: &Pose, b: &Pose) -> GenericJoint {
             hertz,
             damping,
         } => {
-            let (stiffness, damping) = per_mass(hertz, damping);
-            let mut joint: GenericJoint = SpringJointBuilder::new(length, stiffness, damping)
-                .local_anchor1(a.inverse_transform_point(vector(anchor_a)))
-                .local_anchor2(b.inverse_transform_point(vector(anchor_b)))
-                .build()
-                .into();
-            joint.set_motor_model(JointAxis::LinX, MotorModel::AccelerationBased);
-            joint
+            let kind = JointKind::Distance(Distance::spring(length, hertz, damping));
+            (kind, ends(anchor_a, anchor_b))
         }
-    };
-    joint.set_contacts_enabled(false);
-    joint
-}
-
-/// Whether Rapier gets the second body of a joint first. It turns bodies about axes that are fixed
-/// in its first one. A limb is much easier to turn about itself than any other way, and only
-/// with axes that go along with it do its muscles not work against each other.
-fn turned_round(spec: &JointSpec) -> bool {
-    matches!(spec, JointSpec::SwingTwist { .. })
-}
-
-/// What can move along or about the first axis of a joint.
-fn free(spec: &JointSpec) -> Option<JointAxis> {
-    match spec {
-        JointSpec::Hinge { .. } => Some(JointAxis::AngX),
-        JointSpec::Slider { .. } | JointSpec::Rope { .. } | JointSpec::Spring { .. } => {
-            Some(JointAxis::LinX)
-        }
-        JointSpec::Fixed { .. } | JointSpec::Ball { .. } | JointSpec::SwingTwist { .. } => None,
     }
 }
 
@@ -325,67 +245,134 @@ impl World {
         if *a == Some(*b) {
             return Err(Error::Invalid("joint between a body and itself"));
         }
-        let find = |id: Id| {
-            let body = self.entities.get(&id).ok_or(Error::Unknown(id))?.body;
-            let place = self.rapier.bodies.get(body).ok_or(Error::Unknown(id))?;
-            Ok((body, *place.position()))
-        };
-        let first = a.map(find).transpose()?;
-        let (second, second_pose) = find(*b)?;
-        let first_pose = first.map_or(Pose::IDENTITY, |(_, pose)| pose);
-        let poses = match rest {
+        let first = a.map(|a| self.hold(a)).transpose()?;
+        let second = self.hold(*b)?;
+        let ends = [first, Some(second)];
+        let places = match rest {
             Some(rest) => rest.map(|at| pose(at.translation, at.rotation)),
-            None => [first_pose, second_pose],
+            None => ends.map(|end| {
+                let body = end.and_then(|end| self.engine.body(end));
+                body.map_or(Pose::IDENTITY, |body| body.pose)
+            }),
         };
-        let [near, far] = if turned_round(spec) {
-            [&poses[1], &poses[0]]
-        } else {
-            [&poses[0], &poses[1]]
-        };
-        let mut data = build(spec, near, far);
-        data.set_contacts_enabled(settings.collide);
-        let free = free(spec);
-        let world = first
-            .is_none()
-            .then(|| self.rapier.insert_body(RigidBodyBuilder::fixed()));
-        let Some(first) = first.map(|(body, _)| body).or(world) else {
-            return Err(Error::Invalid("joint"));
-        };
-        if let (Some(axis), Some(settings)) = (free, &settings.drive) {
-            let weight = self.weight(&data, first, second);
-            drive(&mut data, axis, Some(settings), weight);
+        let (mut kind, frames) = build(spec, &places);
+        match (&mut kind, &settings.drive) {
+            (JointKind::Hinge(hinge), Some(change)) => hinge.drive = Some(drive(change)),
+            (JointKind::Slider(slider), Some(change)) => slider.drive = Some(drive(change)),
+            _ => {}
         }
-        let handle = if turned_round(spec) {
-            self.rapier.insert_impulse_joint(second, first, data)
-        } else {
-            self.rapier.insert_impulse_joint(first, second, data)
-        };
         let id = self.next_joint;
-        self.next_joint += 1;
-        let joint = Joint {
-            handle,
+        let mut joint = Joint {
+            held: None,
+            idle: None,
+            ends,
+            apart: Vec::new(),
+            collide: settings.collide,
             a: *a,
             b: *b,
-            world,
-            free,
-            turned_round: turned_round(spec),
-            break_force: settings.break_force.unwrap_or(f32::INFINITY),
-            break_torque: settings.break_torque.unwrap_or(f32::INFINITY),
         };
+        if ends.into_iter().flatten().any(|end| self.is_pushed(end)) {
+            let new = NewJoint {
+                collide: settings.collide,
+                break_force: settings.break_force.unwrap_or(f32::INFINITY),
+                break_torque: settings.break_torque.unwrap_or(f32::INFINITY),
+                user: id,
+                ..NewJoint::new(ends[0], second, frames, kind)
+            };
+            joint.held = Some(self.engine.add_joint(&new)?);
+        } else {
+            let numbers = [0, 1];
+            let idle = Held::new(numbers, frames, kind).map_err(bodies::world::Error::from)?;
+            joint.idle = Some(Box::new(idle));
+        }
+        self.next_joint += 1;
+        if let (Some(a), false) = (*a, settings.collide) {
+            joint.apart = self.keep_apart(a, *b, &ends)?;
+        }
         self.joints.insert(id, joint);
         Ok(JointId(id))
     }
 
+    /// The body that joints of an entity hold on to. One that is more than a body gets another for
+    /// that, which goes wherever the entity goes.
+    fn hold(&mut self, id: Id) -> Result<BodyId, Error> {
+        let entity = self.entities.get(&id).ok_or(Error::Unknown(id))?;
+        if entity.is_its_body() {
+            return Ok(entity.body);
+        }
+        if let Some(anchor) = entity.anchor {
+            return Ok(anchor);
+        }
+        let (kind, place) = (entity.kind, self.place(entity));
+        let anchor = self.stands(id, kind, place)?;
+        if let Some(entity) = self.entities.get_mut(&id) {
+            entity.anchor = Some(anchor);
+        }
+        Ok(anchor)
+    }
+
+    fn is_pushed(&self, body: BodyId) -> bool {
+        let body = self.engine.body(body);
+        body.is_some_and(|body| body.kind == Moves::Dynamic)
+    }
+
+    /// All bodies of an entity that can touch something.
+    fn solid_bodies(&self, id: Id) -> Vec<BodyId> {
+        if let Some(tiles) = self.grounds.get(&id) {
+            return tiles.values().flatten().flatten().copied().collect();
+        }
+        let bodies = self.entities.get(&id).map(|entity| entity.bodies());
+        bodies.into_iter().flatten().map(|(body, _)| body).collect()
+    }
+
+    /// Keeps two entities from colliding, apart from the two bodies that a joint does that for.
+    fn keep_apart(
+        &mut self,
+        a: Id,
+        b: Id,
+        but: &[Option<BodyId>; 2],
+    ) -> Result<Vec<HeldId>, Error> {
+        let (one, other) = (self.solid_bodies(a), self.solid_bodies(b));
+        let mut apart = Vec::new();
+        for &a in &one {
+            for &b in &other {
+                let pushed = self.is_pushed(a) || self.is_pushed(b);
+                if pushed && [Some(a), Some(b)] != *but {
+                    apart.push(self.engine.add_joint(&nothing(a, b))?);
+                }
+            }
+        }
+        Ok(apart)
+    }
+
+    /// Keeps a new part of the ground from colliding with what is joined to that ground.
+    pub(crate) fn part_from_ground(&mut self, ground: Id, body: BodyId) -> Result<(), Error> {
+        let joined = self.joints.iter().filter(|(_, joint)| !joint.collide);
+        let joined: Vec<(u64, Id)> = joined
+            .filter_map(|(&number, joint)| match (joint.a, joint.b) {
+                (Some(a), b) if a == ground => Some((number, b)),
+                (Some(a), b) if b == ground => Some((number, a)),
+                _ => None,
+            })
+            .collect();
+        for (number, other) in joined {
+            for other in self.solid_bodies(other) {
+                if self.is_pushed(other) {
+                    let apart = self.engine.add_joint(&nothing(body, other))?;
+                    if let Some(joint) = self.joints.get_mut(&number) {
+                        joint.apart.push(apart);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn remove_joint(&mut self, joint: JointId) -> Result<(), Error> {
         let joint = self.joints.remove(&joint.0).ok_or(Error::UnknownJoint)?;
-        self.rapier.remove_impulse_joint(joint.handle);
-        if let Some(world) = joint.world {
-            self.rapier.remove_body(world);
-        }
-        for id in joint.a.into_iter().chain([joint.b]) {
-            if let Some(entity) = self.entities.get(&id) {
-                self.rapier.wake_up(entity.body, true);
-            }
+        for held in joint.held.into_iter().chain(joint.apart) {
+            // It went already if one of its bodies did.
+            let _ = self.engine.remove_joint(held);
         }
         Ok(())
     }
@@ -409,27 +396,40 @@ impl World {
         if !change.is_none_or(drive_ok) {
             return Err(Error::Invalid("joint settings"));
         }
-        let joint = self.joints.get(&joint.0).ok_or(Error::UnknownJoint)?;
-        let found = self.rapier.impulse_joints.get(joint.handle);
-        let found = found.ok_or(Error::UnknownJoint)?;
-        let moves = [
-            JointAxesMask::LOCKED_REVOLUTE_AXES,
-            JointAxesMask::LOCKED_PRISMATIC_AXES,
-        ];
-        let Some(axis) = joint
-            .free
-            .filter(|_| moves.contains(&found.data.locked_axes))
-        else {
-            return Err(Error::Invalid("joint to move by itself"));
-        };
-        let weight = self.weight(&found.data, found.body1(), found.body2());
-        if let Some(found) = self.rapier.impulse_joints.get_mut(joint.handle, true) {
-            drive(&mut found.data, axis, change, weight);
+        let change = change.map(drive);
+        self.change_joint(joint, |kind| {
+            let old = match kind {
+                JointKind::Hinge(hinge) => {
+                    hinge.muscle = None;
+                    &mut hinge.drive
+                }
+                JointKind::Slider(slider) => &mut slider.drive,
+                _ => return Err(Error::Invalid("joint to move by itself")),
+            };
+            *old = change;
+            Ok(true)
+        })
+    }
+
+    /// Changes what a joint does, if `change` says that it did.
+    fn change_joint(
+        &mut self,
+        joint: JointId,
+        change: impl FnOnce(&mut JointKind) -> Result<bool, Error>,
+    ) -> Result<(), Error> {
+        let joint = self.joints.get_mut(&joint.0).ok_or(Error::UnknownJoint)?;
+        if let Some(idle) = &mut joint.idle {
+            return change(&mut idle.kind).map(|_| ());
         }
-        for id in joint.a.into_iter().chain([joint.b]) {
-            if let Some(entity) = self.entities.get(&id) {
-                self.rapier.wake_up(entity.body, true);
-            }
+        let held = joint.held.ok_or(Error::UnknownJoint)?;
+        let mut kind = self
+            .engine
+            .joint(held)
+            .ok_or(Error::UnknownJoint)?
+            .kind
+            .clone();
+        if change(&mut kind)? {
+            self.engine.set_joint(held, kind)?;
         }
         Ok(())
     }
@@ -440,115 +440,87 @@ impl World {
         if !muscle.is_none_or(muscle_ok) {
             return Err(Error::Invalid("muscle"));
         }
-        let joint = self.joints.get(&joint.0).ok_or(Error::UnknownJoint)?;
-        let found = self.rapier.impulse_joints.get(joint.handle);
-        let mut data = found.ok_or(Error::UnknownJoint)?.data;
-        let turns = data.locked_axes.contains(JointAxesMask::LIN_AXES)
-            && !data.locked_axes.contains(JointAxesMask::ANG_AXES);
-        if !turns {
-            return Err(Error::Invalid("joint to have muscles"));
-        }
-        let old = data;
-        flex(&mut data, joint.turned_round, muscle);
-        let changed = |axis: &JointAxis| {
-            let [old, new] = [&old, &data].map(|data| data.motors[*axis as usize]);
-            (old.target_pos - new.target_pos).abs() > TWITCH
-                || (old.stiffness, old.damping, old.max_force)
-                    != (new.stiffness, new.damping, new.max_force)
-        };
-        // What sleeps would wake up for nothing.
-        if data.motor_axes == old.motor_axes && !TURNS.iter().any(changed) {
-            return Ok(());
-        }
-        if let Some(found) = self.rapier.impulse_joints.get_mut(joint.handle, true) {
-            found.data = data;
-        }
-        for id in joint.a.into_iter().chain([joint.b]) {
-            if let Some(entity) = self.entities.get(&id) {
-                self.rapier.wake_up(entity.body, true);
+        let frames = self.frames(joint)?;
+        let muscle = muscle.map(|muscle| {
+            let [a, b] = muscle.pose;
+            let [first, second] = frames.map(|frame| frame.turn);
+            let numbers = (muscle.stiffness, muscle.damping, muscle.torque);
+            Pull::from_poses(a, b, first, second, numbers.0, numbers.1, numbers.2)
+        });
+        let muscle = muscle.transpose().map_err(bodies::world::Error::from)?;
+        self.change_joint(joint, |kind| {
+            let old = match kind {
+                JointKind::Ball(ball) => &mut ball.muscle,
+                JointKind::SwingTwist(limb) => &mut limb.muscle,
+                JointKind::Hinge(hinge) => {
+                    hinge.drive = None;
+                    &mut hinge.muscle
+                }
+                _ => return Err(Error::Invalid("joint to have muscles")),
+            };
+            let same = match (&*old, &muscle) {
+                (Some(old), Some(new)) => {
+                    let numbers = |pull: &Pull| (pull.stiffness, pull.damping, pull.max_torque);
+                    numbers(old) == numbers(new) && between(old.target, new.target) <= TWITCH
+                }
+                (old, new) => old.is_none() && new.is_none(),
+            };
+            // What sleeps would wake up for nothing.
+            if !same {
+                *old = muscle;
             }
-        }
-        Ok(())
+            Ok(!same)
+        })
+    }
+
+    /// Where a joint sits in its two bodies.
+    fn frames(&self, joint: JointId) -> Result<[Pose; 2], Error> {
+        let joint = self.joints.get(&joint.0).ok_or(Error::UnknownJoint)?;
+        let held = joint.held.and_then(|held| self.engine.joint(held));
+        let found = held.or(joint.idle.as_deref()).ok_or(Error::UnknownJoint)?;
+        Ok(found.frames)
     }
 
     pub fn joint(&self, joint: JointId) -> Option<JointState> {
         let joint = self.joints.get(&joint.0)?;
-        let found = self.rapier.impulse_joints.get(joint.handle)?;
-        let place = |body| self.rapier.bodies.get(body).map(|body| *body.position());
-        let first = place(found.body1())? * found.data.local_frame1;
-        let second = place(found.body2())? * found.data.local_frame2;
-        let way = first.inverse_transform_point(second.translation);
-        let position = match joint.free {
-            Some(JointAxis::AngX) => {
-                let turn = first.rotation.inverse() * second.rotation;
-                2.0 * (turn.x * turn.w.signum()).atan2(turn.w.abs())
-            }
-            Some(_) if found.data.locked_axes.is_empty() => way.length(),
-            Some(_) => way.x,
-            None => 0.0,
-        };
-        let (force, torque) = self.load(found);
+        let held = joint.held.and_then(|held| self.engine.joint(held));
+        let found = held.or(joint.idle.as_deref())?;
+        let world = world_body();
+        let [a, b] = joint.ends.map(|end| match end {
+            Some(end) => self.engine.body(end),
+            None => Some(&world),
+        });
+        let load = joint.held.and_then(|held| self.engine.joint_load(held));
+        let (force, torque) = load.unwrap_or((Vec3::ZERO, Vec3::ZERO));
         Some(JointState {
-            position,
-            force,
-            torque,
+            position: found.position_of(a?, b?),
+            force: force.length(),
+            torque: torque.length(),
         })
     }
 
-    /// How hard it is to turn a hinge. `None` for the others.
-    fn weight(
-        &self,
-        joint: &GenericJoint,
-        first: RigidBodyHandle,
-        second: RigidBodyHandle,
-    ) -> Option<f32> {
-        if joint.locked_axes != JointAxesMask::LOCKED_REVOLUTE_AXES {
-            return None;
-        }
-        let ease = |body, frame: Pose| {
-            let body = self.rapier.bodies.get(body)?;
-            let frame = *body.position() * frame;
-            let axis = frame.rotation * Vector::X;
-            Some(inertia(body, frame.translation, axis).recip())
-        };
-        let ease = ease(first, joint.local_frame1)? + ease(second, joint.local_frame2)?;
-        Some(if ease > 0.0 { ease.recip() } else { 0.0 })
-    }
-
-    /// Newtons and newton metres that a joint held in the last step.
-    fn load(&self, joint: &ImpulseJoint) -> (f32, f32) {
-        let body = |body| self.rapier.bodies.get(body);
-        let (Some(first), Some(second)) = (body(joint.body1()), body(joint.body2())) else {
-            return (0.0, 0.0);
-        };
-        // Rapier keeps what the last of its substeps needed.
-        let parameters = &self.rapier.integration_parameters;
-        let rate = parameters.num_solver_iterations as f32 / parameters.dt;
-        let [force, torque] = held(joint, first, second).map(|part| part.length() * rate);
-        (force, torque)
-    }
-
-    /// Takes the joints out that held more than they can.
-    pub(crate) fn break_joints(&mut self) {
+    /// Writes down the joints that held more than they can. The engine has taken them out.
+    pub(crate) fn tell_broken_joints(&mut self) {
         self.broken_joints.clear();
-        for (&id, joint) in &self.joints {
-            if joint.break_force.is_infinite() && joint.break_torque.is_infinite() {
-                continue;
-            }
-            let Some(found) = self.rapier.impulse_joints.get(joint.handle) else {
-                continue;
-            };
-            let (force, torque) = self.load(found);
-            if force > joint.break_force || torque > joint.break_torque {
+        for event in self.engine.events() {
+            if let &Event::Broke {
+                user,
+                force,
+                torque,
+                ..
+            } = event
+            {
+                let joint = JointId(user);
                 self.broken_joints.push(BrokenJoint {
-                    joint: JointId(id),
+                    joint,
                     force,
                     torque,
                 });
             }
         }
+        self.broken_joints.sort_by_key(|broken| broken.joint);
         for at in 0..self.broken_joints.len() {
-            // It was found just now.
+            // It was there until just now.
             let _ = self.remove_joint(self.broken_joints[at].joint);
         }
     }
@@ -595,15 +567,33 @@ impl World {
 
     /// Two bodies do not collide with each other from now on, for as long as both exist.
     pub fn let_through(&mut self, a: Id, b: Id) -> Result<(), Error> {
-        let body = |id: Id| Ok(self.entities.get(&id).ok_or(Error::Unknown(id))?.body);
-        let (first, second) = (body(a)?, body(b)?);
+        for id in [a, b] {
+            if !self.contains(id) {
+                return Err(Error::Unknown(id));
+            }
+        }
         if a == b {
             return Err(Error::Invalid("joint between a body and itself"));
         }
-        // It holds nothing.
-        let mut data = GenericJoint::default();
-        data.set_contacts_enabled(false);
-        self.rapier.insert_impulse_joint(first, second, data);
+        let joint = Joint {
+            held: None,
+            idle: None,
+            ends: [None; 2],
+            apart: self.keep_apart(a, b, &[None; 2])?,
+            collide: false,
+            a: Some(a),
+            b,
+        };
+        self.joints.insert(self.next_joint, joint);
+        self.next_joint += 1;
         Ok(())
     }
+}
+
+/// A joint that holds nothing, but the two do not collide.
+fn nothing(a: BodyId, b: BodyId) -> NewJoint {
+    let frames = [Pose::IDENTITY; 2];
+    let mut joint = NewJoint::new(Some(a), b, frames, JointKind::Free(Box::new(Free::new())));
+    joint.user = u64::MAX;
+    joint
 }

@@ -5,18 +5,18 @@
 //! them moved, so the plans can be made on several threads and the result is
 //! the same for any number. Pushes are then applied in id order.
 
-use crate::shape::{finite, pose, vec3, vector};
-use crate::sweep::{Obstacle, Push, SKIN, Sweeper};
+use crate::shape::{self, Built, Part, finite};
+use crate::sweep::{Obstacle, Push, SKIN, Sweeper, closest, touches};
 use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
 use crate::water::Swim;
-use crate::world::{Kind, World};
+use crate::world::{Kind, Look, Touching, World, material, velocity_at};
+use bodies::body::Kind as Moves;
+use bodies::collider::ColliderId;
+use bodies::events::Blow;
+use bodies::math::{Aabb, Pose, cos, quat_from_axis_angle};
+use bodies::shape::{Capsule, Shape as Solid};
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use rapier3d::control::{CharacterCollision, CharacterLength, KinematicCharacterController};
-use rapier3d::na::ComplexField;
-use rapier3d::parry::query::{self, ShapeCastHit, ShapeCastStatus};
-use rapier3d::parry::shape::Capsule;
-use rapier3d::prelude::*;
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 use threads::prelude::*;
@@ -44,7 +44,7 @@ pub(crate) struct Character {
     /// What it meant to do in the last step, for the impulse of a new touch.
     intent: Vec3,
     /// Colliders near its last movement.
-    near: Vec<ColliderHandle>,
+    near: Vec<ColliderId>,
     pub(crate) state: CharacterState,
     pub(crate) swim: Option<Swim>,
 }
@@ -136,13 +136,22 @@ impl Character {
         before - foot(&self.spec)
     }
 
-    pub(crate) fn geometry(&self) -> (Capsule, Vec3) {
-        (self.capsule(), self.spec.offset)
+    /// Its shape, and where that is in the entity.
+    pub(crate) fn geometry(&self) -> (Built, Vec3) {
+        let solid = Solid::Capsule(self.capsule());
+        let pose = Pose::IDENTITY;
+        (Built([Part { pose, solid }].into()), self.spec.offset)
     }
 
     fn capsule(&self) -> Capsule {
         let radius = self.spec.radius;
-        Capsule::new_y((self.spec.height / 2.0 - radius).max(0.0), radius)
+        shape::capsule((self.spec.height / 2.0 - radius).max(0.0), radius)
+    }
+
+    /// Around its capsule with the middle at `at`.
+    fn around(&self, at: Vec3) -> Aabb {
+        let radius = self.spec.radius;
+        Aabb::from_center_half_extents(at, Vec3::new(radius, self.spec.height / 2.0, radius))
     }
 }
 
@@ -150,32 +159,25 @@ impl Character {
 struct Plan {
     id: Id,
     from: Pose,
-    moved: Vector,
-    own: Vector,
-    intent: Vector,
+    moved: Vec3,
+    own: Vec3,
+    intent: Vec3,
     rise: f32,
     grounded: bool,
     ground: Option<Id>,
     pushes: Vec<Push>,
-    near: Vec<ColliderHandle>,
+    near: Vec<ColliderId>,
 }
 
 /// One side of a character touching something.
 struct Touch {
     pair: (Id, Id),
     distance: f32,
-    point: Vector,
+    point: Vec3,
     /// From the first of the pair towards the second.
-    normal: Vector,
+    normal: Vec3,
     impulse: f32,
     closing: f32,
-}
-
-/// How far a kinematic body will carry `point` this step.
-fn travel(body: &RigidBody, point: Vector) -> Vector {
-    body.next_position()
-        .transform_point(body.position().inverse_transform_point(point))
-        - point
 }
 
 impl World {
@@ -202,12 +204,17 @@ impl World {
         if !ok {
             return Err(Error::Invalid("character"));
         }
-        let body =
-            RigidBodyBuilder::kinematic_position_based().pose(pose(position, Quat::IDENTITY));
-        let collider = ColliderBuilder::capsule_y(spec.height / 2.0 - spec.radius, spec.radius)
-            .translation(vector(spec.offset));
-        self.insert(id, Kind::Character, spec.layer, Vec3::ONE, body, collider);
-        self.characters.insert(id, Character::new(*spec, position));
+        let character = Character::new(*spec, position);
+        let (built, offset) = character.geometry();
+        let look = Look {
+            material: material(0.5, 0.0),
+            filter: self.filter(spec.layer),
+            sensor: false,
+        };
+        let place = Pose::new(position, Quat::IDENTITY);
+        let offset = Pose::new(offset, Quat::IDENTITY);
+        self.stand(id, Kind::Character, place, offset, &built.0, look)?;
+        self.characters.insert(id, character);
         Ok(())
     }
 
@@ -309,7 +316,7 @@ impl World {
     /// Works out one character's step without changing anything.
     fn plan(&self, id: Id, character: &Character, dt: f32) -> Option<Plan> {
         let entity = self.entities.get(&id)?;
-        let from = *self.rapier.bodies.get(entity.body)?.position();
+        let from = self.place(entity);
         let (spec, before) = (&character.spec, &character.state);
         let jump = character.jump.filter(|_| before.grounded);
         let rise = jump.or(character.vertical).unwrap_or_else(|| {
@@ -321,34 +328,32 @@ impl World {
             character.falls(held, self.config.gravity.y, dt)
         });
         let capsule = character.capsule();
-        let centre = from.translation + vector(spec.offset);
-        let foot = centre - Vector::Y * (spec.height / 2.0);
+        let centre = from.at + spec.offset;
+        let foot = centre - Vec3::Y * (spec.height / 2.0);
 
         // How far the ground underfoot carries the character this step.
         let ground = before
             .ground
             .filter(|_| rise <= 0.0)
             .and_then(|g| Some((g, self.entities.get(&g)?)));
-        let carried = ground.map_or(Vector::ZERO, |(_, ground)| {
-            let Some(body) = self.rapier.bodies.get(ground.body) else {
-                return Vector::ZERO;
-            };
-            match ground.kind {
-                Kind::Kinematic => travel(body, foot),
-                // Round the arc, not along its tangent, which would creep
-                // outwards on anything that turns.
-                Kind::Dynamic => {
-                    let about = body.center_of_mass();
-                    let turn = Rotation::from_scaled_axis(body.angvel() * dt);
-                    about + turn * (foot - about) + body.linvel() * dt - foot
-                }
-                _ => Vector::ZERO,
-            }
+        let carried = ground.map_or(Vec3::ZERO, |(_, ground)| match ground.kind {
+            Kind::Kinematic => ground.travel(foot),
+            // Round the arc, not along its tangent, which would creep
+            // outwards on anything that turns.
+            Kind::Dynamic => self.engine.body(ground.body).map_or(Vec3::ZERO, |body| {
+                let arm = foot - body.centre;
+                let turned = body.spin.try_normalize(0.0).map_or(arm, |axis| {
+                    let turn = quat_from_axis_angle(axis, body.spin.length() * dt);
+                    turn.rotate_vec(arm)
+                });
+                turned - arm + body.velocity * dt
+            }),
+            _ => Vec3::ZERO,
         });
         let swim = character.swim.as_ref();
         let walk = swim.map_or(character.walk, |swim| swim.walk(character.walk));
-        let drift = vector(swim.map_or(Vec3::ZERO, Swim::drift)) * dt;
-        let walk = vector(walk) * dt + drift;
+        let drift = swim.map_or(Vec3::ZERO, Swim::drift) * dt;
+        let walk = walk * dt + drift;
         let height = rise * dt;
 
         let reach = walk.length()
@@ -357,23 +362,23 @@ impl World {
             + spec.step_height
             + spec.snap_distance
             + REACH;
-        let area = capsule
-            .compute_aabb(&Pose::from_translation(centre))
-            .loosened(reach);
-        let filter = QueryFilter::default()
-            .exclude_rigid_body(entity.body)
-            .exclude_sensors()
-            .groups(self.groups(spec.layer));
-        let queries = self.rapier.query_pipeline_with_filter(filter);
-        let mut obstacles: Vec<Obstacle> = queries
-            .intersect_aabb_conservative(area)
-            .filter_map(|(handle, collider)| {
-                let other = *self.owners.get(&handle)?;
-                let kind = self.entities.get(&other)?.kind;
-                // A part of a body of parts hangs from no body, and stays put.
-                let body = collider.parent().and_then(|p| self.rapier.bodies.get(p));
+        let area = character.around(centre).expand(reach);
+        let filter = self.filter(spec.layer);
+        let space = self.engine.space();
+        let mut found = Vec::new();
+        let solid = |_, other: &bodies::collider::Collider| {
+            !other.sensor && filter.lets(&other.filter) && self.owner(other) != id
+        };
+        space.in_box(&area, solid, &mut found);
+        let mut obstacles: Vec<Obstacle> = found
+            .into_iter()
+            .filter_map(|index| {
+                let collider = &space.colliders[index as usize];
+                let other = self.owner(collider);
+                let entity = self.entities.get(&other)?;
+                let kind = entity.kind;
                 let travel = match kind {
-                    Kind::Kinematic => body.map_or(Vector::ZERO, |b| travel(b, foot)),
+                    Kind::Kinematic => entity.travel(foot),
                     // Others on the same ground are carried with it.
                     Kind::Character
                         if ground.is_some_and(|(g, _)| {
@@ -384,30 +389,30 @@ impl World {
                     {
                         carried
                     }
-                    _ => Vector::ZERO,
+                    _ => Vec3::ZERO,
                 };
+                let pose = space.bodies[collider.body as usize].pose;
                 Some(Obstacle {
                     id: other,
-                    handle,
-                    pose: *collider.position(),
-                    shape: collider.shape(),
-                    bounds: collider.compute_aabb(),
+                    collider: self.engine.collider_id(index),
+                    pose,
+                    shape: &collider.shape,
+                    bounds: shape::around(&collider.shape, &pose),
                     dynamic: kind == Kind::Dynamic,
                     character: kind == Kind::Character,
                     travel,
                 })
             })
             .collect();
-        obstacles.sort_unstable_by_key(|o| o.id);
-        let near = obstacles.iter().map(|o| o.handle).collect();
-        let under = ground.and_then(|(g, _)| obstacles.iter().position(|o| o.id == g));
+        obstacles.sort_by_key(|o| o.id);
+        let near = obstacles.iter().map(|o| o.collider).collect();
+        let under = ground.map(|(g, _)| g);
+        let in_reach = obstacles.iter().any(|o| Some(o.id) == under);
 
         let mut sweeper = Sweeper {
             obstacles,
             capsule,
-            // Through nalgebra, which gives every platform the same answer
-            // when determinism across them is asked for.
-            level: ComplexField::cos(spec.max_slope),
+            level: cos(spec.max_slope),
             step: spec.step_height,
             snap: spec.snap_distance,
             pushes: Vec::new(),
@@ -423,9 +428,11 @@ impl World {
         let ground = walked.ground.map(|i| sweeper.obstacles[i].id);
         let own = walked.at - start;
         let at = match under {
-            Some(under) if carried != Vector::ZERO => sweeper.carry(walked.at, carried, under),
+            Some(under) if carried != Vec3::ZERO && in_reach => {
+                sweeper.carry(walked.at, carried, under)
+            }
             // The ground is out of reach of the query: go with it all the same.
-            None if carried != Vector::ZERO => walked.at + carried,
+            Some(_) => walked.at + carried,
             _ => walked.at,
         };
         // Landing ends a fall, and a ceiling ends a jump.
@@ -435,7 +442,7 @@ impl World {
             from,
             moved: at - centre,
             own: own - drift,
-            intent: vector(character.walk) + Vector::Y * rise,
+            intent: character.walk + Vec3::Y * rise,
             rise: if landed || walked.bumped { 0.0 } else { rise },
             grounded: landed,
             ground,
@@ -445,33 +452,61 @@ impl World {
     }
 
     fn carry_out(&mut self, plan: Plan, dt: f32) {
-        let Some(entity) = self.entities.get(&plan.id) else {
-            return;
-        };
-        let own = entity.body;
+        for push in &plan.pushes {
+            self.push(plan.id, push, dt);
+        }
+        let to = plan.from.at + plan.moved;
+        if let Some(entity) = self.entities.get_mut(&plan.id) {
+            entity.go(Pose::new(to, plan.from.turn));
+        }
         let Some(character) = self.characters.get_mut(&plan.id) else {
             return;
         };
-        if !plan.pushes.is_empty() {
-            push(&mut self.rapier, own, character, &plan.pushes, dt);
-        }
-        if let Some(body) = self.rapier.bodies.get_mut(own) {
-            let mut next = plan.from;
-            next.translation += plan.moved;
-            body.set_next_kinematic_position(next);
-        }
         character.rise = plan.rise;
         character.jump = None;
         character.vertical = None;
-        character.own = vec3(plan.own / dt);
-        character.intent = vec3(plan.intent);
+        character.own = plan.own * (1.0 / dt);
+        character.intent = plan.intent;
         character.near = plan.near;
         character.state = CharacterState {
-            position: vec3(plan.from.translation + plan.moved),
-            velocity: vec3(plan.moved / dt),
+            position: to,
+            velocity: plan.moved * (1.0 / dt),
             grounded: plan.grounded,
             ground: plan.ground,
         };
+    }
+
+    /// Hands the movement that something dynamic cut short on to it: as if the two hit each other
+    /// where they touch, and stayed together.
+    fn push(&mut self, id: Id, push: &Push, dt: f32) {
+        let Some(character) = self.characters.get(&id) else {
+            return;
+        };
+        let Some(collider) = self.engine.collider(push.collider) else {
+            return;
+        };
+        let Some(owner) = self.engine.owner(push.collider) else {
+            return;
+        };
+        let Some(body) = self.engine.body(owner) else {
+            return;
+        };
+        let capsule = character.capsule();
+        let points = touches(&collider.shape, &body.pose, &capsule, push.at);
+        let points = points.unwrap_or_default();
+        let (theirs, own) = (1.0 / body.inverse_mass, character.spec.mass);
+        let shared = theirs * own / (theirs + own);
+        for point in points {
+            let Some(body) = self.engine.body(owner) else {
+                return;
+            };
+            let into = -point.normal;
+            let wanted = push.normal * (push.left.dot(push.normal) / dt);
+            let faster = (wanted - velocity_at(body, point.point)).dot(into);
+            let impulse = into * (faster.max(0.0) * shared);
+            // It is dynamic, and all of this is finite.
+            let _ = self.engine.push(owner, impulse, Some(point.point));
+        }
     }
 
     /// Begin and end events for what characters touch. They keep a gap to
@@ -508,7 +543,7 @@ impl World {
             // character.
             if now.contains_key(&(a, b))
                 || !self.of_a_character((a, b))
-                || self.touching.get(&(a, b)) != Some(&false)
+                || self.touching.get(&(a, b)).is_none_or(|two| two.sensor)
             {
                 continue;
             }
@@ -521,13 +556,17 @@ impl World {
         }
         self.by_distance = now.keys().copied().collect();
         for (pair, touch) in now {
-            if self.touching.insert(pair, false).is_none() {
+            let touching = Touching {
+                sensor: false,
+                pairs: 1,
+            };
+            if self.touching.insert(pair, touching).is_none() {
                 self.events.push(ContactEvent::Begin {
                     a: pair.0,
                     b: pair.1,
                     sensor: false,
-                    point: vec3(touch.point),
-                    normal: vec3(touch.normal),
+                    point: touch.point,
+                    normal: touch.normal,
                     impulse: touch.impulse,
                     closing: touch.closing,
                 });
@@ -540,153 +579,73 @@ impl World {
         let Some(entity) = self.entities.get(&id) else {
             return Vec::new();
         };
-        let (Some(own), Some(body)) = (
-            self.rapier.colliders.get(entity.collider),
-            self.rapier.bodies.get(entity.body),
-        ) else {
-            return Vec::new();
-        };
+        let own = self.filter(character.spec.layer);
         let capsule = character.capsule();
-        let mut here = *body.position();
-        here.translation += vector(character.spec.offset);
+        let here = self.place(entity).at + character.spec.offset;
 
         // Dynamic bodies may strike and bounce off within the step, which only
-        // the narrow phase sees.
-        let struck = self
-            .rapier
-            .narrow_phase
-            .contact_pairs_with(entity.collider)
-            .filter(|pair| pair.has_any_active_contact())
-            .map(|pair| {
-                let other = if pair.collider1 == entity.collider {
-                    pair.collider2
-                } else {
-                    pair.collider1
-                };
-                (other, Some(pair.total_impulse_magnitude()))
-            });
-        let others = character
-            .near
-            .iter()
-            .map(|&handle| (handle, None))
-            .chain(struck);
+        // their contacts tell.
+        let bodies = self.engine.space().bodies;
+        let struck = self.engine.contacts_of(entity.body);
+        let struck = struck.filter(|contact| contact.is_solid()).map(|contact| {
+            let first = bodies[contact.bodies[0] as usize].user == id;
+            let other = contact.colliders[usize::from(first)];
+            let blow = Blow::of(contact, bodies);
+            (self.engine.collider_id(other), Some(blow))
+        });
+        let others = character.near.iter().map(|&one| (one, None)).chain(struck);
 
-        let around = capsule.compute_aabb(&here).loosened(LET_GO);
+        let around = character.around(here).expand(LET_GO);
         let mut touches = Vec::new();
-        for (handle, struck) in others {
-            let (Some(&other), Some(collider)) =
-                (self.owners.get(&handle), self.rapier.colliders.get(handle))
-            else {
+        for (index, struck) in others {
+            let Some(collider) = self.engine.collider(index) else {
                 continue;
             };
-            if other == id || !own.collision_groups().test(collider.collision_groups()) {
+            let (other, body) = (self.owner(collider), &bodies[collider.body as usize]);
+            if other == id || !own.lets(&collider.filter) {
                 continue;
             }
             let pair = (other.min(id), other.max(id));
-            let fixed_underfoot = character.state.ground == Some(other)
-                && collider
-                    .parent()
-                    .and_then(|parent| self.rapier.bodies.get(parent))
-                    .is_none_or(RigidBody::is_fixed);
+            let fixed_underfoot =
+                character.state.ground == Some(other) && body.kind == Moves::Static;
             // Fixed ground it stood on this step and was already touching needs
             // no second look: only a new touch needs where and how hard.
             if struck.is_none() && fixed_underfoot && self.touching.contains_key(&pair) {
                 touches.push(Touch {
                     pair,
                     distance: 0.0,
-                    point: Vector::ZERO,
-                    normal: Vector::Y,
+                    point: Vec3::ZERO,
+                    normal: Vec3::Y,
                     impulse: 0.0,
                     closing: 0.0,
                 });
                 continue;
             }
-            if struck.is_none() && !around.intersects(&collider.compute_aabb()) {
+            if struck.is_none() && !around.intersects(shape::around(&collider.shape, &body.pose)) {
                 continue;
             }
             let within = if struck.is_some() { 1.0 } else { LET_GO };
-            let Ok(Some(contact)) = query::contact(
-                collider.position(),
-                collider.shape(),
-                &here,
-                &capsule,
-                within,
-            ) else {
+            let near = closest(&collider.shape, &body.pose, &capsule, here, within);
+            let Some(near) = near else {
                 continue;
             };
-            let theirs = collider
-                .parent()
-                .and_then(|parent| self.rapier.bodies.get(parent))
-                .map_or(Vector::ZERO, |b| b.velocity_at_point(contact.point1));
-            let arrived = (self.moved_at(handle, contact.point1) - vector(character.intent))
-                .dot(contact.normal1)
+            let closing = (velocity_at(body, near.point) - character.intent)
+                .dot(near.normal)
                 .max(0.0);
-            let closing = (theirs - vector(character.intent))
-                .dot(contact.normal1)
-                .max(0.0);
-            let normal = if other < id {
-                contact.normal1
-            } else {
-                -contact.normal1
-            };
             touches.push(Touch {
                 pair,
-                distance: if struck.is_some() { 0.0 } else { contact.dist },
-                point: contact.point1,
-                normal,
-                impulse: (closing * character.spec.mass).max(struck.unwrap_or(0.0)),
-                closing: closing.max(arrived),
+                distance: if struck.is_some() { 0.0 } else { near.gap },
+                point: near.point,
+                normal: if other < id {
+                    near.normal
+                } else {
+                    -near.normal
+                },
+                impulse: (closing * character.spec.mass).max(struck.map_or(0.0, |b| b.impulse)),
+                // Afterwards the two have already stopped each other.
+                closing: closing.max(struck.map_or(0.0, |blow| blow.speed)),
             });
         }
         touches
     }
-}
-
-/// Hands the movement that dynamic bodies cut short on to them.
-fn push(
-    rapier: &mut PhysicsWorld,
-    own: RigidBodyHandle,
-    character: &Character,
-    pushes: &[Push],
-    dt: f32,
-) {
-    let collisions: Vec<CharacterCollision> = pushes
-        .iter()
-        .map(|p| CharacterCollision {
-            handle: p.handle,
-            character_pos: Pose::from_translation(p.at),
-            translation_applied: Vector::ZERO,
-            translation_remaining: p.left,
-            hit: ShapeCastHit {
-                time_of_impact: 0.0,
-                witness1: Vector::ZERO,
-                witness2: Vector::ZERO,
-                normal1: p.normal,
-                normal2: -p.normal,
-                status: ShapeCastStatus::Converged,
-                subshape1: 0,
-                subshape2: 0,
-            },
-        })
-        .collect();
-    let controller = KinematicCharacterController {
-        offset: CharacterLength::Absolute(SKIN),
-        ..KinematicCharacterController::default()
-    };
-    let filter = QueryFilter::default()
-        .exclude_rigid_body(own)
-        .exclude_sensors();
-    let mut queries = rapier.broad_phase.as_query_pipeline_mut(
-        rapier.narrow_phase.query_dispatcher(),
-        &mut rapier.bodies,
-        &mut rapier.colliders,
-        filter,
-    );
-    controller.solve_character_collision_impulses(
-        dt,
-        &mut queries,
-        &character.capsule(),
-        character.spec.mass,
-        &collisions,
-    );
 }

@@ -1,19 +1,32 @@
 //! Shapes outside of any world: the faces of convex hulls, and how far shapes are from each other.
 
-use crate::shape;
+use crate::shape::{self, Built};
 use crate::types::{Error, Shape};
+use bodies::math::Pose;
 use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use rapier3d::parry::query::{self, Ray};
-use rapier3d::parry::shape::SharedShape;
-use rapier3d::prelude::Pose;
 use std::collections::BTreeMap;
+
+/// How far two shapes are from each other, or `None` for two surfaces.
+fn between((a, a_at): (&Built, &Pose), (b, b_at): (&Built, &Pose)) -> Option<f32> {
+    let mut least: Option<f32> = None;
+    for one in a.0.iter() {
+        let place = a_at.then(&one.pose);
+        for other in b.0.iter() {
+            let seen = place.seen(&b_at.then(&other.pose));
+            let most = least.unwrap_or(f32::INFINITY);
+            let near = one.solid.apart(&other.solid, &seen, most);
+            least = near.map(|near| near.gap.max(0.0)).or(least);
+        }
+    }
+    least
+}
 
 /// The distances between pairs of convex hulls, each given by its points. 0 where they touch or
 /// overlap, infinite where the points make no hull.
 pub fn hull_gaps(hulls: &[&[Vec3]], pairs: &[(usize, usize)]) -> Vec<f32> {
-    let mut built: BTreeMap<usize, Option<SharedShape>> = BTreeMap::new();
-    let here = Pose::default();
+    let mut built: BTreeMap<usize, Option<Built>> = BTreeMap::new();
+    let here = Pose::IDENTITY;
     let mut gaps = Vec::with_capacity(pairs.len());
     for &(a, b) in pairs {
         for i in [a, b] {
@@ -23,25 +36,22 @@ pub fn hull_gaps(hulls: &[&[Vec3]], pairs: &[(usize, usize)]) -> Vec<f32> {
             });
         }
         let gap = match (&built[&a], &built[&b]) {
-            (Some(a), Some(b)) => query::distance(&here, &**a, &here, &**b).ok(),
+            (Some(a), Some(b)) => between((a, &here), (b, &here)),
             _ => None,
         };
-        gaps.push(gap.map_or(f32::INFINITY, |gap| gap.distance));
+        gaps.push(gap.unwrap_or(f32::INFINITY));
     }
     gaps
 }
 
-/// How far two shapes are from each other, to about a thousandth of their size. 0 where they touch
-/// or overlap.
+/// How far two shapes are from each other. 0 where they touch or overlap.
 pub fn shape_gap(
     (a, a_at): (&Shape, (Vec3, Quat)),
     (b, b_at): (&Shape, (Vec3, Quat)),
 ) -> Result<f32, Error> {
     let [a, b] = [a, b].map(|shape| shape::build(shape, Vec3::ONE, false));
     let [a_at, b_at] = [a_at, b_at].map(|(at, turn)| shape::pose(at, turn));
-    let gap = query::distance(&a_at, &*a?, &b_at, &*b?);
-    gap.map(|gap| gap.distance)
-        .map_err(|_| Error::Invalid("pair of shapes"))
+    between((&a?, &a_at), (&b?, &b_at)).ok_or(Error::Invalid("pair of shapes"))
 }
 
 /// Where a ray hits a shape: how far away, and which way the surface looks there. `way` has any
@@ -58,18 +68,41 @@ pub fn shape_ray(
         return Err(Error::Invalid("ray"));
     }
     let shape = shape::build(shape, Vec3::ONE, false)?;
-    let ray = Ray::new(shape::vector(from), shape::vector(way * (1.0 / length)));
-    let hit = shape.cast_ray_and_get_normal(&shape::pose(at, turn), &ray, most, true);
-    Ok(hit.map(|hit| (hit.time_of_impact, shape::vec3(hit.normal))))
+    let (place, way) = (shape::pose(at, turn), way * (1.0 / length));
+    let mut first: Option<(f32, Vec3)> = None;
+    for part in shape.0.iter() {
+        let most = first.map_or(most, |hit| hit.0);
+        let hit = part.solid.ray_at(&place.then(&part.pose), from, way, most);
+        first = hit.map(|hit| (hit.part, hit.normal)).or(first);
+    }
+    Ok(first)
 }
 
 /// The faces of the convex hull around some points, seen from outside counter-clockwise. `None`
 /// where the points make no hull.
 pub fn hull_faces(points: &[Vec3]) -> Option<(Vec<Vec3>, Vec<[u32; 3]>)> {
-    let points: Vec<_> = points.iter().map(|&p| crate::shape::vector(p)).collect();
-    let (corners, faces) = rapier3d::parry::transformation::try_convex_hull(&points).ok()?;
-    let corners = corners.into_iter().map(|p| Vec3::new(p.x, p.y, p.z));
-    Some((corners.collect(), faces))
+    let hull = bodies::hull::Hull::of(points).ok()?;
+    let faces = triangles(&hull);
+    Some((hull.corners, faces))
+}
+
+/// The faces of a hull cut into triangles.
+pub(crate) fn triangles(hull: &bodies::hull::Hull) -> Vec<[u32; 3]> {
+    let mut triangles = Vec::with_capacity(2 * hull.corners.len());
+    for &first in &hull.faces {
+        let mut around = hull.around(first).map(|edge| {
+            let edge = &hull.edges[usize::from(edge)];
+            u32::from(edge.from)
+        });
+        let (Some(one), Some(mut last)) = (around.next(), around.next()) else {
+            continue;
+        };
+        for next in around {
+            triangles.push([one, last, next]);
+            last = next;
+        }
+    }
+    triangles
 }
 
 #[cfg(test)]

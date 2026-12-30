@@ -1,16 +1,19 @@
 //! Ground of many tiles that come and go, all under one id.
 
 use crate::cover::{Cover, Laid, Surface};
-use crate::shape::{positive, vector};
-use crate::types::{BodySpec, BodyType, Error, Id, Shape};
-use crate::world::World;
+use crate::shape::{capsule, finite, positive};
+use crate::types::{Error, Id, Layer};
+use crate::world::{Kind, Look, World, material};
+use bodies::body::BodyId;
+use bodies::collider::Material;
+use bodies::math::Pose;
+use bodies::shape::{Capsule, Shape as Solid};
+use bodies::surface::Height;
+use bodies::world::{NewCollider, Weight};
+use foundation::quat::Quat;
 use foundation::vec::Vec3;
-use rapier3d::parry::shape::{
-    Capsule, HeightField, HeightFieldCellStatus, HeightFieldFlags, SharedShape,
-};
-use rapier3d::parry::utils::Array2;
-use rapier3d::prelude::*;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// Something upright that stands on a tile, such as the trunk of a tree.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,10 +29,11 @@ pub struct Post {
 /// [`World`] is quick. Copies share everything.
 #[derive(Clone)]
 pub struct GroundTile {
-    shape: SharedShape,
+    shape: Arc<Height>,
     size: [f32; 2],
     cover: Cover,
-    posts: Option<SharedShape>,
+    materials: Arc<[Material]>,
+    posts: Arc<[Capsule]>,
 }
 
 impl std::fmt::Debug for GroundTile {
@@ -53,47 +57,47 @@ impl GroundTile {
         if !sound || !heights.iter().all(|h| h.is_finite()) {
             return Err(Error::Invalid("ground tile"));
         }
-        // Rapier stores the grid column by column.
-        let data = (0..columns).flat_map(|c| (0..rows).map(move |r| heights[r * columns + c]));
         let size = Vec3::new(positive(size[0])?, 1.0, positive(size[1])?);
-        let mut field = HeightField::with_flags(
-            Array2::new(rows, columns, data.collect()),
-            vector(size),
-            HeightFieldFlags::empty(),
-        );
-        for row in 0..rows - 1 {
-            for column in 0..columns - 1 {
-                if is_hole(column, row) {
-                    field.set_cell_status(row, column, HeightFieldCellStatus::CELL_REMOVED);
-                }
-            }
-        }
-        field.set_flags(HeightFieldFlags::FIX_INTERNAL_EDGES);
-        Ok(Self {
-            shape: SharedShape::new(field),
+        let shape = Height::new(heights, columns, size);
+        let shape = shape.map_err(|_| Error::Invalid("ground tile"))?;
+        let tile = Self {
+            shape: shape.with_holes(is_hole).into(),
             size: [size.x, size.z],
             cover: Cover::Even(Surface::default()),
-            posts: None,
-        })
+            materials: Arc::new([]),
+            posts: Arc::new([]),
+        };
+        tile.covered(Cover::Even(Surface::default()))
+    }
+
+    fn covered(mut self, cover: Cover) -> Result<Self, Error> {
+        let (materials, columns, numbers) = cover.materials();
+        let was_even = matches!(self.cover, Cover::Even(_));
+        if !(was_even && numbers.is_empty()) {
+            let shape = Arc::unwrap_or_clone(self.shape);
+            let mixed = if numbers.is_empty() {
+                Ok(shape.with_materials(|_, _| 0))
+            } else {
+                shape.with_mixed_materials(columns, numbers)
+            };
+            self.shape = mixed.map_err(|_| Error::Invalid("ground surfaces"))?.into();
+        }
+        self.materials = materials.into();
+        self.cover = cover;
+        Ok(self)
     }
 
     /// The tile is like this everywhere.
-    pub fn with_surface(mut self, surface: Surface) -> Result<Self, Error> {
+    pub fn with_surface(self, surface: Surface) -> Result<Self, Error> {
         surface.check()?;
-        self.cover = Cover::Even(surface);
-        Ok(self)
+        self.covered(Cover::Even(surface))
     }
 
     /// The tile is not the same everywhere. `points` reach from edge to edge like the heights, with
     /// `columns` values along x for each row, but there can be fewer or more of them. Between them
     /// it is mixed.
-    ///
-    /// What touches such a tile costs more: Rapier asks at each contact, and works out all contacts
-    /// anew in every step, also of what hardly moves. With 2,000 boxes awake on it, a step took 14 ms
-    /// in place of 7 ms on an AMD Ryzen 7 7445HS.
-    pub fn with_surfaces(mut self, columns: usize, points: Vec<Surface>) -> Result<Self, Error> {
-        self.cover = Cover::new(columns, points)?;
-        Ok(self)
+    pub fn with_surfaces(self, columns: usize, points: Vec<Surface>) -> Result<Self, Error> {
+        self.covered(Cover::new(columns, points)?)
     }
 
     /// Puts these on the tile, at places counted from its middle.
@@ -103,20 +107,21 @@ impl GroundTile {
     }
 }
 
-/// The shape of all of them together.
-fn upright(posts: &[Post]) -> Result<Option<SharedShape>, Error> {
-    let mut shapes = Vec::with_capacity(posts.len());
-    for post in posts {
+fn upright(posts: &[Post]) -> Result<Arc<[Capsule]>, Error> {
+    let each = posts.iter().map(|post| {
         let (radius, height) = (positive(post.radius)?, positive(post.height)?);
-        if !crate::shape::finite(post.at) {
+        if !finite(post.at) {
             return Err(Error::Invalid("place of a post"));
         }
         // It begins below the ground, so that there is no gap around its round end.
-        let top = post.at + Vec3::new(0.0, (height - radius).max(0.0), 0.0);
-        let shape = Capsule::new(vector(post.at), vector(top), radius);
-        shapes.push((Pose::IDENTITY, SharedShape::new(shape)));
-    }
-    Ok((!shapes.is_empty()).then(|| SharedShape::compound(shapes)))
+        let top = post.at + Vec3::Y * (height - radius).max(0.0);
+        Ok(Capsule {
+            a: post.at,
+            b: top,
+            ..capsule(0.0, radius)
+        })
+    });
+    each.collect()
 }
 
 impl World {
@@ -125,7 +130,10 @@ impl World {
         if self.contains(id) {
             return Err(Error::Exists(id));
         }
-        self.insert_ground(id);
+        // It has no shape, but joints can hold on to it.
+        let body = self.stands(id, Kind::Static, Pose::IDENTITY)?;
+        let bodies = vec![(body, Pose::IDENTITY)];
+        self.enter(id, Kind::Static, Pose::IDENTITY, bodies);
         self.grounds.insert(id, BTreeMap::new());
         Ok(())
     }
@@ -139,27 +147,26 @@ impl World {
         tile: &GroundTile,
         at: Vec3,
     ) -> Result<(), Error> {
-        if !crate::shape::finite(at) {
+        if !finite(at) {
             return Err(Error::Invalid("place of a ground tile"));
         }
-        let body = self.ground_body(id)?;
         self.take_ground_tile(id, key)?;
-        let ground = self.ground_collider(id, body, &tile.shape, at, &tile.cover);
+        let mut look = self.usual();
+        look.material = tile.materials[0];
+        let ground = NewCollider {
+            materials: tile.materials.to_vec(),
+            ..look.on(Solid::Height(tile.shape.clone()), Weight::Density(0.0))
+        };
+        let ground = self.ground_body(id, at, &[ground])?;
         let laid = Laid {
             cover: tile.cover.clone(),
             middle: at,
             size: tile.size,
         };
         self.covers.insert(ground, laid);
-        let usual = Cover::Even(Surface::default());
-        let posts = tile.posts.as_ref();
-        let posts = posts.map(|shape| self.ground_collider(id, body, shape, at, &usual));
-        let colliders = [Some(ground), posts];
+        let posts = self.posts(id, &tile.posts, at)?;
         if let Some(tiles) = self.grounds.get_mut(&id) {
-            tiles.insert(key, colliders);
-        }
-        for collider in colliders.into_iter().flatten() {
-            self.refresh(collider);
+            tiles.insert(key, [Some(ground), posts]);
         }
         Ok(())
     }
@@ -173,17 +180,15 @@ impl World {
         posts: &[Post],
         at: Vec3,
     ) -> Result<(), Error> {
-        if !crate::shape::finite(at) {
+        if !finite(at) {
             return Err(Error::Invalid("place of posts"));
         }
-        let shape = upright(posts)?;
-        let body = self.ground_body(id)?;
+        let posts = upright(posts)?;
         let tiles = self.grounds.get_mut(&id).ok_or(Error::Unknown(id))?;
         if let Some(old) = tiles.get_mut(&key).and_then(|tile| tile[1].take()) {
-            self.take_ground_collider(id, old);
+            self.engine.remove_body(old)?;
         }
-        let usual = Cover::Even(Surface::default());
-        let new = shape.map(|shape| self.ground_collider(id, body, &shape, at, &usual));
+        let new = self.posts(id, &posts, at)?;
         if let Some(tiles) = self.grounds.get_mut(&id) {
             let tile = tiles.entry(key).or_default();
             tile[1] = new;
@@ -191,31 +196,44 @@ impl World {
                 tiles.remove(&key);
             }
         }
-        if let Some(new) = new {
-            self.refresh(new);
-        }
         Ok(())
     }
 
-    fn ground_collider(
+    /// How things are that say nothing about it.
+    fn usual(&self) -> Look {
+        let usual = Surface::default();
+        Look {
+            material: material(usual.friction, usual.bounce),
+            filter: self.filter(Layer::default()),
+            sensor: false,
+        }
+    }
+
+    fn posts(&mut self, id: Id, posts: &[Capsule], at: Vec3) -> Result<Option<BodyId>, Error> {
+        if posts.is_empty() {
+            return Ok(None);
+        }
+        let look = self.usual();
+        let shapes = posts.iter().map(|&post| Solid::Capsule(post));
+        let posts = shapes.map(|shape| look.on(shape, Weight::Density(0.0)));
+        let posts: Vec<NewCollider> = posts.collect();
+        self.ground_body(id, at, &posts).map(Some)
+    }
+
+    /// A part of the ground.
+    fn ground_body(
         &mut self,
         id: Id,
-        body: RigidBodyHandle,
-        shape: &SharedShape,
         at: Vec3,
-        cover: &Cover,
-    ) -> ColliderHandle {
-        let usual = BodySpec::new(Shape::Sphere { radius: 1.0 }, BodyType::Static, Vec3::ZERO);
-        let collider = ColliderBuilder::new(shape.clone())
-            // Nothing moves it, and Rapier would add its mass up.
-            .density(0.0)
-            .translation(vector(at))
-            .active_events(ActiveEvents::COLLISION_EVENTS)
-            .collision_groups(self.groups(usual.layer));
-        let collider = cover.onto(collider);
-        let collider = self.rapier.insert_collider(collider, Some(body));
-        self.owners.insert(collider, id);
-        collider
+        colliders: &[NewCollider],
+    ) -> Result<BodyId, Error> {
+        let body = self.stands(id, Kind::Static, Pose::new(at, Quat::IDENTITY))?;
+        if let Err(error) = self.engine.add_colliders(body, colliders) {
+            self.engine.remove_body(body)?;
+            return Err(error.into());
+        }
+        self.part_from_ground(id, body)?;
+        Ok(body)
     }
 
     /// Takes a tile out of the ground. Returns whether there was one.
@@ -224,51 +242,10 @@ impl World {
         let Some(tile) = tiles.remove(&key) else {
             return Ok(false);
         };
-        for collider in tile.into_iter().flatten() {
-            self.take_ground_collider(id, collider);
+        for body in tile.into_iter().flatten() {
+            self.covers.remove(&body);
+            self.engine.remove_body(body)?;
         }
         Ok(true)
-    }
-
-    fn take_ground_collider(&mut self, id: Id, collider: ColliderHandle) {
-        self.wake_neighbours(collider);
-        // What still touches another tile goes on touching the ground.
-        let touched: Vec<Id> = (self.rapier.narrow_phase.contact_pairs_with(collider))
-            .filter_map(|pair| {
-                let other = if pair.collider1 == collider {
-                    pair.collider2
-                } else {
-                    pair.collider1
-                };
-                let left = !self.touches_ground(id, other, collider);
-                self.owners.get(&other).copied().filter(|_| left)
-            })
-            .collect();
-        for other in touched {
-            self.look_again((id, other));
-        }
-        self.rapier.remove_collider(collider);
-        self.owners.remove(&collider);
-        self.covers.remove(&collider);
-    }
-
-    /// Whether something touches a tile of the ground other than `except`.
-    pub(crate) fn touches_ground(
-        &self,
-        id: Id,
-        other: ColliderHandle,
-        except: ColliderHandle,
-    ) -> bool {
-        self.grounds.contains_key(&id)
-            && (self.rapier.narrow_phase.contact_pairs_with(other)).any(|pair| {
-                let tile = if pair.collider1 == other {
-                    pair.collider2
-                } else {
-                    pair.collider1
-                };
-                tile != except
-                    && pair.has_any_active_contact()
-                    && self.owners.get(&tile) == Some(&id)
-            })
     }
 }
