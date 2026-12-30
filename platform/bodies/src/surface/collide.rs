@@ -7,13 +7,15 @@
 use std::cell::RefCell;
 
 use super::Surface;
-use super::seams::{Seams, Verdict};
+use super::height::Height;
+use super::patch::Patch;
+use super::seams::{Ground, Seams, Verdict};
 use super::triangle::{self, Between, Part, Spot, Touch, Triangle, Work, is_own_corner, level};
 use crate::collider::Material;
 use crate::contact::SurfaceContact;
 use crate::hull::Hull;
 use crate::manifold::{Cache, LocalManifold, LocalPoint};
-use crate::math::{Aabb, Pose, Vec3, boxed, square};
+use crate::math::{Aabb, Pose, Quat, Vec3, boxed, square};
 use crate::shape::Shape;
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::tree::within;
@@ -45,6 +47,14 @@ pub fn collide(
     out.clear();
     seen.materials.clear();
     MEMORY.with_borrow_mut(|memory| {
+        if let Surface::Height(ground) = surface
+            && matches!(convex, Shape::Sphere(_) | Shape::Capsule(_))
+            && touches_cells(ground, convex, pose, memory)
+        {
+            // These have been found from where the shape is, but as the ground is turned.
+            let pose = Pose::new(pose.at, Quat::IDENTITY);
+            return join(memory, &pose, surface, seen, out);
+        }
         look_around(surface, convex, pose, seen, memory);
         if !seen.caches.is_empty() {
             touches(surface, convex, pose, seen, memory);
@@ -123,6 +133,24 @@ struct Found {
     plane: usize,
 }
 
+impl Found {
+    /// With the points from `first` to `end`.
+    #[inline(always)]
+    fn new(t: &Triangle, touch: &Touch, first: usize, end: usize) -> Self {
+        Self {
+            normal: touch.normal,
+            front: t.plane.normal,
+            flat: touch.flat,
+            shared: matches!(touch.part, Part::Edge(_) | Part::Corner(_)),
+            triangle: t.number,
+            corners: t.corners,
+            first,
+            count: end - first,
+            plane: 0,
+        }
+    }
+}
+
 /// Touching triangles that become one manifold.
 #[derive(Debug, Clone, Copy)]
 struct OnePlane {
@@ -186,6 +214,64 @@ on_widest! {
         = touches_wide;
 }
 
+on_widest! {
+    /// The same for something round on ground from heights, without any list. False if there are too many
+    /// cells below it.
+    fn touches_cells(ground: &Height, convex: &Shape, pose: &Pose, memory: &mut Memory) -> bool
+        = touches_cells_wide;
+}
+
+#[inline(always)]
+fn touches_cells_wide<W: Wide>(
+    ground: &Height,
+    convex: &Shape,
+    pose: &Pose,
+    memory: &mut Memory,
+) -> bool {
+    let (ends, radius) = match convex {
+        Shape::Sphere(s) => ([s.centre; 2], s.radius),
+        Shape::Capsule(c) => ([c.a, c.b], c.radius),
+        _ => return false,
+    };
+    let ends = ends.map(|p| pose.way(p));
+    let most = radius + SPECULATIVE;
+    let area = Aabb {
+        min: pose.at + ends[0].min(ends[1]) - Vec3::splat(most),
+        max: pose.at + ends[0].max(ends[1]) + Vec3::splat(most),
+    };
+    memory.spots.clear();
+    memory.touches.clear();
+    let bounds = ground.bounds();
+    if area.min.y > bounds.max.y || area.max.y < bounds.min.y {
+        return true;
+    }
+    let Some(patch) = Patch::new::<W>(ground, &area, pose.at) else {
+        return false;
+    };
+    let seams = Seams {
+        ground: &patch,
+        between: &Between::new(&Pose::IDENTITY),
+    };
+    let is_ball = matches!(convex, Shape::Sphere(_));
+    let spots = &mut memory.spots;
+    patch.each_below::<W>(ends, most, |t| {
+        let first = spots.len();
+        let touch = if is_ball {
+            ball_on(&t, &seams, ends[0], radius, spots)
+        } else {
+            capsule_on(&t, &seams, ends, radius, spots)
+        };
+        match touch {
+            Some(touch) => memory
+                .touches
+                .push(Found::new(&t, &touch, first, spots.len())),
+            None => spots.truncate(first),
+        }
+    });
+    drop_doubles(&memory.spots, &mut memory.touches);
+    true
+}
+
 #[inline(always)]
 fn touches_wide<W: Wide>(
     surface: &Surface<'_>,
@@ -196,7 +282,7 @@ fn touches_wide<W: Wide>(
 ) {
     let between = Between::new(pose);
     let seams = Seams {
-        surface: *surface,
+        ground: *surface,
         between: &between,
     };
     in_reach::<W>(surface, convex.bounds(), &between, seen, &mut memory.left);
@@ -208,36 +294,8 @@ fn touches_wide<W: Wide>(
         let t = Triangle::new(&between, *number, &near.there, near.corners);
         let first = spots.len();
         let touch = match convex {
-            Shape::Sphere(s) => {
-                let touch = triangle::sphere(&t, s.centre, s.radius, spots)
-                    .map(|touch| straighten(&t, touch, &mut spots[first..]));
-                touch.filter(|touch| {
-                    let (verdict, owner) = seams.judge(&t, touch.part, touch.normal);
-                    // The neighbour does not see it if its middle is behind that one.
-                    let stays = |e: usize| {
-                        let deep = spots[first..].iter().any(|s| s.gap < -DEEP);
-                        let height = |n: Vec3| n.dot(s.centre - t.corners[e]);
-                        deep && seams.beyond(&t, e).is_some_and(|n| height(n) < 0.0)
-                    };
-                    verdict == Verdict::Keep
-                        || (verdict == Verdict::Leave && owner.is_some_and(stays))
-                })
-            }
-            Shape::Capsule(c) => {
-                let ends = [c.a, c.b];
-                let touch = triangle::capsule(&t, ends, c.radius, cache, spots);
-                touch.and_then(|touch| {
-                    let touch = straighten(&t, touch, &mut spots[first..]);
-                    let (verdict, _) = seams.judge(&t, touch.part, touch.normal);
-                    match settle(verdict, &spots[first..]) {
-                        Verdict::Keep => return Some(touch),
-                        Verdict::Front => {}
-                        Verdict::Leave | Verdict::Drop => return None,
-                    }
-                    spots.truncate(first);
-                    triangle::capsule_on_front(&t, ends, c.radius, spots)
-                })
-            }
+            Shape::Sphere(s) => ball_on(&t, &seams, s.centre, s.radius, spots),
+            Shape::Capsule(c) => capsule_on(&t, &seams, [c.a, c.b], c.radius, spots),
             Shape::Hull(h) => {
                 let touch = triangle::hull::<W>(&t, h, cache, work, spots);
                 touch.and_then(|touch| {
@@ -288,22 +346,59 @@ fn touches_wide<W: Wide>(
             spots.truncate(first);
             continue;
         };
-        memory.touches.push(Found {
-            normal: touch.normal,
-            front: t.plane.normal,
-            flat: touch.flat,
-            shared: matches!(touch.part, Part::Edge(_) | Part::Corner(_)),
-            triangle: t.number,
-            corners: t.corners,
-            first,
-            count: spots.len() - first,
-            plane: 0,
-        });
+        memory
+            .touches
+            .push(Found::new(&t, &touch, first, spots.len()));
     }
     drop_doubles(&memory.spots, &mut memory.touches);
     if let Shape::Hull(hull) = convex {
         drop_what_lies_lower(hull, &memory.spots, &mut memory.touches);
     }
+}
+
+/// Where a ball touches a triangle, if the triangles around it let it push that way.
+#[inline(always)]
+pub(super) fn ball_on<G: Ground>(
+    t: &Triangle,
+    seams: &Seams<'_, G>,
+    centre: Vec3,
+    radius: f32,
+    spots: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let first = spots.len();
+    let touch = triangle::sphere(t, centre, radius, spots)?;
+    let touch = straighten(t, touch, &mut spots[first..]);
+    let (verdict, owner) = seams.judge(t, touch.part, touch.normal);
+    // The neighbour does not see it if its middle is behind that one.
+    let stays = |e: usize| {
+        let deep = spots[first..].iter().any(|s| s.gap < -DEEP);
+        let height = |n: Vec3| n.dot(centre - t.corners[e]);
+        deep && seams.beyond(t, e).is_some_and(|n| height(n) < 0.0)
+    };
+    let keep = verdict == Verdict::Keep || (verdict == Verdict::Leave && owner.is_some_and(stays));
+    keep.then_some(touch)
+}
+
+/// The same for a capsule.
+#[inline(always)]
+pub(super) fn capsule_on<G: Ground>(
+    t: &Triangle,
+    seams: &Seams<'_, G>,
+    ends: [Vec3; 2],
+    radius: f32,
+    spots: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let first = spots.len();
+    let touch = triangle::capsule(t, ends, radius, spots)?;
+    let touch = straighten(t, touch, &mut spots[first..]);
+    let (verdict, _) = seams.judge(t, touch.part, touch.normal);
+    match settle(verdict, &spots[first..]) {
+        Verdict::Keep => return Some(touch),
+        Verdict::Front => {}
+        Verdict::Leave | Verdict::Drop => return None,
+    }
+    spots.truncate(first);
+    triangle::capsule_on_front(t, ends, radius, spots)
 }
 
 fn least(spots: &[Spot]) -> f32 {

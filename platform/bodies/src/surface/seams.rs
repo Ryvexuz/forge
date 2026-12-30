@@ -8,8 +8,7 @@
 //! Follows the rules of Box3D's `mesh_contact.c` (MIT, © Erin Catto). What is beyond an edge comes
 //! from [`Surface::beyond`] and is exact under any scale.
 
-use super::triangle::{Between, Part, Spot, Triangle, exact_normal, level};
-use super::{Surface, normal};
+use super::triangle::{Between, Part, Spot, Triangle, level};
 use crate::math::Vec3;
 use crate::tuning::SLOP;
 
@@ -39,19 +38,28 @@ enum Next {
     Wide(Vec3, Vec3),
 }
 
+/// Triangles that know who is beside them.
+pub trait Ground: Copy {
+    /// Against the clock seen from the front.
+    fn corners(&self, triangle: u32) -> [Vec3; 3];
+    /// Of length one, out of the front.
+    fn normal(&self, triangle: u32) -> Vec3;
+    /// See [`super::Surface::beyond`].
+    fn beyond(&self, triangle: u32, edge: usize) -> Option<(u32, usize)>;
+}
+
 /// A surface as a convex shape next to it sees it.
 #[derive(Debug, Clone, Copy)]
-pub struct Seams<'a> {
-    pub surface: Surface<'a>,
+pub struct Seams<'a, G> {
+    pub ground: G,
     pub between: &'a Between,
 }
 
-impl Seams<'_> {
+impl<G: Ground> Seams<'_, G> {
     /// The normal of the triangle beyond an edge.
     pub fn beyond(&self, t: &Triangle, edge: usize) -> Option<Vec3> {
-        let (other, _) = self.surface.beyond(t.number, edge)?;
-        let normal = exact_normal(&self.surface.corners(other));
-        Some(self.between.back.mul_vec3(normal.into()))
+        let (other, _) = self.ground.beyond(t.here, edge)?;
+        Some(self.between.back.mul_vec3(self.ground.normal(other)))
     }
 
     /// Along the triangle beyond an edge and away from the edge; where the surface ends straight
@@ -64,38 +72,41 @@ impl Seams<'_> {
     }
 
     /// Goes from triangle to triangle around a corner, once around or to both ends of the surface.
-    /// `each` gets a triangle, the number of the corner in it, the edge that is crossed next and what
+    /// `each` gets a triangle and its corners, the number of the corner in it, the edge that is crossed next and what
     /// is there. Stops and returns false as soon as `each` does.
     fn around(
         &self,
         t: &Triangle,
         corner: usize,
-        mut each: impl FnMut(&[Vec3; 3], usize, usize, Next) -> bool,
+        mut each: impl FnMut(u32, &[Vec3; 3], usize, usize, Next) -> bool,
     ) -> bool {
         for step in [0, 2] {
-            let (mut at, mut k) = (t.number, corner);
+            let (mut at, mut k) = (t.here, corner);
             for _ in 0..MOST_AROUND {
-                let p = self.surface.corners(at);
+                let p = self.ground.corners(at);
                 let edge = (k + step) % 3;
-                let Some((next, over_there)) = self.surface.beyond(at, edge) else {
-                    if !each(&p, k, edge, Next::Nothing) {
+                let Some((next, over_there)) = self.ground.beyond(at, edge) else {
+                    if !each(at, &p, k, edge, Next::Nothing) {
                         return false;
                     }
                     break;
                 };
-                let q = self.surface.corners(next);
+                let q = self.ground.corners(next);
                 // The same edge runs the other way over there.
                 let there = (over_there + 1 + step) % 3;
                 let ends_here = q[there] != p[k];
                 let what = if ends_here {
-                    Next::Wide(normal(&q), q[(over_there + 1) % 3] - q[over_there])
+                    Next::Wide(
+                        self.ground.normal(next),
+                        q[(over_there + 1) % 3] - q[over_there],
+                    )
                 } else {
-                    Next::Same(normal(&q))
+                    Next::Same(self.ground.normal(next))
                 };
-                if !each(&p, k, edge, what) {
+                if !each(at, &p, k, edge, what) {
                     return false;
                 }
-                if next == t.number {
+                if next == t.here {
                     return true;
                 }
                 if ends_here {
@@ -111,12 +122,12 @@ impl Seams<'_> {
     /// leans towards the normal.
     fn corner_lets(&self, t: &Triangle, corner: usize, way: Vec3) -> bool {
         let way = self.between.turn.mul_vec3(way);
-        self.around(t, corner, |p, k, _, next| {
+        self.around(t, corner, |at, p, k, _, next| {
             let edges = [p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]];
             let leans = |e: Vec3| way.dot(e) > LEAN * e.length();
             let here = !edges.into_iter().any(leans);
             here && match next {
-                Next::Nothing => way.dot(normal(p)) >= -LEAN,
+                Next::Nothing => way.dot(self.ground.normal(at)) >= -LEAN,
                 Next::Same(_) => true,
                 Next::Wide(_, along) => !leans(along) && !leans(-along),
             }
@@ -126,13 +137,13 @@ impl Seams<'_> {
     /// Whether the surface sticks out at a corner, without any valley that leads to it.
     fn is_peak(&self, t: &Triangle, corner: usize) -> bool {
         let mut bends = false;
-        let no_valley = self.around(t, corner, |p, _, edge, next| {
+        let no_valley = self.around(t, corner, |at, p, _, edge, next| {
             let (Next::Same(other) | Next::Wide(other, _)) = next else {
                 bends = true;
                 return true;
             };
             let along = (p[(edge + 1) % 3] - p[edge]).normalize();
-            let rises = along.cross(other).dot(normal(p));
+            let rises = along.cross(other).dot(self.ground.normal(at));
             bends |= rises < -LEAN;
             rises <= LEAN
         });

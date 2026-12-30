@@ -3,11 +3,11 @@
 use std::sync::Arc;
 
 use super::tests::ground;
-use super::{Mesh, Surface, collide, normal};
+use super::{Height, Mesh, Surface, collide, normal};
 use crate::contact::SurfaceContact;
 use crate::distance::{Cloud, distance};
 use crate::hull::Hull;
-use crate::manifold::{Cache, LocalManifold};
+use crate::manifold::{Cache, LocalManifold, LocalPoint};
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle};
 use crate::shape::{Capsule, Shape, Sphere};
 use crate::tree::tests::Dice;
@@ -363,4 +363,71 @@ fn a_scale_is_the_same_as_other_corners() {
         }
     }
     assert!(touched > 3000, "{touched}");
+}
+
+/// Balls and capsules on ground from heights are looked at in a way of their own. They feel what they
+/// feel on a mesh of the same triangles, also at holes, at the end and far out.
+#[test]
+fn round_things_feel_the_same_on_heights_and_on_a_mesh() {
+    let mut dice = Dice::new(29);
+    let (columns, rows) = (40, 30);
+    let heights: Vec<f32> = (0..columns * rows)
+        .map(|_| match dice.below(40) {
+            0 => f32::NAN,
+            // Flat parts and steep ones.
+            n if n < 20 => 0.0,
+            _ => dice.range(-0.4, 0.4),
+        })
+        .collect();
+    let size = Vec3::new(19.5, 1.0, 17.4);
+    let open = |x: usize, z: usize| (x * 7 + z * 3).is_multiple_of(31);
+    let heights = Height::new(&heights, columns, size)
+        .unwrap()
+        .with_holes(open);
+    let all = heights.bounds();
+    let (mut vertices, mut triangles) = (Vec::new(), Vec::new());
+    heights.each_triangle(&all, |_, corners| {
+        triangles.push([0, 1, 2].map(|i| vertices.len() as u32 + i));
+        vertices.extend(corners);
+    });
+    let mesh = mesh(&vertices, &triangles);
+    let (mesh, ground) = (Surface::of(&mesh).unwrap(), Surface::Height(&heights));
+    let bodies = [
+        ball(0.3),
+        ball(0.05),
+        capsule(Vec3::X * 0.4, 0.25),
+        capsule(Vec3::Y * 0.3, 0.1),
+        // Too long for the few cells. It meets so many planes that some become one, and which one's
+        // normal they get depends on the order of the triangles.
+        capsule(Vec3::X * 1.8, 0.2),
+    ];
+    let mut touching = 0;
+    for i in 0..20_000 {
+        let body = &bodies[i % bodies.len()];
+        let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.0));
+        let at = Vec3::new(dice.range(-10.0, 10.0), 0.0, dice.range(-9.0, 9.0));
+        // From well inside to just above.
+        let up = dice.range(-0.4, 0.35) - lowest(body, turn);
+        let pose = Pose::new(at + Vec3::Y * up, turn);
+        let (one, two) = (touch(&ground, body, &pose), touch(&mesh, body, &pose));
+        touching += usize::from(!two.is_empty());
+        let has = |all: &[LocalManifold], m: &LocalManifold| {
+            all.iter().any(|o| {
+                let same = |p: &LocalPoint| {
+                    let near =
+                        |q: &LocalPoint| (p.at - q.at).length() + (p.gap - q.gap).abs() < 1e-3;
+                    o.points().iter().any(near)
+                };
+                o.count == m.count && o.normal.dot(m.normal) > 0.9999 && m.points().iter().all(same)
+            })
+        };
+        let same = one.len() == two.len() && one.iter().all(|m| has(&two, m));
+        let is_long = i % bodies.len() == bodies.len() - 1;
+        let (deep, too) = (least(&one), least(&two));
+        assert!(
+            (same || is_long) && (deep == too || (deep - too).abs() < 1e-4),
+            "{i}: {body:?} at {pose:?}: {one:?} but on the mesh {two:?}"
+        );
+    }
+    assert!(touching > 5000, "{touching}");
 }
