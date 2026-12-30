@@ -22,6 +22,15 @@ const HIT: u8 = 8;
 /// pushes it less than would give it that speed, wakes only this one.
 const GENTLY: f32 = 4.0;
 
+/// What a step finds out about a contact while it works out where that touches.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Seen {
+    /// See [`crate::solver::brief`].
+    pub brief: u32,
+    /// Such as [`NEWS`].
+    pub changed: u8,
+}
+
 /// Which of its bodies rest although a contact is not what it was when they lay down.
 pub(super) fn roused(contact: &Contact, bodies: [&Body; 2], substeps: u32) -> u8 {
     if contact.flags & flag::RESTED == 0 {
@@ -246,10 +255,10 @@ impl World {
         }
     }
 
-    /// Goes through what `changed` says of the contacts in `which`, in the order of their numbers.
-    pub(super) fn settle(&mut self, which: &[u32], changed: &[u8]) {
+    /// Goes through what was `seen` of the contacts in `which`, in the order of their numbers.
+    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen]) {
         self.begun.clear();
-        for (&index, &changed) in which.iter().zip(changed) {
+        for (&index, &Seen { changed, .. }) in which.iter().zip(seen) {
             if changed == 0 {
                 continue;
             }

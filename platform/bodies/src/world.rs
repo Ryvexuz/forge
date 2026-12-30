@@ -251,6 +251,11 @@ impl World {
         &self.config
     }
 
+    /// Others compute from now on. That changes nothing else.
+    pub fn set_pool(&mut self, pool: Pool) {
+        self.config.pool = pool;
+    }
+
     /// Wakes everything, because everything falls another way.
     pub fn set_gravity(&mut self, gravity: Vec3) -> Result<(), Error> {
         need(gravity.is_finite(), "gravity")?;

@@ -34,6 +34,30 @@ pub trait Wide: Copy {
     /// Rows to columns.
     fn turn(rows: [Self; 8]) -> [Self; 8];
 
+    /// Reads eight rows from anywhere and turns them into columns.
+    ///
+    /// # Safety
+    /// Each of `rows` points to eight numbers that nobody changes meanwhile.
+    #[inline(always)]
+    unsafe fn read_columns(rows: [*const [f32; 8]; 8]) -> [Self; 8] {
+        // SAFETY: the caller promises that they are there.
+        Self::turn(rows.map(|row| Self::from_array(unsafe { *row })))
+    }
+
+    /// Turns columns into rows and writes those that `which` has a bit for.
+    ///
+    /// # Safety
+    /// Each of these `rows` points to eight numbers that nobody else reads or writes meanwhile.
+    #[inline(always)]
+    unsafe fn write_rows(columns: [Self; 8], rows: [*mut [f32; 8]; 8], which: u8) {
+        for (i, (row, to)) in Self::turn(columns).into_iter().zip(rows).enumerate() {
+            if which >> i & 1 != 0 {
+                // SAFETY: the caller promises that they are there and nobody else's.
+                unsafe { *to = row.to_array() };
+            }
+        }
+    }
+
     #[inline(always)]
     fn zero() -> Self {
         Self::all(0.0)
@@ -564,6 +588,62 @@ mod x86 {
                 })
             }
         }
+
+        // Halves that are put together while they are read need a third fewer shuffles than whole
+        // rows, and processors do few of those at once.
+        #[inline(always)]
+        unsafe fn read_columns(rows: [*const [f32; 8]; 8]) -> [Self; 8] {
+            // SAFETY: as in `all`; the caller promises that the rows are there, and `at` is 0 or 4.
+            let half = |i: usize, at: usize| unsafe {
+                let low = _mm_loadu_ps(rows[i].cast::<f32>().add(at));
+                let high = _mm_loadu_ps(rows[i + 4].cast::<f32>().add(at));
+                _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(low), high)
+            };
+            let [a, b, c, d] = turn_halves([half(0, 0), half(1, 0), half(2, 0), half(3, 0)]);
+            let [e, f, g, h] = turn_halves([half(0, 4), half(1, 4), half(2, 4), half(3, 4)]);
+            [a, b, c, d, e, f, g, h].map(Self)
+        }
+
+        #[inline(always)]
+        unsafe fn write_rows(columns: [Self; 8], rows: [*mut [f32; 8]; 8], which: u8) {
+            let [a, b, c, d, e, f, g, h] = columns.map(|c| c.0);
+            let first = turn_halves([a, b, c, d]);
+            let second = turn_halves([e, f, g, h]);
+            for i in 0..4 {
+                if which >> i & 1 != 0 {
+                    let to = rows[i].cast::<f32>();
+                    // SAFETY: as in `all`; the caller promises that the row is there and theirs.
+                    unsafe {
+                        _mm_storeu_ps(to, _mm256_castps256_ps128(first[i]));
+                        _mm_storeu_ps(to.add(4), _mm256_castps256_ps128(second[i]));
+                    }
+                }
+                if which >> (i + 4) & 1 != 0 {
+                    let to = rows[i + 4].cast::<f32>();
+                    // SAFETY: as above.
+                    unsafe {
+                        _mm_storeu_ps(to, _mm256_extractf128_ps::<1>(first[i]));
+                        _mm_storeu_ps(to.add(4), _mm256_extractf128_ps::<1>(second[i]));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Turns four times four numbers in the lower halves, and as many in the upper ones.
+    #[inline(always)]
+    fn turn_halves([a, b, c, d]: [__m256; 4]) -> [__m256; 4] {
+        // SAFETY: only [`Avx2`] uses it, and where that exists the processor can do this.
+        unsafe {
+            let (ab, ab2) = (_mm256_unpacklo_ps(a, b), _mm256_unpackhi_ps(a, b));
+            let (cd, cd2) = (_mm256_unpacklo_ps(c, d), _mm256_unpackhi_ps(c, d));
+            [
+                _mm256_shuffle_ps::<0x44>(ab, cd),
+                _mm256_shuffle_ps::<0xEE>(ab, cd),
+                _mm256_shuffle_ps::<0x44>(ab2, cd2),
+                _mm256_shuffle_ps::<0xEE>(ab2, cd2),
+            ]
+        }
     }
 
     impl Wide for Sse2 {
@@ -833,6 +913,33 @@ mod tests {
             );
         }
         out
+    }
+
+    /// Reads rows as columns, changes them, and writes most of them back.
+    #[inline(always)]
+    fn there_and_back<W: Wide>(rows: &mut [[f32; 8]; 8]) {
+        let from = std::array::from_fn(|i| std::ptr::from_ref(&rows[i]));
+        // SAFETY: they are borrowed.
+        let columns = unsafe { W::read_columns(from) }.map(|c| c.mul(W::all(3.0)));
+        let to = std::array::from_fn(|i| std::ptr::from_mut(&mut rows[i]));
+        // SAFETY: they are borrowed for this alone.
+        unsafe { W::write_rows(columns, to, 0b1011_0110) };
+    }
+
+    on_widest! { fn there_and_back_widest(rows: &mut [[f32; 8]; 8]) = there_and_back; }
+
+    #[test]
+    fn rows_are_read_as_columns_and_written_as_rows() {
+        let rows: [[f32; 8]; 8] =
+            std::array::from_fn(|i| std::array::from_fn(|j| (i * 8 + j) as f32));
+        for with in [With::Widest, With::Less, With::None] {
+            let mut all = rows;
+            run_with(with, || there_and_back_widest(&mut all));
+            for (i, (now, then)) in all.iter().zip(&rows).enumerate() {
+                let times = if 0b1011_0110 >> i & 1 != 0 { 3.0 } else { 1.0 };
+                assert_eq!(*now, then.map(|v| v * times), "row {i} with {with:?}");
+            }
+        }
     }
 
     on_widest! { fn widest(a: &[f32; 8], b: &[f32; 8]) -> Vec<u32> = everything; }

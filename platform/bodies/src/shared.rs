@@ -74,6 +74,17 @@ impl<'a, T> Shared<'a, T> {
         unsafe { &mut *(*self.start.add(i)).get() }
     }
 
+    /// Where an element is. Using it needs what [`Self::get`] or [`Self::get_mut`] need.
+    ///
+    /// # Safety
+    /// `i` is below [`Self::len`].
+    #[inline(always)]
+    pub unsafe fn place(&self, i: usize) -> *mut T {
+        debug_assert!(i < self.len);
+        // SAFETY: the caller promises that it is there.
+        unsafe { self.start.add(i).cast_mut().cast() }
+    }
+
     /// All of them, to read.
     ///
     /// # Safety

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::contacts::{NEWS, near, roused};
+use super::contacts::{NEWS, Seen, near, roused};
 use super::joints::held_apart;
 use super::*;
 use crate::contact::flag as contact;
@@ -26,7 +26,7 @@ const SPLIT: usize = 1000;
 #[derive(Debug, Default)]
 pub(super) struct Scratch {
     contacts: Vec<u32>,
-    changed: Vec<u8>,
+    changed: Vec<Seen>,
     bodies: Vec<Finished>,
     left: Vec<u32>,
     done: Vec<()>,
@@ -145,6 +145,9 @@ impl World {
         self.sort_awake();
         self.find_resting(&mut scratch.resting);
         self.times.settle = clock.lap();
+        let briefs = scratch.changed.iter().map(|seen| seen.brief);
+        let briefs = scratch.contacts.iter().copied().zip(briefs);
+        scratch.solver.tell(self.contacts.len(), briefs);
         solver::solve(Solving {
             step: &step,
             pool: &self.config.pool,
@@ -199,7 +202,10 @@ impl World {
                 if one.flags & (holds | contact::SENSOR) == holds {
                     changed |= HOLDS;
                 }
-                changed
+                Seen {
+                    brief: solver::brief(one),
+                    changed,
+                }
             },
         );
         self.hide_seams(scratch);
@@ -211,6 +217,7 @@ impl World {
         let on = &mut scratch.left;
         on.clear();
         for (&index, changed) in scratch.contacts.iter().zip(&mut scratch.changed) {
+            let changed = &mut changed.changed;
             if *changed & HOLDS != 0 {
                 *changed &= !HOLDS;
                 let [a, b] = self.contacts[index as usize].bodies;

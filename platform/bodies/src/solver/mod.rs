@@ -33,6 +33,7 @@ pub(crate) use moves::free_to_turn;
 use plain::Plain;
 use sym::Sym;
 use team::{Lead, Mark};
+pub use wide::brief;
 
 /// A body that was stopped on its way in stands this far off what stopped it, so that it is held but
 /// not pushed back…
@@ -93,7 +94,8 @@ pub struct Scratch {
     before: Vec<Before>,
     /// Places among the awake, by the index of the body. [`NONE`] outside of a step.
     places: Vec<u32>,
-    /// By the index of the contact, see [`wide::brief`].
+    /// By the index of the contact, see [`Self::tell`]. Zero for what is not known. Nothing is known
+    /// after a step.
     briefs: Vec<u32>,
     colours: Vec<wide::Colour>,
     joint_groups: joints::Store,
@@ -135,6 +137,17 @@ impl Times {
 }
 
 impl Scratch {
+    /// Tells what [`brief`] says of some of the contacts, by their indices, as they are when they are
+    /// solved next. Whoever has just worked on them knows it for nothing. The solver looks at the
+    /// others by itself.
+    pub fn tell(&mut self, contacts: usize, briefs: impl Iterator<Item = (u32, u32)>) {
+        self.briefs.clear();
+        resize(&mut self.briefs, contacts);
+        for (contact, brief) in briefs {
+            self.briefs[contact as usize] = brief;
+        }
+    }
+
     /// Of the last step.
     pub fn times(&self) -> &Times {
         &self.times
@@ -304,12 +317,17 @@ impl Run<'_> {
                     } else {
                         &colour.surfaces
                     };
-                    for i in range.clone() {
-                        if let Some(&later) = list.get(i + 8) {
-                            fetch(self.contacts.get(later as usize));
+                    for &contact in &list[range] {
+                        let brief = self.briefs.get_mut(contact as usize);
+                        // What touches always has a manifold, so zero is for what is not known.
+                        if *brief == 0 {
+                            *brief = wide::brief(self.contacts.get(contact as usize));
                         }
-                        let contact = list[i] as usize;
-                        *self.briefs.get_mut(contact) = wide::brief(self.contacts.get(contact));
+                        debug_assert_eq!(
+                            *brief << 1,
+                            wide::brief(self.contacts.get(contact as usize)) << 1,
+                            "the caller knows something else of a contact"
+                        );
                     }
                 }
                 (Of::Colour, _) => {
@@ -397,7 +415,7 @@ impl Run<'_> {
                 match stage {
                     Stage::Begin => {
                         if let Some(&later) = self.awake.get(place + 4) {
-                            fetch(self.bodies.get(later as usize));
+                            fetch(self.bodies.get(later as usize), 0..BODY_LINES);
                         }
                         let new = moves::begin(self.bodies.get(index), self.step);
                         *state = new.0;
@@ -438,6 +456,9 @@ impl Run<'_> {
                         before.spin += state.spin - spin;
                     }
                     Stage::End => {
+                        if let Some(&later) = self.awake.get(place + 4) {
+                            fetch(self.bodies.get(later as usize), 0..BODY_LINES);
+                        }
                         moves::end(self.bodies.get_mut(index), state);
                         *self.places.get_mut(index) = NONE;
                     }
@@ -495,14 +516,17 @@ impl Run<'_> {
     }
 }
 
-/// Asks for a body that is needed soon.
+/// What a body is long.
+const BODY_LINES: usize = size_of::<Body>().div_ceil(64);
+
+/// Asks for some lines, of 64 bytes, of what is needed soon.
 #[inline(always)]
-fn fetch<T>(thing: &T) {
+fn fetch<T>(thing: &T, lines: Range<usize>) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
         let start: *const i8 = std::ptr::from_ref(thing).cast();
-        for line in 0..size_of::<T>().div_ceil(64) {
+        for line in lines {
             // SAFETY: SSE belongs to x86-64, and asking for memory in advance does nothing else.
             unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(64 * line)) };
         }
@@ -549,6 +573,7 @@ pub fn solve(solving: Solving) {
         scratch,
     } = solving;
     if awake.is_empty() || step.h <= 0.0 {
+        scratch.briefs.clear();
         return;
     }
     let Scratch {
@@ -662,6 +687,7 @@ pub fn solve(solving: Solving) {
     for &index in resting {
         places[index as usize] = NONE;
     }
+    briefs.clear();
 }
 
 /// Fewer bodies, contacts and joints than this are solved by the thread that asks.

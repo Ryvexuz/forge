@@ -176,6 +176,9 @@ pub struct Touch {
     middle: Eight3,
     /// From the second centre to the first.
     between: Eight3,
+    /// How gaps have changed since the step began, see [`Shift`]. [`hold`] works it out, and it stays
+    /// right until bodies move again.
+    shift: [Eight; 3],
     /// How a push at the middle and turns about the two directions along change the speed at the
     /// middle and the tilting.
     tilt: Eight6,
@@ -359,6 +362,13 @@ impl Colour {
     }
 }
 
+/// Asks for what the solver needs of a contact.
+#[inline(always)]
+fn fetch_contact(contact: &Contact) {
+    fetch(contact, 0..1);
+    fetch(contact, 2..6);
+}
+
 /// How many eights [`Colour::arrange`] makes of two lists.
 pub fn heads(contacts: &[u32], surfaces: &[u32]) -> usize {
     contacts.len().div_ceil(LANES) + surfaces.len().div_ceil(LANES)
@@ -390,24 +400,15 @@ struct Moved8<W> {
 const _: () = assert!(size_of::<State>() == 2 * size_of::<Eight>());
 const _: () = assert!(size_of::<Weight>() == size_of::<Eight>());
 
-/// Turns eight times eight numbers into columns.
-///
-/// # Safety
-/// Each of `rows` points to eight numbers that nobody changes meanwhile.
-#[inline(always)]
-unsafe fn columns<W: Wide>(rows: [*const [f32; LANES]; LANES]) -> [W; LANES] {
-    // SAFETY: the caller promises that they are there.
-    W::turn(rows.map(|row| W::from_array(unsafe { *row })))
-}
-
 /// # Safety
 /// The places are those of states, and nobody changes these meanwhile.
 #[inline(always)]
 unsafe fn gather<W: Wide>(states: Shared<State>, places: &[u32; LANES]) -> Bodies8<W> {
     // SAFETY: the caller promises that they are there. A state is sixteen numbers of four bytes, of
     // which any bits are an `f32`.
-    let [x, y, z, mass, i, j, k, flags] =
-        unsafe { columns(places.map(|p| std::ptr::from_ref(states.get(p as usize)).cast())) };
+    let [x, y, z, mass, i, j, k, flags] = unsafe {
+        W::read_columns(places.map(|p| std::ptr::from_ref(states.get(p as usize)).cast()))
+    };
     Bodies8 {
         velocity: Wide3::new(x, y, z),
         mass,
@@ -422,7 +423,7 @@ unsafe fn gather<W: Wide>(states: Shared<State>, places: &[u32; LANES]) -> Bodie
 unsafe fn gather_moved<W: Wide>(states: Shared<State>, places: &[u32; LANES]) -> Moved8<W> {
     // SAFETY: as in `gather`; this is the second half of each.
     let [x, y, z, _, i, j, k, w] = unsafe {
-        columns(places.map(|p| {
+        W::read_columns(places.map(|p| {
             let state: *const [f32; LANES] = std::ptr::from_ref(states.get(p as usize)).cast();
             state.add(1)
         }))
@@ -446,24 +447,23 @@ unsafe fn scatter<W: Wide>(
     bodies: &Bodies8<W>,
 ) {
     let (v, s) = (bodies.velocity, bodies.spin);
-    let rows = W::turn([v.x, v.y, v.z, bodies.mass, s.x, s.y, s.z, bodies.flags]);
-    for (lane, row) in rows.into_iter().enumerate() {
-        if pushed >> lane & 1 != 0 {
-            // SAFETY: the caller promises that it is there and nobody else's. Mass and flags get the
-            // bits that they had.
-            unsafe {
-                let state = std::ptr::from_mut(states.get_mut(places[lane] as usize));
-                *state.cast() = row.to_array();
-            }
-        }
+    let columns = [v.x, v.y, v.z, bodies.mass, s.x, s.y, s.z, bodies.flags];
+    // SAFETY: the caller promises that those with a bit are there and nobody else's. The addresses of
+    // the others are only worked out. Mass and flags get the bits that they had.
+    unsafe {
+        let rows = places.map(|p| states.place(p as usize).cast());
+        W::write_rows(columns, rows, pushed);
     }
 }
 
+/// # Safety
+/// The places are below the length of `weights`.
 #[inline(always)]
-fn inertias<W: Wide>(weights: &[Weight], places: &[u32; LANES]) -> Sym8<W> {
-    // SAFETY: a weight is eight numbers of four bytes, and they are borrowed.
+unsafe fn inertias<W: Wide>(weights: &[Weight], places: &[u32; LANES]) -> Sym8<W> {
+    debug_assert!(places.iter().all(|&p| (p as usize) < weights.len()));
+    // SAFETY: the caller promises that they are there. A weight is eight numbers of four bytes.
     let [xx, xy, xz, yy, yz, zz, _, _] =
-        unsafe { columns(places.map(|p| std::ptr::from_ref(&weights[p as usize]).cast())) };
+        unsafe { W::read_columns(places.map(|p| weights.as_ptr().add(p as usize).cast())) };
     Sym8 {
         xx,
         xy,
@@ -497,7 +497,8 @@ impl<W: Wide> Both<W> {
     /// Nobody changes the bodies of `head` meanwhile.
     #[inline(always)]
     unsafe fn read(head: &Head, states: Shared<State>, weights: &[Weight]) -> Self {
-        // SAFETY: a head has places of states only, and the caller promises the rest.
+        // SAFETY: a head has places of states only, of which each has a weight, and the caller
+        // promises the rest.
         unsafe {
             Self {
                 a: gather(states, &head.states[0]),
@@ -641,6 +642,19 @@ impl<W: Wide> Shift<W> {
     }
 
     #[inline(always)]
+    fn known(touch: &Touch) -> Self {
+        let [all, x, y] = touch.shift.map(|v| v.get());
+        Self { all, x, y }
+    }
+
+    #[inline(always)]
+    fn note(&self, touch: &mut Touch) {
+        for (to, v) in touch.shift.iter_mut().zip([self.all, self.x, self.y]) {
+            to.set(v);
+        }
+    }
+
+    #[inline(always)]
     fn gap(&self, spot: &Spot, x: W, y: W) -> W {
         let shift = self.x.mul(x).add(self.y.mul(y));
         spot.gap.get::<W>().add(self.all).add(shift)
@@ -756,8 +770,6 @@ unsafe fn push_wide<W: Wide>(
         unsafe {
             let head = work.heads.get(i);
             let mut both = Both::<W>::read(head, states, weights);
-            let moved_a = gather_moved::<W>(states, &head.states[0]);
-            let moved_b = gather_moved::<W>(states, &head.states[1]);
             // What touches something fixed is held more firmly.
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let [rate, mass, lets_go]: [W; 3] =
@@ -766,7 +778,7 @@ unsafe fn push_wide<W: Wide>(
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
                 let mut tilt = Tilt::new(touch, &both);
-                let shift = Shift::new(touch, &tilt, &moved_a, &moved_b);
+                let shift = Shift::<W>::known(touch);
                 let matrix = touch.tilt.get();
                 for spot in spots {
                     let (x, y, old) = (spot.x.get(), spot.y.get(), spot.push.get::<W>());
@@ -824,6 +836,7 @@ unsafe fn hold_wide<W: Wide>(
                 let (touch, spots) = touch(work, head, t, &mut next);
                 let mut tilt = Tilt::new(touch, &both);
                 let shift = Shift::new(touch, &tilt, &moved_a, &moved_b);
+                shift.note(touch);
                 let matrix = touch.tilt.get();
                 let (mut pushed, mut levers) = (zero, zero);
                 for spot in spots {
@@ -918,8 +931,6 @@ unsafe fn bounce_wide<W: Wide>(
                 continue;
             }
             let mut both = Both::<W>::read(head, states, weights);
-            let moved_a = gather_moved::<W>(states, &head.states[0]);
-            let moved_b = gather_moved::<W>(states, &head.states[1]);
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -927,7 +938,7 @@ unsafe fn bounce_wide<W: Wide>(
                 let part: W = fly.bounce.get();
                 let any = zero.less(part);
                 let mut tilt = Tilt::new(touch, &both);
-                let shift = Shift::new(touch, &tilt, &moved_a, &moved_b);
+                let shift = Shift::<W>::known(touch);
                 let matrix = touch.tilt.get();
                 for ((spot, met), bounced) in spots.iter_mut().zip(&fly.speed).zip(&mut fly.bounced)
                 {
@@ -1010,7 +1021,7 @@ unsafe fn prepare_wide<W: Wide>(
             let order = &work.order[i];
             if let Some(later) = work.order.get(i + 2) {
                 for &c in later.iter().filter(|&&c| c != NONE) {
-                    fetch(contacts.get(c as usize));
+                    fetch_contact(contacts.get(c as usize));
                 }
             }
             let head = work.heads.get_mut(i);
@@ -1067,7 +1078,7 @@ unsafe fn prepare_wide<W: Wide>(
 
                 // The first eight numbers of a manifold.
                 let [nx, ny, nz, twist, fx, fy, fz, _] =
-                    columns(manifolds.map(|m| std::ptr::from_ref(m).cast()));
+                    W::read_columns(manifolds.map(|m| std::ptr::from_ref(m).cast()));
                 let normal = Wide3::new(nx, ny, nz);
                 let friction = Wide3::new(fx, fy, fz);
                 let counts = W::from_array(manifolds.map(|m| m.count as f32));
@@ -1080,7 +1091,7 @@ unsafe fn prepare_wide<W: Wide>(
                 for (p, spot) in spots.iter_mut().enumerate() {
                     // The first eight numbers of a point.
                     let [ax, ay, az, gap, bx, by, bz, push] =
-                        columns(manifolds.map(|m| std::ptr::from_ref(&m.points[p]).cast()));
+                        W::read_columns(manifolds.map(|m| std::ptr::from_ref(&m.points[p]).cast()));
                     let is = W::all(p as f32).less(counts);
                     let a = Wide3::new(ax, ay, az);
                     if p == 0 {
@@ -1108,6 +1119,7 @@ unsafe fn prepare_wide<W: Wide>(
                 touch.belt[0].set(belt.dot(first));
                 touch.belt[1].set(belt.dot(second));
                 touch.twist.set(twist);
+                touch.shift = [Eight::default(); 3];
 
                 // How the bodies answer to a push at the middle and to turns about the directions
                 // along: each with the arms that it turns them by.
@@ -1226,7 +1238,7 @@ pub unsafe fn store(work: Work, which: Range<usize>, contacts: Shared<Contact>) 
         unsafe {
             if let Some(later) = work.order.get(i + 2) {
                 for &c in later.iter().filter(|&&c| c != NONE) {
-                    fetch(contacts.get(c as usize));
+                    fetch_contact(contacts.get(c as usize));
                 }
             }
             let head = work.heads.get(i);

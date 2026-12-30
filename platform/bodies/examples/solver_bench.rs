@@ -22,14 +22,11 @@ use threads::Pool;
 
 type Any<T> = Result<T, Box<dyn std::error::Error>>;
 
-fn build(scene: &Scene, threads: usize) -> Any<World> {
+fn build(scene: &Scene) -> Any<World> {
     let mut world = World::new(Config {
         gravity: Vec3::new(0.0, GRAVITY, 0.0),
-        pool: if threads > 1 {
-            Pool::new(threads)
-        } else {
-            Pool::one()
-        },
+        // Only until it is measured.
+        pool: Pool::new(6),
         sleep: false,
         ..Config::default()
     })?;
@@ -86,11 +83,16 @@ fn main() -> Any<()> {
         } else {
             Scene::build(name).ok_or("no such scene")?
         };
+        let mut settled = build(&scene)?;
+        for _ in 0..skip {
+            settled.step(scene.dt)?;
+        }
         for threads in threads.split(',') {
-            let mut world = build(&scene, threads.parse()?)?;
-            for _ in 0..skip {
-                world.step(scene.dt)?;
-            }
+            let mut world = settled.clone();
+            world.set_pool(match threads.parse()? {
+                0 | 1 => Pool::one(),
+                many => Pool::new(many),
+            });
             let mut parts: Vec<(&str, Vec<f32>)> = vec![("solve", Vec::new())];
             parts.extend(
                 world
