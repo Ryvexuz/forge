@@ -6,6 +6,7 @@
 Run it again after any file of the project has changed, because levels hold sizes and hashes.
 """
 
+import json
 import math
 import random
 import sys
@@ -31,6 +32,58 @@ def materials():
     instance(folder, "cinders", "gravel", tint=[0.45, 0.42, 0.42], scale=1.6)
     instance(folder, "sooted_bricks", "bricks", tint=[0.95, 0.72, 0.62], dirt=0.5, foot=0.9)
     instance(folder, "grey", "concrete", tint=[0.72, 0.66, 0.58], dirt=0.5, foot=0.45)
+    fire_materials(folder)
+
+
+def fire_materials(folder):
+    """The coal in the furnace and the brick around it. `heat` goes from 0 to 1, and scripts/furnace.luau sets it."""
+    heat = {"name": "heat", "type": "number", "value": 0.7, "range": [0, 1], "about": "How hot the fire is"}
+    coals = {
+        "format": "material", "version": 1,
+        "parameters": [heat, {"name": "strength", "type": "number", "value": 2.2, "range": [0, 40], "about": "How bright it is at its hottest"}],
+        "nodes": [
+            {"id": 1, "kind": "parameter", "at": [-1000, 0], "set": {"name": "heat"}},
+            {"id": 2, "kind": "parameter", "at": [-1000, 132], "set": {"name": "strength"}},
+            {"id": 3, "kind": "position", "at": [-1500, 264], "set": {"in": "model"}},
+            {"id": 4, "kind": "time", "at": [-1500, 396], "set": {"speed": 0.07}},
+            {"id": 5, "kind": "add", "at": [-1250, 264], "in": {"a": "3", "b": "4"}},
+            {"id": 6, "kind": "noise", "name": "Where It Burns", "at": [-1000, 264], "set": {"scale": 2.4, "detail": 3, "style": "gradient"}, "in": {"position": "5"}},
+            {"id": 7, "kind": "noise", "name": "Grain", "at": [-1000, 396], "set": {"scale": 14, "detail": 2, "style": "gradient"}, "in": {"position": "3"}},
+            {"id": 8, "kind": "code", "name": "Embers", "at": [-500, 0], "set": {
+                "takes": "heat number, strength number, burns number, grain number", "gives": "color",
+                "code": "let under = 0.5 - 0.5 * at.normal.y;\n"
+                        "let breath = 0.06 * sin(at.seconds * 2.3 + burns * 14.0);\n"
+                        "let t = clamp(heat * 1.15 + (burns - 0.5) * 2.4 + (grain - 0.5) * 1.1 + under * 0.4 + breath - 0.55, 0.0, 1.2);\n"
+                        "let alive = mix(0.12, 1.0, smoothstep(0.0, 0.2, heat));\n"
+                        "return vec4<f32>(vec3<f32>(1.0, 0.035 + 0.36 * t * t, 0.002 + 0.09 * t * t * t) * (strength * alive * t * t * (0.25 + 0.75 * t)), 1.0);"},
+             "in": {"heat": "1", "strength": "2", "burns": "6", "grain": "7"}},
+            {"id": 9, "kind": "code", "name": "Ash", "at": [-500, 264], "set": {
+                "takes": "heat number, burns number, grain number", "gives": "color",
+                "code": "let ash = smoothstep(0.35, 0.95, at.normal.y) * smoothstep(0.42, 0.62, grain) * (1.0 - 0.4 * heat);\n"
+                        "return vec4<f32>(mix(vec3<f32>(0.022, 0.021, 0.022), vec3<f32>(0.10, 0.092, 0.088), ash), 1.0);"},
+             "in": {"heat": "1", "burns": "6", "grain": "7"}},
+            {"id": 10, "kind": "bump", "at": [-250, 264], "set": {"strength": 0.02}, "in": {"height": "7"}},
+        ],
+        "output": {"at": [0, 0], "set": {"roughness": 0.85}, "in": {"color": "9", "normal": "10", "glow": "8"}},
+    }
+    lining = {
+        "format": "material", "version": 1, "parameters": [heat],
+        "nodes": [
+            {"id": 1, "kind": "parameter", "at": [-750, 132], "set": {"name": "heat"}},
+            {"id": 2, "kind": "own", "at": [-750, 0]},
+            {"id": 3, "kind": "position", "at": [-1000, 264], "set": {"in": "model"}},
+            {"id": 4, "kind": "noise", "at": [-750, 264], "set": {"scale": 1.7, "detail": 3, "style": "gradient"}, "in": {"position": "3"}},
+            {"id": 5, "kind": "code", "name": "Hot Brick", "at": [-250, 132], "set": {
+                "takes": "heat number, brick color, spots number", "gives": "color",
+                "code": "let low = clamp(1.25 - (at.local.y - 0.5) / 2.2, 0.0, 1.0);\n"
+                        "let t = clamp(heat * 1.2 * low + (spots - 0.5) * 0.5 - 0.2, 0.0, 1.0);\n"
+                        "return vec4<f32>(vec3<f32>(1.0, 0.10 + 0.22 * t, 0.01 + 0.04 * t) * brick.rgb * (5.0 * t * t), 1.0);"},
+             "in": {"heat": "1", "brick": "2.color", "spots": "4"}},
+        ],
+        "output": {"at": [0, 0], "in": {"color": "2.color", "metallic": "2.metallic", "roughness": "2.roughness", "normal": "2.normal", "glow": "5", "occlusion": "2.occlusion"}},
+    }
+    for name, made in (("coals", coals), ("lining", lining)):
+        (folder / f"{name}.bsmat").write_text(json.dumps(made, indent=2) + "\n")
 
 
 def looks(level, night, evening=False):
@@ -67,7 +120,7 @@ def scenery(level):
                  ("Back", 1, ["position 0 0 -3.1", solid(5, 5, 0.4)]))
 
     e("Ground", (0, 0, 0), 0, 'model @models/ground.glb material @materials/setts.bsmat on "setts" material @materials/cinders.bsmat on "slag"', "collider box 66 1 60 static friction 0.8 offset 0 -0.5 0")
-    e("Furnace", (0, 0, 0), 0, 'model @models/furnace.glb animation "work"', "collider mesh @models/furnace_solid.glb static friction 0.6", "script @scripts/furnace.luau", "tags furnace")
+    e("Furnace", (0, 0, 0), 0, 'model @models/furnace.glb animation "work" material @materials/coals.bsmat on "coals" material @materials/lining.bsmat on "lining"', "collider mesh @models/furnace_solid.glb static friction 0.6", "script @scripts/furnace.luau", "tags furnace")
     e("Hall sound", (0, 2, 0), 0, "reverb box 28 9 24 decay 1.5 damping 0.45 wet 0.32 fade 4")
 
     # The high wall. Gates: north and south in the middle, west at the rails, east in the north.
@@ -272,9 +325,10 @@ def menu():
 
 
 def fire_light(level):
-    """In front of both mouths of the furnace. Its script makes them as bright as the fire."""
+    """In front of both mouths of the furnace, and in it. Its script makes them as bright as the fire."""
     for z in (-3.6, 3.6):
         level.entity("Fire light", (0, 1.3, z), 0, "light point 14 color 1 0.42 0.12 intensity 36", "tags fire_light")
+    level.entity("Hearth light", (0, 1.75, 0), 0, "light point 3.2 color 1 0.36 0.09 intensity 12", "tags hearth_light")
 
 
 def everything(level, ui_only=False):
@@ -283,7 +337,7 @@ def everything(level, ui_only=False):
     for picture in ["logo", "edges"] + [p.stem for p in sorted((HERE / "textures").glob("icon_*.png"))]:
         level.use(f"textures/{picture}.png")
     for effect in sorted((HERE / "effects").glob("*.bsfx")):
-        if not ui_only or effect.stem in ("mouth_fire", "throat_fire", "alarm_smoke", "strong_sparks"):
+        if not ui_only or effect.stem in ("hearth_fire", "mouth_fire", "mouth_licks", "smoulder", "throat_fire", "alarm_smoke", "strong_sparks"):
             level.use(f"effects/{effect.name}")
 
 

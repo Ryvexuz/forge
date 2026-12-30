@@ -25,7 +25,7 @@ beside this file make them from nothing but numbers.
 
 | Files | Made by |
 |---|---|
-| `textures/` | `make_textures.py`, `make_pictures.py` |
+| `textures/` | `make_textures.py`, `make_pictures.py`, and `make_fire.py` for `roar.png` |
 | `models/worker_*.glb` | `make_workers.py`, `figures.py`, with files of Rocketbox |
 | `props/` | `take_props.py`, with files of Poly Haven |
 | the other `models/` | `make_models.py`, `shapes.py` |

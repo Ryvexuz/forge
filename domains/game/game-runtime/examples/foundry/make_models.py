@@ -42,10 +42,17 @@ LEATHER = Look("leather", (0.24, 0.115, 0.055), 0.8, 0, "cloth", 0.5)
 MELT = Look("melt", (1, 1, 1), 1, 0, "melt", 0.9, (1, 1, 1), 1.1, "melt_glow.jpg")
 FIRE = Look("fire", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.46, 0.10), strength=12)
 EMBER = Look("ember", (0.05, 0.02, 0.01), 0.6, 0, glow=(1.0, 0.33, 0.045), strength=8)
+# Materials of nodes make these two as hot as the fire is, see make_levels.py.
+# A script makes these glow by their name.
+SLOT = Look("slot", (0.05, 0.02, 0.01), 0.6)
+COALS = Look("coals", (0.05, 0.045, 0.045), 0.9)
+LINING = Look("lining", (0.46, 0.34, 0.29), 1, 0, "brick", 1.6)
 LAMP = Look("lamp", (0.9, 0.8, 0.6), 0.4, 0, glow=(1.0, 0.70, 0.36), strength=20)
 WINDOW = Look("window", (0.2, 0.15, 0.1), 0.3, 0, glow=(1.0, 0.56, 0.20), strength=4)
 EYE = Look("eye", (0.1, 0.0, 0.0), 0.3, 0, glow=(1.0, 0.05, 0.02), strength=11)
 SIGNAL = Look("signal", (0.0, 0.1, 0.1), 0.3, 0, glow=(0.10, 0.85, 1.0), strength=6)
+
+MOUTH = 21.8  # degrees on each side that a mouth takes from the round hearth
 
 DICE = np.random.default_rng(19)
 
@@ -106,11 +113,17 @@ def furnace():
         a = math.tau * (k + 0.5) / 8
         with m.at((0, 0, 0), turn(0, math.degrees(a))):
             m.box((0, 0.27, -3.48), (2.6, 0.13, 0.07), HAZARD, 0.01, along=0)
-    # Hearth of brick, with bands of iron.
-    m.lathe([(2.30, 0.36), (2.30, 1.0), (2.22, 2.35)], SOOTED, 32, smooth=60)
-    for y, r in ((0.52, 2.36), (1.98, 2.33)):
-        m.lathe([(r - 0.1, y - 0.13), (r, y - 0.11), (r, y + 0.11), (r - 0.1, y + 0.13)], DARK, 32)
-        m.rivet_ring((0, y, 0), (0, 1, 0), r - 0.005, 32, 0.036, IRON)
+    # Hearth of brick, with bands of iron. It is open at the two mouths.
+    for arc in ((MOUTH, 180 - MOUTH), (180 + MOUTH, 360 - MOUTH)):
+        m.lathe([(2.30, 0.36), (2.30, 1.0), (2.22, 2.35)], SOOTED, 16, arc=arc, smooth=60)
+        m.lathe([(2.26, 0.39), (2.36, 0.41), (2.36, 0.63), (2.26, 0.65)], DARK, 16, arc=arc)
+        for k in range(15):
+            a = math.radians(arc[0] + 5 + (arc[1] - arc[0] - 10) * k / 14)
+            out = vec(-math.sin(a), 0, -math.cos(a))
+            m.rivets([out * 2.355 + vec(0, 0.52, 0)], out, 0.036, IRON)
+    m.lathe([(2.23, 1.85), (2.33, 1.87), (2.33, 2.09), (2.23, 2.11)], DARK, 32)
+    m.rivet_ring((0, 1.98, 0), (0, 1, 0), 2.325, 32, 0.036, IRON)
+    chamber(m)
     # Shell of riveted plates, wide at the hips and narrow at the throat.
     shell = [(2.24, 2.35), (2.62, 3.05), (2.62, 3.5), (1.62, 7.2)]
     m.lathe(shell, RUST, 32, smooth=25)
@@ -128,11 +141,11 @@ def furnace():
             m.box((0, 0.42, -2.62), (0.46, 0.12, 0.46), IRON, 0.02)
     # Glow between the plates, where the heat gets out.
     for k in range(16):
-        if k % 4 == 0:
-            continue
+        if k % 8 in (0, 1, 4, 7):
+            continue  # the mouths, what is behind the posts beside them, and the runners
         a = math.tau * k / 16
         with m.at((0, 0, 0), turn(0, math.degrees(a))):
-            m.box((0, 1.28, -2.265), (0.32, 0.62, 0.05), EMBER, 0.01)
+            m.box((0, 1.28, -2.265), (0.32, 0.62, 0.05), SLOT, 0.01)
             for x in (-0.12, 0, 0.12):
                 m.box((x, 1.28, -2.31), (0.035, 0.70, 0.05), DARK, 0.0)
             m.box((0, 1.66, -2.32), (0.46, 0.09, 0.09), DARK, 0.015)
@@ -166,7 +179,7 @@ def furnace():
     m.lathe([(1.60, 7.2), (1.42, 8.0), (1.62, 8.5), (1.72, 8.5), (1.72, 8.62), (1.36, 8.62), (1.25, 8.2)],
             DARK, 28, smooth=30)
     m.rivet_ring((0, 8.55, 0), (0, 1, 0), 1.72, 24, 0.035, IRON)
-    m.lathe([(1.30, 8.3), (0, 8.3)], MELT, 24)
+    m.lathe([(1.30, 8.2), (0.7, 8.38), (0, 8.42)], COALS, 24, smooth=60)
     for k in range(4):
         a = math.tau * (k + 0.5) / 4
         out = vec(math.cos(a), 0, math.sin(a))
@@ -207,14 +220,66 @@ def furnace_solid():
     return m
 
 
+def bed(x, z):
+    """How high the coal lies in the hearth: a heap in the middle that runs out at the mouths and the walls."""
+    r = math.hypot(x, z)
+    rough = 0.05 * math.sin(5.1 * x + 1.3) * math.cos(4.3 * z) + 0.03 * math.sin(11 * x - 7 * z)
+    return 0.60 + 0.72 * math.exp(-(r / 1.05) ** 2) + rough * min(1, max(0, 2.5 - r))
+
+
+def chamber(m):
+    """What is behind the mouths: a vault of brick with one bed of coal that both of them open to."""
+    shade, m.shade = m.shade, None
+    m.lathe([(0, 2.34), (1.1, 2.30), (1.7, 2.16), (1.95, 1.9)], LINING, 28, smooth=70)
+    for arc in ((MOUTH, 180 - MOUTH), (180 + MOUTH, 360 - MOUTH)):
+        m.lathe([(1.95, 1.9), (1.95, 0.36)], LINING, 14, arc=arc)
+    # The bed, a little under the lumps that lie on it.
+    count, rings = 36, 12
+    points, uv, tris = [], [], []
+    for ring in range(rings + 1):
+        for k in range(count):
+            a, r = math.tau * k / count, 2.0 * ring / rings
+            x, z = r * math.cos(a), r * math.sin(a)
+            points.append((x, bed(x, z) - 0.05, z))
+            uv.append((x, z))
+    for ring in range(rings):
+        for k in range(count):
+            a, b = ring * count + k, ring * count + (k + 1) % count
+            tris += [(a, b, b + count), (a, b + count, a + count)]
+    points = np.array(points)
+    normals = []
+    for x, _, z in points:
+        slope = vec((bed(x - 0.05, z) - bed(x + 0.05, z)) / 0.1, 1, (bed(x, z - 0.05) - bed(x, z + 0.05)) / 0.1)
+        normals.append(unit(slope))
+    m.add(points, normals, uv, tris, COALS)
+    # Under the arches it reaches out to the shelf.
+    for side in (-1, 1):
+        m.box((0, 0.46, side * 2.2), (1.6, 0.22, 0.75), COALS, 0.03)
+    dice = np.random.default_rng(12)
+    for k in range(330):
+        a, r = dice.uniform(0, math.tau), 1.95 * math.sqrt(dice.random())
+        x, z = r * math.cos(a), r * math.sin(a)
+        lump(m, (x, bed(x, z) + dice.uniform(-0.03, 0.05), z), dice.uniform(0.07, 0.17), COALS, 1000 + k, 0.8)
+    for k in range(56):
+        x, z = dice.uniform(-0.72, 0.72), dice.uniform(1.85, 2.62) * (1 if k % 2 else -1)
+        lump(m, (x, 0.60 + dice.uniform(-0.02, 0.05), z), dice.uniform(0.06, 0.12), COALS, 2000 + k, 0.8)
+    m.shade = shade
+
+
 def mouth(m):
-    """An arch with fire behind it, at +Z."""
-    arch = [(-0.85, 0.36), (0.85, 0.36), (0.85, 1.35)]
-    arch += [(0.85 * math.cos(a), 1.35 + 0.62 * math.sin(a)) for a in np.linspace(0, math.pi, 9)[1:-1]]
-    arch += [(-0.85, 1.35)]
-    m.prism(arch, (0, 0, 2.12), (1, 0, 0), (0, 1, 0), 0.6, BLACK)
-    inner = [(x * 0.80, 0.56 + (y - 0.36) * 0.80) for x, y in arch]
-    m.prism(inner, (0, 0, 2.44), (1, 0, 0), (0, 1, 0), 0.04, MELT)
+    """An arch that opens to the chamber, at +Z."""
+    curve = [(-0.85 * math.cos(a), 1.35 + 0.62 * math.sin(a)) for a in np.linspace(0, math.pi, 13)]
+    # Brick above the arch, up to the shell.
+    for (ax, ay), (bx, by) in zip(curve, curve[1:]):
+        m.prism([(ax, ay), (bx, by), (bx, 2.37), (ax, 2.37)], (0, 0, 2.08), (1, 0, 0), (0, 1, 0), 0.10, SOOTED)
+    # The way through the wall.
+    shade, m.shade = m.shade, None
+    sides = [(-0.85, 0.36), *curve, (0.85, 0.36)]
+    for (ax, ay), (bx, by) in zip(sides, sides[1:]):
+        wide = math.hypot(bx - ax, by - ay)
+        with m.at(vec((ax + bx) / 2, (ay + by) / 2, 2.06), turn(0, 0, math.degrees(math.atan2(by - ay, bx - ax)))):
+            m.box((0, 0.03, 0), (wide + 0.04, 0.12, 0.74), LINING, 0.0)
+    m.shade = shade
     # Frame of iron, with rivets.
     outline = [(-0.85, 0.36), (-0.85, 1.35)]
     outline += [(-0.85 * math.cos(a), 1.35 + 0.62 * math.sin(a)) for a in np.linspace(0, math.pi, 13)[1:-1]]
@@ -248,7 +313,7 @@ def runner(m):
     m.box((0, 0.12, 5.0), (0.62, 0.06, 2.3), MELT, 0.0)
     m.box((0, 0.20, 6.2), (1.1, 0.40, 0.20), CAST, 0.03)
     m.box((0, 1.05, 2.42), (0.8, 0.95, 0.30), DARK, 0.04)
-    m.cylinder((0, 0.92, 2.5), (0, 0.92, 2.62), 0.22, FIRE, 14)
+    m.cylinder((0, 0.92, 2.5), (0, 0.92, 2.62), 0.22, SLOT, 14)
     m.ring((0, 0.92, 2.60), (0, 0, 1), 0.24, 0.05, IRON, 16, 6)
     m.box((0, 0.68, 2.62), (0.42, 0.40, 0.05), MELT, 0.0)
 

@@ -285,12 +285,11 @@ def cloth():
 
 
 def sprites():
-    """Pictures of particles: four by four puffs of smoke and as many tongues of fire."""
+    """Pictures of particles: four by four puffs of smoke."""
     cell, count = 128, 4
     y, x = np.mgrid[0:cell, 0:cell] / (cell - 1) * 2 - 1
     r = np.sqrt(x * x + y * y)
     smoke = np.zeros((cell * count, cell * count, 4))
-    fire = np.zeros_like(smoke)
     for k in range(count * count):
         a, b = noise(cell, 1.5, 200 + k), noise(cell, 1.0, 300 + k)
         puff = a * 0.75 + b * 0.35
@@ -298,16 +297,8 @@ def sprites():
         light = 0.62 + 0.55 * (puff - 0.3) - 0.22 * y
         place = np.s_[k // count * cell:(k // count + 1) * cell, k % count * cell:(k % count + 1) * cell]
         smoke[place] = np.dstack([np.clip(light, 0, 1)] * 3 + [cover * (0.6 + 0.4 * puff)])
-        # A flame is narrow at its tip and has no hard foot.
-        sway = (a - 0.5) * 1.0 * (0.4 - 0.6 * y)
-        wide = 0.62 * np.clip((y + 1.0) / 1.5, 0, 1) ** 0.7 * np.clip((1.0 - y) / 0.55, 0, 1) ** 0.5
-        body = 1 - ramp(np.abs(x + sway) / np.maximum(wide, 1e-3), 0.25, 1.0)
-        body = body * (0.45 + 0.75 * ramp(b, 0.25, 0.7)) * (1 - ramp(r, 0.8, 0.98))
-        heat = np.clip(body * 1.25, 0, 1)
-        fire[place] = np.dstack([np.clip(heat * 1.5, 0, 1), heat**1.5 * 0.9, heat**3 * 0.7, heat])
-    for name, data in (("smoke", smoke), ("fire", fire)):
-        data = np.clip(data * 255, 0, 255).astype(np.uint8)
-        Image.fromarray(data, "RGBA").save(OUT / f"{name}.png", optimize=True)
+    data = np.clip(smoke * 255, 0, 255).astype(np.uint8)
+    Image.fromarray(data, "RGBA").save(OUT / "smoke.png", optimize=True)
 
 
 def skyline(width, dice):

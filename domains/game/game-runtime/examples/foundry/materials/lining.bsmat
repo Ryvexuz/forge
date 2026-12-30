@@ -1,0 +1,97 @@
+{
+  "format": "material",
+  "version": 1,
+  "parameters": [
+    {
+      "name": "heat",
+      "type": "number",
+      "value": 0.7,
+      "range": [
+        0,
+        1
+      ],
+      "about": "How hot the fire is"
+    }
+  ],
+  "nodes": [
+    {
+      "id": 1,
+      "kind": "parameter",
+      "at": [
+        -750,
+        132
+      ],
+      "set": {
+        "name": "heat"
+      }
+    },
+    {
+      "id": 2,
+      "kind": "own",
+      "at": [
+        -750,
+        0
+      ]
+    },
+    {
+      "id": 3,
+      "kind": "position",
+      "at": [
+        -1000,
+        264
+      ],
+      "set": {
+        "in": "model"
+      }
+    },
+    {
+      "id": 4,
+      "kind": "noise",
+      "at": [
+        -750,
+        264
+      ],
+      "set": {
+        "scale": 1.7,
+        "detail": 3,
+        "style": "gradient"
+      },
+      "in": {
+        "position": "3"
+      }
+    },
+    {
+      "id": 5,
+      "kind": "code",
+      "name": "Hot Brick",
+      "at": [
+        -250,
+        132
+      ],
+      "set": {
+        "takes": "heat number, brick color, spots number",
+        "gives": "color",
+        "code": "let low = clamp(1.25 - (at.local.y - 0.5) / 2.2, 0.0, 1.0);\nlet t = clamp(heat * 1.2 * low + (spots - 0.5) * 0.5 - 0.2, 0.0, 1.0);\nreturn vec4<f32>(vec3<f32>(1.0, 0.10 + 0.22 * t, 0.01 + 0.04 * t) * brick.rgb * (5.0 * t * t), 1.0);"
+      },
+      "in": {
+        "heat": "1",
+        "brick": "2.color",
+        "spots": "4"
+      }
+    }
+  ],
+  "output": {
+    "at": [
+      0,
+      0
+    ],
+    "in": {
+      "color": "2.color",
+      "metallic": "2.metallic",
+      "roughness": "2.roughness",
+      "normal": "2.normal",
+      "glow": "5",
+      "occlusion": "2.occlusion"
+    }
+  }
+}

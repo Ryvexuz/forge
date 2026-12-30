@@ -15,11 +15,6 @@ def puffs(lit=1, soft=0.4, blend="alpha"):
     return {"picture": "../textures/smoke.png", "grid": [4, 4], "frames": "any", "blend": blend, "lit": lit, "soft": soft}
 
 
-def flames(soft=0.15, foot=0.2):
-    return {"picture": "../textures/fire.png", "grid": [4, 4], "frames": "any", "blend": "add", "soft": soft,
-            "facing": {"kind": "upright", "foot": foot}}
-
-
 def streaks(stretch=0.03):
     return {"blend": "add", "facing": {"kind": "velocity", "stretch": stretch}}
 
@@ -60,13 +55,16 @@ def fireball(count, size, speed, radius=0.4, glow=5):
                 look=puffs(0, 0.4, "add"))
 
 
-def fire(name, rate, radius, size, life, speed, glow=3.0, lamp=None):
-    out = {"name": name, "rate": rate, "life": list(life), "shape": {"kind": "cone", "angle": 6, "radius": radius},
-           "speed": list(speed), "drag": 0.6, "turbulence": {"speed": 0.5, "size": 0.8, "drift": 1}, "size": list(size),
-           "size_over": [[0, 0.55], [0.35, 1], [1, 0.45]], "aspect": 1.5,
-           "color": [[1, 0.50, 0.14, 0.85], [1, 0.68, 0.28, 0.85]], "color_over": RISE, "glow": glow, "look": flames()}
+def roar(name, rate, shape, size, life=(1.1, 1.8), speed=0, glow=2.8, lamp=None, **more):
+    """The wide fire of make_fire.py, which moves by itself."""
+    out = {"name": name, "rate": rate, "life": list(life), "shape": shape, "speed": speed, "size": list(size),
+           "size_over": [[0, 0.7], [0.3, 1], [1, 1.05]], "color": [[1, 0.50, 0.15, 0.95], [1, 0.62, 0.23, 0.95]],
+           "color_over": [[0, 1, 1, 1, 0], [0.22, 1, 1, 1, 1], [0.7, 1, 1, 1, 1], [1, 1, 1, 1, 0]], "glow": glow,
+           "look": {"picture": "../textures/roar.png", "grid": [8, 8], "frames": 32, "blend": "premultiplied", "soft": 0.12,
+                    "facing": {"kind": "upright", "foot": 0.12}}}
     if lamp:
         out["lamp"] = {"intensity": lamp[0], "range": lamp[1], "most": 1}
+    out.update(more)
     return out
 
 
@@ -78,9 +76,16 @@ def embers(rate, radius, speed, life, size=(0.012, 0.030), angle=25):
 
 EFFECTS = {
     # The furnace
-    "mouth_fire": [fire("flames", 14, 0.42, (0.5, 0.9), (0.4, 0.8), (0.6, 1.4), 1.3, (2.6, 9)),
+    "hearth_fire": [roar("flames", 7, {"kind": "cone", "angle": 0, "radius": 1.1}, (1.9, 2.6), lamp=(1.4, 7)),
+                    embers(16, 1.0, (0.8, 2.0), (0.6, 1.2), angle=35)],
+    "mouth_fire": [roar("flames", 5, {"kind": "box", "size": [0.7, 0.02, 0.6]}, (1.3, 1.9)),
                    embers(9, 0.4, (0.8, 2.0), (0.8, 1.9))],
-    "throat_fire": [fire("flames", 16, 0.8, (1.1, 1.9), (0.5, 1.0), (1.5, 2.8), 1.3, (3.0, 14)),
+    # What comes out under the arch when the fire is at its best.
+    "mouth_licks": [roar("flames", 5, {"kind": "box", "size": [0.8, 0.05, 0.15]}, (1.5, 2.3), (0.8, 1.3), [0.2, 0.6])],
+    # A fire that goes out.
+    "smoulder": [{**smoke("smoke", (0, 0), (0.7, 1.1), (1.8, 3.0), (0.3, 0.7), (0.16, 0.155, 0.15), 0.5, -0.09), "looping": True,
+                  "rate": 9, "bursts": [], "shape": {"kind": "box", "size": [1.2, 0.3, 0.3]}}],
+    "throat_fire": [roar("flames", 5, {"kind": "cone", "angle": 0, "radius": 0.75}, (3.0, 4.2), lamp=(3.0, 14)),
                     embers(26, 0.8, (2, 4.5), (1.8, 4.0), (0.02, 0.05))],
     "chimney": [{"name": "smoke", "rate": 5, "life": [6, 9], "shape": {"kind": "cone", "angle": 7, "radius": 0.5},
                  "speed": [2.2, 3.2], "gravity": -0.02, "drag": 0.25, "wind": 1,

@@ -126,8 +126,8 @@ asset built_1 sound "sounds/built_1.wav"
   bytes 76688
 
 asset camera_script script "scripts/camera.luau"
-  sha256 d2c2d9c20bc19c2dab742c01877f23c03648afdcb9ee712663c2249ba36bb1fc
-  bytes 2252
+  sha256 2135c0b4c0da51aff34b430e84d285df91a95b07a41d32bd0ca80666cb53ff38
+  bytes 2720
 
 asset can_rusted model "props/can_rusted.glb"
   sha256 86a1fe12914e8ea91e71d526c77745b2b1cd78768724f3ef46c3572432f23186
@@ -192,6 +192,10 @@ asset coal_dust effect "effects/coal_dust.bsfx"
 asset coal_heap model "models/coal_heap.glb"
   sha256 835874068f753f492f447f6e48ccc997c8df629f4643f9e5679fa18ba36b809e
   bytes 424484
+
+asset coals material "materials/coals.bsmat"
+  sha256 40219803dc3e820d6a0cf9caaffa37e9d3da66b705606b7e3e0d9c59f58d3aa6
+  bytes 3398
 
 asset colossus model "models/colossus.glb"
   sha256 fb6087d80916bc4039de5818cd274e86bebb499281c97efa0fc4774d8b9799d2
@@ -273,10 +277,6 @@ asset feed_1 sound "sounds/feed_1.wav"
   sha256 67bacb8b2ecb8498999adc9d10f2becefd33d248068c8ab3b873e8da142e40ca
   bytes 110406
 
-asset fire_texture texture "textures/fire.png"
-  sha256 b19c89e24cbb9d617461af7894c7f3bca712a0be0cd7844db59aecc0614a5cb6
-  bytes 273286
-
 asset flash_texture texture "textures/flash.png"
   sha256 82d2655aeaf2b3a6f225bffe9cfac00a9fc20e3325681e9cfd7c3967a1675042
   bytes 3101
@@ -286,8 +286,8 @@ asset foundry sound-bank "audio/foundry.bsbank"
   bytes 17740
 
 asset furnace model "models/furnace.glb"
-  sha256 ab62c06782eeb6b9dcb97ea8dfc85bfbf50945abb1e156c57ed7af7e2d6b7863
-  bytes 915300
+  sha256 fa25b18eb1fed253b240b6a3ee63ee25f6d20bb8e7724355470466d84f33bd2f
+  bytes 1675968
 
 asset furnace_high_1 sound "sounds/furnace_high_1.ogg"
   sha256 e2a63e409e90f6c73436fcd22323212295236969e20405afa35686f6ee81f1d4
@@ -302,8 +302,8 @@ asset furnace_low_1 sound "sounds/furnace_low_1.ogg"
   bytes 24664
 
 asset furnace_script script "scripts/furnace.luau"
-  sha256 baa7ba2d20b2957805d2ce38f9793a10c9601d64b47301307787be14d1d5caa6
-  bytes 2144
+  sha256 a0e075f604353b1872b90f0c72b85705e0f9180cdfaf0b1ca118b5343140d934
+  bytes 4260
 
 asset furnace_solid model "models/furnace_solid.glb"
   sha256 61d47cec65f7cd61551d39b0145d78b372744e35672598801561a4709719af56
@@ -364,6 +364,10 @@ asset hazard_normal_texture texture "textures/hazard_normal.jpg"
 asset hazard_rough_texture texture "textures/hazard_rough.jpg"
   sha256 d1e21d090bbd7ba95f520e8657d9881447ed879db7bd581963d0a3ed94a5a4e1
   bytes 135746
+
+asset hearth_fire effect "effects/hearth_fire.bsfx"
+  sha256 04a68d558f1cd2d395d95c4e866eaf2651236ad435803066100e7bd92eae5aa9
+  bytes 1770
 
 asset hit_earth sound "materials/sounds/hit_earth.wav"
   sha256 334d608482ef78446a7231fa12276be498ddf4c4208224a0619f7fd672897196
@@ -481,6 +485,10 @@ asset lamp_post model "models/lamp_post.glb"
   sha256 904162f8b116589728aa37ec08279a995158abc432a423ddb49032bb27c37b67
   bytes 33212
 
+asset lining material "materials/lining.bsmat"
+  sha256 d5f37827a4e82b7556ffc4b6ce5dc33e634c84cb5f1751896562c440c13bd938
+  bytes 1704
+
 asset logo_texture texture "textures/logo.png"
   sha256 8e90f54b7a9ac9a6b1e09e51e4ff042e129255c35679766d1473e9997a9623f4
   bytes 241644
@@ -534,8 +542,12 @@ asset metal_toolbox model "props/metal_toolbox.glb"
   bytes 822816
 
 asset mouth_fire effect "effects/mouth_fire.bsfx"
-  sha256 402b3fb4a5d4c865d47332d43f2f16a3d700b824e4889190cdeff7f3f6185128
-  bytes 1913
+  sha256 64ee74cc21a54851e65b9820307c1ae79cd9805ae0568681a898c56356a08086
+  bytes 1728
+
+asset mouth_licks effect "effects/mouth_licks.bsfx"
+  sha256 5c787ec8da254189aa2eefb4bda083caad7ec214ff4345186ece278e0bf4b39b
+  bytes 1023
 
 asset music_air sound "sounds/music_air.ogg"
   sha256 5bd475241d8174456dbcf16a3737c9f219dc06cd2564048b885f074807060f7a
@@ -648,6 +660,10 @@ asset rivet_gun model "models/rivet_gun.glb"
 asset rivet_gun_script script "scripts/rivet_gun.luau"
   sha256 fd5c89f3c6795d0d25901ff5069fa73ad008de75a739195b60dda1a8aa8be2ab
   bytes 496
+
+asset roar_texture texture "textures/roar.png"
+  sha256 374bd041c66d5f387b98e433a0afb6813f6def7753840cbc3d4de5b23ce0b179
+  bytes 1365774
 
 asset rubble model "models/rubble.glb"
   sha256 09c82e085cdbe6f81403661f4ef8b5b8443eb24bc2419685e547ae1a0e6e7be6
@@ -768,6 +784,10 @@ asset smash_3 sound "sounds/smash_3.wav"
 asset smoke_texture texture "textures/smoke.png"
   sha256 0982081afeabbf0ce8aa3e232e830a086e0fdc51aaf58d5a9a4c6722fb5cbd3b
   bytes 437403
+
+asset smoulder effect "effects/smoulder.bsfx"
+  sha256 618122a096d6cd1abc9a0418482ef81ed1fa6bcb4b5b9d0764e83f48f8aaf5b9
+  bytes 1163
 
 asset soft_wall model "models/soft_wall.glb"
   sha256 8ffc57d2cf24e59037d0b8307b7b381d94f3ee671d432339ceeee35bd9ece93c
@@ -894,8 +914,8 @@ asset tank model "models/tank.glb"
   bytes 90440
 
 asset throat_fire effect "effects/throat_fire.bsfx"
-  sha256 7c0dd73971f0e042387a54fa87331eb06f9dce952c8b0498e25ddaa190c8638c
-  bytes 1911
+  sha256 67b7b5befa2f4531551598b19c6a91e4616f5370e65e4f8aabf23235344ff5c2
+  bytes 1784
 
 asset tick_1 sound "sounds/tick_1.wav"
   sha256 a767c291aa81aba4f36b7b0898426b77060355fd7f728495bac90721107217d3
@@ -1273,7 +1293,7 @@ entity 1 "Ground"
 
 entity 2 "Furnace"
   position 0 0 0
-  model furnace animation "work"
+  model furnace animation "work" material coals on "coals" material lining on "lining"
   collider mesh furnace_solid static friction 0.6
   script furnace_script
   tags furnace
@@ -2398,3 +2418,8 @@ entity 226 "Fire light"
   position 0 1.3 3.6
   light point 14 color 1 0.42 0.12 intensity 36
   tags fire_light
+
+entity 227 "Hearth light"
+  position 0 1.75 0
+  light point 3.2 color 1 0.36 0.09 intensity 12
+  tags hearth_light

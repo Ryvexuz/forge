@@ -1,12 +1,18 @@
 -- Looks over the shoulder of whoever plays at this computer.
 local mates = require("./lib/mates")
 local settings = parameters({ distance = 3.9, side = 0.55, height = 1.58 })
-local view = { yaw = nil, pitch = 0, far = 3.9, at = nil, shake = 0, wounds = 0, kick = 0, hits = 0 }
+local view = { yaw = nil, pitch = 0, far = 3.9, aside = 0.55, at = nil, shake = 0, wounds = 0, kick = 0, hits = 0 }
 
 function on_event(name, data)
 	if name == "shake" then
 		view.shake = math.min(1.2, view.shake + data)
 	end
+end
+
+-- How far the camera can go this way before something solid is in it.
+local function clear(from, way, distance, worker)
+	local hit = world.raycast(from, way, distance + 0.3, worker)
+	return if hit and not mates.is_iron(hit.entity) then math.max(0, hit.distance - 0.3) else distance
 end
 
 function frame_update(dt)
@@ -38,9 +44,12 @@ function frame_update(dt)
 	local ahead, right = mates.ways(view.yaw, view.pitch)
 	local at = worker.position
 	view.at = if view.at and vector.magnitude(view.at - at) < 3 then view.at + (at - view.at) * (1 - math.exp(-dt * 26)) else at
-	local pivot = view.at + vector.create(0, if worker:get("down") then 1.1 else settings.height, 0) + right * settings.side
-	local hit = world.raycast(pivot, -ahead, settings.distance + 0.3, worker)
-	local far = if hit and not mates.is_iron(hit.entity) then math.max(0.5, hit.distance - 0.3) else settings.distance
+	-- From the head to the side and from there back, so that no wall gets between it and the worker.
+	local head = view.at + vector.create(0, if worker:get("down") then 1.1 else settings.height, 0)
+	local aside = clear(head, right, settings.side, worker)
+	view.aside = if aside < view.aside then aside else view.aside + (aside - view.aside) * math.min(1, dt * 5)
+	local pivot = head + right * view.aside
+	local far = math.max(0.35, clear(pivot, -ahead, settings.distance, worker))
 	view.far = if far < view.far then far else view.far + (far - view.far) * math.min(1, dt * 5)
 	local t = world.time() * 31
 	local shake = view.shake * view.shake * 0.12

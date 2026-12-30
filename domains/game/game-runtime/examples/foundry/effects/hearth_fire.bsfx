@@ -1,0 +1,167 @@
+{
+ "format": "particle-effect",
+ "version": 1,
+ "emitters": [
+  {
+   "name": "flames",
+   "rate": 7,
+   "life": [
+    1.1,
+    1.8
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 0,
+    "radius": 1.1
+   },
+   "speed": 0,
+   "size": [
+    1.9,
+    2.6
+   ],
+   "size_over": [
+    [
+     0,
+     0.7
+    ],
+    [
+     0.3,
+     1
+    ],
+    [
+     1,
+     1.05
+    ]
+   ],
+   "color": [
+    [
+     1,
+     0.5,
+     0.15,
+     0.95
+    ],
+    [
+     1,
+     0.62,
+     0.23,
+     0.95
+    ]
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     0
+    ],
+    [
+     0.22,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.7,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     1,
+     1,
+     1,
+     1,
+     0
+    ]
+   ],
+   "glow": 2.8,
+   "look": {
+    "picture": "../textures/roar.png",
+    "grid": [
+     8,
+     8
+    ],
+    "frames": 32,
+    "blend": "premultiplied",
+    "soft": 0.12,
+    "facing": {
+     "kind": "upright",
+     "foot": 0.12
+    }
+   },
+   "lamp": {
+    "intensity": 1.4,
+    "range": 7,
+    "most": 1
+   }
+  },
+  {
+   "name": "embers",
+   "rate": 16,
+   "life": [
+    0.6,
+    1.2
+   ],
+   "shape": {
+    "kind": "cone",
+    "angle": 35,
+    "radius": 1.0
+   },
+   "speed": [
+    0.8,
+    2.0
+   ],
+   "gravity": -0.02,
+   "drag": 0.8,
+   "turbulence": {
+    "speed": 1.5,
+    "size": 0.9,
+    "drift": 1
+   },
+   "size": [
+    0.012,
+    0.03
+   ],
+   "color": [
+    1,
+    0.42,
+    0.08,
+    1
+   ],
+   "color_over": [
+    [
+     0,
+     1,
+     1,
+     1,
+     1
+    ],
+    [
+     0.5,
+     1,
+     0.55,
+     0.3,
+     1
+    ],
+    [
+     1,
+     0.45,
+     0.08,
+     0.02,
+     0
+    ]
+   ],
+   "glow": 14,
+   "look": {
+    "blend": "add",
+    "facing": {
+     "kind": "velocity",
+     "stretch": 0.02
+    }
+   }
+  }
+ ]
+}
