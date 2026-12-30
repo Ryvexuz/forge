@@ -441,6 +441,41 @@ fn stairs_are_walked_up_and_down_at_full_speed_on_the_ground() {
     }
 }
 
+#[test]
+fn stairs_of_every_usual_size_are_walked_at_every_speed() {
+    let sizes = [
+        (0.15, 0.35),
+        (0.17, 0.29),
+        (0.2, 0.3),
+        (0.2, 0.26),
+        (0.3, 0.3),
+    ];
+    for (high, deep) in sizes {
+        for speed in [0.5, 1.0, 2.0, 3.0, 4.0, 6.0] {
+            let mut w = world();
+            floor(&mut w, 1);
+            for n in 0..8 {
+                let (top, front) = (high * (n + 1) as f32, 1.0 + deep * n as f32);
+                let long = if n == 7 { 20.0 } else { deep };
+                let at = v(0.0, top / 2.0, front + long / 2.0);
+                w.add(10 + n, &fixed(cube(v(4.0, top, long)), at)).unwrap();
+            }
+            hero(&mut w, v(0.0, 0.91, 0.0));
+            run(&mut w, 0.5);
+            // All the way up, and back down.
+            let way = 2.0 + 8.0 * deep;
+            for (speed, height) in [(speed, 8.0 * high + 0.91), (-speed, 0.91)] {
+                w.walk(HERO, v(0.0, 0.0, speed)).unwrap();
+                run(&mut w, way / speed.abs());
+                let at = position(&w, HERO);
+                let end = if speed > 0.0 { way } else { 0.0 };
+                close(at.z, end, 0.05 * way + 0.1);
+                close(at.y, height, 0.01);
+            }
+        }
+    }
+}
+
 /// A slab rising toward +z through the origin, and how high it is at `z`.
 fn slab(w: &mut World, degrees: f32) -> impl Fn(f32) -> f32 + use<> {
     let angle = degrees.to_radians();

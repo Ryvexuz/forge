@@ -304,16 +304,19 @@ impl Sweeper<'_> {
         let Some(way) = flat(way).try_normalize(0.0) else {
             return false;
         };
-        let ahead = way * (self.capsule.radius + 2.0 * SKIN);
+        let ahead = self.capsule.radius + 2.0 * SKIN;
         let reached = self
-            .cast(at, ahead, FLOOR, &[])
-            .map_or(ahead.length(), |met| met.distance);
-        let over = at + way * reached;
+            .cast(at, way * ahead, FLOOR, &[])
+            .map_or(ahead, |met| met.distance);
         let down = Vec3::Y * -(2.0 * self.step + self.snap + 2.0 * SKIN);
-        self.cast(over, down, FLOOR, &[]).is_some_and(|met| {
-            self.walkable(met.normal)
-                && met.point.y <= limit
-                && met.point.y >= foot - self.snap - SKIN
+        // On stairs that are no deeper than the capsule is wide, the next step begins there already.
+        [reached, 0.5 * reached].into_iter().any(|far| {
+            let met = self.cast(at + way * far, down, FLOOR, &[]);
+            met.is_some_and(|met| {
+                self.walkable(met.normal)
+                    && met.point.y <= limit
+                    && met.point.y >= foot - self.snap - SKIN
+            })
         })
     }
 
