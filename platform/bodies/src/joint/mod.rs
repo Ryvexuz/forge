@@ -592,29 +592,45 @@ pub(crate) fn effective_inv_mass(body: &Body) -> Vec3 {
     )
 }
 
-/// World-space inverse inertia with locked world rotation axes masked out (`M * I^-1 * M`).
+/// World-space inverse inertia with locked world rotation axes masked out (`M * I^-1 * M`),
+/// explicitly symmetrized so scalar `Mat3` and wide `SymW` see identical off-diagonals.
 #[inline]
 pub(crate) fn effective_inv_inertia(body: &Body) -> Mat3 {
     if body.flags & flag::DYNAMIC == 0 {
         return Mat3::ZERO;
     }
     let lock = body.flags & (8 | 16 | 32);
-    if lock == 0 {
-        return body.inverse_inertia;
-    }
     if lock == (8 | 16 | 32) {
         return Mat3::ZERO;
+    }
+    let i = body.inverse_inertia;
+    let sym = Mat3::from_cols(
+        Vec3::new(i.cols[0].x, i.cols[0].y, i.cols[0].z),
+        Vec3::new(i.cols[0].y, i.cols[1].y, i.cols[1].z),
+        Vec3::new(i.cols[0].z, i.cols[1].z, i.cols[2].z),
+    );
+    if lock == 0 {
+        return sym;
     }
     let m = Vec3::new(
         if body.flags & 8 != 0 { 0.0 } else { 1.0 },
         if body.flags & 16 != 0 { 0.0 } else { 1.0 },
         if body.flags & 32 != 0 { 0.0 } else { 1.0 },
     );
-    let i = body.inverse_inertia;
     Mat3::from_cols(
-        i.cols[0] * m * m.x,
-        i.cols[1] * m * m.y,
-        i.cols[2] * m * m.z,
+        sym.cols[0] * m * m.x,
+        sym.cols[1] * m * m.y,
+        sym.cols[2] * m * m.z,
+    )
+}
+
+/// Local `+X` axis rotated by unit quaternion `q` (matches wide `QuatW::axis_x` bit-for-bit).
+#[inline]
+pub(crate) fn quat_axis_x(q: Quat) -> Vec3 {
+    Vec3::new(
+        1.0 - 2.0 * (q.y * q.y + q.z * q.z),
+        2.0 * (q.x * q.y + q.w * q.z),
+        2.0 * (q.x * q.z - q.w * q.y),
     )
 }
 

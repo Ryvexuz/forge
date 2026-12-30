@@ -63,11 +63,11 @@ impl<W: Wide> SymW<W> {
 
 /// Quaternion across eight lanes (`x, y, z, w`).
 #[derive(Clone, Copy)]
-struct QuatW<W> {
-    x: W,
-    y: W,
-    z: W,
-    w: W,
+pub(crate) struct QuatW<W> {
+    pub(crate) x: W,
+    pub(crate) y: W,
+    pub(crate) z: W,
+    pub(crate) w: W,
 }
 
 impl<W: Wide> QuatW<W> {
@@ -133,11 +133,11 @@ impl<W: Wide> QuatW<W> {
 
     #[inline(always)]
     fn dot(self, o: Self) -> W {
-        self.x
-            .mul(o.x)
+        self.w
+            .mul(o.w)
+            .add(self.x.mul(o.x))
             .add(self.y.mul(o.y))
             .add(self.z.mul(o.z))
-            .add(self.w.mul(o.w))
     }
 
     #[inline(always)]
@@ -153,10 +153,8 @@ impl<W: Wide> QuatW<W> {
     #[inline(always)]
     fn rotate(self, v: Wide3<W>) -> Wide3<W> {
         let u = Wide3::new(self.x, self.y, self.z);
-        let t1 = u.cross(v);
-        let t2 = t1 + v * self.w;
-        let t3 = u.cross(t2);
-        v + t3 * W::all(2.0)
+        let t = u.cross(v) * W::all(2.0);
+        v + t * self.w + u.cross(t)
     }
 
     #[inline(always)]
@@ -481,6 +479,13 @@ fn scatter_vw<W: Wide>(states: &mut [State], idx: &[u32; 8], v: Wide3<W>, w: Wid
 // BallWide8: eight pure ball (point-to-point) joints solved together
 // ============================================================================
 
+#[inline(always)]
+fn not_fixed_rotation(a: &Body, b: &Body) -> bool {
+    let locked_a = a.flags & flag::DYNAMIC == 0 || a.flags & (8 | 16 | 32) == (8 | 16 | 32);
+    let locked_b = b.flags & flag::DYNAMIC == 0 || b.flags & (8 | 16 | 32) == (8 | 16 | 32);
+    !(locked_a && locked_b)
+}
+
 /// Prepared SoA block of up to 8 [`Ball`] joints (without muscle/motor or per-axis linear locks).
 #[derive(Debug, Clone)]
 pub struct BallWide8 {
@@ -497,6 +502,26 @@ pub struct BallWide8 {
     soft_mass: [f32; 8],
     soft_impulse: [f32; 8],
     pub linear_impulse: [[f32; 8]; 3],
+}
+
+impl Default for BallWide8 {
+    fn default() -> Self {
+        Self {
+            body_a: [NONE; 8],
+            body_b: [NONE; 8],
+            inv_m_a: [0.0; 8],
+            inv_m_b: [0.0; 8],
+            inv_i_a: [[0.0; 8]; 6],
+            inv_i_b: [[0.0; 8]; 6],
+            r_a: [[0.0; 8]; 3],
+            r_b: [[0.0; 8]; 3],
+            delta_centre: [[0.0; 8]; 3],
+            soft_bias: [0.0; 8],
+            soft_mass: [0.0; 8],
+            soft_impulse: [0.0; 8],
+            linear_impulse: [[0.0; 8]; 3],
+        }
+    }
 }
 
 impl BallWide8 {
@@ -528,23 +553,139 @@ impl BallWide8 {
         Self::prepare(&refs[..count], bodies, step)
     }
 
+    /// Prepares a full 8-lane pack in place from `u32` joint indices.
+    pub(crate) fn prepare_from_ids(
+        &mut self,
+        ids: &[u32; 8],
+        joints: &[Joint],
+        bodies: &[Body],
+        world: &Body,
+        step: &Step,
+    ) {
+        for (lane, &idx) in ids.iter().enumerate() {
+            let joint = &joints[idx as usize];
+            let a = if joint.bodies[0] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[0] as usize]
+            };
+            let b = if joint.bodies[1] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[1] as usize]
+            };
+            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            self.body_a[lane] = joint.bodies[0];
+            self.body_b[lane] = joint.bodies[1];
+            self.inv_m_a[lane] = c.inv_m_a.x;
+            self.inv_m_b[lane] = c.inv_m_b.x;
+            pack_sym(&c.inv_i_a, &mut self.inv_i_a, lane);
+            pack_sym(&c.inv_i_b, &mut self.inv_i_b, lane);
+            for axis in 0..3 {
+                self.r_a[axis][lane] = c.r_a.to_array()[axis];
+                self.r_b[axis][lane] = c.r_b.to_array()[axis];
+                self.delta_centre[axis][lane] = c.delta_centre.to_array()[axis];
+            }
+            self.soft_bias[lane] = c.soft.bias;
+            self.soft_mass[lane] = c.soft.mass;
+            self.soft_impulse[lane] = c.soft.impulse;
+            if let JointKind::Ball(ball) = &joint.kind {
+                let p = ball.linear_impulse.to_array();
+                for axis in 0..3 {
+                    self.linear_impulse[axis][lane] = p[axis];
+                }
+            }
+        }
+    }
+
+    /// Writes one lane's accumulated impulses back to `joint`.
+    pub(crate) fn store_lane(&self, lane: usize, joint: &mut Joint) {
+        if let JointKind::Ball(ball) = &mut joint.kind {
+            ball.linear_impulse = Vec3::new(
+                self.linear_impulse[0][lane],
+                self.linear_impulse[1][lane],
+                self.linear_impulse[2][lane],
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn warm_step<W: Wide>(
+        &self,
+        v_a: Wide3<W>,
+        w_a: Wide3<W>,
+        v_b: Wide3<W>,
+        w_b: Wide3<W>,
+        q_a: QuatW<W>,
+        q_b: QuatW<W>,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let r_a = q_a.rotate(load3::<W>(&self.r_a));
+        let r_b = q_b.rotate(load3::<W>(&self.r_b));
+        let p = load3::<W>(&self.linear_impulse);
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+
+        (
+            v_a - p * m_a,
+            w_a - i_a.mul_vec(r_a.cross(p)),
+            v_b + p * m_b,
+            w_b + i_b.mul_vec(r_b.cross(p)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn solve_step<W: Wide>(
+        &mut self,
+        v_a: Wide3<W>,
+        w_a: Wide3<W>,
+        v_b: Wide3<W>,
+        w_b: Wide3<W>,
+        mv_a: Wide3<W>,
+        q_a: QuatW<W>,
+        mv_b: Wide3<W>,
+        q_b: QuatW<W>,
+        push: bool,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let r_a = q_a.rotate(load3::<W>(&self.r_a));
+        let r_b = q_b.rotate(load3::<W>(&self.r_b));
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+
+        let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
+        let (bias, mass_scale, imp_scale) = if push {
+            let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&self.delta_centre);
+            (
+                sep * W::from_array(self.soft_bias),
+                W::from_array(self.soft_mass),
+                W::from_array(self.soft_impulse),
+            )
+        } else {
+            (Wide3::zero(), W::all(1.0), W::zero())
+        };
+
+        let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
+        let old = load3::<W>(&self.linear_impulse);
+        let delta = sol * mass_scale.neg() - old * imp_scale;
+        store3(&mut self.linear_impulse, old + delta);
+
+        (
+            v_a - delta * m_a,
+            w_a - i_a.mul_vec(r_a.cross(delta)),
+            v_b + delta * m_b,
+            w_b + i_b.mul_vec(r_b.cross(delta)),
+        )
+    }
+
     /// Prepares up to 8 ball joints (remaining lanes padded with inactive dummies).
     pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
-        let mut block = Self {
-            body_a: [NONE; 8],
-            body_b: [NONE; 8],
-            inv_m_a: [0.0; 8],
-            inv_m_b: [0.0; 8],
-            inv_i_a: [[0.0; 8]; 6],
-            inv_i_b: [[0.0; 8]; 6],
-            r_a: [[0.0; 8]; 3],
-            r_b: [[0.0; 8]; 3],
-            delta_centre: [[0.0; 8]; 3],
-            soft_bias: [0.0; 8],
-            soft_mass: [0.0; 8],
-            soft_impulse: [0.0; 8],
-            linear_impulse: [[0.0; 8]; 3],
-        };
+        let mut block = Self::default();
         let world = world_body();
         for (lane, joint) in joints.iter().take(8).enumerate() {
             let a = if joint.bodies[0] == NONE {
@@ -603,21 +744,7 @@ fn warm_balls_kernel<W: Wide>(blocks: &[BallWide8], states: &mut [State]) {
         let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let q_a = gather_turn::<W>(states, &b.body_a);
         let q_b = gather_turn::<W>(states, &b.body_b);
-
-        let r_a = q_a.rotate(load3::<W>(&b.r_a));
-        let r_b = q_b.rotate(load3::<W>(&b.r_b));
-        let p = load3::<W>(&b.linear_impulse);
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-
-        let v_a = v_a - p * m_a;
-        let w_a = w_a - i_a.mul_vec(r_a.cross(p));
-        let v_b = v_b + p * m_b;
-        let w_b = w_b + i_b.mul_vec(r_b.cross(p));
-
+        let (v_a, w_a, v_b, w_b) = b.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -630,37 +757,7 @@ fn solve_balls_kernel<W: Wide>(blocks: &mut [BallWide8], states: &mut [State], p
         let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let (mv_a, q_a) = gather_pose::<W>(states, &b.body_a);
         let (mv_b, q_b) = gather_pose::<W>(states, &b.body_b);
-
-        let r_a = q_a.rotate(load3::<W>(&b.r_a));
-        let r_b = q_b.rotate(load3::<W>(&b.r_b));
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-
-        let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
-        let (bias, mass_scale, imp_scale) = if push {
-            let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&b.delta_centre);
-            (
-                sep * W::from_array(b.soft_bias),
-                W::from_array(b.soft_mass),
-                W::from_array(b.soft_impulse),
-            )
-        } else {
-            (Wide3::zero(), W::all(1.0), W::zero())
-        };
-
-        let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
-        let old = load3::<W>(&b.linear_impulse);
-        let delta = sol * mass_scale.neg() - old * imp_scale;
-        store3(&mut b.linear_impulse, old + delta);
-
-        let v_a = v_a - delta * m_a;
-        let w_a = w_a - i_a.mul_vec(r_a.cross(delta));
-        let v_b = v_b + delta * m_b;
-        let w_b = w_b + i_b.mul_vec(r_b.cross(delta));
-
+        let (v_a, w_a, v_b, w_b) = b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, push);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -704,41 +801,15 @@ pub struct HingeWide8 {
     pub perp_impulse: [[f32; 8]; 2],
     pub lower_impulse: [f32; 8],
     pub upper_impulse: [f32; 8],
+    position: [f32; 8],
     axis: [[f32; 8]; 3],
     perp_y: [[f32; 8]; 3],
     perp_z: [[f32; 8]; 3],
 }
 
-impl HingeWide8 {
-    pub fn eligible(joint: &Joint, a: &Body, b: &Body) -> bool {
-        matches!(
-            &joint.kind,
-            JointKind::Hinge(Hinge {
-                drive: None,
-                muscle: None,
-                ..
-            })
-        ) && (a.flags & 7 == 0)
-            && (b.flags & 7 == 0)
-    }
-
-    /// Prepares up to 8 hinge joints by index (zero heap allocation).
-    pub fn prepare_indexed(
-        indices: &[usize],
-        joints: &[Joint],
-        bodies: &[Body],
-        step: &Step,
-    ) -> Self {
-        let mut refs: [&Joint; 8] = [&joints[indices[0]]; 8];
-        let count = indices.len().min(8);
-        for (dst, &idx) in refs.iter_mut().zip(indices.iter().take(count)) {
-            *dst = &joints[idx];
-        }
-        Self::prepare(&refs[..count], bodies, step)
-    }
-
-    pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
-        let mut block = Self {
+impl Default for HingeWide8 {
+    fn default() -> Self {
+        Self {
             body_a: [NONE; 8],
             body_b: [NONE; 8],
             inv_m_a: [0.0; 8],
@@ -760,10 +831,363 @@ impl HingeWide8 {
             perp_impulse: [[0.0; 8]; 2],
             lower_impulse: [0.0; 8],
             upper_impulse: [0.0; 8],
+            position: [0.0; 8],
             axis: [[1.0; 8], [0.0; 8], [0.0; 8]],
             perp_y: [[0.0; 8], [1.0; 8], [0.0; 8]],
             perp_z: [[0.0; 8], [0.0; 8], [1.0; 8]],
-        };
+        }
+    }
+}
+
+impl HingeWide8 {
+    pub fn eligible(joint: &Joint, a: &Body, b: &Body) -> bool {
+        matches!(
+            &joint.kind,
+            JointKind::Hinge(Hinge {
+                drive: None,
+                muscle: None,
+                ..
+            })
+        ) && (a.flags & 7 == 0)
+            && (b.flags & 7 == 0)
+            && not_fixed_rotation(a, b)
+    }
+
+    /// Prepares up to 8 hinge joints by index (zero heap allocation).
+    pub fn prepare_indexed(
+        indices: &[usize],
+        joints: &[Joint],
+        bodies: &[Body],
+        step: &Step,
+    ) -> Self {
+        let mut refs: [&Joint; 8] = [&joints[indices[0]]; 8];
+        let count = indices.len().min(8);
+        for (dst, &idx) in refs.iter_mut().zip(indices.iter().take(count)) {
+            *dst = &joints[idx];
+        }
+        Self::prepare(&refs[..count], bodies, step)
+    }
+
+    /// Prepares a full 8-lane pack in place from `u32` joint indices.
+    pub(crate) fn prepare_from_ids(
+        &mut self,
+        ids: &[u32; 8],
+        joints: &[Joint],
+        bodies: &[Body],
+        world: &Body,
+        step: &Step,
+    ) {
+        let cap = 0.99 * PI;
+        for (lane, &idx) in ids.iter().enumerate() {
+            let joint = &joints[idx as usize];
+            let a = if joint.bodies[0] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[0] as usize]
+            };
+            let b = if joint.bodies[1] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[1] as usize]
+            };
+            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            self.body_a[lane] = joint.bodies[0];
+            self.body_b[lane] = joint.bodies[1];
+            self.inv_m_a[lane] = c.inv_m_a.x;
+            self.inv_m_b[lane] = c.inv_m_b.x;
+            pack_sym(&c.inv_i_a, &mut self.inv_i_a, lane);
+            pack_sym(&c.inv_i_b, &mut self.inv_i_b, lane);
+            let qa = c.q_a.to_xyzw();
+            let qb = c.q_b.to_xyzw();
+            for k in 0..4 {
+                self.q_a[k][lane] = qa[k];
+                self.q_b[k][lane] = qb[k];
+            }
+            for k in 0..3 {
+                self.r_a[k][lane] = c.r_a.to_array()[k];
+                self.r_b[k][lane] = c.r_b.to_array()[k];
+                self.delta_centre[k][lane] = c.delta_centre.to_array()[k];
+            }
+            self.soft_bias[lane] = c.soft.bias;
+            self.soft_mass[lane] = c.soft.mass;
+            self.soft_impulse[lane] = c.soft.impulse;
+
+            if let JointKind::Hinge(h) = &joint.kind {
+                if let Some([low, high]) = h.limits {
+                    self.has_limits[lane] = f32::from_bits(u32::MAX);
+                    self.lower[lane] = low.clamp(-cap, cap);
+                    self.upper[lane] = high.clamp(-cap, cap);
+                    self.lower_impulse[lane] = h.lower_impulse;
+                    self.upper_impulse[lane] = h.upper_impulse;
+                } else {
+                    self.has_limits[lane] = 0.0;
+                    self.lower[lane] = -cap;
+                    self.upper[lane] = cap;
+                    self.lower_impulse[lane] = 0.0;
+                    self.upper_impulse[lane] = 0.0;
+                }
+                let lin = h.linear_impulse.to_array();
+                for (dst, &val) in self.linear_impulse.iter_mut().zip(&lin) {
+                    dst[lane] = val;
+                }
+                self.perp_impulse[0][lane] = h.perp_impulse[0];
+                self.perp_impulse[1][lane] = h.perp_impulse[1];
+                let ax = crate::joint::quat_axis_x(c.q_a);
+                let mut q_b_pol = c.q_b;
+                if c.q_a.dot(q_b_pol) < 0.0 {
+                    q_b_pol = -q_b_pol;
+                }
+                let rel_q = c.q_a.conjugate() * q_b_pol;
+                self.position[lane] = crate::joint::twist_angle_x(rel_q);
+                let (py, pz) = crate::joint::hinge::hinge_perp_axes(c.q_a, rel_q);
+                for k in 0..3 {
+                    self.axis[k][lane] = ax.to_array()[k];
+                    self.perp_y[k][lane] = py.to_array()[k];
+                    self.perp_z[k][lane] = pz.to_array()[k];
+                }
+            }
+        }
+    }
+
+    /// Writes one lane's accumulated impulses and axes back to `joint`.
+    pub(crate) fn store_lane(&self, lane: usize, joint: &mut Joint) {
+        joint.common.position = self.position[lane];
+        if let JointKind::Hinge(h) = &mut joint.kind {
+            h.linear_impulse = Vec3::new(
+                self.linear_impulse[0][lane],
+                self.linear_impulse[1][lane],
+                self.linear_impulse[2][lane],
+            );
+            h.perp_impulse = [self.perp_impulse[0][lane], self.perp_impulse[1][lane]];
+            h.lower_impulse = self.lower_impulse[lane];
+            h.upper_impulse = self.upper_impulse[lane];
+            h.axis = Vec3::new(self.axis[0][lane], self.axis[1][lane], self.axis[2][lane]);
+            h.perp_y = Vec3::new(
+                self.perp_y[0][lane],
+                self.perp_y[1][lane],
+                self.perp_y[2][lane],
+            );
+            h.perp_z = Vec3::new(
+                self.perp_z[0][lane],
+                self.perp_z[1][lane],
+                self.perp_z[2][lane],
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn warm_step<W: Wide>(
+        &self,
+        v_a: Wide3<W>,
+        w_a: Wide3<W>,
+        v_b: Wide3<W>,
+        w_b: Wide3<W>,
+        dq_a: QuatW<W>,
+        dq_b: QuatW<W>,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let r_a = dq_a.rotate(load3::<W>(&self.r_a));
+        let r_b = dq_b.rotate(load3::<W>(&self.r_b));
+        let p = load3::<W>(&self.linear_impulse);
+        let axial = W::from_array(self.lower_impulse).sub(W::from_array(self.upper_impulse));
+        let ang = load3::<W>(&self.perp_y) * W::from_array(self.perp_impulse[0])
+            + load3::<W>(&self.perp_z) * W::from_array(self.perp_impulse[1])
+            + load3::<W>(&self.axis) * axial;
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+
+        (
+            v_a - p * m_a,
+            w_a - i_a.mul_vec(r_a.cross(p) + ang),
+            v_b + p * m_b,
+            w_b + i_b.mul_vec(r_b.cross(p) + ang),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn solve_step<W: Wide>(
+        &mut self,
+        mut v_a: Wide3<W>,
+        mut w_a: Wide3<W>,
+        mut v_b: Wide3<W>,
+        mut w_b: Wide3<W>,
+        mv_a: Wide3<W>,
+        dq_a: QuatW<W>,
+        mv_b: Wide3<W>,
+        dq_b: QuatW<W>,
+        per_h: f32,
+        push: bool,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let zero = W::zero();
+        let one = W::all(1.0);
+        let half = W::all(0.5);
+        let inv_h = W::all(per_h);
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+        let i_sum = i_a.add(i_b);
+
+        let soft_bias = W::from_array(self.soft_bias);
+        let soft_mass = W::from_array(self.soft_mass);
+        let soft_imp = W::from_array(self.soft_impulse);
+
+        let quat_a = dq_a.mul(QuatW::<W>::load(&self.q_a));
+        let quat_b_raw = dq_b.mul(QuatW::<W>::load(&self.q_b));
+        let flip = quat_a.dot(quat_b_raw).less(zero);
+        let quat_b = QuatW::pick(flip, quat_b_raw.neg(), quat_b_raw);
+        let rel_q = quat_a.conj().mul(quat_b);
+        let angle = twist_angle_x_w(rel_q);
+        self.position = angle.to_array();
+
+        // 1. Hinge limits about local +X.
+        let has_lim = W::from_array(self.has_limits);
+        if has_lim.bits() != 0 {
+            let axis = quat_a.axis_x();
+            let prev_axis = load3::<W>(&self.axis);
+            store3(&mut self.axis, Wide3::pick(has_lim, axis, prev_axis));
+            let g_a = i_a.mul_vec(axis);
+            let g_b = i_b.mul_vec(axis);
+            let k = axis.dot(g_a + g_b);
+            let k_ok = zero.less(k);
+            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+
+            let mut axial_cdot = (w_b - w_a).dot(axis);
+            let mut axial_imp = zero;
+
+            // Lower limit.
+            {
+                let c = angle.sub(W::from_array(self.lower));
+                let pos = zero.less(c);
+                let (bias, ms, is) = if push {
+                    (
+                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
+                        pos.pick(one, soft_mass),
+                        pos.pick(zero, soft_imp),
+                    )
+                } else {
+                    (pos.pick(c.mul(inv_h), zero), one, zero)
+                };
+                let old = W::from_array(self.lower_impulse);
+                let delta = ms
+                    .neg()
+                    .mul(eff)
+                    .mul(axial_cdot.add(bias))
+                    .sub(is.mul(old))
+                    .max(old.neg());
+                let next = has_lim.pick(old.add(delta), old);
+                self.lower_impulse = next.to_array();
+                axial_cdot = axial_cdot.add(k.mul(delta));
+                axial_imp = axial_imp.add(delta);
+            }
+
+            // Upper limit.
+            {
+                let c = W::from_array(self.upper).sub(angle);
+                let pos = zero.less(c);
+                let (bias, ms, is) = if push {
+                    (
+                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
+                        pos.pick(one, soft_mass),
+                        pos.pick(zero, soft_imp),
+                    )
+                } else {
+                    (pos.pick(c.mul(inv_h), zero), one, zero)
+                };
+                let old = W::from_array(self.upper_impulse);
+                let delta = ms
+                    .neg()
+                    .mul(eff)
+                    .mul(axial_cdot.neg().add(bias))
+                    .sub(is.mul(old))
+                    .max(old.neg());
+                let next = has_lim.pick(old.add(delta), old);
+                self.upper_impulse = next.to_array();
+                axial_imp = axial_imp.sub(delta);
+            }
+
+            w_a = Wide3::pick(has_lim, w_a - g_a * axial_imp, w_a);
+            w_b = Wide3::pick(has_lim, w_b + g_b * axial_imp, w_b);
+        }
+
+        // 2. Collinearity constraint (2x2 block keeping local +X axes aligned).
+        {
+            let (b0, b1, ms, is) = if push {
+                (
+                    soft_bias.mul(rel_q.y),
+                    soft_bias.mul(rel_q.z),
+                    soft_mass,
+                    soft_imp,
+                )
+            } else {
+                (zero, zero, one, zero)
+            };
+
+            let py_local = Wide3::new(rel_q.z.neg(), rel_q.w, rel_q.x);
+            let pz_local = Wide3::new(rel_q.y, rel_q.x.neg(), rel_q.w);
+            let perp_y = quat_a.rotate(py_local) * half;
+            let perp_z = quat_a.rotate(pz_local) * half;
+            store3(&mut self.perp_y, perp_y);
+            store3(&mut self.perp_z, perp_z);
+
+            let ky = i_sum.mul_vec(perp_y);
+            let kz = i_sum.mul_vec(perp_z);
+            let kyy = perp_y.dot(ky);
+            let kyz = perp_y.dot(kz);
+            let kzz = perp_z.dot(kz);
+
+            let w_rel = w_b - w_a;
+            let (s0, s1) = solve2_w(
+                kyy,
+                kyz,
+                kzz,
+                w_rel.dot(perp_y).add(b0),
+                w_rel.dot(perp_z).add(b1),
+            );
+            let old0 = W::from_array(self.perp_impulse[0]);
+            let old1 = W::from_array(self.perp_impulse[1]);
+            let d0 = ms.neg().mul(s0).sub(is.mul(old0));
+            let d1 = ms.neg().mul(s1).sub(is.mul(old1));
+            self.perp_impulse[0] = old0.add(d0).to_array();
+            self.perp_impulse[1] = old1.add(d1).to_array();
+
+            let ang = perp_y * d0 + perp_z * d1;
+            w_a = w_a - i_a.mul_vec(ang);
+            w_b = w_b + i_b.mul_vec(ang);
+        }
+
+        // 3. Point-to-point linear constraint.
+        {
+            let r_a = dq_a.rotate(load3::<W>(&self.r_a));
+            let r_b = dq_b.rotate(load3::<W>(&self.r_b));
+            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
+            let (bias, ms, is) = if push {
+                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&self.delta_centre);
+                (sep * soft_bias, soft_mass, soft_imp)
+            } else {
+                (Wide3::zero(), one, zero)
+            };
+
+            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
+            let old = load3::<W>(&self.linear_impulse);
+            let delta = sol * ms.neg() - old * is;
+            store3(&mut self.linear_impulse, old + delta);
+
+            v_a = v_a - delta * m_a;
+            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
+            v_b = v_b + delta * m_b;
+            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
+        }
+
+        (v_a, w_a, v_b, w_b)
+    }
+
+    pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
+        let mut block = Self::default();
         let world = world_body();
         let cap = 0.99 * PI;
         for (lane, joint) in joints.iter().take(8).enumerate() {
@@ -865,25 +1289,7 @@ fn warm_hinges_kernel<W: Wide>(blocks: &[HingeWide8], states: &mut [State]) {
         let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let dq_a = gather_turn::<W>(states, &b.body_a);
         let dq_b = gather_turn::<W>(states, &b.body_b);
-
-        let r_a = dq_a.rotate(load3::<W>(&b.r_a));
-        let r_b = dq_b.rotate(load3::<W>(&b.r_b));
-        let p = load3::<W>(&b.linear_impulse);
-        let axial = W::from_array(b.lower_impulse).sub(W::from_array(b.upper_impulse));
-        let ang = load3::<W>(&b.perp_y) * W::from_array(b.perp_impulse[0])
-            + load3::<W>(&b.perp_z) * W::from_array(b.perp_impulse[1])
-            + load3::<W>(&b.axis) * axial;
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-
-        let v_a = v_a - p * m_a;
-        let w_a = w_a - i_a.mul_vec(r_a.cross(p) + ang);
-        let v_b = v_b + p * m_b;
-        let w_b = w_b + i_b.mul_vec(r_b.cross(p) + ang);
-
+        let (v_a, w_a, v_b, w_b) = b.warm_step(v_a, w_a, v_b, w_b, dq_a, dq_b);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -896,172 +1302,13 @@ fn solve_hinges_kernel<W: Wide>(
     per_h: f32,
     push: bool,
 ) {
-    let zero = W::zero();
-    let one = W::all(1.0);
-    let half = W::all(0.5);
-    let inv_h = W::all(per_h);
-
     for b in blocks.iter_mut() {
-        let (mut v_a, mut w_a) = gather_vw::<W>(states, &b.body_a);
-        let (mut v_b, mut w_b) = gather_vw::<W>(states, &b.body_b);
+        let (v_a, w_a) = gather_vw::<W>(states, &b.body_a);
+        let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let (mv_a, dq_a) = gather_pose::<W>(states, &b.body_a);
         let (mv_b, dq_b) = gather_pose::<W>(states, &b.body_b);
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-        let i_sum = i_a.add(i_b);
-
-        let soft_bias = W::from_array(b.soft_bias);
-        let soft_mass = W::from_array(b.soft_mass);
-        let soft_imp = W::from_array(b.soft_impulse);
-
-        let quat_a = dq_a.mul(QuatW::<W>::load(&b.q_a));
-        let quat_b_raw = dq_b.mul(QuatW::<W>::load(&b.q_b));
-        let flip = quat_a.dot(quat_b_raw).less(zero);
-        let quat_b = QuatW::pick(flip, quat_b_raw.neg(), quat_b_raw);
-        let rel_q = quat_a.conj().mul(quat_b);
-
-        // 1. Hinge limits about local +X.
-        let has_lim = W::from_array(b.has_limits);
-        if has_lim.bits() != 0 {
-            let axis = quat_a.axis_x();
-            store3(&mut b.axis, axis);
-            let g_a = i_a.mul_vec(axis);
-            let g_b = i_b.mul_vec(axis);
-            let k = axis.dot(g_a + g_b);
-            let k_ok = zero.less(k);
-            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
-
-            let angle = twist_angle_x_w(rel_q);
-            let mut axial_cdot = (w_b - w_a).dot(axis);
-            let mut axial_imp = zero;
-
-            // Lower limit.
-            {
-                let c = angle.sub(W::from_array(b.lower));
-                let pos = zero.less(c);
-                let (bias, ms, is) = if push {
-                    (
-                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
-                        pos.pick(one, soft_mass),
-                        pos.pick(zero, soft_imp),
-                    )
-                } else {
-                    (pos.pick(c.mul(inv_h), zero), one, zero)
-                };
-                let old = W::from_array(b.lower_impulse);
-                let delta = ms
-                    .neg()
-                    .mul(eff)
-                    .mul(axial_cdot.add(bias))
-                    .sub(is.mul(old))
-                    .max(old.neg());
-                let delta = has_lim.pick(delta, zero);
-                b.lower_impulse = old.add(delta).to_array();
-                axial_cdot = axial_cdot.add(k.mul(delta));
-                axial_imp = axial_imp.add(delta);
-            }
-
-            // Upper limit.
-            {
-                let c = W::from_array(b.upper).sub(angle);
-                let pos = zero.less(c);
-                let (bias, ms, is) = if push {
-                    (
-                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
-                        pos.pick(one, soft_mass),
-                        pos.pick(zero, soft_imp),
-                    )
-                } else {
-                    (pos.pick(c.mul(inv_h), zero), one, zero)
-                };
-                let old = W::from_array(b.upper_impulse);
-                let delta = ms
-                    .neg()
-                    .mul(eff)
-                    .mul(axial_cdot.neg().add(bias))
-                    .sub(is.mul(old))
-                    .max(old.neg());
-                let delta = has_lim.pick(delta, zero);
-                b.upper_impulse = old.add(delta).to_array();
-                axial_imp = axial_imp.sub(delta);
-            }
-
-            w_a = w_a - g_a * axial_imp;
-            w_b = w_b + g_b * axial_imp;
-        }
-
-        // 2. Collinearity constraint (2x2 block keeping local +X axes aligned).
-        {
-            let (b0, b1, ms, is) = if push {
-                (
-                    soft_bias.mul(rel_q.y),
-                    soft_bias.mul(rel_q.z),
-                    soft_mass,
-                    soft_imp,
-                )
-            } else {
-                (zero, zero, one, zero)
-            };
-
-            let py_local = Wide3::new(rel_q.z.neg(), rel_q.w, rel_q.x);
-            let pz_local = Wide3::new(rel_q.y, rel_q.x.neg(), rel_q.w);
-            let perp_y = quat_a.rotate(py_local) * half;
-            let perp_z = quat_a.rotate(pz_local) * half;
-            store3(&mut b.perp_y, perp_y);
-            store3(&mut b.perp_z, perp_z);
-
-            let ky = i_sum.mul_vec(perp_y);
-            let kz = i_sum.mul_vec(perp_z);
-            let kyy = perp_y.dot(ky);
-            let kyz = perp_y.dot(kz);
-            let kzz = perp_z.dot(kz);
-
-            let w_rel = w_b - w_a;
-            let (s0, s1) = solve2_w(
-                kyy,
-                kyz,
-                kzz,
-                w_rel.dot(perp_y).add(b0),
-                w_rel.dot(perp_z).add(b1),
-            );
-            let old0 = W::from_array(b.perp_impulse[0]);
-            let old1 = W::from_array(b.perp_impulse[1]);
-            let d0 = ms.neg().mul(s0).sub(is.mul(old0));
-            let d1 = ms.neg().mul(s1).sub(is.mul(old1));
-            b.perp_impulse[0] = old0.add(d0).to_array();
-            b.perp_impulse[1] = old1.add(d1).to_array();
-
-            let ang = perp_y * d0 + perp_z * d1;
-            w_a = w_a - i_a.mul_vec(ang);
-            w_b = w_b + i_b.mul_vec(ang);
-        }
-
-        // 3. Point-to-point linear constraint.
-        {
-            let r_a = dq_a.rotate(load3::<W>(&b.r_a));
-            let r_b = dq_b.rotate(load3::<W>(&b.r_b));
-            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
-            let (bias, ms, is) = if push {
-                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&b.delta_centre);
-                (sep * soft_bias, soft_mass, soft_imp)
-            } else {
-                (Wide3::zero(), one, zero)
-            };
-
-            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
-            let old = load3::<W>(&b.linear_impulse);
-            let delta = sol * ms.neg() - old * is;
-            store3(&mut b.linear_impulse, old + delta);
-
-            v_a = v_a - delta * m_a;
-            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
-            v_b = v_b + delta * m_b;
-            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
-        }
-
+        let (v_a, w_a, v_b, w_b) =
+            b.solve_step(v_a, w_a, v_b, w_b, mv_a, dq_a, mv_b, dq_b, per_h, push);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -1110,39 +1357,9 @@ pub struct SwingTwistWide8 {
     twist_axis: [[f32; 8]; 3],
 }
 
-impl SwingTwistWide8 {
-    pub fn eligible(joint: &Joint, a: &Body, b: &Body) -> bool {
-        matches!(
-            &joint.kind,
-            JointKind::SwingTwist(st)
-                if st.muscle.is_none()
-                    && st.max_motor_torque == 0.0
-                    && st.swing_y >= 0.02
-                    && st.swing_z >= 0.02
-                    && st.swing_y <= FREE_ANGLE
-                    && st.swing_z <= FREE_ANGLE
-                    && (st.twist[1] - st.twist[0]) >= 0.02
-        ) && (a.flags & 7 == 0)
-            && (b.flags & 7 == 0)
-    }
-
-    /// Prepares up to 8 swing-twist joints by index (zero heap allocation).
-    pub fn prepare_indexed(
-        indices: &[usize],
-        joints: &[Joint],
-        bodies: &[Body],
-        step: &Step,
-    ) -> Self {
-        let mut refs: [&Joint; 8] = [&joints[indices[0]]; 8];
-        let count = indices.len().min(8);
-        for (dst, &idx) in refs.iter_mut().zip(indices.iter().take(count)) {
-            *dst = &joints[idx];
-        }
-        Self::prepare(&refs[..count], bodies, step)
-    }
-
-    pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
-        let mut block = Self {
+impl Default for SwingTwistWide8 {
+    fn default() -> Self {
+        Self {
             body_a: [NONE; 8],
             body_b: [NONE; 8],
             inv_m_a: [0.0; 8],
@@ -1167,7 +1384,429 @@ impl SwingTwistWide8 {
             twist_upper_impulse: [0.0; 8],
             swing_axis: [[0.0; 8]; 3],
             twist_axis: [[1.0; 8], [0.0; 8], [0.0; 8]],
+        }
+    }
+}
+
+impl SwingTwistWide8 {
+    pub fn eligible(joint: &Joint, a: &Body, b: &Body) -> bool {
+        matches!(
+            &joint.kind,
+            JointKind::SwingTwist(st)
+                if st.muscle.is_none()
+                    && st.max_motor_torque == 0.0
+                    && st.swing_y >= 0.02
+                    && st.swing_z >= 0.02
+                    && st.swing_y <= FREE_ANGLE
+                    && st.swing_z <= FREE_ANGLE
+                    && (st.twist[1] - st.twist[0]) >= 0.02
+        ) && (a.flags & 7 == 0)
+            && (b.flags & 7 == 0)
+            && not_fixed_rotation(a, b)
+    }
+
+    /// Prepares up to 8 swing-twist joints by index (zero heap allocation).
+    pub fn prepare_indexed(
+        indices: &[usize],
+        joints: &[Joint],
+        bodies: &[Body],
+        step: &Step,
+    ) -> Self {
+        let mut refs: [&Joint; 8] = [&joints[indices[0]]; 8];
+        let count = indices.len().min(8);
+        for (dst, &idx) in refs.iter_mut().zip(indices.iter().take(count)) {
+            *dst = &joints[idx];
+        }
+        Self::prepare(&refs[..count], bodies, step)
+    }
+
+    /// Prepares a full 8-lane pack in place from `u32` joint indices.
+    pub(crate) fn prepare_from_ids(
+        &mut self,
+        ids: &[u32; 8],
+        joints: &[Joint],
+        bodies: &[Body],
+        world: &Body,
+        step: &Step,
+    ) {
+        for (lane, &idx) in ids.iter().enumerate() {
+            let joint = &joints[idx as usize];
+            let a = if joint.bodies[0] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[0] as usize]
+            };
+            let b = if joint.bodies[1] == NONE {
+                world
+            } else {
+                &bodies[joint.bodies[1] as usize]
+            };
+            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            self.body_a[lane] = joint.bodies[0];
+            self.body_b[lane] = joint.bodies[1];
+            self.inv_m_a[lane] = c.inv_m_a.x;
+            self.inv_m_b[lane] = c.inv_m_b.x;
+            pack_sym(&c.inv_i_a, &mut self.inv_i_a, lane);
+            pack_sym(&c.inv_i_b, &mut self.inv_i_b, lane);
+            let qa = c.q_a.to_xyzw();
+            let qb = c.q_b.to_xyzw();
+            for k in 0..4 {
+                self.q_a[k][lane] = qa[k];
+                self.q_b[k][lane] = qb[k];
+            }
+            for k in 0..3 {
+                self.r_a[k][lane] = c.r_a.to_array()[k];
+                self.r_b[k][lane] = c.r_b.to_array()[k];
+                self.delta_centre[k][lane] = c.delta_centre.to_array()[k];
+            }
+            self.soft_bias[lane] = c.soft.bias;
+            self.soft_mass[lane] = c.soft.mass;
+            self.soft_impulse[lane] = c.soft.impulse;
+
+            if let JointKind::SwingTwist(st) = &joint.kind {
+                self.sin_half_y[lane] = sin(0.5 * st.swing_y.clamp(0.0, PI));
+                self.sin_half_z[lane] = sin(0.5 * st.swing_z.clamp(0.0, PI));
+                self.twist_min[lane] = st.twist[0];
+                self.twist_max[lane] = st.twist[1];
+                let mut qb_pol = c.q_b;
+                if c.q_a.dot(qb_pol) < 0.0 {
+                    qb_pol = -qb_pol;
+                }
+                let rel_q = c.q_a.conjugate() * qb_pol;
+                let (q_swing, _) = crate::joint::swing_twist::decompose_swing_twist_x(rel_q);
+                let twist_axis = crate::joint::quat_axis_x(c.q_a * q_swing);
+                for k in 0..3 {
+                    self.linear_impulse[k][lane] = st.linear_impulse.to_array()[k];
+                    self.swing_axis[k][lane] = st.swing_axis.to_array()[k];
+                    self.twist_axis[k][lane] = twist_axis.to_array()[k];
+                }
+                self.swing_impulse[lane] = st.swing_impulse;
+                self.twist_lower_impulse[lane] = st.twist_lower_impulse;
+                self.twist_upper_impulse[lane] = st.twist_upper_impulse;
+            }
+        }
+    }
+
+    /// Writes one lane's accumulated impulses and axes back to `joint`.
+    pub(crate) fn store_lane(&self, lane: usize, joint: &mut Joint) {
+        if let JointKind::SwingTwist(st) = &mut joint.kind {
+            st.linear_impulse = Vec3::new(
+                self.linear_impulse[0][lane],
+                self.linear_impulse[1][lane],
+                self.linear_impulse[2][lane],
+            );
+            st.swing_impulse = self.swing_impulse[lane];
+            st.swing_lock_impulse = [0.0; 2];
+            st.twist_lower_impulse = self.twist_lower_impulse[lane];
+            st.twist_upper_impulse = self.twist_upper_impulse[lane];
+            st.twist_lock_impulse = 0.0;
+            st.muscle_impulse = Vec3::ZERO;
+            st.motor_impulse = Vec3::ZERO;
+            st.swing_axis = Vec3::new(
+                self.swing_axis[0][lane],
+                self.swing_axis[1][lane],
+                self.swing_axis[2][lane],
+            );
+            st.twist_axis = Vec3::new(
+                self.twist_axis[0][lane],
+                self.twist_axis[1][lane],
+                self.twist_axis[2][lane],
+            );
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn warm_step<W: Wide>(
+        &self,
+        v_a: Wide3<W>,
+        w_a: Wide3<W>,
+        v_b: Wide3<W>,
+        w_b: Wide3<W>,
+        dq_a: QuatW<W>,
+        dq_b: QuatW<W>,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let r_a = dq_a.rotate(load3::<W>(&self.r_a));
+        let r_b = dq_b.rotate(load3::<W>(&self.r_b));
+        let p = load3::<W>(&self.linear_impulse);
+        let twist =
+            W::from_array(self.twist_lower_impulse).sub(W::from_array(self.twist_upper_impulse));
+        let ang = load3::<W>(&self.twist_axis) * twist
+            - load3::<W>(&self.swing_axis) * W::from_array(self.swing_impulse);
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+
+        (
+            v_a - p * m_a,
+            w_a - i_a.mul_vec(r_a.cross(p) + ang),
+            v_b + p * m_b,
+            w_b + i_b.mul_vec(r_b.cross(p) + ang),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    pub(crate) fn solve_step<W: Wide>(
+        &mut self,
+        mut v_a: Wide3<W>,
+        mut w_a: Wide3<W>,
+        mut v_b: Wide3<W>,
+        mut w_b: Wide3<W>,
+        mv_a: Wide3<W>,
+        dq_a: QuatW<W>,
+        mv_b: Wide3<W>,
+        dq_b: QuatW<W>,
+        per_h: f32,
+        push: bool,
+    ) -> (Wide3<W>, Wide3<W>, Wide3<W>, Wide3<W>) {
+        let zero = W::zero();
+        let one = W::all(1.0);
+        let inv_h = W::all(per_h);
+
+        let m_a = W::from_array(self.inv_m_a);
+        let m_b = W::from_array(self.inv_m_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b);
+
+        let soft_bias = W::from_array(self.soft_bias);
+        let soft_mass = W::from_array(self.soft_mass);
+        let soft_imp = W::from_array(self.soft_impulse);
+
+        let quat_a = dq_a.mul(QuatW::<W>::load(&self.q_a));
+        let quat_b_raw = dq_b.mul(QuatW::<W>::load(&self.q_b));
+        let flip = quat_a.dot(quat_b_raw).less(zero);
+        let quat_b = QuatW::pick(flip, quat_b_raw.neg(), quat_b_raw);
+        let rel_q_raw = quat_a.conj().mul(quat_b);
+        let rel_flip = rel_q_raw.w.less(zero);
+        let rel_q = QuatW::pick(rel_flip, rel_q_raw.neg(), rel_q_raw);
+
+        // Swing-twist decomposition: rel_q = q_swing * q_twist.
+        let wx2 = rel_q.w.mul(rel_q.w).add(rel_q.x.mul(rel_q.x));
+        let wx_ok = W::all(1e-12).less(wx2);
+        let inv_wx = one.div(wx_ok.pick(wx2, one).sqrt());
+        let q_twist = QuatW {
+            x: wx_ok.pick(rel_q.x.mul(inv_wx), zero),
+            y: zero,
+            z: zero,
+            w: wx_ok.pick(rel_q.w.mul(inv_wx), one),
         };
+        let s_raw = rel_q.mul(q_twist.conj());
+        let s_norm = s_raw
+            .w
+            .mul(s_raw.w)
+            .add(s_raw.y.mul(s_raw.y))
+            .add(s_raw.z.mul(s_raw.z))
+            .sqrt();
+        let inv_s = one.div(zero.less(s_norm).pick(s_norm, one));
+        let sw = s_raw.w.mul(inv_s);
+        let sy = s_raw.y.mul(inv_s);
+        let sz = s_raw.z.mul(inv_s);
+        let sw_neg = sw.less(zero);
+        let q_swing = QuatW {
+            x: zero,
+            y: sw_neg.pick(sy.neg(), sy),
+            z: sw_neg.pick(sz.neg(), sz),
+            w: sw_neg.pick(sw.neg(), sw),
+        };
+
+        // 1. Twist limits about bone +X.
+        {
+            let t_min = W::from_array(self.twist_min);
+            let t_max = W::from_array(self.twist_max);
+            let has_low = W::all(-FREE_ANGLE).less(t_min);
+            let has_hi = t_max.less(W::all(FREE_ANGLE));
+            let has_twist = has_low.or(has_hi);
+
+            let twist_axis = quat_a.mul(q_swing).axis_x();
+            let prev_twist = load3::<W>(&self.twist_axis);
+            store3(
+                &mut self.twist_axis,
+                Wide3::pick(has_twist, twist_axis, prev_twist),
+            );
+            let g_a = i_a.mul_vec(twist_axis);
+            let g_b = i_b.mul_vec(twist_axis);
+            let k = twist_axis.dot(g_a + g_b);
+            let k_ok = zero.less(k);
+            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+            let twist_on = has_twist.and(k_ok);
+
+            let twist_angle = twist_angle_x_w(q_twist);
+            let mut cdot = (w_b - w_a).dot(twist_axis);
+            let mut applied = zero;
+
+            // Lower twist limit.
+            {
+                let c = twist_angle.sub(t_min);
+                let pos = zero.less(c);
+                let (bias, ms, is) = if push {
+                    (
+                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
+                        pos.pick(one, soft_mass),
+                        pos.pick(zero, soft_imp),
+                    )
+                } else {
+                    (pos.pick(c.mul(inv_h), zero), one, zero)
+                };
+                let old = W::from_array(self.twist_lower_impulse);
+                let delta = ms
+                    .neg()
+                    .mul(eff)
+                    .mul(cdot.add(bias))
+                    .sub(is.mul(old))
+                    .max(old.neg());
+                let on = has_low.and(k_ok);
+                let next = on.pick(old.add(delta), zero);
+                let step_d = on.pick(delta, zero);
+                self.twist_lower_impulse = next.to_array();
+                cdot = cdot.add(k.mul(step_d));
+                applied = applied.add(step_d);
+            }
+
+            // Upper twist limit.
+            {
+                let c = t_max.sub(twist_angle);
+                let pos = zero.less(c);
+                let (bias, ms, is) = if push {
+                    (
+                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
+                        pos.pick(one, soft_mass),
+                        pos.pick(zero, soft_imp),
+                    )
+                } else {
+                    (pos.pick(c.mul(inv_h), zero), one, zero)
+                };
+                let old = W::from_array(self.twist_upper_impulse);
+                let delta = ms
+                    .neg()
+                    .mul(eff)
+                    .mul(cdot.neg().add(bias))
+                    .sub(is.mul(old))
+                    .max(old.neg());
+                let on = has_hi.and(k_ok);
+                let next = on.pick(old.add(delta), zero);
+                let step_d = on.pick(delta, zero);
+                self.twist_upper_impulse = next.to_array();
+                applied = applied.sub(step_d);
+            }
+
+            w_a = Wide3::pick(twist_on, w_a - g_a * applied, w_a);
+            w_b = Wide3::pick(twist_on, w_b + g_b * applied, w_b);
+        }
+
+        // 2. Elliptical cone swing limit.
+        {
+            let a = W::from_array(self.sin_half_y);
+            let bb = W::from_array(self.sin_half_z);
+            let ny = q_swing.y.div(a);
+            let nz = q_swing.z.div(bb);
+            let r2 = ny.mul(ny).add(nz.mul(nz));
+            let active = W::all(0.65).less(r2);
+
+            if active.bits() != 0 {
+                let outside = one.less(r2);
+                let (ey, ez) = closest_on_ellipse_w(a, bb, q_swing.y, q_swing.z);
+                let inv_r = one.div(r2.max(W::all(1e-6)).sqrt());
+                let cy = outside.pick(ey, q_swing.y.mul(inv_r));
+                let cz = outside.pick(ez, q_swing.z.mul(inv_r));
+                let cw = one.sub(cy.mul(cy)).sub(cz.mul(cz)).max(zero).sqrt();
+                let q_clamped = QuatW {
+                    x: zero,
+                    y: cy,
+                    z: cz,
+                    w: cw,
+                };
+
+                let dq = q_clamped.conj().mul(q_swing);
+                let v = Wide3::new(dq.x, dq.y, dq.z);
+                let v_len = v.dot(v).sqrt();
+                let ang = W::all(2.0).mul(atan2_w(v_len, dq.w.abs()));
+                let c = outside.pick(ang.neg(), ang);
+
+                let valid_v = W::all(1e-7).less(v_len);
+                let inv_v = one.div(valid_v.pick(v_len, one));
+                let out_axis_ext = quat_a.mul(q_clamped).rotate(v * inv_v);
+
+                let n_spec = Wide3::new(zero, cy.div(a.mul(a)), cz.div(bb.mul(bb)));
+                let n_spec_len = n_spec.dot(n_spec).sqrt();
+                let out_axis_int = quat_a.rotate(n_spec * one.div(n_spec_len.max(W::all(1e-6))));
+
+                let swing_axis = Wide3::pick(outside, out_axis_ext, out_axis_int);
+                let lane_on = active.and(valid_v);
+                let prev_swing = load3::<W>(&self.swing_axis);
+                store3(
+                    &mut self.swing_axis,
+                    Wide3::pick(
+                        active,
+                        Wide3::pick(valid_v, swing_axis, Wide3::zero()),
+                        prev_swing,
+                    ),
+                );
+
+                let g_a = i_a.mul_vec(swing_axis);
+                let g_b = i_b.mul_vec(swing_axis);
+                let k = swing_axis.dot(g_a + g_b);
+                let k_ok = zero.less(k);
+                let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+                let apply_on = lane_on.and(k_ok);
+
+                let pos = zero.less(c);
+                let (bias, ms, is) = if push {
+                    (
+                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
+                        pos.pick(one, soft_mass),
+                        pos.pick(zero, soft_imp),
+                    )
+                } else {
+                    (pos.pick(c.mul(inv_h), zero), one, zero)
+                };
+                let cdot = (w_b - w_a).dot(swing_axis).neg();
+                let old = W::from_array(self.swing_impulse);
+                let delta = ms
+                    .neg()
+                    .mul(eff)
+                    .mul(cdot.add(bias))
+                    .sub(is.mul(old))
+                    .max(old.neg());
+                let next = apply_on.pick(old.add(delta), zero);
+                self.swing_impulse = next.to_array();
+
+                w_a = Wide3::pick(apply_on, w_a + g_a * delta, w_a);
+                w_b = Wide3::pick(apply_on, w_b - g_b * delta, w_b);
+            } else {
+                self.swing_impulse = [0.0; 8];
+            }
+        }
+
+        // 3. Point-to-point linear constraint.
+        {
+            let r_a = dq_a.rotate(load3::<W>(&self.r_a));
+            let r_b = dq_b.rotate(load3::<W>(&self.r_b));
+            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
+            let (bias, ms, is) = if push {
+                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&self.delta_centre);
+                (sep * soft_bias, soft_mass, soft_imp)
+            } else {
+                (Wide3::zero(), one, zero)
+            };
+
+            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
+            let old = load3::<W>(&self.linear_impulse);
+            let delta = sol * ms.neg() - old * is;
+            store3(&mut self.linear_impulse, old + delta);
+
+            v_a = v_a - delta * m_a;
+            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
+            v_b = v_b + delta * m_b;
+            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
+        }
+
+        (v_a, w_a, v_b, w_b)
+    }
+
+    pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
+        let mut block = Self::default();
         let world = world_body();
         for (lane, joint) in joints.iter().take(8).enumerate() {
             let a = if joint.bodies[0] == NONE {
@@ -1254,24 +1893,7 @@ fn warm_swing_twists_kernel<W: Wide>(blocks: &[SwingTwistWide8], states: &mut [S
         let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let dq_a = gather_turn::<W>(states, &b.body_a);
         let dq_b = gather_turn::<W>(states, &b.body_b);
-
-        let r_a = dq_a.rotate(load3::<W>(&b.r_a));
-        let r_b = dq_b.rotate(load3::<W>(&b.r_b));
-        let p = load3::<W>(&b.linear_impulse);
-        let twist = W::from_array(b.twist_lower_impulse).sub(W::from_array(b.twist_upper_impulse));
-        let ang = load3::<W>(&b.twist_axis) * twist
-            - load3::<W>(&b.swing_axis) * W::from_array(b.swing_impulse);
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-
-        let v_a = v_a - p * m_a;
-        let w_a = w_a - i_a.mul_vec(r_a.cross(p) + ang);
-        let v_b = v_b + p * m_b;
-        let w_b = w_b + i_b.mul_vec(r_b.cross(p) + ang);
-
+        let (v_a, w_a, v_b, w_b) = b.warm_step(v_a, w_a, v_b, w_b, dq_a, dq_b);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -1284,242 +1906,13 @@ fn solve_swing_twists_kernel<W: Wide>(
     per_h: f32,
     push: bool,
 ) {
-    let zero = W::zero();
-    let one = W::all(1.0);
-    let inv_h = W::all(per_h);
-
     for b in blocks.iter_mut() {
-        let (mut v_a, mut w_a) = gather_vw::<W>(states, &b.body_a);
-        let (mut v_b, mut w_b) = gather_vw::<W>(states, &b.body_b);
+        let (v_a, w_a) = gather_vw::<W>(states, &b.body_a);
+        let (v_b, w_b) = gather_vw::<W>(states, &b.body_b);
         let (mv_a, dq_a) = gather_pose::<W>(states, &b.body_a);
         let (mv_b, dq_b) = gather_pose::<W>(states, &b.body_b);
-
-        let m_a = W::from_array(b.inv_m_a);
-        let m_b = W::from_array(b.inv_m_b);
-        let i_a = SymW::<W>::load(&b.inv_i_a);
-        let i_b = SymW::<W>::load(&b.inv_i_b);
-
-        let soft_bias = W::from_array(b.soft_bias);
-        let soft_mass = W::from_array(b.soft_mass);
-        let soft_imp = W::from_array(b.soft_impulse);
-
-        let quat_a = dq_a.mul(QuatW::<W>::load(&b.q_a));
-        let quat_b_raw = dq_b.mul(QuatW::<W>::load(&b.q_b));
-        let flip = quat_a.dot(quat_b_raw).less(zero);
-        let quat_b = QuatW::pick(flip, quat_b_raw.neg(), quat_b_raw);
-        let rel_q_raw = quat_a.conj().mul(quat_b);
-        let rel_flip = rel_q_raw.w.less(zero);
-        let rel_q = QuatW::pick(rel_flip, rel_q_raw.neg(), rel_q_raw);
-
-        // Swing-twist decomposition: rel_q = q_swing * q_twist.
-        let wx2 = rel_q.w.mul(rel_q.w).add(rel_q.x.mul(rel_q.x));
-        let wx_ok = W::all(1e-12).less(wx2);
-        let inv_wx = one.div(wx_ok.pick(wx2, one).sqrt());
-        let q_twist = QuatW {
-            x: wx_ok.pick(rel_q.x.mul(inv_wx), zero),
-            y: zero,
-            z: zero,
-            w: wx_ok.pick(rel_q.w.mul(inv_wx), one),
-        };
-        let s_raw = rel_q.mul(q_twist.conj());
-        let s_norm = s_raw
-            .w
-            .mul(s_raw.w)
-            .add(s_raw.y.mul(s_raw.y))
-            .add(s_raw.z.mul(s_raw.z))
-            .sqrt();
-        let inv_s = one.div(zero.less(s_norm).pick(s_norm, one));
-        let sw = s_raw.w.mul(inv_s);
-        let sy = s_raw.y.mul(inv_s);
-        let sz = s_raw.z.mul(inv_s);
-        let sw_neg = sw.less(zero);
-        let q_swing = QuatW {
-            x: zero,
-            y: sw_neg.pick(sy.neg(), sy),
-            z: sw_neg.pick(sz.neg(), sz),
-            w: sw_neg.pick(sw.neg(), sw),
-        };
-
-        // 1. Twist limits about bone +X.
-        {
-            let twist_axis = quat_a.mul(q_swing).axis_x();
-            store3(&mut b.twist_axis, twist_axis);
-            let g_a = i_a.mul_vec(twist_axis);
-            let g_b = i_b.mul_vec(twist_axis);
-            let k = twist_axis.dot(g_a + g_b);
-            let k_ok = zero.less(k);
-            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
-
-            let twist_angle = twist_angle_x_w(q_twist);
-            let mut cdot = (w_b - w_a).dot(twist_axis);
-            let mut applied = zero;
-
-            let t_min = W::from_array(b.twist_min);
-            let t_max = W::from_array(b.twist_max);
-            let has_low = W::all(-FREE_ANGLE).less(t_min);
-            let has_hi = t_max.less(W::all(FREE_ANGLE));
-
-            // Lower twist limit.
-            {
-                let c = twist_angle.sub(t_min);
-                let pos = zero.less(c);
-                let (bias, ms, is) = if push {
-                    (
-                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
-                        pos.pick(one, soft_mass),
-                        pos.pick(zero, soft_imp),
-                    )
-                } else {
-                    (pos.pick(c.mul(inv_h), zero), one, zero)
-                };
-                let old = W::from_array(b.twist_lower_impulse);
-                let delta = ms
-                    .neg()
-                    .mul(eff)
-                    .mul(cdot.add(bias))
-                    .sub(is.mul(old))
-                    .max(old.neg());
-                let next = has_low.pick(old.add(delta), zero);
-                let delta = next.sub(old);
-                b.twist_lower_impulse = next.to_array();
-                cdot = cdot.add(k.mul(delta));
-                applied = applied.add(delta);
-            }
-
-            // Upper twist limit.
-            {
-                let c = t_max.sub(twist_angle);
-                let pos = zero.less(c);
-                let (bias, ms, is) = if push {
-                    (
-                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
-                        pos.pick(one, soft_mass),
-                        pos.pick(zero, soft_imp),
-                    )
-                } else {
-                    (pos.pick(c.mul(inv_h), zero), one, zero)
-                };
-                let old = W::from_array(b.twist_upper_impulse);
-                let delta = ms
-                    .neg()
-                    .mul(eff)
-                    .mul(cdot.neg().add(bias))
-                    .sub(is.mul(old))
-                    .max(old.neg());
-                let next = has_hi.pick(old.add(delta), zero);
-                let delta = next.sub(old);
-                b.twist_upper_impulse = next.to_array();
-                applied = applied.sub(delta);
-            }
-
-            w_a = w_a - g_a * applied;
-            w_b = w_b + g_b * applied;
-        }
-
-        // 2. Elliptical cone swing limit.
-        {
-            let a = W::from_array(b.sin_half_y);
-            let bb = W::from_array(b.sin_half_z);
-            let ny = q_swing.y.div(a);
-            let nz = q_swing.z.div(bb);
-            let r2 = ny.mul(ny).add(nz.mul(nz));
-            let active = W::all(0.65).less(r2);
-
-            if active.bits() != 0 {
-                let outside = one.less(r2);
-                // Exterior closest point vs radial boundary point for speculative interior.
-                let (ey, ez) = closest_on_ellipse_w(a, bb, q_swing.y, q_swing.z);
-                let inv_r = one.div(r2.max(W::all(1e-6)).sqrt());
-                let cy = outside.pick(ey, q_swing.y.mul(inv_r));
-                let cz = outside.pick(ez, q_swing.z.mul(inv_r));
-                let cw = one.sub(cy.mul(cy)).sub(cz.mul(cz)).max(zero).sqrt();
-                let q_clamped = QuatW {
-                    x: zero,
-                    y: cy,
-                    z: cz,
-                    w: cw,
-                };
-
-                // Violation (negative when outside, positive margin when inside).
-                let dq = q_clamped.conj().mul(q_swing);
-                let v = Wide3::new(dq.x, dq.y, dq.z);
-                let v_len = v.dot(v).sqrt();
-                let ang = W::all(2.0).mul(atan2_w(v_len, dq.w.abs()));
-                let c = outside.pick(ang.neg(), ang);
-
-                let valid_v = W::all(1e-7).less(v_len);
-                let inv_v = one.div(valid_v.pick(v_len, one));
-                let out_axis_ext = quat_a.mul(q_clamped).rotate(v * inv_v);
-
-                let n_spec = Wide3::new(zero, cy.div(a.mul(a)), cz.div(bb.mul(bb)));
-                let n_spec_len = n_spec.dot(n_spec).sqrt();
-                let out_axis_int = quat_a.rotate(n_spec * one.div(n_spec_len.max(W::all(1e-6))));
-
-                let swing_axis = Wide3::pick(outside, out_axis_ext, out_axis_int);
-                let lane_on = active.and(valid_v);
-                store3(
-                    &mut b.swing_axis,
-                    Wide3::pick(lane_on, swing_axis, Wide3::zero()),
-                );
-
-                let g_a = i_a.mul_vec(swing_axis);
-                let g_b = i_b.mul_vec(swing_axis);
-                let k = swing_axis.dot(g_a + g_b);
-                let k_ok = zero.less(k);
-                let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
-
-                let pos = zero.less(c);
-                let (bias, ms, is) = if push {
-                    (
-                        pos.pick(c.mul(inv_h), soft_bias.mul(c)),
-                        pos.pick(one, soft_mass),
-                        pos.pick(zero, soft_imp),
-                    )
-                } else {
-                    (pos.pick(c.mul(inv_h), zero), one, zero)
-                };
-                let cdot = (w_b - w_a).dot(swing_axis).neg();
-                let old = W::from_array(b.swing_impulse);
-                let delta = ms
-                    .neg()
-                    .mul(eff)
-                    .mul(cdot.add(bias))
-                    .sub(is.mul(old))
-                    .max(old.neg());
-                let next = lane_on.pick(old.add(delta), zero);
-                let applied = lane_on.pick(next.sub(old), zero);
-                b.swing_impulse = next.to_array();
-
-                w_a = w_a + g_a * applied;
-                w_b = w_b - g_b * applied;
-            } else {
-                b.swing_impulse = [0.0; 8];
-            }
-        }
-
-        // 3. Point-to-point linear constraint.
-        {
-            let r_a = dq_a.rotate(load3::<W>(&b.r_a));
-            let r_b = dq_b.rotate(load3::<W>(&b.r_b));
-            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
-            let (bias, ms, is) = if push {
-                let sep = (mv_b - mv_a) + (r_b - r_a) + load3::<W>(&b.delta_centre);
-                (sep * soft_bias, soft_mass, soft_imp)
-            } else {
-                (Wide3::zero(), one, zero)
-            };
-
-            let sol = solve_point_w(m_a.add(m_b), i_a, i_b, r_a, r_b, cdot + bias);
-            let old = load3::<W>(&b.linear_impulse);
-            let delta = sol * ms.neg() - old * is;
-            store3(&mut b.linear_impulse, old + delta);
-
-            v_a = v_a - delta * m_a;
-            w_a = w_a - i_a.mul_vec(r_a.cross(delta));
-            v_b = v_b + delta * m_b;
-            w_b = w_b + i_b.mul_vec(r_b.cross(delta));
-        }
-
+        let (v_a, w_a, v_b, w_b) =
+            b.solve_step(v_a, w_a, v_b, w_b, mv_a, dq_a, mv_b, dq_b, per_h, push);
         scatter_vw(states, &b.body_a, v_a, w_a);
         scatter_vw(states, &b.body_b, v_b, w_b);
     }
@@ -1730,19 +2123,50 @@ mod tests {
                 assert_eq!(sw.spin.z.to_bits(), sp.spin.z.to_bits(), "{name}");
             }
 
-            // Close to scalar reference.
+            // Bit-identical to scalar reference as well, so wide vs leftover scalar never
+            // depends on which joints landed in an 8-wide pack!
             for (i, (sw, ss)) in s_wide.iter().zip(&s_scalar).enumerate() {
-                assert!(
-                    sw.velocity.approx_eq(ss.velocity, 1e-4),
-                    "{name}[{i}] vel {:?} vs {:?}",
-                    sw.velocity,
-                    ss.velocity
+                assert_eq!(
+                    sw.velocity.x.to_bits(),
+                    ss.velocity.x.to_bits(),
+                    "{name}[{i}] vx {} vs {}",
+                    sw.velocity.x,
+                    ss.velocity.x
                 );
-                assert!(
-                    sw.spin.approx_eq(ss.spin, 1e-4),
-                    "{name}[{i}] spin {:?} vs {:?}",
-                    sw.spin,
-                    ss.spin
+                assert_eq!(
+                    sw.velocity.y.to_bits(),
+                    ss.velocity.y.to_bits(),
+                    "{name}[{i}] vy {} vs {}",
+                    sw.velocity.y,
+                    ss.velocity.y
+                );
+                assert_eq!(
+                    sw.velocity.z.to_bits(),
+                    ss.velocity.z.to_bits(),
+                    "{name}[{i}] vz {} vs {}",
+                    sw.velocity.z,
+                    ss.velocity.z
+                );
+                assert_eq!(
+                    sw.spin.x.to_bits(),
+                    ss.spin.x.to_bits(),
+                    "{name}[{i}] wx {} vs {}",
+                    sw.spin.x,
+                    ss.spin.x
+                );
+                assert_eq!(
+                    sw.spin.y.to_bits(),
+                    ss.spin.y.to_bits(),
+                    "{name}[{i}] wy {} vs {}",
+                    sw.spin.y,
+                    ss.spin.y
+                );
+                assert_eq!(
+                    sw.spin.z.to_bits(),
+                    ss.spin.z.to_bits(),
+                    "{name}[{i}] wz {} vs {}",
+                    sw.spin.z,
+                    ss.spin.z
                 );
             }
         }

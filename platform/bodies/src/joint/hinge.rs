@@ -6,7 +6,8 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, solve_point_constraint, twist_angle_x, write_back,
+    Common, Drive, JointError, Muscle, add_mat3, quat_axis_x, solve_point_constraint,
+    twist_angle_x, write_back,
 };
 use crate::math::{Quat, Vec3, solve2, unwind};
 use crate::step::{Soft, Step};
@@ -84,7 +85,7 @@ impl Hinge {
 
     pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
         let inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
-        self.axis = common.q_a.rotate_vec(Vec3::X);
+        self.axis = quat_axis_x(common.q_a);
         let k = self.axis.dot(inv_i_sum * self.axis);
         self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
 
@@ -159,7 +160,7 @@ impl Hinge {
         if !common.fixed_rotation
             && (self.drive.is_some() || self.muscle.is_some() || self.limits.is_some())
         {
-            let axis = quat_a.rotate_vec(Vec3::X);
+            let axis = quat_axis_x(quat_a);
             self.axis = axis;
             let g_a = common.inv_i_a * axis;
             let g_b = common.inv_i_b * axis;
@@ -359,8 +360,7 @@ impl Hinge {
 /// Jacobian directions for `[rel_q.y, rel_q.z] = 0` (collinearity of local `+X` axes).
 #[inline]
 pub(crate) fn hinge_perp_axes(quat_a: Quat, rel_q: Quat) -> (Vec3, Vec3) {
-    let v = Vec3::new(rel_q.x, rel_q.y, rel_q.z);
-    let py = quat_a.rotate_vec(Vec3::Y * rel_q.w + v.cross(Vec3::Y)) * 0.5;
-    let pz = quat_a.rotate_vec(Vec3::Z * rel_q.w + v.cross(Vec3::Z)) * 0.5;
+    let py = quat_a.rotate_vec(Vec3::new(-rel_q.z, rel_q.w, rel_q.x)) * 0.5;
+    let pz = quat_a.rotate_vec(Vec3::new(rel_q.y, -rel_q.x, rel_q.w)) * 0.5;
     (py, pz)
 }

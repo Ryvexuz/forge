@@ -5,6 +5,7 @@
 //! also correct what is wrong already, then bodies move, then the same is solved once more without
 //! correcting, so that the correction leaves no speed behind.
 
+mod joints;
 mod moves;
 mod plain;
 mod sym;
@@ -95,6 +96,7 @@ pub struct Scratch {
     /// By the index of the contact, see [`wide::brief`].
     briefs: Vec<u32>,
     colours: Vec<wide::Colour>,
+    joint_groups: joints::Store,
     overflow: Plain,
     blocks: Vec<Block>,
     marks: Vec<Mark>,
@@ -232,6 +234,8 @@ enum Of {
     /// Everything of a colour.
     Colour,
     Joints,
+    /// Eights of Ball, Hinge, or SwingTwist joints.
+    WideJoints,
     /// Eights of contacts.
     Heads,
 }
@@ -276,6 +280,7 @@ struct Run<'a> {
     colours: Shared<'a, wide::Colour>,
     /// What the colours hold, once it is arranged.
     works: Shared<'a, wide::Work<'a>>,
+    joint_works: &'a [joints::Work<'a>; OVERFLOW],
     blocks: &'a [Block],
     /// What joints that hold on to the world are given as a body.
     world: Body,
@@ -317,9 +322,43 @@ impl Run<'_> {
                     );
                 }
                 (Of::Joints, _) => {
-                    let list = &self.graph.colours()[block.colour as usize].joints;
+                    let list = self.joint_works[block.colour as usize].scalar;
                     for &joint in &list[range] {
                         self.joint(stage, joint);
+                    }
+                }
+                (Of::WideJoints, _) => {
+                    let work = self.joint_works[block.colour as usize];
+                    match stage {
+                        Stage::Prepare => joints::prepare(
+                            work,
+                            range,
+                            self.joints.all(),
+                            self.bodies.all(),
+                            &self.world,
+                            self.places.all(),
+                            self.states.all(),
+                            self.step,
+                        ),
+                        Stage::Warm => joints::warm(work, range, self.states, self.before),
+                        Stage::Push => joints::solve(
+                            work,
+                            range,
+                            self.states,
+                            self.before,
+                            self.step.per_h,
+                            true,
+                        ),
+                        Stage::Hold => joints::solve(
+                            work,
+                            range,
+                            self.states,
+                            self.before,
+                            self.step.per_h,
+                            false,
+                        ),
+                        Stage::Store => joints::store(work, range, self.joints),
+                        _ => {}
                     }
                 }
                 (Of::Heads, _) => {
@@ -520,6 +559,7 @@ pub fn solve(solving: Solving) {
         places,
         briefs,
         colours,
+        joint_groups,
         overflow,
         blocks,
         marks,
@@ -546,6 +586,7 @@ pub fn solve(solving: Solving) {
     }
     resize(briefs, contacts.len());
     colours.resize_with(OVERFLOW, wide::Colour::default);
+    joint_groups.sync(graph, joints, bodies);
 
     let work: usize = count
         + (graph.colours().iter())
@@ -579,10 +620,13 @@ pub fn solve(solving: Solving) {
     let start = blocks.len();
     for (i, colour) in graph.colours()[..OVERFLOW].iter().enumerate() {
         if !colour.is_empty() {
-            let joints = cut(blocks, Of::Joints, i, colour.joints.len(), 4, most);
+            let j_start = blocks.len();
+            cut(blocks, Of::Joints, i, joint_groups.scalar_len(i), 4, most);
+            cut(blocks, Of::WideJoints, i, joint_groups.wide_len(i), 2, most);
+            let j_end = blocks.len();
             let heads = wide::heads(&colour.contacts, &colour.surfaces);
             let heads = cut(blocks, Of::Heads, i, heads, 4, most);
-            plan.each[plan.used] = (joints.clone(), joints.start..heads.end);
+            plan.each[plan.used] = (j_start..j_end, j_start..heads.end);
             plan.used += 1;
         }
     }
@@ -590,6 +634,7 @@ pub fn solve(solving: Solving) {
     marks.resize_with(marks.len().max(blocks.len()), Mark::default);
 
     let mut works = [wide::Work::default(); OVERFLOW];
+    let joint_works = joint_groups.works();
     let run = Run {
         step,
         most_spin: moves::most_spin(step),
@@ -606,6 +651,7 @@ pub fn solve(solving: Solving) {
         briefs: Shared::new(briefs),
         colours: Shared::new(colours),
         works: Shared::new(&mut works),
+        joint_works: &joint_works,
         blocks,
         world: world_body(),
     };

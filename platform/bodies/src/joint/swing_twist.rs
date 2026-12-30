@@ -8,7 +8,7 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, JointError, Muscle, add_mat3, normalize_or_zero, solve_angular_block, solve_muscle_3d,
+    Common, JointError, Muscle, add_mat3, quat_axis_x, solve_angular_block, solve_muscle_3d,
     solve_point_constraint, twist_angle_x, write_back,
 };
 use crate::math::{Mat3, Quat, Vec3, atan2, sin, sin_cos, unit};
@@ -131,7 +131,7 @@ impl SwingTwist {
         let rel_q = common.q_a.conjugate() * qb;
         let (q_swing, _) = decompose_swing_twist_x(rel_q);
         let twist_to_world = common.q_a * q_swing;
-        self.twist_axis = twist_to_world.rotate_vec(Vec3::X);
+        self.twist_axis = quat_axis_x(twist_to_world);
         self.swing_lock_axes = [
             twist_to_world.rotate_vec(Vec3::Y),
             twist_to_world.rotate_vec(Vec3::Z),
@@ -311,7 +311,7 @@ impl SwingTwist {
             return;
         }
 
-        let axis = twist_to_world.rotate_vec(Vec3::X);
+        let axis = quat_axis_x(twist_to_world);
         self.twist_axis = axis;
         let g_a = common.inv_i_a * axis;
         let g_b = common.inv_i_b * axis;
@@ -487,19 +487,17 @@ impl SwingTwist {
         if r2 > 1.0 {
             let (cy, cz) = closest_on_ellipse(a, b, sy, sz);
             let cw = (1.0 - cy * cy - cz * cz).max(0.0).sqrt();
-            let q_clamped = unit(Quat::new(cw, 0.0, cy, cz));
+            let q_clamped = Quat::new(cw, 0.0, cy, cz);
             let dq = q_clamped.conjugate() * q_swing;
             let v = Vec3::new(dq.x, dq.y, dq.z);
             let v_len = v.length();
             if v_len <= 1e-7 {
+                self.swing_axis = Vec3::ZERO;
                 self.swing_impulse = 0.0;
                 return;
             }
             let violation = 2.0 * atan2(v_len, dq.w.abs());
-            let swing_axis = normalize_or_zero((quat_a * q_clamped).rotate_vec(v));
-            if swing_axis == Vec3::ZERO {
-                return;
-            }
+            let swing_axis = (quat_a * q_clamped).rotate_vec(v * (1.0 / v_len));
             self.swing_axis = swing_axis;
             solve_unilateral_swing(
                 common,
@@ -513,25 +511,23 @@ impl SwingTwist {
             );
         } else if r2 > 0.65 {
             // Speculative limit near the cone wall so fast swings stop cleanly on the boundary.
-            let inv_r = 1.0 / r2.sqrt();
+            let inv_r = 1.0 / r2.max(1e-6).sqrt();
             let (cy, cz) = (sy * inv_r, sz * inv_r);
             let cw = (1.0 - cy * cy - cz * cz).max(0.0).sqrt();
-            let q_wall = unit(Quat::new(cw, 0.0, cy, cz));
-            let dq = q_swing.conjugate() * q_wall;
+            let q_wall = Quat::new(cw, 0.0, cy, cz);
+            let dq = q_wall.conjugate() * q_swing;
             let v = Vec3::new(dq.x, dq.y, dq.z);
             let v_len = v.length();
             if v_len <= 1e-7 {
+                self.swing_axis = Vec3::ZERO;
                 self.swing_impulse = 0.0;
                 return;
             }
             let margin = 2.0 * atan2(v_len, dq.w.abs());
             // Outward normal to the ellipse at (cy, cz) in quaternion (y, z) space.
-            let ny = cy / (a * a);
-            let nz = cz / (b * b);
-            let swing_axis = normalize_or_zero(quat_a.rotate_vec(Vec3::new(0.0, ny, nz)));
-            if swing_axis == Vec3::ZERO {
-                return;
-            }
+            let n_spec = Vec3::new(0.0, cy / (a * a), cz / (b * b));
+            let n_len = n_spec.length();
+            let swing_axis = quat_a.rotate_vec(n_spec * (1.0 / n_len.max(1e-6)));
             self.swing_axis = swing_axis;
             solve_unilateral_swing(
                 common,
@@ -628,36 +624,27 @@ pub(crate) fn decompose_swing_twist_x(q: Quat) -> (Quat, Quat) {
 /// guaranteed monotone quadratic convergence).
 #[inline]
 pub(crate) fn closest_on_ellipse(a: f32, b: f32, sx: f32, sy: f32) -> (f32, f32) {
-    if (a - b).abs() <= 1e-6 * a.max(b) {
-        let r = (sx * sx + sy * sy).sqrt();
-        if r > 0.0 {
-            let s = a / r;
-            return (sx * s, sy * s);
-        }
-        return (a, 0.0);
-    }
     let px = sx.abs();
     let py = sy.abs();
     let a2 = a * a;
     let b2 = b * b;
     let mut t = (a * px - a2).max(b * py - b2).max(0.0);
-    for _ in 0..8 {
+    for _ in 0..6 {
         let da = t + a2;
         let db = t + b2;
         let u = a * px / da;
         let v = b * py / db;
-        let g = u * u + v * v - 1.0;
-        if g.abs() < 1e-7 {
-            break;
-        }
-        let dg = -2.0 * (u * u / da + v * v / db);
-        if dg >= 0.0 {
-            break;
-        }
-        t = (t - g / dg).max(0.0);
+        let u2 = u * u;
+        let v2 = v * v;
+        let g = u2 + v2 - 1.0;
+        let dg = -2.0 * (u2 / da + v2 / db);
+        let step = if dg < -1e-12 { g / dg } else { 0.0 };
+        t = (t - step).max(0.0);
     }
-    let cx = (a2 * px / (t + a2)).copysign(sx);
-    let cy = (b2 * py / (t + b2)).copysign(sy);
+    let cx_abs = a2 * px / (t + a2);
+    let cy_abs = b2 * py / (t + b2);
+    let cx = if sx < 0.0 { -cx_abs } else { cx_abs };
+    let cy = if sy < 0.0 { -cy_abs } else { cy_abs };
     (cx, cy)
 }
 
