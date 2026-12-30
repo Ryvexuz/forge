@@ -4,16 +4,14 @@
 #[path = "../../tests/common/bench.rs"]
 mod bench;
 
-use bench::scene::{SCENES, Scene};
-use threads::Pool;
-
-use super::World;
+use super::{Config, World};
 use crate::simd::{With, has_avx2, run_with};
+use bench::scene::{SCENES, Scene};
 
 fn after(scene: &Scene, with: With, steps: usize) -> World {
     run_with(with, || {
         // One thread, as only this one is told what it may use.
-        let (mut world, _) = bench::build(scene, Pool::one(), 4).expect("a world");
+        let (mut world, _) = bench::build(scene, Config::default()).expect("a world");
         for _ in 0..steps {
             world.step(scene.dt).expect("a step");
         }

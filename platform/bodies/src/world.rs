@@ -42,6 +42,9 @@ pub struct Config {
     pub substeps: u32,
     /// Whether anything ever sleeps.
     pub sleep: bool,
+    /// Whether single bodies rest in a heap in which others still move, and only those near a hit wake
+    /// when it sleeps. Without it a heap sleeps and wakes as one.
+    pub rest_alone: bool,
     /// Whether what is fast for its size is stopped at what stands in its way.
     pub sweep: bool,
 }
@@ -53,6 +56,7 @@ impl Default for Config {
             pool: Pool::one(),
             substeps: 4,
             sleep: true,
+            rest_alone: false,
             sweep: true,
         }
     }
@@ -190,6 +194,8 @@ pub struct World {
     awake_sorted: bool,
     /// Contacts with a body that is awake.
     awake_contacts: Bits,
+    /// Contacts of which it is known what they carried when one of their bodies began to rest alone.
+    rested: Bits,
     islands: Islands,
     broad: Broad,
     graph: Graph,
@@ -198,6 +204,8 @@ pub struct World {
     waiting: Vec<Event>,
     /// Which events tell of contacts that began in this step, and which contacts.
     begun: Vec<(u32, u32)>,
+    /// Bodies that get up, while [`World::rouse`] is at it.
+    rising: Vec<u32>,
     /// Joints that gave way in this step, with the force and torque that they held.
     broken: Vec<(u32, f32, f32)>,
     times: Times,
@@ -221,12 +229,14 @@ impl World {
             awake: Vec::new(),
             awake_sorted: true,
             awake_contacts: Bits::default(),
+            rested: Bits::default(),
             islands: Islands::default(),
             broad: Broad::new(),
             graph: Graph::default(),
             events: Vec::new(),
             waiting: Vec::new(),
             begun: Vec::new(),
+            rising: Vec::new(),
             broken: Vec::new(),
             times: Times::default(),
             scratch: step::Scratch::default(),

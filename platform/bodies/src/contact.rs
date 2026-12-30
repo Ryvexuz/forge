@@ -21,6 +21,8 @@ pub mod flag {
     pub const RECYCLED: u32 = 1 << 7;
     /// One of the bodies cannot be pushed.
     pub const FIXED: u32 = 1 << 8;
+    /// `rested` says what it carried when one of its bodies began to rest beside others that move.
+    pub const RESTED: u32 = 1 << 9;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -45,6 +47,8 @@ pub struct Contact {
     pub cache: Cache,
     /// Of two convex shapes. `count` is zero when they do not touch.
     pub manifold: Manifold,
+    /// See [`flag::RESTED`]. Newton seconds of a step, on the second body.
+    pub rested: Vec3,
     /// Instead of `manifold` and `cache`, if the first shape is a surface.
     pub surface: Option<Box<SurfaceContact>>,
 }
@@ -65,6 +69,21 @@ pub struct SurfaceContact {
 impl Contact {
     pub fn is_touching(&self) -> bool {
         self.flags & flag::TOUCHING != 0
+    }
+
+    /// Whether it touches and is not just noticed by a sensor.
+    pub fn is_solid(&self) -> bool {
+        self.flags & (flag::TOUCHING | flag::SENSOR) == flag::TOUCHING
+    }
+
+    /// Newton seconds that all substeps of the last step pushed the second body with.
+    pub fn load(&self, substeps: u32) -> Vec3 {
+        let mut load = Vec3::ZERO;
+        for manifold in self.manifolds() {
+            let push: f32 = manifold.points().iter().map(|point| point.total).sum();
+            load += manifold.normal * push + manifold.friction * substeps as f32;
+        }
+        load
     }
 
     pub fn manifolds(&self) -> &[Manifold] {

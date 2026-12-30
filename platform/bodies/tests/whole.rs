@@ -5,15 +5,21 @@ mod common;
 
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Filter;
+use bodies::joint::{Ball, JointKind};
 use bodies::math::{Pose, Vec3};
-use bodies::world::{NewBody, NewCollider, World};
+use bodies::world::{Config, NewBody, NewCollider, NewJoint, World};
 use common::*;
 use threads::Pool;
 
 #[test]
 fn threads_change_nothing() {
-    let run = |threads: usize| {
-        let mut world = world_with(Pool::new(threads));
+    let run = |threads: usize, rest_alone: bool| {
+        let config = Config {
+            pool: Pool::new(threads),
+            rest_alone,
+            ..Config::default()
+        };
+        let mut world = World::new(config).expect("a world");
         heap(&mut world, 500, Vec3::ZERO);
         let mut hashes = Vec::new();
         for _ in 0..12 {
@@ -23,9 +29,11 @@ fn threads_change_nothing() {
         world.check();
         hashes
     };
-    let one = run(1);
-    for threads in [2, 5, 12] {
-        assert_eq!(run(threads), one, "{threads} threads");
+    for alone in [false, true] {
+        let one = run(1, alone);
+        for threads in [2, 5, 12] {
+            assert_eq!(run(threads, alone), one, "{threads} threads");
+        }
     }
 }
 
@@ -73,13 +81,22 @@ fn ten_kilometres_away_a_heap_lies_as_well() {
 /// Anything a game may do between two steps, at random, with everything looked through after each.
 #[test]
 fn a_thousand_changes_leave_everything_in_order() {
-    let mut world = world();
+    for rest_alone in [false, true] {
+        let config = Config {
+            rest_alone,
+            ..Config::default()
+        };
+        a_thousand_changes(World::new(config).expect("a world"));
+    }
+}
+
+fn a_thousand_changes(mut world: World) {
     let ground = floor(&mut world);
     let mut dice = Dice(3);
     let mut all: Vec<BodyId> = Vec::new();
     for round in 0..1000 {
         let pick = |dice: &mut Dice, all: &[BodyId]| all[dice.below(all.len())];
-        match dice.below(16) {
+        match dice.below(19) {
             _ if all.len() < 40 => all.push(random_body(&mut world, &mut dice)),
             0..5 if all.len() < 120 => all.push(random_body(&mut world, &mut dice)),
             5 | 6 => {
@@ -126,6 +143,21 @@ fn a_thousand_changes_leave_everything_in_order() {
             13 => {
                 let id = pick(&mut dice, &all);
                 world.wake(id).unwrap();
+            }
+            14 | 15 => {
+                let (a, b) = (pick(&mut dice, &all), pick(&mut dice, &all));
+                let frames = [at(0.0, 0.6, 0.0), at(0.0, -0.6, 0.0)];
+                let mut joint = NewJoint::new(Some(a), b, frames, JointKind::Ball(Ball::default()));
+                joint.collide = dice.below(2) == 0;
+                // Two that cannot be pushed, or one with itself, have none.
+                let _ = world.add_joint(&joint);
+            }
+            16 => {
+                let id = pick(&mut dice, &all);
+                let last = world.joints_of(id).last();
+                if let Some(joint) = last {
+                    world.remove_joint(joint).unwrap();
+                }
             }
             _ => {
                 let id = pick(&mut dice, &all);

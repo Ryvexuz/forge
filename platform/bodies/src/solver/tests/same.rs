@@ -138,6 +138,7 @@ impl Tangle {
             pool,
             bodies: &mut self.bodies,
             awake: &self.awake,
+            resting: &[],
             contacts: &mut self.contacts,
             joints: &mut self.joints,
             graph: &self.graph,
@@ -268,6 +269,7 @@ fn contact(chance: &mut Chance, bodies: [u32; 2], all: &[Body]) -> Contact {
         turns: [Quat::IDENTITY; 2],
         cache: Cache::Nothing,
         manifold: manifold(chance, centres),
+        rested: Vec3::ZERO,
         surface: None,
     };
     if chance.one_in(6) {

@@ -90,13 +90,19 @@ impl World {
         if !new.collide && a != NONE {
             self.drop_contacts(a, |contact| contact.bodies.contains(&bodies[1]));
         }
+        self.tie(index);
+        Ok(JointId { index, generation })
+    }
+
+    /// The two of a joint are awake and one island from now on.
+    pub(super) fn tie(&mut self, index: u32) {
+        let bodies = self.joints[index as usize].bodies;
         bodies.into_iter().for_each(|body| self.stir(body));
         let [a, b] = bodies.map(|body| self.island_of(body));
         if a != NONE && b != NONE {
             self.islands.join(a, b, &mut self.bodies);
         }
         self.hold_joint(index);
-        Ok(JointId { index, generation })
     }
 
     pub fn remove_joint(&mut self, id: JointId) -> Result<(), Error> {

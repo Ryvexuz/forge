@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::contacts::near;
+use super::contacts::{NEWS, near, roused};
 use super::joints::held_apart;
 use super::*;
 use crate::contact::flag as contact;
@@ -30,6 +30,8 @@ pub(super) struct Scratch {
     boxes: Vec<(u32, Aabb)>,
     islands: Vec<Resting>,
     could_split: Vec<(f32, u32)>,
+    alone: Vec<u32>,
+    resting: Vec<u32>,
     solver: solver::Scratch,
     fast: Vec<u32>,
     sweep: sweep::Scratch,
@@ -55,6 +57,8 @@ struct Finished {
 /// What the bodies of an island say about sleeping.
 #[derive(Debug, Clone, Copy)]
 struct Resting {
+    /// None of it is awake: what was split off it rests already.
+    none: bool,
     all: bool,
     longest: f32,
 }
@@ -136,12 +140,14 @@ impl World {
         self.times.collide = clock.lap();
         self.settle(&scratch.contacts, &scratch.changed);
         self.sort_awake();
+        self.find_resting(&mut scratch.resting);
         self.times.settle = clock.lap();
         solver::solve(Solving {
             step: &step,
             pool: &self.config.pool,
             bodies: &mut self.bodies,
             awake: &self.awake,
+            resting: &scratch.resting,
             contacts: &mut self.contacts,
             joints: &mut self.joints,
             graph: &self.graph,
@@ -171,6 +177,7 @@ impl World {
         scratch.contacts.clear();
         scratch.contacts.extend(self.awake_contacts.iter());
         let (colliders, bodies) = (&self.colliders, &self.bodies);
+        let substeps = self.config.substeps;
         each_of(
             &self.config.pool,
             &mut self.contacts,
@@ -179,9 +186,13 @@ impl World {
             CONTACTS,
             |one| {
                 let pair = one.colliders.map(|c| &colliders[c as usize]);
-                refresh(one, pair, one.bodies.map(|b| &bodies[b as usize]));
-                let changed = contact::BEGAN | contact::ENDED | contact::APART;
-                u8::from(one.flags & changed != 0)
+                let owners = one.bodies.map(|b| &bodies[b as usize]);
+                let mut changed = roused(one, owners, substeps);
+                refresh(one, pair, owners);
+                if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
+                    changed |= NEWS;
+                }
+                changed
             },
         );
     }
@@ -318,6 +329,7 @@ impl World {
         islands.resize(
             self.islands.end(),
             Resting {
+                none: true,
                 all: true,
                 longest: -1.0,
             },
@@ -325,14 +337,34 @@ impl World {
         for finished in &scratch.bodies {
             if finished.island != NONE {
                 let island = &mut islands[finished.island as usize];
+                island.none = false;
                 island.all &= finished.still >= 0.0;
                 island.longest = island.longest.max(finished.still);
+            }
+        }
+        scratch.alone.clear();
+        if self.config.rest_alone {
+            for (finished, &index) in scratch.bodies.iter().zip(&self.awake) {
+                if finished.still >= 0.0
+                    && finished.island != NONE
+                    && !islands[finished.island as usize].all
+                    && self.bodies[index as usize].joints.is_empty()
+                {
+                    scratch.alone.push(index);
+                }
             }
         }
         scratch.could_split.clear();
         for (id, resting) in islands.iter().enumerate() {
             let island = self.islands.get(id as u32);
-            if resting.longest < 0.0 || !island.awake || island.bodies.is_empty() {
+            if !island.awake || island.bodies.is_empty() {
+                continue;
+            }
+            if resting.none {
+                self.rest_island(id as u32);
+                continue;
+            }
+            if resting.longest < 0.0 {
                 continue;
             }
             if island.parted && island.bodies.len() > 1 {
@@ -351,6 +383,9 @@ impl World {
             if looked >= SPLIT {
                 break;
             }
+        }
+        for &index in &scratch.alone {
+            self.rest_alone(index);
         }
     }
 

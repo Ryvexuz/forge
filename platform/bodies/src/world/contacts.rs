@@ -12,6 +12,38 @@ pub(super) fn near(shape: &Shape, pose: &Pose) -> Aabb {
     boxed(shape.bounds(), pose).expand(tuning::SPECULATIVE)
 }
 
+/// In what [`World::settle`] is told: that a contact began, ended or goes…
+pub(super) const NEWS: u8 = 1;
+/// …and that its first or second body rests and has to get up.
+pub(super) const ROUSED: [u8; 2] = [2, 4];
+/// …together with those near it, because something hit it.
+const HIT: u8 = 8;
+/// Whoever comes to a body that rests more slowly than so many times the speed below which it sleeps, or
+/// pushes it less than would give it that speed, wakes only this one.
+const GENTLY: f32 = 4.0;
+
+/// Which of its bodies rest although a contact is not what it was when they lay down.
+pub(super) fn roused(contact: &Contact, bodies: [&Body; 2], substeps: u32) -> u8 {
+    if contact.flags & flag::RESTED == 0 {
+        return 0;
+    }
+    let other = (contact.load(substeps) - contact.rested).length();
+    let mut roused = 0;
+    for (body, bit) in bodies.into_iter().zip(ROUSED) {
+        let speed = other * body.inverse_mass;
+        if body.kind == Kind::Dynamic
+            && !body.is_awake()
+            && speed > tuning::REST_LOAD * body.sleep_speed
+        {
+            roused |= bit;
+            if speed > GENTLY * body.sleep_speed {
+                roused |= HIT;
+            }
+        }
+    }
+    roused
+}
+
 impl World {
     /// Puts a collider into the tree.
     pub(super) fn show(&mut self, index: u32) {
@@ -146,8 +178,13 @@ impl World {
         }
         let bodies = contact.bodies;
         for body in bodies {
-            if !self.bodies[body as usize].is_awake() {
-                self.stir(body);
+            let sleeper = &self.bodies[body as usize];
+            if !sleeper.is_awake() && sleeper.kind == Kind::Dynamic {
+                let speed = |b: &Body| b.velocity.length() + b.spin.length() * b.outer;
+                let [a, b] = bodies.map(|b| speed(&self.bodies[b as usize]));
+                // What only leans on it is felt by the others when it gives way.
+                let gently = a.max(b) < GENTLY * sleeper.sleep_speed;
+                self.rouse(body, if gently { 0 } else { tuning::REST_REACH });
             }
         }
         let [a, b] = bodies.map(|body| self.bodies[body as usize].island);
@@ -160,6 +197,7 @@ impl World {
     /// The two no longer touch.
     pub(super) fn part(&mut self, index: u32) {
         self.let_go(index);
+        self.forget_load(index);
         let contact = &self.contacts[index as usize];
         let [a, b] = contact.bodies.map(|body| self.bodies[body as usize].island);
         if contact.flags & flag::SENSOR == 0 && a != NONE && b != NONE {
@@ -210,7 +248,16 @@ impl World {
             if changed == 0 {
                 continue;
             }
-            let flags = self.contacts[index as usize].flags;
+            let (flags, bodies) = {
+                let contact = &self.contacts[index as usize];
+                (contact.flags, contact.bodies)
+            };
+            for (body, bit) in bodies.into_iter().zip(ROUSED) {
+                if changed & bit != 0 {
+                    let hit = changed & HIT != 0;
+                    self.rouse_rested(body, if hit { tuning::REST_REACH } else { 0 });
+                }
+            }
             if flags & flag::BEGAN != 0 {
                 self.join(index);
                 self.begun.push((self.events.len() as u32, index));
@@ -218,6 +265,11 @@ impl World {
                 self.events.push(Event::Began { pair, blow });
             } else if flags & flag::ENDED != 0 {
                 self.part(index);
+                if flags & flag::RESTED != 0 {
+                    bodies
+                        .into_iter()
+                        .for_each(|body| self.rouse_rested(body, 0));
+                }
                 let pair = self.pair(index);
                 self.events.push(Event::Ended { pair });
             }
@@ -301,6 +353,7 @@ fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Conta
         turns: [Quat::IDENTITY; 2],
         cache: Cache::Nothing,
         manifold: Manifold::default(),
+        rested: Vec3::ZERO,
         surface: None,
     }
 }

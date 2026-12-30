@@ -1,4 +1,12 @@
 //! Who is awake.
+//!
+//! Bodies that touch are an island, which sleeps once all in it are still. With
+//! [`Config::rest_alone`] single bodies rest before that: they stay where they are, as if they were
+//! part of the ground, and are no work until something is different. That is a contact that begins or
+//! ends, or one that pushes otherwise than when they lay down ([`tuning::REST_LOAD`]). So whoever rests
+//! on something that gives way gets up in the next step, and then whoever rests on that one. A hit goes
+//! farther at once ([`tuning::REST_REACH`]), or it would be lost to something that seems to be nailed
+//! down.
 
 use super::*;
 use crate::contact::flag as contact;
@@ -30,7 +38,7 @@ impl World {
     fn is_carried(&self, index: u32) -> bool {
         let body = &self.bodies[index as usize];
         let contacts = body.contacts.iter().map(|&c| &self.contacts[c as usize]);
-        let solid = contacts.filter(|c| c.is_touching() && c.flags & contact::SENSOR == 0);
+        let solid = contacts.filter(|c| c.is_solid());
         let joints = body.joints.iter().map(|&j| self.joints[j as usize].bodies);
         let mut pairs = solid.map(|c| c.bodies).chain(joints).flatten();
         pairs.any(|other| {
@@ -60,8 +68,14 @@ impl World {
         }
     }
 
-    /// Wakes a body and all of its island. Nothing wakes what is static.
+    /// Wakes a body and all of its island, or those that are near. Nothing wakes what is static.
     pub(super) fn wake_body(&mut self, index: u32) {
+        self.rouse(index, tuning::REST_REACH);
+    }
+
+    /// Wakes a body and those up to so many contacts away, or all of its island if none of it may rest
+    /// alone.
+    pub(super) fn rouse(&mut self, index: u32, reach: usize) {
         let body = &mut self.bodies[index as usize];
         body.still = 0.0;
         if body.is_awake() || body.kind == Kind::Static {
@@ -75,15 +89,114 @@ impl World {
         }
         let island = body.island;
         self.islands.set_awake(island, true);
-        for i in 0..self.islands.get(island).bodies.len() {
-            let body = self.islands.get(island).bodies[i];
-            self.bodies[body as usize].still = 0.0;
-            self.rise(body);
+        let mut rising = std::mem::take(&mut self.rising);
+        rising.clear();
+        if self.config.rest_alone {
+            self.rise(index);
+            rising.push(index);
+            self.rise_near(&mut rising, reach);
+        } else {
+            rising.extend(&self.islands.get(island).bodies);
+            rising.iter().for_each(|&body| self.rise(body));
         }
-        for i in 0..self.islands.get(island).bodies.len() {
-            let body = self.islands.get(island).bodies[i];
+        for &body in &rising {
+            self.bodies[body as usize].still = 0.0;
             self.wake_contacts(body);
         }
+        self.rising = rising;
+    }
+
+    /// As [`World::rouse`], for a body that may be awake or static.
+    pub(super) fn rouse_rested(&mut self, index: u32, reach: usize) {
+        let body = &self.bodies[index as usize];
+        if body.kind == Kind::Dynamic && !body.is_awake() {
+            self.rouse(index, reach);
+        }
+    }
+
+    /// Lets those get up that touch the ones in `rising`, then those that touch these, and so on.
+    /// Whatever hangs together by joints gets up as one.
+    fn rise_near(&mut self, rising: &mut Vec<u32>, reach: usize) {
+        let (mut from, mut at) = (0, 0);
+        for ring in 0..=reach {
+            // Those by joints are of the same ring.
+            while at < rising.len() {
+                let body = rising[at] as usize;
+                at += 1;
+                for i in 0..self.bodies[body].joints.len() {
+                    let joint = self.bodies[body].joints[i];
+                    for other in self.joints[joint as usize].bodies {
+                        self.rise_too(other, rising);
+                    }
+                }
+            }
+            if ring == reach {
+                break;
+            }
+            for i in from..at {
+                let body = rising[i] as usize;
+                for i in 0..self.bodies[body].contacts.len() {
+                    let one = &self.contacts[self.bodies[body].contacts[i] as usize];
+                    if one.is_solid() {
+                        let bodies = one.bodies;
+                        bodies.into_iter().for_each(|b| self.rise_too(b, rising));
+                    }
+                }
+            }
+            from = at;
+        }
+    }
+
+    fn rise_too(&mut self, index: u32, rising: &mut Vec<u32>) {
+        let body = self.bodies.get(index as usize);
+        if body.is_some_and(|body| body.kind == Kind::Dynamic && !body.is_awake()) {
+            self.rise(index);
+            rising.push(index);
+        }
+    }
+
+    /// Lets a single body rest while others of its island move.
+    pub(super) fn rest_alone(&mut self, index: u32) {
+        self.lie(index);
+        self.rest_contacts(index);
+        for i in 0..self.bodies[index as usize].contacts.len() {
+            self.note_load(self.bodies[index as usize].contacts[i]);
+        }
+    }
+
+    /// Writes down what a contact carries when the first of its bodies rests, and forgets it when both
+    /// are awake.
+    fn note_load(&mut self, index: u32) {
+        let one = &mut self.contacts[index as usize];
+        let bodies = one.bodies.map(|b| &self.bodies[b as usize]);
+        let rests = |body: &Body| body.kind == Kind::Dynamic && !body.is_awake();
+        if !one.is_solid() || !bodies.into_iter().any(rests) {
+            self.forget_load(index);
+        } else if one.flags & contact::RESTED == 0 {
+            one.flags |= contact::RESTED;
+            one.rested = one.load(self.config.substeps);
+            self.rested.add(index);
+        }
+    }
+
+    pub(super) fn forget_load(&mut self, index: u32) {
+        self.contacts[index as usize].flags &= !contact::RESTED;
+        self.rested.remove(index);
+    }
+
+    /// The bodies that rest beside one that is awake.
+    pub(super) fn find_resting(&self, resting: &mut Vec<u32>) {
+        resting.clear();
+        let held = self.rested.iter().filter(|&c| self.awake_contacts.has(c));
+        for contact in held {
+            let bodies = self.contacts[contact as usize].bodies;
+            resting.extend(bodies.iter().filter(|&&body| {
+                let body = &self.bodies[body as usize];
+                body.kind == Kind::Dynamic && !body.is_awake()
+            }));
+        }
+        resting.sort_unstable();
+        resting.dedup();
     }
 
     /// Wakes a body if it can be pushed. [`NONE`] is the world.
@@ -101,6 +214,7 @@ impl World {
             let contact = self.bodies[body as usize].contacts[i];
             self.awake_contacts.add(contact);
             self.hold(contact);
+            self.note_load(contact);
         }
     }
 
@@ -120,7 +234,7 @@ impl World {
         }
         for i in 0..self.bodies[index as usize].contacts.len() {
             let contact = &self.contacts[self.bodies[index as usize].contacts[i] as usize];
-            if contact.is_touching() && contact.flags & contact::SENSOR == 0 {
+            if contact.is_solid() {
                 self.stir(contact.bodies[usize::from(contact.bodies[0] == index)]);
             }
         }
@@ -131,11 +245,16 @@ impl World {
         self.islands.set_awake(island, false);
         for i in 0..self.islands.get(island).bodies.len() {
             let body = self.islands.get(island).bodies[i];
-            self.lie(body);
+            if self.bodies[body as usize].is_awake() {
+                self.lie(body);
+            }
         }
         for i in 0..self.islands.get(island).bodies.len() {
             let body = self.islands.get(island).bodies[i];
             self.rest_contacts(body);
+            for i in 0..self.bodies[body as usize].contacts.len() {
+                self.forget_load(self.bodies[body as usize].contacts[i]);
+            }
         }
     }
 

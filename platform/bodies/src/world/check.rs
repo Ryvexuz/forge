@@ -12,7 +12,7 @@ impl World {
         self.check_bodies();
         self.check_contacts();
         self.check_joints();
-        self.islands.check(&self.bodies);
+        self.islands.check(&self.bodies, self.config.rest_alone);
         for (_, island) in self.islands.iter() {
             // Whatever touches is in one island, whether it still holds together or not.
             for &body in &island.bodies {
@@ -113,7 +113,8 @@ impl World {
             assert_eq!(self.awake_contacts.has(index), awake);
             let solid = one.is_touching() && one.flags & contact::SENSOR == 0;
             if solid {
-                let slept = |b: &Body| b.kind == Kind::Dynamic && !b.is_awake();
+                let rests = |b: &Body| self.islands.get(b.island).awake;
+                let slept = |b: &Body| b.kind == Kind::Dynamic && !b.is_awake() && !rests(b);
                 assert!(
                     !awake || !bodies.iter().any(|b| slept(b)),
                     "touched, yet asleep"

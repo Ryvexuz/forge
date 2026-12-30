@@ -6,7 +6,8 @@
 parity_bodies (ours), whichever are asked for, and `scenes/` as `parity_bench dump` writes them. A round
 takes each engine once, every second one in the reverse order. Each number is the middle of the rounds,
 and the worst step is the best of them: what the machine did meanwhile is in the others. An engine
-`ours:name` is `bin/parity_bodies-name`, for before and after.
+`ours:name` is `bin/parity_bodies-name`, for before and after, and with `+alone` after it single bodies may
+rest in a heap that moves.
 """
 
 import hashlib
@@ -37,8 +38,9 @@ def command(engine, scene, threads, poses):
         return [program("jolt_bench"), file, threads, "10", "2", "0.02", poses]
     if engine == "box3d":
         return [program("box3d_bench"), file, threads, "4", poses]
-    ours = "parity_bodies" + engine[4:].replace(":", "-")
-    return [program(ours), name, threads, "4", poses]
+    alone = ["alone"] if engine.endswith("+alone") else []
+    ours = "parity_bodies" + engine[4:].removesuffix("+alone").replace(":", "-")
+    return [program(ours), name, threads, "4", poses, *alone]
 
 
 def values(text):

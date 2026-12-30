@@ -51,6 +51,10 @@ pub struct Solving<'a> {
     pub bodies: &'a mut [Body],
     /// Indices of bodies; [`Body::awake`] is the place in here.
     pub awake: &'a [u32],
+    /// Bodies that contacts name and that stay where they are, but still count with their mass, in
+    /// other places than the awake. If they were as good as nailed down, whoever leans on them would
+    /// be held twice as stiffly from one step to the next.
+    pub resting: &'a [u32],
     pub contacts: &'a mut [Contact],
     pub joints: &'a mut [Joint],
     /// Has every contact and joint that is to be solved.
@@ -499,6 +503,7 @@ pub fn solve(solving: Solving) {
         pool,
         bodies,
         awake,
+        resting,
         contacts,
         joints,
         graph,
@@ -523,13 +528,22 @@ pub fn solve(solving: Solving) {
     *times = Times::default();
     let clock = Clock(Instant::now());
     let count = awake.len();
-    states.resize(count + 1, State::STILL);
-    states[count] = State::STILL;
-    resize(weights, count + 1);
-    weights[count] = Weight::default();
+    let still = count + resting.len();
+    states.resize(still + 1, State::STILL);
+    states[still] = State::STILL;
+    resize(weights, still + 1);
+    weights[still] = Weight::default();
     resize(drives, count);
     resize(before, count);
     places.resize(places.len().max(bodies.len()), NONE);
+    for (place, &index) in (count..).zip(resting) {
+        let (mut state, mut weight, _) = moves::begin(&bodies[index as usize], step);
+        // Nobody writes what is not dynamic.
+        state.flags &= !flag::DYNAMIC;
+        weight.flags &= !flag::DYNAMIC;
+        (states[place], weights[place]) = (state, weight);
+        places[index as usize] = place as u32;
+    }
     resize(briefs, contacts.len());
     colours.resize_with(OVERFLOW, wide::Colour::default);
 
@@ -599,6 +613,9 @@ pub fn solve(solving: Solving) {
     team::together(pool, helpers, marks, &work, |lead| {
         go(lead, &run, &plan, overflow, clock, times);
     });
+    for &index in resting {
+        places[index as usize] = NONE;
+    }
 }
 
 /// Fewer bodies, contacts and joints than this are solved by the thread that asks.

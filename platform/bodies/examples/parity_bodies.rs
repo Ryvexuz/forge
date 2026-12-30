@@ -1,7 +1,9 @@
 //! Our own engine on the scenes that Rapier, Jolt and Box3D are measured with. The scenes and the
 //! judge are those of `game-physics`, see its bench/README.md.
 //!
-//!   parity_bodies <scene> <threads> <substeps> <poses-file>
+//!   parity_bodies <scene> <threads> <substeps> <poses-file> [alone]
+//!
+//! With `alone` single bodies may rest in a heap that moves.
 
 #[path = "../tests/common/bench.rs"]
 mod bench;
@@ -12,7 +14,7 @@ use std::time::Instant;
 use bench::scene::{self, Q4, Scene, V3};
 use bench::{Any, v};
 use bodies::body::{BodyId, Kind};
-use bodies::world::World;
+use bodies::world::{Config, World};
 use threads::Pool;
 
 struct Sim {
@@ -62,8 +64,14 @@ fn memory(field: &str) -> f64 {
 
 fn main() -> Any<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [name, threads, substeps, poses_file] = args.as_slice() else {
-        return Err("usage: parity_bodies <scene> <threads> <substeps> <poses-file>".into());
+    let (args, alone) = match args.as_slice() {
+        [args @ .., last] if last == "alone" => (args, true),
+        args => (args, false),
+    };
+    let [name, threads, substeps, poses_file] = args else {
+        return Err(
+            "usage: parity_bodies <scene> <threads> <substeps> <poses-file> [alone]".into(),
+        );
     };
     let threads: usize = threads.parse()?;
     let scene = if name.ends_with(".scene") {
@@ -77,7 +85,13 @@ fn main() -> Any<()> {
     } else {
         Pool::one()
     };
-    let (world, ids) = bench::build(&scene, pool, substeps.parse()?)?;
+    let config = Config {
+        pool,
+        substeps: substeps.parse()?,
+        rest_alone: alone,
+        ..Config::default()
+    };
+    let (world, ids) = bench::build(&scene, config)?;
     let mut sim = Sim { world, ids };
     let mut out = std::io::BufWriter::new(std::fs::File::create(poses_file)?);
     write_poses(&mut out, &sim.poses())?;

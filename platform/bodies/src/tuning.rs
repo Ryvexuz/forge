@@ -22,6 +22,11 @@ pub const MOST_TURN: f32 = 0.25 * std::f32::consts::PI;
 pub const MOST_SPEED: f32 = 400.0;
 /// Slower impacts than this do not bounce.
 pub const BOUNCE_SPEED: f32 = 1.0;
+/// What rests while others of its heap move gets up once a contact pushes it this much differently from
+/// when it lay down: as a part of what would give it the speed below which it sleeps.
+pub const REST_LOAD: f32 = 0.5;
+/// How many contacts away from what is hit or pushed others get up in the same step.
+pub const REST_REACH: usize = 8;
 /// Two edges count as parallel below this part of their lengths' product.
 pub const PARALLEL_EDGES: f32 = 0.005;
 /// Points between two shapes that touch face to face.

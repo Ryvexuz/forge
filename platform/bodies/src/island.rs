@@ -153,13 +153,15 @@ impl Islands {
         island.bodies.push(body);
     }
 
-    /// Panics if something does not fit together, for tests.
-    pub fn check(&self, bodies: &[Body]) {
+    /// Panics if something does not fit together, for tests. With `alone` some may rest in an island
+    /// that is awake.
+    pub fn check(&self, bodies: &[Body], alone: bool) {
         for (id, island) in self.iter() {
             for (place, &body) in island.bodies.iter().enumerate() {
                 assert_eq!(bodies[body as usize].island, id);
                 assert_eq!(self.place[body as usize] as usize, place);
-                assert_eq!(bodies[body as usize].is_awake(), island.awake);
+                let awake = bodies[body as usize].is_awake();
+                assert!(awake == island.awake || alone && !awake);
             }
         }
         for &id in &self.free {

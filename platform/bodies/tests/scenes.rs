@@ -5,16 +5,16 @@ mod bench;
 mod common;
 
 use bench::scene::{SCENES, Scene};
+use bodies::world::Config;
 use threads::Pool;
 
 /// What a scene looks like after `steps` on so many threads.
 fn after(scene: &Scene, threads: usize, steps: usize) -> u64 {
-    let pool = if threads > 1 {
-        Pool::new(threads)
-    } else {
-        Pool::one()
+    let config = Config {
+        pool: Pool::new(threads),
+        ..Config::default()
     };
-    let (mut world, _) = bench::build(scene, pool, 4).expect("a world");
+    let (mut world, _) = bench::build(scene, config).expect("a world");
     for _ in 0..steps {
         world.step(scene.dt).expect("a step");
     }

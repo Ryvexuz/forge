@@ -15,7 +15,6 @@ use bodies::shape::{Capsule, Shape};
 use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 use scene::{FRICTION, GRAVITY, Joint, Scene, V3};
-use threads::Pool;
 
 pub type Any<T> = Result<T, Box<dyn std::error::Error>>;
 
@@ -23,13 +22,11 @@ pub fn v(p: V3) -> Vec3 {
     Vec3::from_array(p)
 }
 
-pub fn build(scene: &Scene, pool: Pool, substeps: u32) -> Any<(World, Vec<BodyId>)> {
+pub fn build(scene: &Scene, config: Config) -> Any<(World, Vec<BodyId>)> {
     let mut world = World::new(Config {
         gravity: Vec3::new(0.0, GRAVITY, 0.0),
-        pool,
-        substeps,
         sleep: scene.sleep.is_some(),
-        ..Config::default()
+        ..config
     })?;
     let mut shapes = Vec::new();
     for shape in &scene.shapes {

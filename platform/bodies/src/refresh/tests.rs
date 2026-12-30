@@ -163,6 +163,7 @@ impl Small {
             pool: &self.pool,
             bodies: &mut self.bodies,
             awake: &awake,
+            resting: &[],
             contacts: &mut self.contacts,
             graph: &self.graph,
             scratch: &mut self.scratch,
@@ -192,6 +193,7 @@ fn contact(pair: [u32; 2]) -> Contact {
         turns: [Quat::IDENTITY; 2],
         cache: Cache::Nothing,
         manifold: Manifold::default(),
+        rested: Vec3::ZERO,
         surface: None,
     }
 }

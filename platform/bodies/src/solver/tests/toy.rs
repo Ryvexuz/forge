@@ -142,6 +142,7 @@ impl Toy {
             pool: &self.pool,
             bodies: &mut self.bodies,
             awake: &self.awake,
+            resting: &[],
             contacts: &mut self.contacts,
             joints: &mut self.joints,
             graph: &self.graph,
@@ -252,6 +253,7 @@ impl Toy {
             turns,
             cache: Cache::Nothing,
             manifold,
+            rested: Vec3::ZERO,
             surface: None,
         }
     }

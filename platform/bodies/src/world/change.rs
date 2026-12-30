@@ -170,6 +170,7 @@ impl World {
         let surface = |&c: &u32| is_surface(&self.colliders[c as usize].shape);
         let has_surface = body.colliders.iter().any(surface);
         need(!(kind == Kind::Dynamic && has_surface), SURFACE_MOVES)?;
+        self.wake_touching(index);
         // Whom it collides with depends on what it is.
         self.drop_contacts(index, |_| true);
         self.hide_all(index);
@@ -186,7 +187,9 @@ impl World {
         self.weigh_body(index);
         self.enter(index);
         self.show_all(index);
-        self.hold_joints(index);
+        for i in 0..self.bodies[index as usize].joints.len() {
+            self.tie(self.bodies[index as usize].joints[i]);
+        }
         Ok(())
     }
 
