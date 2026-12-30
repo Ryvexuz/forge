@@ -1,0 +1,350 @@
+//! What a player would notice of the solver: whether stacks stand, slopes hold and tops spin. Nothing
+//! may sleep in here, so that it is never sleep that keeps something in its place.
+
+mod common;
+
+use std::sync::Arc;
+
+use bodies::body::BodyId;
+use bodies::collider::Material;
+use bodies::hull::Hull;
+use bodies::math::{Pose, Quat, Vec3, outside};
+use bodies::shape::Shape;
+use bodies::world::{Config, NewBody, NewCollider, Weight, World};
+use common::*;
+
+const G: f32 = 9.81;
+
+fn restless() -> World {
+    World::new(Config {
+        sleep: false,
+        ..Config::default()
+    })
+    .expect("a world")
+}
+
+fn of(friction: f32, bounce: f32) -> Material {
+    Material {
+        friction,
+        bounce,
+        ..Material::default()
+    }
+}
+
+fn put(world: &mut World, body: &NewBody, shape: Shape, material: Material, mass: f32) -> BodyId {
+    let id = world.add_body(body).expect("a body");
+    let collider = NewCollider {
+        material,
+        weight: Weight::Mass(mass),
+        ..NewCollider::new(shape)
+    };
+    world.add_collider(id, &collider).expect("a collider");
+    id
+}
+
+fn ground(world: &mut World, material: Material) {
+    let below = NewBody {
+        pose: at(0.0, -0.5, 0.0),
+        ..NewBody::default()
+    };
+    put(world, &below, cube(v(50.0, 0.5, 50.0)), material, 1.0);
+}
+
+fn place(world: &World, id: BodyId) -> Vec3 {
+    world.body(id).expect("it is there").pose.at
+}
+
+#[test]
+fn twenty_cubes_on_each_other_stand_for_a_minute() {
+    let mut world = restless();
+    ground(&mut world, of(0.5, 0.0));
+    let cubes: Vec<BodyId> = (0..20)
+        .map(|i| {
+            let body = dynamic(at(0.0, 0.5 + i as f32, 0.0));
+            put(
+                &mut world,
+                &body,
+                cube(Vec3::splat(0.5)),
+                of(0.5, 0.0),
+                1000.0,
+            )
+        })
+        .collect();
+    let mut sway = 0.0f32;
+    for _ in 0..60 {
+        steps(&mut world, 60);
+        let top = place(&world, cubes[19]);
+        sway = sway.max(top.x.hypot(top.z));
+    }
+    let mut below = -0.5;
+    let mut deepest = 0.0f32;
+    for &cube in &cubes {
+        let y = place(&world, cube).y;
+        deepest = deepest.max(below + 1.0 - y);
+        below = y;
+    }
+    assert!(
+        sway < 0.02 && deepest < 0.011,
+        "sway {sway}, {deepest} deep"
+    );
+}
+
+#[test]
+fn a_pyramid_does_not_creep() {
+    let mut world = restless();
+    ground(&mut world, of(0.5, 0.0));
+    let mut cubes = Vec::new();
+    for row in 0..20 {
+        for i in 0..20 - row {
+            let x = i as f32 * 1.05 - (20 - row) as f32 * 0.525;
+            let body = dynamic(at(x, 0.5 + row as f32, 0.0));
+            cubes.push(put(
+                &mut world,
+                &body,
+                cube(Vec3::splat(0.5)),
+                of(0.5, 0.0),
+                1000.0,
+            ));
+        }
+    }
+    steps(&mut world, 120);
+    let before: Vec<Vec3> = cubes.iter().map(|&c| place(&world, c)).collect();
+    steps(&mut world, 20 * 60);
+    let far = |(&c, &b): (&BodyId, &Vec3)| place(&world, c).distance(b);
+    let most = cubes.iter().zip(&before).map(far).fold(0.0, f32::max);
+    assert!(most < 0.005, "crept {most}");
+}
+
+/// Thirteen wedges in half a circle, which only their weight and friction hold.
+#[test]
+fn an_arch_holds_itself() {
+    let mut world = restless();
+    ground(&mut world, of(0.7, 0.0));
+    let count = 13;
+    let corner = |i: usize, r: f32, z: f32| {
+        let angle = std::f32::consts::PI * i as f32 / count as f32;
+        v(-r * angle.cos(), r * angle.sin(), z)
+    };
+    let wedges: Vec<BodyId> = (0..count)
+        .map(|i| {
+            let mut points = Vec::new();
+            for j in [i, i + 1] {
+                for r in [4.0, 5.0] {
+                    points.extend([corner(j, r, -0.5), corner(j, r, 0.5)]);
+                }
+            }
+            let hull = Shape::Hull(Arc::new(Hull::of(&points).expect("a wedge")));
+            put(
+                &mut world,
+                &dynamic(Pose::IDENTITY),
+                hull,
+                of(0.7, 0.0),
+                1000.0,
+            )
+        })
+        .collect();
+    steps(&mut world, 120);
+    let before: Vec<Vec3> = wedges.iter().map(|&w| place(&world, w)).collect();
+    let sunk = before[6].y;
+    steps(&mut world, 30 * 60);
+    let far = |(&c, &b): (&BodyId, &Vec3)| place(&world, c).distance(b);
+    let most = wedges.iter().zip(&before).map(far).fold(0.0, f32::max);
+    assert!(sunk > -0.05 && most < 0.005, "sank {sunk}, moved {most}");
+}
+
+#[test]
+fn light_boxes_carry_one_a_hundred_times_as_heavy() {
+    let mut world = restless();
+    ground(&mut world, of(0.5, 0.0));
+    let boxes: Vec<BodyId> = (0..4)
+        .map(|i| {
+            let mass = if i == 3 { 100.0 } else { 1.0 };
+            let body = dynamic(at(0.0, 0.5 + i as f32, 0.0));
+            put(
+                &mut world,
+                &body,
+                cube(Vec3::splat(0.5)),
+                of(0.5, 0.0),
+                mass,
+            )
+        })
+        .collect();
+    steps(&mut world, 20 * 60);
+    let top = place(&world, boxes[3]);
+    let speed = world.body(boxes[3]).expect("it is there").velocity.length();
+    assert!(top.x.hypot(top.z) < 0.01 && speed < 0.01, "{top:?} {speed}");
+    // They are pressed together by springs. In Box3D it comes to rest at 3.3534.
+    assert!((top.y - 3.3534).abs() < 0.002, "{top:?}");
+}
+
+fn slope(friction: f32) -> (World, BodyId, Vec3) {
+    let mut world = restless();
+    // It rises one for each two to the side.
+    let half = 0.5f32.atan() * 0.5;
+    let turn = Quat::new(half.cos(), 0.0, 0.0, half.sin());
+    let below = NewBody {
+        pose: Pose::new(turn.rotate_vec(v(0.0, -0.5, 0.0)), turn),
+        ..NewBody::default()
+    };
+    put(
+        &mut world,
+        &below,
+        cube(v(50.0, 0.5, 5.0)),
+        of(friction, 0.0),
+        1.0,
+    );
+    let body = dynamic(Pose::new(turn.rotate_vec(v(0.0, 0.5, 0.0)), turn));
+    let cube = put(
+        &mut world,
+        &body,
+        cube(Vec3::splat(0.5)),
+        of(friction, 0.0),
+        1.0,
+    );
+    (world, cube, turn.rotate_vec(Vec3::X))
+}
+
+#[test]
+fn friction_gives_way_at_the_very_angle() {
+    // Just too smooth: once it has settled, it gets faster as school says.
+    let (mut world, cube, up) = slope(0.49);
+    let speed = |world: &World| -world.body(cube).expect("it is there").velocity.dot(up);
+    steps(&mut world, 60);
+    let before = speed(&world);
+    steps(&mut world, 120);
+    let gained = speed(&world) - before;
+    let should = 2.0 * G * (0.5 - 0.49) / 1.25f32.sqrt();
+    assert!((gained - should).abs() < 0.02 * should, "{gained} {should}");
+    // Just rough enough: it stays for a minute.
+    let (mut world, cube, _) = slope(0.51);
+    steps(&mut world, 60);
+    let before = place(&world, cube);
+    steps(&mut world, 3600);
+    let crept = place(&world, cube).distance(before);
+    assert!(crept < 0.001, "crept {crept}");
+}
+
+#[test]
+fn a_ball_bounces_to_the_height_it_should() {
+    for bounce in [0.3f32, 0.5, 0.8, 1.0] {
+        let mut world = restless();
+        ground(&mut world, of(0.5, bounce));
+        let body = dynamic(at(0.0, 5.5, 0.0));
+        let ball = put(&mut world, &body, ball(0.5), of(0.5, bounce), 1.0);
+        // One second of falling, then up again until it turns round.
+        steps(&mut world, 63);
+        let mut highest = 0.0f32;
+        for _ in 0..70 {
+            steps(&mut world, 1);
+            highest = highest.max(height(&world, ball) - 0.5);
+        }
+        let should = 5.0 * bounce * bounce;
+        assert!((highest - should).abs() < 0.03 * 5.0, "{bounce}: {highest}");
+        assert!(highest < should * 1.01 + 0.03, "{bounce}: {highest}");
+    }
+}
+
+/// Momentum and momentum of turning about the origin.
+fn motion(world: &World) -> (Vec3, Vec3, f32) {
+    let mut sum = (Vec3::ZERO, Vec3::ZERO, 0.0);
+    for (_, body) in world.bodies() {
+        let push = body.velocity * (1.0 / body.inverse_mass);
+        let turn = outside(body.pose.turn, &body.local_inertia).mul_vec3(body.spin);
+        sum.0 += push;
+        sum.1 += turn + body.centre.cross(push);
+        sum.2 += push.length() + turn.length();
+    }
+    sum
+}
+
+#[test]
+fn what_collides_in_space_keeps_its_momentum() {
+    let mut world = World::new(Config {
+        gravity: Vec3::ZERO,
+        sleep: false,
+        ..Config::default()
+    })
+    .expect("a world");
+    let mut dice = Dice(5);
+    for i in 0..60 {
+        let from = v((i % 4) as f32, (i / 4 % 4) as f32, (i / 16) as f32) * 2.0 - Vec3::splat(3.0);
+        let body = NewBody {
+            velocity: from * -1.0 + dice.way(),
+            spin: dice.way() * 3.0,
+            ..dynamic(Pose::new(from, dice.turn()))
+        };
+        let shape = if i % 3 == 0 {
+            ball(0.5)
+        } else {
+            cube(v(0.5, 0.3, 0.6))
+        };
+        put(&mut world, &body, shape, of(0.5, 0.2), 1.0 + (i % 5) as f32);
+    }
+    let before = motion(&world);
+    steps(&mut world, 300);
+    let after = motion(&world);
+    let (moved, turned) = (after.0.distance(before.0), after.1.distance(before.1));
+    assert!(moved < 1e-4 * before.2, "{moved} of {}", before.2);
+    assert!(turned < 0.02 * before.2, "{turned} of {}", before.2);
+}
+
+/// Lets a top that leans by 0.3 circle on its tip for a while. How far it came, how far it should
+/// have, and the least and the most it leaned.
+fn circle(fast: f32, rate: f32, seconds: usize) -> [f32; 4] {
+    let mut world = restless();
+    ground(&mut world, of(1.0, 0.0));
+    let mut points = vec![Vec3::ZERO];
+    for i in 0..16 {
+        let angle = std::f32::consts::TAU * i as f32 / 16.0;
+        points.push(v(0.4 * angle.cos(), 0.3, 0.4 * angle.sin()));
+    }
+    let hull = Shape::Hull(Arc::new(Hull::of(&points).expect("a top")));
+    let lean = 0.3f32;
+    let turn = Quat::new((lean * 0.5).cos(), 0.0, 0.0, -(lean * 0.5).sin());
+    let top = put(
+        &mut world,
+        &dynamic(Pose::new(Vec3::ZERO, turn)),
+        hull,
+        of(1.0, 0.0),
+        1.0,
+    );
+    let body = world.body(top).expect("it is there");
+    let (arm, axis) = (body.centre, turn.rotate_vec(Vec3::Y));
+    let far = arm.length();
+    let about = axis.dot(outside(turn, &body.local_inertia).mul_vec3(axis));
+    let side = turn.rotate_vec(Vec3::Z);
+    let across = side.dot(outside(turn, &body.local_inertia).mul_vec3(side)) + far * far;
+    // The slow one of the two rates at which a top that spins this fast can circle steadily.
+    let (a, b, c) = (across * lean.cos(), about * fast, G * far);
+    let circle = (b - (b * b - 4.0 * a * c).sqrt()) / (2.0 * a);
+    let spin = axis * (fast - circle * lean.cos()) + Vec3::Y * circle;
+    world
+        .set_velocity(top, spin.cross(arm), spin)
+        .expect("it is there");
+    let mut angle = 0.0f32;
+    let mut last = axis;
+    let (mut least, mut most) = (lean, lean);
+    for _ in 0..seconds * rate as usize {
+        world.step(1.0 / rate).expect("a step");
+        let now = world.body(top).expect("it is there").pose.way(Vec3::Y);
+        angle += (last.z * now.x - last.x * now.z).atan2(last.x * now.x + last.z * now.z);
+        let leans = now.y.min(1.0).acos();
+        (least, most) = (least.min(leans), most.max(leans));
+        last = now;
+    }
+    [angle, circle * seconds as f32, least, most]
+}
+
+/// A top on its tip circles as slowly as its spin is fast.
+///
+/// It also sinks, and should not: contacts keep their arms for a whole step, in which this one turns
+/// by 38 degrees at 60 steps a second. With shorter steps that goes away in proportion. In Box3D,
+/// which does the same, this top leans 0.561 after the four seconds at 60 and 0.342 at 240.
+#[test]
+fn a_top_circles_on_its_tip() {
+    for (rate, sinks_to) in [(60.0, 0.561), (240.0, 0.345)] {
+        let [came, should, least, most] = circle(40.0, rate, 4);
+        assert!((came - should).abs() < 0.02 * should, "{came} of {should}");
+        assert!(least > 0.29 && most < sinks_to, "{least} to {most}");
+    }
+}
