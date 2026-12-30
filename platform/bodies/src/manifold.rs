@@ -33,39 +33,43 @@ impl LocalManifold {
     }
 }
 
-/// One point of a contact that lasts.
+/// One point of a contact that lasts. `a` and `b` name the same place, so `b - a` is the same for all
+/// points of a manifold. The solver reads the first eight numbers of eight points at once.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct Point {
     /// From the centre of mass of the first body, with the axes of the world.
     pub a: Vec3,
+    pub gap: f32,
     /// From the centre of mass of the second body.
     pub b: Vec3,
-    pub gap: f32,
-    /// `gap` less what `a` and `b` contribute, for contacts that are not worked out anew.
-    pub base: f32,
     /// Newton seconds of the last substep: what the next step starts from.
     pub push: f32,
-    /// Newton seconds of the whole step.
+    /// `gap` less what `a` and `b` contribute, for contacts that are not worked out anew.
+    pub base: f32,
+    /// Newton seconds of all substeps together.
     pub total: f32,
     /// How fast the two parted along the normal before the step; negative when they met.
     pub speed: f32,
     pub feature: Feature,
 }
 
-/// Up to [`POINTS`] points with one normal, in the world.
+/// Up to [`POINTS`] points with one normal, in the world. The solver reads the first eight numbers of
+/// eight manifolds at once.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[repr(C)]
 pub struct Manifold {
     /// Of length one, from the first body to the second.
     pub normal: Vec3,
-    pub points: [Point; POINTS],
-    pub count: u32,
-    pub triangle: u32,
+    /// Friction about the normal of the last substep, in newton metre seconds.
+    pub twist: f32,
     /// Friction of the last substep, in newton seconds.
     pub friction: Vec3,
-    /// The same about the normal.
-    pub twist: f32,
+    pub count: u32,
     /// What slowed the rolling.
     pub rolling: Vec3,
+    pub triangle: u32,
+    pub points: [Point; POINTS],
 }
 
 impl Manifold {
