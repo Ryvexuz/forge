@@ -705,9 +705,74 @@ fn speed_at<W: Wide>(tilt: Wide3<W>, x: W, y: W) -> W {
     tilt.x.add(y.mul(tilt.y).sub(x.mul(tilt.z)))
 }
 
-/// Pushes at the first `N` points, one after the other. The new push of each is `most - part * speed`,
-/// but not below zero; `limits` are these two for each. The result is the push and the turns that the
-/// bodies get from all of them, and the new pushes.
+/// Permutation-invariant sum of off-diagonal couplings `sum_{i != j} K[j, i]` for spot `j`.
+/// For `N == 4`, sorts the 3 terms with a branchless network and adds `(min + max) + mid` so every
+/// corner of a symmetric contact gets the exact same bits. Inactive padding lanes have `K == 0`.
+#[inline(always)]
+fn row_off<W: Wide, const N: usize>(k: &[W; PAIRS], j: usize) -> W {
+    let mut terms = [W::zero(); N];
+    let mut m = 0;
+    for i in 0..N {
+        if i == j {
+            continue;
+        }
+        let (hi, lo) = if j > i { (j, i) } else { (i, j) };
+        terms[m] = k[hi * (hi - 1) / 2 + lo];
+        m += 1;
+    }
+    match N {
+        1 => W::zero(),
+        2 => terms[0],
+        3 => terms[0].add(terms[1]),
+        _ => {
+            let (t0, t1, t2) = (terms[0], terms[1], terms[2]);
+            let (s0, s1) = (t0.min(t1), t0.max(t1));
+            let (s1, s2) = (s1.min(t2), s1.max(t2));
+            let (s0, s1) = (s0.min(s1), s0.max(s1));
+            s0.add(s2).add(s1)
+        }
+    }
+}
+
+/// Tree-sum of levers: `(l0 + l1) + (l2 + l3)` cancels to exact zero for any permutation of four
+/// centrally symmetric corners with equal pushes.
+#[inline(always)]
+fn sum_levers<W: Wide, const N: usize>(spots: &[Spot], more: &[W; N]) -> Wide3<W> {
+    match N {
+        1 => lever(&spots[0], more[0]),
+        2 => lever(&spots[0], more[0]) + lever(&spots[1], more[1]),
+        3 => lever(&spots[0], more[0]) + lever(&spots[1], more[1]) + lever(&spots[2], more[2]),
+        _ => {
+            (lever(&spots[0], more[0]) + lever(&spots[1], more[1]))
+                + (lever(&spots[2], more[2]) + lever(&spots[3], more[3]))
+        }
+    }
+}
+
+/// Common signed increment across all active spots: positive if every active spot wants to grow,
+/// negative if every active spot wants to shrink, zero otherwise; clamped so no active spot goes
+/// below zero.
+#[inline(always)]
+fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N]) -> W {
+    let zero = W::zero();
+    let big = W::all(f32::MAX);
+    let neg_big = W::all(-f32::MAX);
+    let (mut c_min, mut c_max, mut min_cur) = (big, neg_big, big);
+    for j in 0..N {
+        c_min = c_min.min(active[j].pick(c[j], big));
+        c_max = c_max.max(active[j].pick(c[j], neg_big));
+        min_cur = min_cur.min(active[j].pick(cur[j], big));
+    }
+    let any = c_min.less(big);
+    let step = c_min.max(zero).add(c_max.min(zero)).max(min_cur.neg());
+    any.and(step)
+}
+
+/// Pushes at the first `N` points: first extracts the exact shared symmetric push across all active
+/// points so flat high-speed landings reach exact zero residual with bit-identical corners, then
+/// solves any asymmetric residual with a single Gauss-Seidel sweep.
+/// The new push of each is `most - part * speed`, not below zero; `limits` are these two for each.
+/// The result is the push and the turns that the bodies get from all of them, and the new pushes.
 ///
 /// No closure tells the limits: one that is not inlined into a kernel makes a call of each operation.
 #[inline(always)]
@@ -719,23 +784,51 @@ fn push_points<W: Wide, const N: usize>(
 ) -> (Wide3<W>, [W; N]) {
     let zero = W::zero();
     let mut speeds = [zero; N];
-    for (speed, spot) in speeds.iter_mut().zip(&*spots) {
+    let mut olds = [zero; N];
+    for ((speed, old), spot) in speeds.iter_mut().zip(&mut olds).zip(&*spots) {
         *speed = speed_at(tilt, spot.x.get(), spot.y.get());
+        *old = spot.push.get();
     }
-    let (mut more, mut news) = ([zero; N], [zero; N]);
-    let mut given = Wide3::<W>::zero();
-    for (j, spot) in spots.iter_mut().enumerate().take(N) {
-        let mut speed = speeds[j];
-        for (i, more) in more.iter().enumerate().take(j) {
-            speed = speed.add(pairs[j * (j - 1) / 2 + i].get::<W>().mul(*more));
+
+    if N == 1 {
+        let new = limits[0][0].sub(limits[1][0].mul(speeds[0])).max(zero);
+        let more = [new.sub(olds[0]); N];
+        spots[0].push.set(new);
+        return (lever(&spots[0], more[0]), [new; N]);
+    }
+
+    let one = W::all(1.0);
+    let half = W::all(0.5);
+    let k: [W; PAIRS] = std::array::from_fn(|i| pairs[i].get());
+    let mut active = [zero; N];
+    let mut off = [zero; N];
+    let mut c_each = [zero; N];
+    for j in 0..N {
+        active[j] = zero.less(limits[1][j]);
+        off[j] = row_off::<W, N>(&k, j);
+        let denom = one.add(limits[1][j].mul(off[j])).max(half);
+        let d = limits[0][j]
+            .sub(limits[1][j].mul(speeds[j]))
+            .max(zero)
+            .sub(olds[j]);
+        c_each[j] = d.div(denom);
+    }
+    let common = common_step(&c_each, &olds, &active);
+
+    let (mut news, mut delta, mut more) = ([zero; N], [zero; N], [zero; N]);
+    for j in 0..N {
+        let base = olds[j].add(active[j].and(common));
+        let mut speed = speeds[j].add(common.mul(off[j]));
+        for i in 0..j {
+            speed = speed.add(k[j * (j - 1) / 2 + i].mul(delta[i]));
         }
         let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
-        more[j] = new.sub(spot.push.get());
+        delta[j] = new.sub(base);
+        more[j] = new.sub(olds[j]);
         news[j] = new;
-        spot.push.set(new);
-        given = given + lever(spot, more[j]);
+        spots[j].push.set(new);
     }
-    (given, news)
+    (sum_levers(spots, &more), news)
 }
 
 /// A push at a point as one at the middle and turns about the two directions along.
@@ -1095,6 +1188,106 @@ on_widest! {
     ) = bounce_wide;
 }
 
+/// Bounces at the first `N` points: extracts the shared symmetric bounce across all active points
+/// first, then finishes any asymmetric residual with a single Gauss-Seidel sweep.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn bounce_points<W: Wide, const N: usize>(
+    pairs: &[Eight; PAIRS],
+    tilt: Wide3<W>,
+    shift: &Shift<W>,
+    spots: &mut [Spot],
+    fly: &mut Fly,
+    part: W,
+    per_h: W,
+    fast: W,
+) -> Wide3<W> {
+    let zero = W::zero();
+    let any = zero.less(part);
+    let mut speeds = [zero; N];
+    let mut olds = [zero; N];
+    let mut totals = [zero; N];
+    let mut backs = [zero; N];
+    let mut stoppings = [zero; N];
+    let mut biases = [zero; N];
+    let mut masses = [zero; N];
+    let mut flies_mask = [any; N];
+    for j in 0..N {
+        let spot = &spots[j];
+        let (x, y) = (spot.x.get(), spot.y.get());
+        olds[j] = spot.push.get();
+        totals[j] = spot.total.get();
+        backs[j] = fly.bounced[j].get();
+        let met: W = fly.speed[j].get();
+        // Lanes that do not bounce are not pushed.
+        masses[j] = any.pick(spot.mass.get(), zero);
+        stoppings[j] = totals[j].sub(backs[j]);
+        let flies = any.and(met.less(fast)).and(zero.less(stoppings[j]));
+        flies_mask[j] = flies;
+        let gap_bias = shift.gap(spot, x, y).mul(per_h).max(zero);
+        biases[j] = flies.pick(part.mul(met), gap_bias);
+        speeds[j] = speed_at(tilt, x, y);
+    }
+
+    if N == 1 {
+        let more = olds[0]
+            .sub(masses[0].mul(speeds[0].add(biases[0])))
+            .max(zero)
+            .sub(olds[0]);
+        let stops = masses[0].mul(speeds[0]).neg().max(zero).min(more.max(zero));
+        let most = part.mul(stoppings[0].add(stops)).sub(backs[0]).max(zero);
+        let more = flies_mask[0].pick(more.min(stops.add(most)), more);
+        spots[0].push.set(olds[0].add(more));
+        spots[0].total.set(totals[0].add(more));
+        fly.bounced[0].set(backs[0].add(more.sub(stops)));
+        return lever(&spots[0], more);
+    }
+
+    let one = W::all(1.0);
+    let half = W::all(0.5);
+    let k: [W; PAIRS] = std::array::from_fn(|i| pairs[i].get());
+    let mut active = [zero; N];
+    let mut off = [zero; N];
+    let mut c_each = [zero; N];
+    for j in 0..N {
+        active[j] = zero.less(masses[j]);
+        off[j] = row_off::<W, N>(&k, j);
+        let denom = one.add(masses[j].mul(off[j])).max(half);
+        let unc = olds[j]
+            .sub(masses[j].mul(speeds[j].add(biases[j])))
+            .max(zero)
+            .sub(olds[j]);
+        let stops = masses[j].mul(speeds[j]).neg().max(zero).min(unc.max(zero));
+        let most = part.mul(stoppings[j].add(stops)).sub(backs[j]).max(zero);
+        let target = flies_mask[j].pick(unc.min(stops.add(most)), unc);
+        c_each[j] = target.div(denom);
+    }
+    let common = common_step(&c_each, &olds, &active);
+
+    let (mut gave, mut delta) = ([zero; N], [zero; N]);
+    for j in 0..N {
+        let g0 = active[j].and(common);
+        let mut speed = speeds[j].add(common.mul(off[j]));
+        for i in 0..j {
+            speed = speed.add(k[j * (j - 1) / 2 + i].mul(delta[i]));
+        }
+        let more = olds[j]
+            .sub(masses[j].mul(speed.add(biases[j])))
+            .max(zero)
+            .sub(olds[j]);
+        // Of that, what still stops it.
+        let stops = masses[j].mul(speed).neg().max(zero).min(more.max(zero));
+        let most = part.mul(stoppings[j].add(stops)).sub(backs[j]).max(zero);
+        let more = flies_mask[j].pick(more.min(stops.add(most)), more);
+        delta[j] = more.sub(g0);
+        gave[j] = more;
+        spots[j].push.set(olds[j].add(more));
+        spots[j].total.set(totals[j].add(more));
+        fly.bounced[j].set(backs[j].add(more.sub(stops)));
+    }
+    sum_levers(spots, &gave)
+}
+
 #[inline(always)]
 unsafe fn bounce_wide<W: Wide>(
     work: Work,
@@ -1103,7 +1296,6 @@ unsafe fn bounce_wide<W: Wide>(
     weights: &[Weight],
     step: &Step,
 ) {
-    let zero = W::zero();
     let per_h = W::all(step.per_h);
     let fast = W::all(-BOUNCE_SPEED);
     for i in which {
@@ -1119,38 +1311,51 @@ unsafe fn bounce_wide<W: Wide>(
                 let (touch, spots) = touch(work, head, t, &mut next);
                 let fly = work.flies.get_mut(head.first[3] as usize + t);
                 let part: W = fly.bounce.get();
-                let any = zero.less(part);
                 let frame = Frame::of(touch);
                 let tilt = frame.tilt(&frame.apart(&both));
-                let (mut given, mut gave) = (Wide3::zero(), [zero; POINTS]);
                 let shift = Shift::<W>::known(touch);
-                for (j, spot) in spots.iter_mut().enumerate() {
-                    let (met, bounced) = (fly.speed[j], &mut fly.bounced[j]);
-                    let (x, y, old) = (spot.x.get(), spot.y.get(), spot.push.get::<W>());
-                    let (total, back) = (spot.total.get::<W>(), bounced.get::<W>());
-                    let met: W = met.get();
-                    let stopping = total.sub(back);
-                    let flies = any.and(met.less(fast)).and(zero.less(stopping));
-                    let bias = shift.gap(spot, x, y).mul(per_h).max(zero);
-                    let bias = flies.pick(part.mul(met), bias);
-                    // Lanes that do not bounce are not pushed.
-                    let mass = any.pick(spot.mass.get(), zero);
-                    let mut speed = speed_at(tilt, x, y);
-                    for (i, gave) in gave.iter().enumerate().take(j) {
-                        let pair: W = touch.pairs[j * (j - 1) / 2 + i].get();
-                        speed = speed.add(pair.mul(*gave));
-                    }
-                    let more = old.sub(mass.mul(speed.add(bias))).max(zero).sub(old);
-                    // Of that, what still stops it.
-                    let stops = mass.mul(speed).neg().max(zero).min(more.max(zero));
-                    let most = part.mul(stopping.add(stops)).sub(back).max(zero);
-                    let more = flies.pick(more.min(stops.add(most)), more);
-                    spot.push.set(old.add(more));
-                    spot.total.set(total.add(more));
-                    bounced.set(back.add(more.sub(stops)));
-                    gave[j] = more;
-                    given = given + lever(spot, more);
-                }
+                let given = match spots.len() {
+                    4 => bounce_points::<W, 4>(
+                        &touch.pairs,
+                        tilt,
+                        &shift,
+                        spots,
+                        fly,
+                        part,
+                        per_h,
+                        fast,
+                    ),
+                    3 => bounce_points::<W, 3>(
+                        &touch.pairs,
+                        tilt,
+                        &shift,
+                        spots,
+                        fly,
+                        part,
+                        per_h,
+                        fast,
+                    ),
+                    2 => bounce_points::<W, 2>(
+                        &touch.pairs,
+                        tilt,
+                        &shift,
+                        spots,
+                        fly,
+                        part,
+                        per_h,
+                        fast,
+                    ),
+                    _ => bounce_points::<W, 1>(
+                        &touch.pairs,
+                        tilt,
+                        &shift,
+                        spots,
+                        fly,
+                        part,
+                        per_h,
+                        fast,
+                    ),
+                };
                 frame.give_points(&mut both, given);
             }
             both.write(head, states);
