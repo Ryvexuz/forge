@@ -114,6 +114,7 @@ pub(super) fn build(
         corners,
         beyond,
         nodes,
+        both: false,
     };
     meet_in_parts(pool, &mut mesh, near);
     Ok(mesh)

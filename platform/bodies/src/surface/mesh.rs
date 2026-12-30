@@ -32,6 +32,9 @@ pub struct Mesh {
     pub(super) materials: Vec<u16>,
     pub(super) nodes: Vec<Node>,
     pub(super) bounds: Aabb,
+    /// Its triangles hold things on both sides. Then each has two numbers: twice its place in the
+    /// lists for the front, and one more for the back, whose corners are read as 0, 2, 1.
+    pub(super) both: bool,
 }
 
 /// A box, and up to eight smaller ones in it.
@@ -83,16 +86,16 @@ impl Mesh {
         Self::on(&Pool::shared(), vertices, triangles, materials)
     }
 
-    /// Holds things on both sides: for leaves, cloth and walls that are a single sheet. It has twice
-    /// as many triangles.
+    /// Holds things on both sides: for leaves, cloth and walls that are a single sheet. It takes no
+    /// more memory, but has twice as many triangles to look at.
     pub fn two_sided(
         vertices: &[Vec3],
         triangles: &[[u32; 3]],
         materials: &[u16],
     ) -> Result<Self, ShapeError> {
-        let back = triangles.iter().map(|&[a, b, c]| [a, c, b]);
-        let all: Vec<_> = triangles.iter().copied().chain(back).collect();
-        Self::with_materials(vertices, &all, &materials.repeat(2))
+        let mut mesh = Self::with_materials(vertices, triangles, materials)?;
+        mesh.both = true;
+        Ok(mesh)
     }
 
     /// With the threads that shall build it.
@@ -109,8 +112,9 @@ impl Mesh {
         self.bounds
     }
 
+    /// Counts both sides if both hold things.
     pub fn triangles(&self) -> u32 {
-        self.corners.len() as u32
+        (self.corners.len() as u32) << u32::from(self.both)
     }
 
     /// Bytes that it takes.
@@ -124,18 +128,41 @@ impl Mesh {
 
     #[inline]
     pub(super) fn corners(&self, triangle: u32) -> [Vec3; 3] {
-        self.corners[triangle as usize].map(|v| self.vertices[v as usize])
+        let (place, back) = self.place(triangle);
+        let [a, b, c] = self.stored(place);
+        if back { [a, c, b] } else { [a, b, c] }
+    }
+
+    #[inline]
+    fn stored(&self, place: u32) -> [Vec3; 3] {
+        self.corners[place as usize].map(|v| self.vertices[v as usize])
+    }
+
+    /// Where a triangle is in the lists, and whether its back is meant.
+    #[inline]
+    fn place(&self, triangle: u32) -> (u32, bool) {
+        if self.both {
+            (triangle >> 1, triangle & 1 != 0)
+        } else {
+            (triangle, false)
+        }
     }
 
     #[inline]
     pub(super) fn beyond(&self, triangle: u32, edge: usize) -> Option<(u32, usize)> {
-        let code = self.beyond[triangle as usize][edge];
-        (code != NONE).then_some((code >> 2, (code & 3) as usize))
+        let (place, back) = self.place(triangle);
+        let mirrored = |edge: usize| if back { 2 - edge } else { edge };
+        let code = self.beyond[place as usize][mirrored(edge)];
+        if code == NONE {
+            return None;
+        }
+        let other = ((code >> 2) << u32::from(self.both)) | u32::from(back);
+        Some((other, mirrored((code & 3) as usize)))
     }
 
     #[inline]
     pub(super) fn material(&self, triangle: u32) -> u16 {
-        let material = self.materials.get(triangle as usize);
+        let material = self.materials.get(self.place(triangle).0 as usize);
         material.copied().unwrap_or(0)
     }
 
@@ -144,11 +171,27 @@ impl Mesh {
     }
 
     pub(super) fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
+        let begin = out.len();
         near(self, area, out);
+        if self.both {
+            let places = out.len();
+            out.resize(2 * places - begin, 0);
+            for i in (begin..places).rev() {
+                let front = 2 * out[i];
+                let to = 2 * i - begin;
+                (out[to], out[to + 1]) = (front, front + 1);
+            }
+        }
     }
 
     pub(super) fn ray(&self, from: Vec3, way: Vec3, most: f32) -> Option<RayHit> {
-        along(self, from, way, most)
+        let mut hit = along(self, from, way, most)?;
+        if self.both {
+            let [a, b, c] = self.stored(hit.triangle);
+            let back = (b - a).cross(c - a).dot(way) > 0.0;
+            hit.triangle = 2 * hit.triangle + u32::from(back);
+        }
+        Some(hit)
     }
 }
 
@@ -202,7 +245,7 @@ fn near_wide<W: Wide>(mesh: &Mesh, area: &Aabb, out: &mut Vec<u32>) {
         // The lowest number has to come next for the triangles to rise.
         waiting[first..count].reverse();
     }
-    keep_near::<W>(area, out, begin, |t| mesh.corners(t));
+    keep_near::<W>(area, out, begin, |t| mesh.stored(t));
 }
 
 /// Takes those triangles out again, from `begin` on, that a box around them or their plane keeps away
@@ -304,7 +347,7 @@ fn along_wide<W: Wide>(mesh: &Mesh, from: Vec3, way: Vec3, most: f32) -> Option<
                 count += 1;
             } else {
                 for triangle in at..at + triangles {
-                    if ray.closer(&mut most, &mesh.corners(triangle)) {
+                    if ray.closer(&mut most, &mesh.stored(triangle)) {
                         hit = Some(RayHit::new(most, triangle));
                     }
                 }
