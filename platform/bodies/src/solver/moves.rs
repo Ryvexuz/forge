@@ -4,19 +4,29 @@
 use super::Weight;
 use super::sym::Sym;
 use crate::body::{Body, Kind, State, flag};
-use crate::math::{Mat3, Quat, Vec3, outside, turned, unit};
+use crate::math::{Mat3, Vec3, outside, unit};
+#[cfg(test)]
+use crate::math::{Quat, turned};
 use crate::step::Step;
-use crate::tuning::{MOST_SPEED, MOST_TURN};
+#[cfg(test)]
+use crate::tuning::MOST_SPEED;
+use crate::tuning::MOST_TURN;
 
-/// What changes how fast a body is in every substep, the same in all of them.
+/// What changes how fast a body is in every substep, the same in all of them. Rows like the first
+/// half of a [`State`].
 #[derive(Debug, Clone, Copy, Default)]
+#[repr(C, align(64))]
 pub struct Drive {
     /// Gained in a substep.
     pub velocity: Vec3,
-    /// What a substep leaves of the velocity and the spin.
-    pub keeps: f32,
+    zero: f32,
     pub spin: Vec3,
-    pub spin_keeps: f32,
+    zero_too: f32,
+    /// What a substep leaves of the velocity and the spin, zero along locked axes.
+    pub keeps: Vec3,
+    one: f32,
+    pub spin_keeps: Vec3,
+    one_too: f32,
 }
 
 /// The inertia without the axes that a body may not turn about.
@@ -32,7 +42,7 @@ pub fn free_to_turn(inverse: Mat3, flags: u32) -> Mat3 {
 
 /// Zero along the locked axes, of which `locked` has the three bits.
 #[inline]
-fn free(v: Vec3, locked: u32) -> Vec3 {
+pub fn free(v: Vec3, locked: u32) -> Vec3 {
     let keep = |v, axis: u32| if locked >> axis & 1 != 0 { 0.0 } else { v };
     Vec3::new(keep(v.x, 0), keep(v.y, 1), keep(v.z, 2))
 }
@@ -56,16 +66,25 @@ pub fn begin(body: &Body, step: &Step) -> (State, Weight, Drive) {
     };
     let h = step.h;
     let mut drive = Drive {
-        keeps: 1.0,
-        spin_keeps: 1.0,
+        keeps: Vec3::splat(1.0),
+        spin_keeps: Vec3::splat(1.0),
         ..Drive::default()
     };
     if dynamic {
         // Differential equation v' = -c v, solved so that no damping is ever too much.
-        drive.keeps = 1.0 / (1.0 + h * body.linear_damping);
-        drive.spin_keeps = 1.0 / (1.0 + h * body.angular_damping);
+        drive.keeps = Vec3::splat(1.0 / (1.0 + h * body.linear_damping));
+        drive.spin_keeps = Vec3::splat(1.0 / (1.0 + h * body.angular_damping));
         drive.velocity = body.force * (h * mass) + step.gravity * (h * body.gravity_scale);
         drive.spin = inertia.times(body.torque) * h;
+        let locked = flags & flag::LOCKED;
+        if locked != 0 {
+            for v in [&mut drive.velocity, &mut drive.keeps] {
+                *v = free(*v, locked);
+            }
+            for v in [&mut drive.spin, &mut drive.spin_keeps] {
+                *v = free(*v, locked >> 3);
+            }
+        }
     }
     let weight = Weight {
         inverse_inertia: inertia,
@@ -76,15 +95,10 @@ pub fn begin(body: &Body, step: &Step) -> (State, Weight, Drive) {
 }
 
 /// Pull and slow down for one substep.
-#[inline]
+#[cfg(test)]
 pub fn drive(state: &mut State, drive: &Drive) {
     state.velocity = drive.velocity + state.velocity * drive.keeps;
     state.spin = drive.spin + state.spin * drive.spin_keeps;
-    let locked = state.flags & flag::LOCKED;
-    if locked != 0 {
-        state.velocity = free(state.velocity, locked);
-        state.spin = free(state.spin, locked >> 3);
-    }
 }
 
 /// What spinning does to itself when a body is longer one way than another: `I w' = -w × I w`, in the
@@ -93,6 +107,7 @@ pub fn drive(state: &mut State, drive: &Drive) {
 /// It is solved with the spin halfway through the substep, `2 I (m - w) + h m × I m = 0`, which
 /// leaves energy and momentum as they are, where Box3D's, with the spin at the end, loses some of
 /// both. Two steps of Newton's are plenty for the little that a body turns in a substep.
+#[cfg(test)]
 pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, h: f32) {
     let turn = state.turn() * turn;
     let w = turn.conjugate().rotate_vec(state.spin);
@@ -119,6 +134,7 @@ pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, h: f32) {
 }
 
 /// `x` with `m x = b`, or zero.
+#[cfg(test)]
 fn solve(m: &Mat3, b: Vec3) -> Vec3 {
     let [x, y, z] = m.cols;
     let yz = y.cross(z);
@@ -128,7 +144,7 @@ fn solve(m: &Mat3, b: Vec3) -> Vec3 {
 }
 
 /// Moves and turns for one substep.
-#[inline]
+#[cfg(test)]
 pub fn advance(state: &mut State, step: &Step, most_spin: f32) {
     let locked = state.flags & flag::LOCKED;
     if locked != 0 {
@@ -147,7 +163,7 @@ pub fn most_spin(step: &Step) -> f32 {
     MOST_TURN * step.per_h / step.substeps as f32
 }
 
-#[inline]
+#[cfg(test)]
 fn at_most(v: Vec3, most: f32) -> Vec3 {
     let sq = v.length_sq();
     if sq > most * most {

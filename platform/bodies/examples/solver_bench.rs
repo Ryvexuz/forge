@@ -1,9 +1,9 @@
 //! How long each part of the solver takes, on scenes of boxes.
 //!
-//!   solver_bench <file.scene | name>[,…] <threads>[,…] [steps to skip] [steps to measure]
+//!   solver_bench <file.scene | name>[,…] <threads>[,…] [steps to skip] [times to measure]
 //!
-//! Of the measured steps it prints the middle one and one of the best, the twentieth part of them being
-//! better, in milliseconds. Each part of the step is sorted by itself.
+//! It takes the very same step again and again, so that whatever else the computer does can only make
+//! some of them slower, and prints the middle and the best time of each part in milliseconds.
 
 #[path = "../../game-physics/bench/scene.rs"]
 #[allow(dead_code)]
@@ -76,7 +76,7 @@ fn main() -> Any<()> {
         return Err("usage: solver_bench <scene,…> <threads,…> [skip] [measure]".into());
     };
     let number = |i: usize, or: usize| args.get(i).map_or(Ok(or), |a| a.parse());
-    let (skip, measure) = (number(2, 300)?, number(3, 120)?.max(1));
+    let (skip, measure) = (number(2, 300)?, number(3, 60)?.max(1));
     for name in scenes.split(',') {
         let scene = if name.ends_with(".scene") {
             Scene::read(&std::fs::read_to_string(name)?).ok_or("not a scene")?
@@ -88,19 +88,21 @@ fn main() -> Any<()> {
             settled.step(scene.dt)?;
         }
         for threads in threads.split(',') {
-            let mut world = settled.clone();
-            world.set_pool(match threads.parse()? {
+            settled.set_pool(match threads.parse()? {
                 0 | 1 => Pool::one(),
                 many => Pool::new(many),
             });
             let mut parts: Vec<(&str, Vec<f32>)> = vec![("solve", Vec::new())];
             parts.extend(
-                world
+                settled
                     .solver_times()
                     .all()
                     .map(|(name, _)| (name, Vec::new())),
             );
             for _ in 0..measure {
+                // A copy asks for its memory in its first step, so the second one counts.
+                let mut world = settled.clone();
+                world.step(scene.dt)?;
                 world.step(scene.dt)?;
                 let all = world.solver_times().all().map(|(_, ms)| ms);
                 let times = std::iter::once(world.times().solve).chain(all);
@@ -108,7 +110,7 @@ fn main() -> Any<()> {
             }
             parts.iter_mut().for_each(|p| p.1.sort_by(f32::total_cmp));
             let name = name.rsplit('/').next().unwrap_or(name);
-            for (which, at) in [("middle", measure / 2), ("best", measure / 20)] {
+            for (which, at) in [("middle", measure / 2), ("best", 0)] {
                 let line: Vec<String> = (parts.iter())
                     .map(|(name, times)| format!("{name} {:.3}", times[at]))
                     .collect();

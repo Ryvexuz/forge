@@ -67,7 +67,11 @@ pub struct Graph {
 impl Default for Graph {
     fn default() -> Self {
         Self {
-            colours: std::array::from_fn(|_| Colour::default()),
+            // With room for a few, for the reason that the solver gives for its colours.
+            colours: std::array::from_fn(|_| Colour {
+                contacts: Vec::with_capacity(64),
+                ..Colour::default()
+            }),
             taken: Vec::new(),
             joints_version: 1,
         }

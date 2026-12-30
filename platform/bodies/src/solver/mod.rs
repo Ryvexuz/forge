@@ -6,6 +6,7 @@
 //! correcting, so that the correction leaves no speed behind.
 
 mod joints;
+mod many;
 mod moves;
 mod plain;
 mod sym;
@@ -28,6 +29,7 @@ use crate::math::Vec3;
 use crate::shared::Shared;
 use crate::step::Step;
 use crate::tuning::{SLOP, SURFACE_REST};
+use many::Tumble;
 use moves::Drive;
 pub(crate) use moves::free_to_turn;
 use plain::Plain;
@@ -81,7 +83,9 @@ struct Weight {
 #[repr(C, align(32))]
 struct Before {
     velocity: Vec3,
+    zero: f32,
     spin: Vec3,
+    zero_too: f32,
 }
 
 /// What the solver keeps between steps, so that it does not ask for memory in each.
@@ -91,6 +95,7 @@ pub struct Scratch {
     states: Vec<State>,
     weights: Vec<Weight>,
     drives: Vec<Drive>,
+    tumbles: Vec<Tumble>,
     before: Vec<Before>,
     /// Places among the awake, by the index of the body. [`NONE`] outside of a step.
     places: Vec<u32>,
@@ -278,7 +283,6 @@ fn cut(
 /// Everything that the threads of a step share.
 struct Run<'a> {
     step: &'a Step,
-    most_spin: f32,
     graph: &'a Graph,
     awake: &'a [u32],
     bodies: Shared<'a, Body>,
@@ -287,6 +291,7 @@ struct Run<'a> {
     states: Shared<'a, State>,
     weights: Shared<'a, Weight>,
     drives: Shared<'a, Drive>,
+    tumbles: Shared<'a, Tumble>,
     before: Shared<'a, Before>,
     places: Shared<'a, u32>,
     briefs: Shared<'a, u32>,
@@ -407,64 +412,56 @@ impl Run<'_> {
     /// # Safety
     /// Nobody else has these bodies.
     unsafe fn bodies(&self, stage: Stage, range: Range<usize>) {
-        for place in range {
-            let index = self.awake[place] as usize;
-            // SAFETY: the awake are all different, so what the caller promises holds for all arrays.
-            unsafe {
-                let state = self.states.get_mut(place);
-                match stage {
-                    Stage::Begin => {
-                        if let Some(&later) = self.awake.get(place + 4) {
-                            fetch(self.bodies.get(later as usize), 0..BODY_LINES);
-                        }
-                        let new = moves::begin(self.bodies.get(index), self.step);
+        let (start, len) = (range.start, range.len());
+        // SAFETY: the awake are all different, so what the caller promises holds for all arrays.
+        unsafe {
+            let states = self.states.part(start, len);
+            match stage {
+                Stage::Begin => {
+                    for (place, state) in range.zip(states) {
+                        self.fetch_body(place + 4);
+                        let index = self.awake[place] as usize;
+                        let body = self.bodies.get(index);
+                        let new = moves::begin(body, self.step);
                         *state = new.0;
                         *self.weights.get_mut(place) = new.1;
                         *self.drives.get_mut(place) = new.2;
+                        if state.flags & flag::GYROSCOPIC != 0 {
+                            *self.tumbles.get_mut(place) = Tumble::of(body);
+                        }
                         *self.places.get_mut(index) = place as u32;
                     }
-                    Stage::Drive | Stage::DriveOn => {
-                        let before = self.before.get_mut(place);
-                        let gained = if stage == Stage::DriveOn {
-                            [state.velocity - before.velocity, state.spin - before.spin]
-                        } else {
-                            [Vec3::ZERO; 2]
-                        };
-                        moves::drive(state, self.drives.get(place));
-                        if state.flags & flag::GYROSCOPIC != 0 {
-                            let body = self.bodies.get(index);
-                            moves::gyroscope(
-                                state,
-                                body.pose.turn,
-                                &body.local_inertia,
-                                self.step.h,
-                            );
-                        }
-                        *before = Before {
-                            velocity: state.velocity,
-                            spin: state.spin,
-                        };
-                        state.velocity += gained[0];
-                        state.spin += gained[1];
-                    }
-                    Stage::Advance => {
-                        let (velocity, spin) = (state.velocity, state.spin);
-                        moves::advance(state, self.step, self.most_spin);
-                        // What a limit takes away was not taken by contacts.
-                        let before = self.before.get_mut(place);
-                        before.velocity += state.velocity - velocity;
-                        before.spin += state.spin - spin;
-                    }
-                    Stage::End => {
-                        if let Some(&later) = self.awake.get(place + 4) {
-                            fetch(self.bodies.get(later as usize), 0..BODY_LINES);
-                        }
+                }
+                Stage::Drive | Stage::DriveOn => many::drive(
+                    states,
+                    self.drives.part(start, len),
+                    self.tumbles.part(start, len),
+                    self.before.part(start, len),
+                    self.step,
+                    stage == Stage::DriveOn,
+                ),
+                Stage::Advance => {
+                    many::advance(states, self.before.part(start, len), self.step);
+                }
+                Stage::End => {
+                    for (place, state) in range.zip(states) {
+                        self.fetch_body(place + 4);
+                        let index = self.awake[place] as usize;
                         moves::end(self.bodies.get_mut(index), state);
                         *self.places.get_mut(index) = NONE;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
+        }
+    }
+
+    /// Asks for a body that is needed soon.
+    #[inline(always)]
+    fn fetch_body(&self, place: usize) {
+        if let Some(&index) = self.awake.get(place) {
+            // SAFETY: the awake are bodies. Of this one only the address is used.
+            fetch(unsafe { self.bodies.get(index as usize) }, 0..BODY_LINES);
         }
     }
 
@@ -580,6 +577,7 @@ pub fn solve(solving: Solving) {
         states,
         weights,
         drives,
+        tumbles,
         before,
         places,
         briefs,
@@ -599,6 +597,7 @@ pub fn solve(solving: Solving) {
     resize(weights, still + 1);
     weights[still] = Weight::default();
     resize(drives, count);
+    resize(tumbles, count);
     resize(before, count);
     places.resize(places.len().max(bodies.len()), NONE);
     for (place, &index) in (count..).zip(resting) {
@@ -662,7 +661,6 @@ pub fn solve(solving: Solving) {
     let joint_works = joint_groups.works();
     let run = Run {
         step,
-        most_spin: moves::most_spin(step),
         graph,
         awake,
         bodies: Shared::new(bodies),
@@ -671,6 +669,7 @@ pub fn solve(solving: Solving) {
         states: Shared::new(states),
         weights: Shared::new(weights),
         drives: Shared::new(drives),
+        tumbles: Shared::new(tumbles),
         before: Shared::new(before),
         places: Shared::new(places),
         briefs: Shared::new(briefs),

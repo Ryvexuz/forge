@@ -88,18 +88,18 @@ impl Eight6 {
 
 /// Eight symmetric matrices.
 #[derive(Clone, Copy)]
-struct Sym8<W> {
-    xx: W,
-    xy: W,
-    xz: W,
-    yy: W,
-    yz: W,
-    zz: W,
+pub struct Sym8<W> {
+    pub xx: W,
+    pub xy: W,
+    pub xz: W,
+    pub yy: W,
+    pub yz: W,
+    pub zz: W,
 }
 
 impl<W: Wide> Sym8<W> {
     #[inline(always)]
-    fn times(&self, v: Wide3<W>) -> Wide3<W> {
+    pub fn times(&self, v: Wide3<W>) -> Wide3<W> {
         let row = |x: W, y: W, z: W| Wide3::new(x, y, z).dot(v);
         Wide3::new(
             row(self.xx, self.xy, self.xz),
@@ -243,7 +243,7 @@ const BOUNCES: u32 = 29;
 const KINDS: usize = MOST_MANIFOLDS + 1;
 
 /// The contacts of one colour while they are solved.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Colour {
     /// Eight indices of contacts for each head, [`NONE`] where there is none.
     order: Vec<[u32; LANES]>,
@@ -254,6 +254,23 @@ pub struct Colour {
     rolls: Vec<Roll>,
     flies: Vec<Fly>,
     bounces: bool,
+}
+
+impl Default for Colour {
+    /// With room for a few, so that the first contact in a colour, which can come at any time, does
+    /// not have to wait for memory.
+    fn default() -> Self {
+        const FEW: usize = 8;
+        Self {
+            order: Vec::with_capacity(FEW),
+            heads: Vec::with_capacity(FEW),
+            touches: Vec::with_capacity(FEW),
+            spots: Vec::with_capacity(FEW * POINTS),
+            rolls: Vec::new(),
+            flies: Vec::new(),
+            bounces: false,
+        }
+    }
 }
 
 /// Several threads work on one colour at once, each on heads of its own and what belongs to them.
