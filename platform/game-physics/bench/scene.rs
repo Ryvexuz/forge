@@ -495,6 +495,41 @@ impl Scene {
                         .collect::<Option<_>>()?;
                     scene.shape(Shape::Hull(points));
                 }
+                "capsule" => {
+                    let (half_height, radius) = (*n.first()?, *n.get(1)?);
+                    scene.shape(Shape::Capsule {
+                        half_height,
+                        radius,
+                    });
+                }
+                "v" => scene.mesh_vertices.push(three(0)?),
+                "t" => scene
+                    .mesh_triangles
+                    .push(three(0)?.map(|corner| corner as u32)),
+                "swing" | "hinge" => {
+                    let (a, b) = (*n.first()? as usize, *n.get(1)? as usize);
+                    let (anchor, axis) = (three(2)?, three(5)?);
+                    scene.joints.push(if kind == "swing" {
+                        let (swing, twist) = (*n.get(8)?, [*n.get(9)?, *n.get(10)?]);
+                        Joint::Swing {
+                            a,
+                            b,
+                            anchor,
+                            axis,
+                            swing,
+                            twist,
+                        }
+                    } else {
+                        let limits = [*n.get(8)?, *n.get(9)?];
+                        Joint::Hinge {
+                            a,
+                            b,
+                            anchor,
+                            axis,
+                            limits,
+                        }
+                    });
+                }
                 "body" => {
                     let turn = [*n.get(5)?, *n.get(6)?, *n.get(7)?, *n.get(8)?];
                     scene.body(*n.first()? as usize, *n.get(1)?, three(2)?, turn);
