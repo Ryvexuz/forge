@@ -99,7 +99,8 @@ struct Memory {
 struct Near {
     /// Its place in the caches.
     place: u32,
-    /// In the space of the shape.
+    /// In the space of the surface and in that of the shape.
+    there: [Vec3; 3],
     corners: [Vec3; 3],
 }
 
@@ -136,6 +137,9 @@ struct OnePlane {
     away: f32,
 }
 
+/// How far ahead of a moving shape triangles are looked up, in parts of its longest side.
+const AHEAD: f32 = 0.25;
+
 /// Keeps `caches` up to date with the triangles around the shape.
 fn look_around(
     surface: &Surface,
@@ -145,13 +149,20 @@ fn look_around(
     memory: &mut Memory,
 ) {
     let bounds = boxed(convex.bounds(), pose);
-    if let Some(around) = seen.around
-        && within(&bounds, &around)
-    {
-        return;
-    }
     // As far as it may go until this is done again, and what it can feel from there.
-    let around = bounds.expand(BOX_MARGIN);
+    let mut around = bounds.expand(BOX_MARGIN);
+    if let Some(before) = seen.around {
+        if within(&bounds, &before) {
+            return;
+        }
+        // It will go on as it came, but what is too far ahead costs more than it saves.
+        let size = bounds.max - bounds.min;
+        let most = AHEAD * size.x.max(size.y).max(size.z);
+        let ahead = (bounds.min + bounds.max - before.min - before.max) * 0.5;
+        let ahead = ahead.max(Vec3::splat(-most)).min(Vec3::splat(most));
+        around.min += ahead.min(Vec3::ZERO);
+        around.max += ahead.max(Vec3::ZERO);
+    }
     seen.around = Some(around);
     memory.near.clear();
     surface.near(&around.expand(SPECULATIVE), &mut memory.near);
@@ -194,7 +205,7 @@ fn touches_wide<W: Wide>(
     let (work, spots) = (&mut memory.work, &mut memory.spots);
     for near in &memory.left {
         let (number, cache) = &mut seen.caches[near.place as usize];
-        let t = Triangle::new(surface, &between, *number, near.corners);
+        let t = Triangle::new(&between, *number, &near.there, near.corners);
         let first = spots.len();
         let touch = match convex {
             Shape::Sphere(s) => {
@@ -343,8 +354,10 @@ fn in_reach<W: Wide>(
     );
     for (block, eight) in seen.caches.chunks_mut(8).enumerate() {
         let mut lanes = [[[0.0; 8]; 3]; 3];
+        let mut there = [[Vec3::ZERO; 3]; 8];
         for (i, (triangle, _)) in eight.iter().enumerate() {
-            for (k, p) in surface.corners(*triangle).into_iter().enumerate() {
+            there[i] = surface.corners(*triangle);
+            for (k, p) in there[i].iter().enumerate() {
                 lanes[k][0][i] = p.x;
                 lanes[k][1][i] = p.y;
                 lanes[k][2][i] = p.z;
@@ -372,6 +385,7 @@ fn in_reach<W: Wide>(
             }
             left.push(Near {
                 place: (8 * block + i) as u32,
+                there: there[i],
                 corners: corners.map(|p| Vec3::new(p[0][i], p[1][i], p[2][i])),
             });
         }
@@ -556,7 +570,7 @@ struct Flat {
 }
 
 /// More points than this are thinned out before pairs of them are compared.
-const MANY: usize = 64;
+const MANY: usize = 12;
 /// Lengths and gaps that differ by less than this are the same, and then the lower or the earlier
 /// one counts, so that the choice stays the same from step to step.
 const SAME: f32 = 0.25 * SLOP;
@@ -598,7 +612,7 @@ fn most_useful(points: &mut [Flat]) -> usize {
     let square = |a: &Flat, b: &Flat| (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
     let area = |a: &Flat, b: &Flat, p: &Flat| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
     let (mut pair, mut best) = ((0, 0), (0.0, f32::MAX));
-    if points.len() <= 4 * MANY {
+    if points.len() <= 64 {
         for i in 0..points.len() {
             for j in i + 1..points.len() {
                 let gap = points[i].spot.gap + points[j].spot.gap;
@@ -678,18 +692,27 @@ fn drop_inner(points: &mut Vec<Flat>) {
             }
         }
     }
-    let ring = far.map(|(_, i)| (points[i].x, points[i].y));
+    // Straight out of each side of the ring, and how far out the side is.
+    let (mut nx, mut ny, mut side) = ([0.0; 8], [0.0; 8], [f32::MAX; 8]);
+    for k in 0..8 {
+        let (a, b) = (&points[far[k].1], &points[far[(k + 1) % 8].1]);
+        let (x, y) = (b.y - a.y, a.x - b.x);
+        let long = (x * x + y * y).sqrt();
+        if long > 0.0 {
+            (nx[k], ny[k]) = (x / long, y / long);
+            side[k] = nx[k] * a.x + ny[k] * a.y;
+        }
+    }
+    // Those of the ring stay, and what is outside of any side of it or close to one.
     let mut place = 0..;
     points.retain(|p| {
-        // Those of the ring, and what is outside of any side of it or close to one.
         let place = place.next();
-        far.iter().any(|&(_, i)| Some(i) == place)
-            || (0..8).any(|k| {
-                let (a, b) = (ring[k], ring[(k + 1) % 8]);
-                let (nx, ny) = (b.1 - a.1, a.0 - b.0);
-                let long = (nx * nx + ny * ny).sqrt();
-                long > 0.0 && nx * (p.x - a.0) + ny * (p.y - a.1) >= -SAME * long
-            })
+        let mut out = [0.0; 8];
+        for k in 0..8 {
+            out[k] = nx[k] * p.x + ny[k] * p.y - side[k];
+        }
+        out.iter().fold(f32::MIN, |m, &o| m.max(o)) >= -SAME
+            || far.iter().any(|&(_, i)| Some(i) == place)
     });
 }
 
