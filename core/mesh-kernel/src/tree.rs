@@ -58,6 +58,9 @@ pub(crate) struct Four {
 pub(crate) struct Tree {
     nodes: Vec<Node>,
     leaves: Vec<Four>,
+    /// For each leaf the boxes of its triangles, with their numbers. Most questions about boxes need
+    /// nothing else.
+    boxes: Vec<Node>,
     /// A power of two; corners in leaves are multiplied by it, which loses nothing.
     scale: f64,
     middle: Vec3,
@@ -327,6 +330,7 @@ struct Builder<'a> {
     scale: f64,
     nodes: Vec<Node>,
     leaves: Vec<Four>,
+    boxes: Vec<Node>,
 }
 
 impl Builder<'_> {
@@ -369,9 +373,15 @@ impl Builder<'_> {
             corners: [[[f64::NAN; 4]; 3]; 3],
             ids: [NONE; 4],
         };
+        let mut boxes = Node::EMPTY;
         for (i, item) in self.items[group.from..group.to].iter().enumerate() {
             let id = item.low[3].to_bits();
             four.ids[i] = id;
+            boxes.next[i] = id;
+            for axis in 0..3 {
+                boxes.low[axis][i] = item.low[axis];
+                boxes.high[axis][i] = item.high[axis];
+            }
             for (corner, place) in (self.corners)(id as usize).into_iter().enumerate() {
                 for (axis, x) in axes(place).into_iter().enumerate() {
                     four.corners[corner][axis][i] = x * self.scale;
@@ -379,6 +389,7 @@ impl Builder<'_> {
             }
         }
         self.leaves.push(four);
+        self.boxes.push(boxes);
         LEAF | (self.leaves.len() - 1) as u32
     }
 }
@@ -427,6 +438,7 @@ impl Tree {
         let mut tree = Self {
             nodes: Vec::new(),
             leaves: Vec::new(),
+            boxes: Vec::new(),
             scale,
             middle: middle * scale,
             low: from_axes(low) * scale,
@@ -459,9 +471,10 @@ impl Tree {
             scale,
             nodes: Vec::with_capacity(count / 6 + 1),
             leaves: Vec::with_capacity(count / 3 + 1),
+            boxes: Vec::with_capacity(count / 3 + 1),
         };
         builder.node(all, 0);
-        (tree.nodes, tree.leaves) = (builder.nodes, builder.leaves);
+        (tree.nodes, tree.leaves, tree.boxes) = (builder.nodes, builder.leaves, builder.boxes);
         tree
     }
 
@@ -957,6 +970,20 @@ impl Four {
         };
         [pick(true), pick(false)]
     }
+
+    /// The box of one of the four.
+    fn box_of(&self, i: usize) -> [[f64; 3]; 2] {
+        let [a, b, c] = self.triangle(i).map(axes);
+        [
+            std::array::from_fn(|k| a[k].min(b[k]).min(c[k])),
+            std::array::from_fn(|k| a[k].max(b[k]).max(c[k])),
+        ]
+    }
+
+    fn meets_box(&self, i: usize, low: [f64; 3], high: [f64; 3]) -> bool {
+        let [from, to] = self.box_of(i);
+        (0..3).all(|k| from[k] <= high[k] && to[k] >= low[k])
+    }
 }
 
 /// Numbers up to zero for the boxes that meet.
@@ -1006,8 +1033,8 @@ impl Tree {
             }
             (child & !LEAF) as usize
         };
-        for four in &self.leaves[end(child, false)..=end(child, true)] {
-            out.extend(four.ids.iter().filter(|id| **id != NONE));
+        for own in &self.boxes[end(child, false)..=end(child, true)] {
+            out.extend(own.next.iter().filter(|id| **id != NONE));
         }
     }
 
@@ -1023,8 +1050,10 @@ impl Tree {
         let (low, high) = (low * self.scale, high * self.scale);
         let (from, to) = (axes(low - self.middle), axes(high - self.middle));
         let (quick_low, quick_high) = (from.map(down), to.map(up));
-        // What is between these is inside for certain.
-        let (sure_low, sure_high) = (from.map(up), to.map(down));
+        // What is between these is inside for certain: two steps in, because both that and the corners
+        // were rounded.
+        let sure_low = from.map(|x| up(x).next_up().next_up());
+        let sure_high = to.map(|x| down(x).next_down().next_down());
         let (low, high) = (axes(low), axes(high));
         let mut stack = [0_u32; STACK + 1];
         let mut count = 1;
@@ -1039,7 +1068,6 @@ impl Tree {
                     let meets = gaps[i] <= 0.0;
                     count += usize::from(meets);
                     if meets
-                        && node.next[i] & LEAF == 0
                         && (0..3).all(|k| {
                             node.low[k][i] >= sure_low[k] && node.high[k][i] <= sure_high[k]
                         })
@@ -1049,15 +1077,16 @@ impl Tree {
                     }
                 }
             } else {
-                let four = &self.leaves[(next & !LEAF) as usize];
-                let [from, to] = four.bounds();
-                let mut meets = [true; 4];
-                for axis in 0..3 {
-                    for (i, meets) in meets.iter_mut().enumerate() {
-                        *meets &= (from[axis][i] <= high[axis]) & (to[axis][i] >= low[axis]);
+                let leaf = (next & !LEAF) as usize;
+                let own = &self.boxes[leaf];
+                let gaps = apart(&own.low, &own.high, quick_low, quick_high, more);
+                let sure = apart(&own.low, &own.high, sure_low, sure_high, more);
+                for i in 0..4 {
+                    let meets = || self.leaves[leaf].meets_box(i, low, high);
+                    if gaps[i] <= 0.0 && (sure[i] <= 0.0 || meets()) {
+                        out.push(own.next[i]);
                     }
                 }
-                out.extend((0..4).filter(|&i| meets[i]).map(|i| four.ids[i]));
             }
         }
     }
@@ -1132,20 +1161,16 @@ impl Tree {
     }
 
     /// The four boxes to look at next: those in a node, or the one around a leaf.
-    fn boxes(&self, next: u32) -> Node {
+    fn boxes_of(&self, next: u32) -> Node {
         if next & LEAF == 0 {
             return self.nodes[next as usize];
         }
-        let [low, high] = self.leaves[(next & !LEAF) as usize].bounds();
-        let middle = axes(self.middle);
+        let own = &self.boxes[(next & !LEAF) as usize];
         let mut one = Node::EMPTY;
         one.next[0] = next;
         for k in 0..3 {
-            // A place that is not taken is not a number, and these leave such out.
-            let least = low[k].iter().fold(f64::INFINITY, |a, &b| a.min(b));
-            let most = high[k].iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
-            one.low[k][0] = down(least - middle[k]);
-            one.high[k][0] = up(most - middle[k]);
+            one.low[k][0] = own.low[k].into_iter().fold(f32::INFINITY, less);
+            one.high[k][0] = own.high[k].into_iter().fold(f32::NEG_INFINITY, more);
         }
         one
     }
@@ -1162,43 +1187,37 @@ impl Tree {
         // Where that does not fit, everything is looked at.
         let fits = unit.is_normal() && shift.iter().all(|x| x.is_finite());
         let place = |x: f32, k: usize| f64::from(x) * unit + shift[k];
+        let world = |tree: &Self, leaf: u32, i: usize| {
+            let [low, high] = tree.leaves[(leaf & !LEAF) as usize].box_of(i);
+            [low, high].map(|v| v.map(|x| x * (1.0 / tree.scale)))
+        };
         let mut waiting = vec![(0_u32, 0_u32)];
         while let Some((here, there)) = waiting.pop() {
-            if here & there & LEAF != 0 {
-                let (four, others) = (
-                    &self.leaves[(here & !LEAF) as usize],
-                    &other.leaves[(there & !LEAF) as usize],
-                );
-                let mut world = [four.bounds(), others.bounds()];
-                for (bounds, scale) in world.iter_mut().zip([self.scale, other.scale]) {
-                    let back = 1.0 / scale;
-                    bounds
-                        .iter_mut()
-                        .flatten()
-                        .flatten()
-                        .for_each(|x| *x *= back);
-                }
-                let [[low, high], [from, to]] = &world;
-                for i in 0..4 {
-                    let mut meets = [true; 4];
-                    for k in 0..3 {
-                        for (j, meets) in meets.iter_mut().enumerate() {
-                            *meets &= (low[k][i] <= to[k][j]) & (high[k][i] >= from[k][j]);
-                        }
-                    }
-                    let found = (0..4).filter(|&j| meets[j]);
-                    out.extend(found.map(|j| (four.ids[i], others.ids[j])));
-                }
-                continue;
-            }
-            let (mine, theirs) = (self.boxes(here), other.boxes(there));
+            let leaves = here & there & LEAF != 0;
+            let (mine, theirs) = if leaves {
+                (
+                    self.boxes[(here & !LEAF) as usize],
+                    other.boxes[(there & !LEAF) as usize],
+                )
+            } else {
+                (self.boxes_of(here), other.boxes_of(there))
+            };
             for j in (0..4).filter(|&j| theirs.next[j] != NONE) {
                 let low = std::array::from_fn(|k| down(place(theirs.low[k][j], k)));
                 let high = std::array::from_fn(|k| up(place(theirs.high[k][j], k)));
                 let gaps = apart(&mine.low, &mine.high, low, high, more);
                 for (i, gap) in gaps.into_iter().enumerate() {
-                    if mine.next[i] != NONE && (gap <= 0.0 || !fits) {
-                        waiting.push((mine.next[i], theirs.next[j]));
+                    if mine.next[i] == NONE || (gap > 0.0 && fits) {
+                        continue;
+                    }
+                    let pair = (mine.next[i], theirs.next[j]);
+                    if !leaves {
+                        waiting.push(pair);
+                        continue;
+                    }
+                    let ([a, b], [from, to]) = (world(self, here, i), world(other, there, j));
+                    if (0..3).all(|k| a[k] <= to[k] && b[k] >= from[k]) {
+                        out.push(pair);
                     }
                 }
             }
