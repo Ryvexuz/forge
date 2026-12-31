@@ -79,6 +79,36 @@ fn a_push_at_its_side_turns_a_thing_of_any_size() {
     }
 }
 
+/// How a book turns over in the air does not depend on how large and heavy it is.
+#[test]
+fn uneven_things_of_any_size_tumble_alike() {
+    let turns = |size: f32, mass: f32, start: usize| -> Quat {
+        let config = Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        };
+        let mut world = World::new(config).unwrap();
+        let body = NewBody {
+            spin: v(0.1 * start as f32 - 0.3, 6.0, 0.2 + 0.05 * start as f32),
+            // A grain that turns is as slow as one that rests.
+            may_sleep: false,
+            ..dynamic(Pose::IDENTITY)
+        };
+        let body = world.add_body(&body).unwrap();
+        let shape = cube(v(0.5, 0.3, 0.2) * size);
+        world.add_collider(body, &weighing(shape, mass)).unwrap();
+        steps(&mut world, 120);
+        world.body(body).unwrap().pose.turn
+    };
+    for start in 0..6 {
+        let usual = turns(1.0, 10.0, start);
+        for (size, mass) in THINGS {
+            let off = (turns(size, mass, start).dot(usual).abs() - 1.0).abs();
+            assert!(off < 1e-3, "{size} m, {mass} kg, start {start}: {off}");
+        }
+    }
+}
+
 /// Without gravity the same thing in another size and of another mass moves alike.
 #[test]
 fn joints_hold_things_of_any_size() {
@@ -116,7 +146,7 @@ fn joints_hold_things_of_any_size() {
                             ..dynamic(at(0.6 * side * size, 0.0, aside))
                         };
                         let body = world.add_body(&body).unwrap();
-                        let shape = cube(v(0.5, 0.45, 0.42) * size);
+                        let shape = cube(v(0.5, 0.3, 0.2) * size);
                         world.add_collider(body, &weighing(shape, mass)).unwrap();
                         body
                     });

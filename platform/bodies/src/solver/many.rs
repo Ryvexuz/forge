@@ -30,7 +30,7 @@ impl Tumble {
     pub fn of(body: &Body) -> Self {
         Self {
             turn: body.pose.turn.to_xyzw(),
-            inertia: Sym::of(&body.local_inertia),
+            inertia: Sym::uneven(&body.local_inertia),
             axle: (body.axle.way()).map_or(Vec3::ZERO, |way| body.pose.turn.rotate_vec(way)),
             core: if matches!(body.axle, Axle::Balls(_) | Axle::OnBalls) {
                 body.inner

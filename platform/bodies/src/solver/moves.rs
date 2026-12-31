@@ -135,7 +135,7 @@ pub fn drive(state: &mut State, drive: &Drive) {
 pub fn gyroscope(state: &mut State, turn: Quat, inertia: &Mat3, gained: Vec3, h: f32) {
     let turn = state.turn() * turn;
     let w = turn.conjugate().rotate_vec(state.spin);
-    let i = Sym::of(inertia);
+    let i = Sym::uneven(inertia);
     let alone = match state.flags & (flag::AFRESH | flag::JOINTED) {
         0 => w - turn.conjugate().rotate_vec(gained),
         // It turned before it got that, or a joint took it away again, which is not known here.
