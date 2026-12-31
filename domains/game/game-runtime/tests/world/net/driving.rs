@@ -176,15 +176,23 @@ fn a_car_answers_its_driver_at_once() {
     same_world(&table.server, &table.guests[0]);
 }
 
-/// Two cars in a row that nobody drives. The first is hit in the middle, and hits the second.
+/// Two cars in a row that nobody drives. The first is hit more or less in the middle, and hits the second.
 #[test]
 fn parked_cars_give_way_at_once() {
+    std::thread::scope(|all| {
+        for aside in [0.45, 0.6, 0.7, 0.775] {
+            all.spawn(move || parked_cars_give_way(aside));
+        }
+    });
+}
+
+fn parked_cars_give_way(aside: f32) {
     let cars = [
         car(1, [0.0, 0.75, 0.0], true),
-        car(11, [0.6, 0.75, -40.0], false),
+        car(11, [aside, 0.75, -40.0], false),
         car(21, [0.0, 0.75, -47.0], false),
     ];
-    let mut table = road("parked", bad_line(), &cars.concat());
+    let mut table = road(&format!("parked-{aside}"), bad_line(), &cars.concat());
     table.join(1);
     play(&mut table);
     let mut seen: Vec<Ride> = (0..3).map(|_| Ride::default()).collect();
@@ -224,9 +232,10 @@ fn parked_cars_give_way_at_once() {
     );
     assert!(at(&table.server, 11).z < -43.0 && at(&table.server, 21).z < -47.3);
     // The place of a parked car is told in millimetres, so a crash goes a little differently here.
-    // Nobody sees that, and once both stand it is put right. By where the first one is parked that is
-    // between 2 and 5.5 cm.
-    assert!(report.corrections <= 3 && report.worst < 0.06, "{report:?}");
+    // Nobody sees that, and once both stand it is put right. Over 14 places of the first car the worst was
+    // 0.031 to 0.053 m and once 0.48 with Rapier. With our engine it was 0.041 to 0.089 as long as a car
+    // that was hit in its sleep fell through its springs for a step, and is 0.0004 since.
+    assert!(report.corrections <= 3 && report.worst < 0.05, "{report:?}");
     assert!(report.pushed_corrections <= 2, "{report:?}");
     table.wait(400);
     same_world(&table.server, &table.guests[0]);

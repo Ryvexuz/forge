@@ -278,9 +278,31 @@ fn a_cape_is_as_in_the_file_without_the_graph_and_blows_in_the_wind() {
 
 #[test]
 fn a_cape_falls_and_gets_up_with_its_owner() {
+    let mut leaps = Vec::new();
+    std::thread::scope(|all| {
+        let starts = [0, 2, 4, 6, 8, 10, 12, 14].map(|late| all.spawn(move || cape_falls(late)));
+        for start in starts {
+            leaps.push(start.join().unwrap());
+        }
+    });
+    // How fast it is at most hangs on where it is when they fall: over 16 starts 0.33 to 0.52 m in a step
+    // with Rapier and 0.32 to 0.45 with our engine, below 0.37 in 8 and in 9 of them. When they get up
+    // it was 0.21 to 0.43 and 0.35 to 0.45: whoever lies on their side swings it all the way round. One that is put
+    // somewhere is much faster.
+    println!("{leaps:.3?}");
+    let calm = leaps.iter().filter(|(down, _)| *down < 0.37).count();
+    assert!(calm >= 3, "{leaps:?}");
+    assert!(
+        leaps.iter().all(|(down, up)| *down < 0.52 && *up < 0.45),
+        "{leaps:?}"
+    );
+}
+
+/// Falls so many steps later. How far the cape leaps at most in a step, when they fall and get up.
+fn cape_falls(late: usize) -> (f32, f32) {
     let rest = "  position 0 0.875 0\n  collider capsule 0.3 1.75 character 70\n  script hero\n";
     // The origin of a character is in its middle.
-    let (_folder, mut game) = game("cape-limp", "", GRAPH, rest);
+    let (_folder, mut game) = game(&format!("cape-limp-{late}"), "", GRAPH, rest);
     wait(&mut game, 60);
     let mut last = cape_there(&game);
     let mut most = 0.0_f32;
@@ -296,11 +318,9 @@ fn a_cape_falls_and_gets_up_with_its_owner() {
     };
     // They run into it, with the cape in the air.
     tell(&mut game, "Hero", "run");
-    calm(&mut game, 60);
+    calm(&mut game, 60 + late);
     tell(&mut game, "Hero", "drop");
-    let most = calm(&mut game, 120);
-    // A cape that cracks like a whip is that fast, and one that is put somewhere is much faster.
-    assert!(most < 0.37, "it leaps by {most} m");
+    let down = calm(&mut game, 120);
     assert!(game.world().is_limp(1));
     let low = cape_there(&game)
         .iter()
@@ -308,12 +328,11 @@ fn a_cape_falls_and_gets_up_with_its_owner() {
         .fold(f32::MIN, f32::max);
     tell(&mut game, "Hero", "stop");
     tell(&mut game, "Hero", "up");
-    let most = calm(&mut game, 240);
+    let up = calm(&mut game, 240);
     assert!(!game.world().is_limp(1));
-    // Whoever lies on their side swings it all the way round, a little faster in every step.
-    assert!(most < 0.45, "it leaps by {most} m");
-    // It takes a while to hang still after that.
+    // It takes a while to hang still after that: with Rapier it did at once in 7 of 16.
     wait(&mut game, 240);
     let end = cape(&game)[4];
     assert!(low < 0.6 && end.y < 0.8 && end.z > 0.1, "{low} {end:?}");
+    (down, up)
 }

@@ -409,3 +409,36 @@ fn a_thing_can_say_how_tyres_hold_on_it() {
     let mut w = road(&spec());
     assert!(w.set_grip(1, Some(-1.0)).is_err());
 }
+
+/// A car that sleeps does not feel its springs. If something hits it, they have to be there in that very
+/// step, or it falls and comes down hard on its tyres: another car than the same one that was awake.
+#[test]
+fn a_blow_moves_a_parked_car_as_far_asleep_as_awake() {
+    for start in 0..8 {
+        let aside = 0.1 * start as f32 - 0.4;
+        let hit = |awake: bool| {
+            let mut w = road(&spec());
+            for _ in 0..240 {
+                w.step(DT).unwrap();
+            }
+            assert!(w.body(CAR).unwrap().sleeping, "{aside}");
+            let mut ram = dynamic(cube(v(1.0, 0.5, 1.0)), 900.0, v(aside, 0.8, -4.0));
+            ram.velocity = v(0.0, 0.0, 14.0);
+            w.add(CAR + 1, &ram).unwrap();
+            let way = (0..40).map(|_| {
+                if awake {
+                    w.wake(CAR);
+                }
+                w.step(DT).unwrap();
+                place(&w)
+            });
+            way.collect::<Vec<Vec3>>()
+        };
+        let (asleep, awake) = (hit(false), hit(true));
+        assert!(asleep[39].z > 1.5, "{:?}", asleep[39]);
+        let apart = asleep.iter().zip(&awake).map(|(a, b)| (*a - *b).length());
+        let apart = apart.fold(0.0, f32::max);
+        println!("{aside:.1} aside: {apart} m apart");
+        assert!(apart < 0.001, "{aside} m aside: {apart} m apart");
+    }
+}
