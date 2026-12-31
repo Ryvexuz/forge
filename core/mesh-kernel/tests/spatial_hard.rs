@@ -4,9 +4,8 @@
 mod judge;
 
 use judge::Dice;
-use mesh_kernel::spatial::RayCulling;
-use mesh_kernel::spatial_bvh::{
-    FoundationBvhSpatialBackend as Query, gjk_distance_convex_hulls, gjk_epa_contact_convex_hulls,
+use mesh_kernel::spatial::{
+    RayCulling, SpatialMeshQuery as Query, gjk_distance_convex_hulls, gjk_epa_contact_convex_hulls,
 };
 use mesh_kernel::vec3::Vec3;
 

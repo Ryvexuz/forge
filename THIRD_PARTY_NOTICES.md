@@ -556,7 +556,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Code that follows others
 
-`platform/bodies`, our own rigid-body engine, is written in Rust and follows these in many places. Each file names the one it follows; none of them is linked.
+`platform/bodies`, our own rigid-body engine, is written in Rust and follows these in many places. Each file names the one it follows; none of them is linked. How `core/mesh-kernel` finds out how far two convex shapes are apart (`src/convex.rs`) follows Box3D, too.
 
 - [Box3D](https://github.com/erincatto/box3d), commit `804557eb957ae77454c33f09b34a23bd4ffb0708`, MIT, Copyright (c) 2026 Erin Catto
 - [Jolt Physics](https://github.com/jrouwe/JoltPhysics), 5.7.0, MIT, Copyright 2021 Jorrit Rouwe

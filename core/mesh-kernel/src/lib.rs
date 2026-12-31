@@ -12,7 +12,6 @@ pub mod modifier;
 pub mod predicates;
 pub mod remesh;
 pub mod spatial;
-pub mod spatial_bvh;
 pub mod split;
 pub mod subdiv;
 pub mod tangent;

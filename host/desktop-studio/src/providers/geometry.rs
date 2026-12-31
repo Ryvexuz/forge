@@ -1,4 +1,4 @@
-//! `geometry.mesh_ops` providers (`parry3d`, `robust`, `meshopt`).
+//! `geometry.mesh_ops` providers (`spatial_tree`, `robust`, `meshopt`).
 
 use adaptive_geom::optimize::{
     analyze_acmr, build_meshlets, optimize_mesh_pipeline, simplify_qem,
@@ -17,23 +17,23 @@ use mesh_kernel::vec3::Vec3 as MkVec3;
 use super::contract_from_registry;
 
 pub fn register(reg: &mut ProviderRegistry) {
-    reg.register(Box::new(Parry3dProvider::new()))
-        .expect("register geometry.mesh_ops/parry3d");
+    reg.register(Box::new(MeshQueryProvider::new()))
+        .expect("register geometry.mesh_ops/spatial_tree");
     reg.register(Box::new(RobustPredicatesProvider::new()))
         .expect("register geometry.mesh_ops/robust");
     reg.register(Box::new(MeshoptProvider::new()))
         .expect("register geometry.mesh_ops/meshopt");
 }
 
-pub struct Parry3dProvider {
+pub struct MeshQueryProvider {
     contract: CapabilityContract,
 }
 
-impl Parry3dProvider {
+impl MeshQueryProvider {
     pub fn new() -> Self {
         let contract = contract_from_registry(
             "geometry.mesh_ops",
-            "parry3d",
+            "spatial_tree",
             &["spatial_query"],
             vec![],
             OutputShapeSpec::backend_report(
@@ -47,7 +47,7 @@ impl Parry3dProvider {
                 vec![OutputFieldSpec::new(
                     "engine",
                     "string",
-                    "parry3d::shape::TriMesh+Bvh",
+                    "mesh_kernel::spatial::SpatialMeshQuery",
                 )],
                 false,
             ),
@@ -57,19 +57,19 @@ impl Parry3dProvider {
     }
 }
 
-impl Default for Parry3dProvider {
+impl Default for MeshQueryProvider {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl CapabilityProvider for Parry3dProvider {
+impl CapabilityProvider for MeshQueryProvider {
     fn capability_id(&self) -> &'static str {
         "geometry.mesh_ops"
     }
 
     fn backend_id(&self) -> &'static str {
-        "parry3d"
+        "spatial_tree"
     }
 
     fn contract(&self) -> &CapabilityContract {
@@ -112,7 +112,7 @@ impl CapabilityProvider for Parry3dProvider {
             if contact.is_some() { 1.0 } else { 0.0 },
         );
         out.details
-            .insert("engine".into(), "parry3d::shape::TriMesh+Bvh".into());
+            .insert("engine".into(), "mesh_kernel::spatial::SpatialMeshQuery".into());
         Ok(out)
     }
 }

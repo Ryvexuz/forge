@@ -9,13 +9,13 @@
 
 #[path = "../tests/judge/mod.rs"]
 mod judge;
+#[path = "../tests/parry/mod.rs"]
+mod parry;
 
 use judge::Dice;
-use mesh_kernel::spatial::{
-    ContactHit, MeshSpatialBackend, RayCulling, SpatialMeshQuery, gjk_epa_contact_convex_hulls,
-};
-use mesh_kernel::spatial_bvh::{self, FoundationBvhSpatialBackend};
+use mesh_kernel::spatial::{self, ContactHit, MeshSpatialBackend, RayCulling, SpatialMeshQuery};
 use mesh_kernel::vec3::Vec3;
+use parry::ParryQuery;
 use std::collections::BTreeMap;
 use std::hint::black_box;
 use std::time::Instant;
@@ -225,15 +225,15 @@ fn model(path: &str) -> Shape {
 }
 
 struct Pair {
-    parry: SpatialMeshQuery,
-    ours: FoundationBvhSpatialBackend,
+    parry: ParryQuery,
+    ours: SpatialMeshQuery,
 }
 
 fn both(shape: &Shape, oriented: bool) -> Pair {
     let (v, t) = (&shape.vertices, &shape.triangles);
     Pair {
-        parry: SpatialMeshQuery::from_triangles_f64(v, t, oriented).expect("a mesh"),
-        ours: FoundationBvhSpatialBackend::from_triangles_f64(v, t, oriented).expect("a mesh"),
+        parry: ParryQuery::from_triangles_f64(v, t, oriented).expect("a mesh"),
+        ours: SpatialMeshQuery::from_triangles_f64(v, t, oriented).expect("a mesh"),
     }
 }
 
@@ -533,8 +533,8 @@ fn hull_cases() -> Vec<(&'static str, Vec<Vec3>, Vec<Vec3>)> {
 fn hulls(all: &mut Verdicts) {
     for (case, a, b) in hull_cases() {
         let right = judge::gap(&a, &b);
-        let parry = gjk_epa_contact_convex_hulls(&a, &b);
-        let ours = spatial_bvh::gjk_epa_contact_convex_hulls(&a, &b);
+        let parry = parry::gjk_epa_contact_convex_hulls(&a, &b);
+        let ours = spatial::gjk_epa_contact_convex_hulls(&a, &b);
         for (who, said) in [("Parry", parry), ("ours", ours)] {
             let hit = said.ok();
             let said = hit.map(|h| -h.penetration_depth);
@@ -602,12 +602,12 @@ fn time(shape: &Shape, what: &str) {
                 1,
                 &mut [
                     ("Parry", &mut || {
-                        SpatialMeshQuery::from_triangles_f64(v, t, oriented)
+                        ParryQuery::from_triangles_f64(v, t, oriented)
                             .expect("a mesh")
                             .triangle_count() as f64
                     }),
                     ("ours", &mut || {
-                        FoundationBvhSpatialBackend::from_triangles_f64(v, t, oriented)
+                        SpatialMeshQuery::from_triangles_f64(v, t, oriented)
                             .expect("a mesh")
                             .triangle_count() as f64
                     }),
@@ -815,7 +815,7 @@ fn time_hulls() {
                         pairs
                             .iter()
                             .map(|(a, b)| {
-                                gjk_epa_contact_convex_hulls(a, b)
+                                parry::gjk_epa_contact_convex_hulls(a, b)
                                     .map_or(0.0, |h| h.penetration_depth)
                             })
                             .sum()
@@ -824,7 +824,7 @@ fn time_hulls() {
                         pairs
                             .iter()
                             .map(|(a, b)| {
-                                spatial_bvh::gjk_epa_contact_convex_hulls(a, b)
+                                spatial::gjk_epa_contact_convex_hulls(a, b)
                                     .map_or(0.0, |h| h.penetration_depth)
                             })
                             .sum()

@@ -1187,6 +1187,9 @@ impl Tree {
         // Where that does not fit, everything is looked at.
         let fits = unit.is_normal() && shift.iter().all(|x| x.is_finite());
         let place = |x: f32, k: usize| f64::from(x) * unit + shift[k];
+        // Boxes that are deeper in each other than all that was rounded meet for certain.
+        let far = shift.iter().fold(1.0 + unit, |m, x| m.max(x.abs()));
+        let sure = -1e-6 * far as f32;
         let world = |tree: &Self, leaf: u32, i: usize| {
             let [low, high] = tree.leaves[(leaf & !LEAF) as usize].box_of(i);
             [low, high].map(|v| v.map(|x| x * (1.0 / tree.scale)))
@@ -1215,8 +1218,11 @@ impl Tree {
                         waiting.push(pair);
                         continue;
                     }
-                    let ([a, b], [from, to]) = (world(self, here, i), world(other, there, j));
-                    if (0..3).all(|k| a[k] <= to[k] && b[k] >= from[k]) {
+                    let meets = || {
+                        let ([a, b], [from, to]) = (world(self, here, i), world(other, there, j));
+                        (0..3).all(|k| a[k] <= to[k] && b[k] >= from[k])
+                    };
+                    if (gap < sure && fits) || meets() {
                         out.push(pair);
                     }
                 }

@@ -27,7 +27,7 @@ fn capability_registry_v1_covers_all_domains_and_roundtrips_json() {
         ("numerics.compute", "rustfft"),
         ("numerics.compute", "nedo_fairing"),
         ("asset_db.query", "rkyv_lz4"),
-        ("geometry.mesh_ops", "parry3d"),
+        ("geometry.mesh_ops", "spatial_tree"),
         ("geometry.mesh_ops", "robust"),
         ("geometry.mesh_ops", "meshopt"),
         ("rendering.invoke_headless", "embree4"),

@@ -9,8 +9,9 @@ const PACKAGE: &str =
 const DEPENDENCY_TABLES: [&str; 3] = ["dependencies", "dev-dependencies", "build-dependencies"];
 
 // This is deliberately a fail-closed manifest-subset guard, not a TOML parser.
-// Only `[package]` metadata and approved ADR 0005 dependencies (`foundation`,
-// `parry3d`, `robust`) under `[dependencies]` are permitted. Supporting new
+// Only `[package]` metadata, approved ADR 0005 dependencies (`foundation`,
+// `robust`) under `[dependencies]` and, for tests that compare with it,
+// `parry3d` under `[dev-dependencies]` are permitted. Supporting new
 // manifest syntax requires extending the negative fixtures too.
 fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String> {
     let mut section = None;
@@ -39,6 +40,7 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
             section = match path.as_slice() {
                 [name] if name == "package" => Some("package"),
                 [name] if name == "dependencies" => Some("dependencies"),
+                [name] if name == "dev-dependencies" => Some("dev-dependencies"),
                 [name] if name == "lints" => Some("lints"),
                 [name] if DEPENDENCY_TABLES.contains(&name.as_str()) => None,
                 [target, selector] if target == "target" && !selector.is_empty() => None,
@@ -58,10 +60,8 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
                 .ok_or_else(|| fail("malformed dependency assignment"))?;
             let path = key_path(key)?;
             let dep_name = match path.as_slice() {
-                [name] if matches!(name.as_str(), "foundation" | "parry3d" | "robust") => {
-                    name.as_str()
-                }
-                _ => return Err(fail("only approved dependencies (foundation, parry3d, robust) are permitted")),
+                [name] if matches!(name.as_str(), "foundation" | "robust") => name.as_str(),
+                _ => return Err(fail("only approved dependencies (foundation, robust) are permitted")),
             };
             if !seen_deps.insert(dep_name.to_owned()) {
                 return Err(fail("duplicate dependency"));
@@ -80,13 +80,22 @@ fn manifest_has_only_approved_dependencies(manifest: &str) -> Result<(), String>
                 }
             } else {
                 let expected = match dep_name {
-                    "parry3d" => "\"0.31.1\"",
                     "robust" => "\"1.2.0\"",
                     _ => unreachable!(),
                 };
                 if value.trim() != expected {
                     return Err(fail("unexpected version for approved dependency"));
                 }
+            }
+        } else if section == Some("dev-dependencies") {
+            let (key, value) = line
+                .split_once('=')
+                .ok_or_else(|| fail("malformed dev-dependency assignment"))?;
+            if key_path(key)?.as_slice() != ["parry3d"] || value.trim() != "\"0.31.1\"" {
+                return Err(fail("only parry3d 0.31.1 is permitted for tests"));
+            }
+            if !seen_deps.insert("dev parry3d".to_owned()) {
+                return Err(fail("duplicate dependency"));
             }
         } else if section == Some("lints") {
             let (key, value) = line
@@ -218,7 +227,7 @@ fn cargo_toml_depends_only_on_approved_deps() {
 fn dependency_guard_accepts_approved_and_ignores_string_contents() {
     assert!(manifest_has_only_approved_dependencies(PACKAGE).is_ok());
     let with_foundation = format!(
-        "{PACKAGE}\n[dependencies]\nfoundation = {{ path = \"../foundation\" }}\nparry3d = \"0.31.1\"\nrobust = \"1.2.0\"\n"
+        "{PACKAGE}\n[dependencies]\nfoundation = {{ path = \"../foundation\" }}\nrobust = \"1.2.0\"\n[dev-dependencies]\nparry3d = \"0.31.1\"\n"
     );
     assert!(manifest_has_only_approved_dependencies(&with_foundation).is_ok());
     for table in DEPENDENCY_TABLES {
@@ -282,6 +291,10 @@ fn dependency_guard_rejects_mutations() {
         "[dependencies]\n[\"dependencies\"]\n",
         "[dependencies]\nfoundation = { path = \"../foundation\" }\nfoundation = { path = \"../foundation\" }\n",
         "[dev-dependencies]\nfoundation = { path = \"../foundation\" }\n",
+        "[dependencies]\nparry3d = \"0.31.1\"\n",
+        "[dev-dependencies]\nparry3d = \"0.32.0\"\n",
+        "[dev-dependencies]\nparry3d = \"0.31.1\"\nparry3d = \"0.31.1\"\n",
+        "[build-dependencies]\nparry3d = \"0.31.1\"\n",
         "[package]\nname = 'first'\nname = 'duplicate'\n",
         "[package]\ndescription = '''\n[dependencies]\ninjected = '1'\n'''\n",
         "[dependencies\r.injected]\n",

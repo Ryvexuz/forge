@@ -23,7 +23,7 @@ fn convert(fixture: r#gen::Mesh, offset: [f64; 3]) -> Mesh {
 }
 
 #[test]
-fn parry3d_bvh_point_projection_raycast_and_overlap() {
+fn point_projection_raycast_and_overlap() {
     let cube = convert(r#gen::closed_box_with_triangles(48).unwrap(), [0.0; 3]);
     let query = SpatialMeshQuery::from_mesh_oriented(&cube).expect("build SpatialMeshQuery");
     assert_eq!(query.triangle_count(), 48);
@@ -82,7 +82,7 @@ fn parry3d_bvh_point_projection_raycast_and_overlap() {
 }
 
 #[test]
-fn parry3d_gjk_epa_distance_and_penetration() {
+fn contact_distance_and_penetration() {
     let cube = convert(r#gen::closed_box_with_triangles(12).unwrap(), [0.0; 3]);
     let query = SpatialMeshQuery::from_mesh(&cube).unwrap();
 

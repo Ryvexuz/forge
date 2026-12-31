@@ -166,20 +166,20 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
             .is_some()
     );
 
-    // 3. Geometry: parry3d + robust + meshopt
-    let parry_rep = dispatch_json(
+    // 3. Geometry: spatial_tree + robust + meshopt
+    let mesh_rep = dispatch_json(
         &pipe,
         &mut sess,
-        "geo-parry",
+        "geo-mesh",
         "geometry.mesh_ops",
-        "parry3d",
+        "spatial_tree",
         "spatial_query",
         BTreeMap::new(),
     );
-    assert!(parry_rep.metrics["triangle_count"] >= 12.0);
-    assert_eq!(parry_rep.metrics["ray_hit"], 1.0);
-    assert!(parry_rep.metrics["ray_toi"] > 0.0);
-    assert_eq!(parry_rep.metrics["contact_found"], 1.0);
+    assert!(mesh_rep.metrics["triangle_count"] >= 12.0);
+    assert_eq!(mesh_rep.metrics["ray_hit"], 1.0);
+    assert!(mesh_rep.metrics["ray_toi"] > 0.0);
+    assert_eq!(mesh_rep.metrics["contact_found"], 1.0);
 
     let robust_rep = dispatch_json(
         &pipe,
