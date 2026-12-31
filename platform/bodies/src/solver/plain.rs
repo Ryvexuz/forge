@@ -7,7 +7,7 @@
 //! − (b − a))`, where `a` and `b` point from the centres to where they touch.
 
 use super::sym::{SMALLEST, Sym};
-use super::{Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
+use super::{ALIKE, Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
 use crate::NONE;
 use crate::axle::across;
 use crate::body::{State, flag};
@@ -430,6 +430,7 @@ fn common_step_plain(
     cur: &[f32; POINTS],
     active: &[bool; POINTS],
     n: usize,
+    alike: f32,
 ) -> f32 {
     let (mut c_min, mut c_max, mut min_cur) = (f32::MAX, -f32::MAX, f32::MAX);
     for j in 0..n {
@@ -439,8 +440,9 @@ fn common_step_plain(
             min_cur = min_cur.min(cur[j]);
         }
     }
-    if c_min < f32::MAX {
-        (c_min.max(0.0) + c_max.min(0.0)).max(-min_cur)
+    let step = c_min.max(0.0) + c_max.min(0.0);
+    if c_min < f32::MAX && c_max - c_min < step.abs() * alike {
+        step.max(-min_cur)
     } else {
         0.0
     }
@@ -506,7 +508,9 @@ fn push_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, limits: &[[f32
         let d = (limits[0][j] - limits[1][j] * speeds[j]).max(0.0) - olds[j];
         c_each[j] = d / denom;
     }
-    let common = common_step_plain(&c_each, &olds, &active, n);
+    let fixed = pair.masses[0].min(pair.masses[1]) <= 0.0;
+    let alike = if fixed { f32::MAX } else { ALIKE };
+    let common = common_step_plain(&c_each, &olds, &active, n, alike);
 
     let (mut delta, mut more) = ([0.0f32; POINTS], [0.0f32; POINTS]);
     for j in 0..n {
@@ -580,7 +584,7 @@ fn bounce_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, step: &Step)
         };
         c_each[j] = target / denom;
     }
-    let common = common_step_plain(&c_each, &olds, &active, n);
+    let common = common_step_plain(&c_each, &olds, &active, n, f32::MAX);
 
     let (mut gave, mut delta) = ([0.0f32; POINTS], [0.0f32; POINTS]);
     for j in 0..n {

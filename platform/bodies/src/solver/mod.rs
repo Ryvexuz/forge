@@ -45,6 +45,10 @@ const STOPPED_FROM: f32 = -SURFACE_REST - SLOP;
 /// How much a point that is far away still counts for the middle of friction. Not zero, so that there
 /// always is one.
 const LEAST_WEIGHT: f32 = 1e-10;
+/// The points of a contact first get what they share: one after the other they would give a box that lands
+/// flat a spin. Between two loose bodies they only do if what they want differs by less than this part of
+/// it. Where it differs more that pushes less in each pass, and heaps would be squeezed more.
+const ALIKE: f32 = 0.1;
 /// How often bounces are gone through, so that they reach through stacks.
 const BOUNCE_ROUNDS: usize = 2;
 /// Solver-local bit on [`State::flags`]: a jointed body took a hard contact impulse in this
