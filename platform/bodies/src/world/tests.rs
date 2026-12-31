@@ -3,6 +3,8 @@
 
 #[path = "../../tests/common/bench.rs"]
 mod bench;
+#[path = "../../tests/common/fuzz.rs"]
+mod fuzz;
 
 use super::{Config, World};
 use crate::body::Kind;
@@ -45,6 +47,21 @@ fn a_scene_is_the_same_with_any_instructions() {
                     (turn, all.map(|v| v.to_array().map(f32::to_bits)))
                 };
                 assert_eq!(of(one), of(two), "{name} with {with:?}");
+            }
+        }
+    });
+}
+
+/// The same with worlds in which anything happens: joints of all kinds, locks, and what comes and goes.
+#[test]
+fn whatever_happens_is_the_same_with_any_instructions() {
+    const COUNT: usize = 30;
+    Pool::new(3).each(COUNT, |i| {
+        for (name, mode) in fuzz::MODES {
+            let play = |with| run_with(with, || fuzz::play(200 + i as u64, 60, mode, Pool::one()));
+            let widest = play(With::Widest);
+            for with in [With::Less, With::None] {
+                assert_eq!(play(with), widest, "{name} {i} with {with:?}");
             }
         }
     });

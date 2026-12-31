@@ -14,6 +14,7 @@ use crate::solver::{self, Solving};
 use crate::step::Step;
 use crate::sweep::{self, Stopping, stop_fast};
 use crate::team::{self, Marks, Team};
+use crate::tuning::STEPS;
 
 /// Bodies that go to a thread at once.
 const BODIES: usize = 64;
@@ -132,7 +133,8 @@ impl World {
 
     /// Goes on by `dt` seconds. The same for every step is best.
     pub fn step(&mut self, dt: f32) -> Result<(), Error> {
-        need(dt.is_finite() && dt > 0.0, "time step")?;
+        let [shortest, longest] = STEPS;
+        need((shortest..=longest).contains(&dt), "time step")?;
         let pool = self.config.pool.clone();
         let mut marks = std::mem::take(&mut self.scratch.marks);
         let much = self.awake.len() + self.scratch.contacts.len() >= MUCH;

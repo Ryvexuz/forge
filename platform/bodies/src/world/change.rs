@@ -4,13 +4,16 @@ use super::*;
 use crate::axle::Axle;
 use crate::contact::flag as contact;
 use crate::manifold::Cache;
-use crate::math::{atan2, invert_or_zero, outside, unit};
+use crate::math::{atan2, invert_or_zero, near_one, outside, some, unit, usable, usable_vec};
+use crate::solver::at_most;
+use crate::tuning::{MASSES, MOST_FORCE, MOST_GIVEN};
 
 impl World {
     pub fn add_body(&mut self, new: &NewBody) -> Result<BodyId, Error> {
         check_pose(&new.pose)?;
-        need(new.velocity.is_finite() && new.spin.is_finite(), "velocity")?;
-        need(new.gravity_scale.is_finite(), "gravity scale")?;
+        need(usable_vec(new.velocity), "velocity")?;
+        need(usable_vec(new.spin), "spin")?;
+        need(usable(new.gravity_scale), "gravity scale")?;
         none_below_zero([new.linear_damping, new.angular_damping], "damping")?;
         none_below_zero([new.sleep_speed, new.sleep_after], "sleep")?;
         need(new.locked & !flag::LOCKED == 0, "locked axes")?;
@@ -223,7 +226,8 @@ impl World {
     /// Sets the speed of the centre of mass and the rate of turning. A kinematic body keeps them.
     pub fn set_velocity(&mut self, id: BodyId, velocity: Vec3, spin: Vec3) -> Result<(), Error> {
         let index = self.find_body(id)?;
-        need(velocity.is_finite() && spin.is_finite(), "velocity")?;
+        need(usable_vec(velocity), "velocity")?;
+        need(usable_vec(spin), "spin")?;
         let body = &self.bodies[index as usize];
         need(body.kind != Kind::Static, "velocity of something static")?;
         if body.kind == Kind::Kinematic && (velocity, spin) != (body.velocity, body.spin) {
@@ -327,6 +331,8 @@ impl World {
         self.leave(index);
         let body = &mut self.bodies[index as usize];
         body.kind = kind;
+        // Whoever was carried would be stopped in the next step as one that arrived, whatever it is now.
+        body.flags &= !(flag::CARRIED | flag::WENT);
         set(&mut body.flags, flag::DYNAMIC, kind == Kind::Dynamic);
         if kind != Kind::Static {
             (body.velocity, body.spin) = moved;
@@ -384,7 +390,7 @@ impl World {
 
     pub fn set_gravity_scale(&mut self, id: BodyId, scale: f32) -> Result<(), Error> {
         let index = self.find_body(id)?;
-        need(scale.is_finite(), "gravity scale")?;
+        need(usable(scale), "gravity scale")?;
         self.bodies[index as usize].gravity_scale = scale;
         self.wake_body(index);
         Ok(())
@@ -500,7 +506,7 @@ impl World {
     /// was given last, for the step in which something wakes it.
     pub fn press(&mut self, id: BodyId, force: Vec3, torque: Vec3) -> Result<(), Error> {
         let index = self.find_body(id)?;
-        need(force.is_finite() && torque.is_finite(), "push")?;
+        need(is_push(force) && is_push(torque), "push")?;
         let body = &mut self.bodies[index as usize];
         let dynamic = body.kind == Kind::Dynamic;
         need(dynamic, "push of something that is not dynamic")?;
@@ -522,10 +528,12 @@ impl World {
     /// of mass.
     pub fn push(&mut self, id: BodyId, impulse: Vec3, at: Option<Vec3>) -> Result<(), Error> {
         let body = self.pushed(id, impulse, at)?;
-        body.velocity += impulse * body.inverse_mass;
+        let faster = body.velocity + impulse * body.inverse_mass;
+        body.velocity = at_most(faster, MOST_GIVEN);
         if let Some(at) = at {
             let turn = (at - body.centre).cross(impulse);
-            body.spin += body.inverse_inertia.mul_vec3(turn);
+            let faster = body.spin + body.inverse_inertia.mul_vec3(turn);
+            body.spin = at_most(faster, MOST_GIVEN);
         }
         Ok(())
     }
@@ -533,14 +541,16 @@ impl World {
     /// Turns a dynamic body at once, in newton metre seconds.
     pub fn turn(&mut self, id: BodyId, impulse: Vec3) -> Result<(), Error> {
         let body = self.pushed(id, impulse, None)?;
-        body.spin += body.inverse_inertia.mul_vec3(impulse);
+        let faster = body.spin + body.inverse_inertia.mul_vec3(impulse);
+        body.spin = at_most(faster, MOST_GIVEN);
         Ok(())
     }
 
     /// A dynamic body that is about to be pushed, awake.
     fn pushed(&mut self, id: BodyId, by: Vec3, at: Option<Vec3>) -> Result<&mut Body, Error> {
         let index = self.find_body(id)?;
-        need(by.is_finite() && at.is_none_or(Vec3::is_finite), "push")?;
+        need(is_push(by), "push")?;
+        need(at.is_none_or(usable_vec), "point of a push")?;
         let dynamic = self.bodies[index as usize].kind == Kind::Dynamic;
         need(dynamic, "push of something that is not dynamic")?;
         self.wake_body(index);
@@ -602,7 +612,8 @@ impl World {
         body.last_centre = body.centre;
         if had_mass {
             // The same movement, told of another point.
-            body.velocity += body.spin.cross(body.centre - old);
+            let there = body.velocity + body.spin.cross(body.centre - old);
+            body.velocity = at_most(there, MOST_GIVEN);
         }
         // Points are kept by how far they are from the centre.
         if body.local_centre != old_centre {
@@ -620,8 +631,8 @@ fn set(flags: &mut u32, bit: u32, on: bool) {
 
 fn check_pose(pose: &Pose) -> Result<(), Error> {
     let turn = pose.turn.norm_sq();
-    need(pose.at.is_finite(), "position")?;
-    need(turn.is_finite() && turn > 1e-12, "rotation")
+    need(usable_vec(pose.at), "position")?;
+    need((1e-12..=1e12).contains(&turn), "rotation")
 }
 
 /// With a turn of length one. One that came out of a world goes back in bit for bit.
@@ -643,8 +654,12 @@ fn rate(from: Quat, to: Quat, dt: f32) -> Vec3 {
     axis * (2.0 * atan2(sine, turn.w * side) / (sine * dt))
 }
 
+fn is_push(by: Vec3) -> bool {
+    [by.x, by.y, by.z].iter().all(|v| v.abs() <= MOST_FORCE)
+}
+
 fn none_below_zero(all: [f32; 2], what: &'static str) -> Result<(), Error> {
-    need(all.iter().all(|x| x.is_finite() && *x >= 0.0), what)
+    need(all.into_iter().all(some), what)
 }
 
 /// They have no volume, so nothing would say how they move.
@@ -657,17 +672,17 @@ fn is_surface(shape: &Shape) -> bool {
 fn check_material(material: &Material) -> Result<(), Error> {
     none_below_zero([material.friction, material.rolling], "friction")?;
     need((0.0..=1.0).contains(&material.bounce), "bounce")?;
-    need(material.belt.is_finite(), "belt")
+    need(usable_vec(material.belt), "belt")
 }
 
 fn weigh(shape: &Shape, weight: Weight) -> Result<Mass, Error> {
     let mass = match weight {
         Weight::Density(density) => {
-            none_below_zero([density, 0.0], "density")?;
+            need((0.0..=MASSES[1]).contains(&density), "density")?;
             shape.mass(density)
         }
         Weight::Mass(mass) => {
-            none_below_zero([mass, 0.0], "mass")?;
+            need((0.0..=MASSES[1]).contains(&mass), "mass")?;
             let solid = shape.mass(1.0).mass;
             need(
                 solid > 0.0 || mass == 0.0,
@@ -677,10 +692,28 @@ fn weigh(shape: &Shape, weight: Weight) -> Result<Mass, Error> {
         }
         Weight::Exact(mass) => mass,
     };
-    let [a, b, c] = mass.inertia.cols;
-    let finite = [a, b, c, mass.centre].iter().all(|v| v.is_finite()) && mass.mass.is_finite();
-    let fine = finite && [mass.mass, a.x, b.y, c.z].iter().all(|&v| v >= 0.0);
-    need(fine, "mass").map(|()| mass)
+    let [least, most] = MASSES;
+    let fine = mass.mass == 0.0 || (least..=most).contains(&mass.mass);
+    need(fine && usable_vec(mass.centre), "mass")?;
+    need(is_inertia(&mass.inertia), "inertia").map(|()| mass)
+}
+
+/// Whether something can be as hard to turn as that: about no axis less than not at all, or a twist would turn
+/// it the other way.
+fn is_inertia(m: &Mat3) -> bool {
+    /// Rounding, where the diagonal adds up to one.
+    const NEAR: f32 = 1e-4;
+    let sum = m.cols[0].x + m.cols[1].y + m.cols[2].z;
+    let [a, b, c] = m.cols.map(|v| v * near_one(sum));
+    let alike = [a.y - b.x, a.z - c.x, b.z - c.y];
+    let least = [
+        [a.x, b.y, c.z].into_iter().fold(f32::INFINITY, f32::min),
+        a.x * b.y - a.y * a.y,
+        b.y * c.z - b.z * b.z,
+        c.z * a.x - c.x * c.x,
+        a.dot(b.cross(c)),
+    ];
+    sum <= f32::MAX && alike.iter().all(|v| v.abs() <= NEAR) && least.iter().all(|&v| v >= -NEAR)
 }
 
 fn add(a: &Mat3, b: &Mat3) -> Mat3 {

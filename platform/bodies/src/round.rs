@@ -10,7 +10,7 @@ use std::sync::Arc;
 use foundation::vec::DVec3;
 
 use crate::hull::{Hull, LEAST_THICKNESS};
-use crate::math::{Aabb, Mat3, Pose, Quat, Vec3, sin_cos, unit};
+use crate::math::{Aabb, Mat3, Pose, Quat, Vec3, sin_cos, unit, usable, usable_vec};
 use crate::shape::{Mass, Shape, ShapeError};
 
 /// Sides of the hulls that are turned to where it touches.
@@ -57,10 +57,10 @@ impl Round {
 
     pub fn new(bottom: f32, top: f32, half_height: f32, pose: Pose) -> Result<Self, ShapeError> {
         let turn = pose.turn;
-        let finite = [bottom, top, half_height, turn.w, turn.x, turn.y, turn.z]
+        let fine = [bottom, top, half_height, turn.w, turn.x, turn.y, turn.z]
             .iter()
-            .all(|v| v.is_finite());
-        if !finite || !pose.at.is_finite() {
+            .all(|&v| usable(v));
+        if !fine || !usable_vec(pose.at) {
             return Err(ShapeError::NotFinite);
         }
         // An end is a tip or has some width.

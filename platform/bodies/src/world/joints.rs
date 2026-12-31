@@ -3,8 +3,9 @@
 use super::*;
 use crate::graph::List;
 use crate::joint::{Joint, JointError, JointKind};
+use crate::math::some;
 use crate::step::Step;
-use crate::tuning::CLOSING_TIME;
+use crate::tuning::{CLOSING_TIME, SLOP};
 
 /// Names a joint for as long as it exists. An old one never names a newer joint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -69,6 +70,8 @@ impl World {
             limits.iter().all(|&l| l >= 0.0),
             "force that breaks a joint",
         )?;
+        let soft = |(hertz, damping)| some(hertz) && some(damping);
+        need(new.softness.is_none_or(soft), "softness of a joint")?;
         let mut joint = Joint::new(bodies, new.frames, new.kind.clone())?;
         joint.collide = new.collide;
         (joint.break_force, joint.break_torque) = (new.break_force, new.break_torque);
@@ -138,11 +141,30 @@ impl World {
     pub fn set_joint(&mut self, id: JointId, kind: JointKind) -> Result<(), Error> {
         let index = self.find_joint(id)?;
         kind.check()?;
-        self.joints[index as usize].kind = kind;
+        let ends = self.ends_of(index);
+        let open = |kind: &JointKind| kind.open(ends.map(|end| end.at), ends[0].turn).length();
+        let joint = &mut self.joints[index as usize];
+        // A rope that is all at once much shorter is as if somebody had put its ends apart.
+        let tears = !joint.torn && open(&kind) > open(&joint.kind) + 2.0 * SLOP;
+        joint.kind = kind;
+        if tears {
+            joint.torn = true;
+            self.torn.push((index, CLOSING_TIME));
+        }
         self.graph.touch_joints();
         let bodies = self.joints[index as usize].bodies;
         bodies.into_iter().for_each(|body| self.stir(body));
         Ok(())
+    }
+
+    /// Where a joint sits in each of the two now.
+    pub(super) fn ends_of(&self, index: u32) -> [Pose; 2] {
+        let joint = &self.joints[index as usize];
+        [0, 1].map(|i| {
+            let body = self.bodies.get(joint.bodies[i] as usize);
+            body.map_or(Pose::IDENTITY, |b| b.pose)
+                .then(&joint.frames[i])
+        })
     }
 
     fn joint_id(&self, index: u32) -> JointId {
@@ -243,7 +265,8 @@ impl World {
                 let joint = &self.joints[index as usize];
                 if joint.break_force.is_finite() || joint.break_torque.is_finite() {
                     let (force, torque) = joint.load(step);
-                    let (force, torque) = (force.length(), torque.length());
+                    // What pushed beyond all numbers is as much as there is.
+                    let [force, torque] = [force, torque].map(|v| v.length().min(f32::MAX));
                     if force > joint.break_force || torque > joint.break_torque {
                         self.broken.push((index, force, torque));
                     }

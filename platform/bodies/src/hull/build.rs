@@ -9,7 +9,7 @@
 use foundation::vec::DVec3;
 
 use super::LEAST_THICKNESS;
-use crate::math::Vec3;
+use crate::math::{Vec3, usable_vec};
 use crate::shape::ShapeError;
 use crate::tuning::MOST_HULL;
 
@@ -81,7 +81,7 @@ pub type Faces = (Vec<Vec3>, Vec<Vec<usize>>);
 /// from outside. It has at most `most` corners, faces and edges and keeps the points that matter most.
 /// Points outside of it by no more than `near` may be left out.
 pub fn build(points: &[Vec3], most: usize, near: f64) -> Result<Faces, ShapeError> {
-    if points.iter().any(|p| !p.is_finite()) {
+    if points.iter().any(|p| !usable_vec(*p)) {
         return Err(ShapeError::NotFinite);
     }
     let Some(&first) = points.first() else {

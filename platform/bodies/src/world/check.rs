@@ -52,7 +52,9 @@ impl World {
                 let is = near(&collider.shape, &body.pose);
                 let out = [collider.fat.min - is.min, is.max - collider.fat.max];
                 let out = out.iter().fold(0.0f32, |m, d| m.max(d.x).max(d.y).max(d.z));
-                let rounded = 4.0 * f32::EPSILON * (1.0 + body.pose.at.length());
+                // The sides of a box are rounded by as much as the farthest of what they were added up from.
+                let far = is.min.abs().max(is.max.abs()).length();
+                let rounded = 4.0 * f32::EPSILON * (1.0 + body.pose.at.length().max(far));
                 assert!(out <= rounded, "{out} outside of its box in the tree");
                 let item = self.broad.tree(body.kind).item(collider.leaf >> 2);
                 assert_eq!(item, index, "another collider has its leaf");

@@ -1,4 +1,5 @@
-//! Spheres and capsules, with each other and with hulls.
+//! Spheres and capsules, with each other and with hulls. Among themselves as in Box3D's `convex_manifold.c`
+//! (MIT, © Erin Catto).
 
 use super::axis::{Largest, heights, three};
 use super::{closest_and_cross, closest_of_segments, closest_on_segment, one};

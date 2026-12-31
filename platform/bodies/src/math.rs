@@ -5,6 +5,7 @@ pub use foundation::mat::Mat3;
 pub use foundation::quat::Quat;
 pub use foundation::vec::Vec3;
 
+use crate::tuning::MOST_GIVEN;
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
 /// Determinants above this are far enough from zero to divide by, of a symmetric matrix whose diagonal
@@ -308,15 +309,23 @@ pub(crate) fn invert_what_moves(k: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| solve_what_moves(k, axis))
 }
 
+/// About its easiest axis a body has at least this part of all its inertia. Rounding is about a quarter of it.
+const LEAST_INERTIA: f32 = 2e-6;
+
 /// Inverse of the inertia `m` of one body, or zero if it has none. However thin the body is, it turns about
-/// every axis.
+/// every axis, and never the wrong way: about its easiest one it is as hard to turn as rounding can tell.
 #[inline]
 pub fn invert_or_zero(m: &Mat3) -> Mat3 {
     let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
-    let [c0, c1, c2] = m.cols.map(|c| c * s);
+    let [mut c0, mut c1, mut c2] = m.cols.map(|c| c * s);
+    if c0.dot(c1.cross(c2)) < 0.25 * LEAST_INERTIA {
+        c0.x += LEAST_INERTIA;
+        c1.y += LEAST_INERTIA;
+        c2.z += LEAST_INERTIA;
+    }
     let r0 = c1.cross(c2);
     let det = c0.dot(r0);
-    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
+    if m.cols != [Vec3::ZERO; 3] && det > 0.0 {
         let inv = s / det;
         let r1 = c2.cross(c0);
         let r2 = c0.cross(c1);
@@ -324,6 +333,24 @@ pub fn invert_or_zero(m: &Mat3) -> Mat3 {
     } else {
         Mat3::ZERO
     }
+}
+
+/// Whether a number that somebody gave can be reckoned with. What is not a number cannot.
+#[inline]
+pub(crate) fn usable(v: f32) -> bool {
+    v.abs() <= MOST_GIVEN
+}
+
+/// The same for something that is never below zero.
+#[inline]
+pub(crate) fn some(v: f32) -> bool {
+    (0.0..=MOST_GIVEN).contains(&v)
+}
+
+/// The same for a place, a way or a speed.
+#[inline]
+pub(crate) fn usable_vec(v: Vec3) -> bool {
+    v.length_sq() <= MOST_GIVEN * MOST_GIVEN
 }
 
 /// Where something is and how it is turned.

@@ -8,10 +8,10 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, solve_muscle_3d,
+    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, held, solve_muscle_3d,
     write_back,
 };
-use crate::math::{Mat3, Quat, Vec3, atan2, sin_cos, solve2, solve3, unwind};
+use crate::math::{Mat3, Quat, Vec3, atan2, sin_cos, solve2, solve3, unwind, usable};
 use crate::step::{Soft, Step};
 
 /// How one axis of a [`Free`] 6-DOF joint may move.
@@ -37,7 +37,7 @@ impl AxisMotion {
 
     fn check(&self, angular: bool) -> Result<(), JointError> {
         if let AxisMotion::Limited { lower, upper } = *self {
-            if !lower.is_finite() || !upper.is_finite() || lower > upper {
+            if !usable(lower) || !usable(upper) || lower > upper {
                 return Err(JointError::Invalid("axis limits"));
             }
             if angular && (lower < -PI || upper > PI) {
@@ -343,7 +343,7 @@ impl Free {
                     if k > common.least_turn
                         && let Some(drive) = self.angular_drive[i]
                     {
-                        let eff = 1.0 / k;
+                        let eff = common.turned(k);
                         let cdot = (w_b - w_a).dot(axis);
                         let delta = match drive {
                             Drive::Motor { speed, max_force } => {
@@ -351,7 +351,7 @@ impl Free {
                                 let speed = common.wanted(step, push, speed, room);
                                 let old = self.ang_drive_impulse[i];
                                 let max_imp = max_force * step.h;
-                                let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);
+                                let next = held(old - eff * (cdot - speed), max_imp);
                                 self.ang_drive_impulse[i] = next;
                                 next - old
                             }
@@ -366,7 +366,7 @@ impl Free {
                                 let mut next = old + delta;
                                 if let Some(max_f) = max_force {
                                     let max_imp = max_f * step.h;
-                                    next = next.clamp(-max_imp, max_imp);
+                                    next = held(next, max_imp);
                                     delta = next - old;
                                 }
                                 self.ang_drive_impulse[i] = next;
@@ -393,7 +393,8 @@ impl Free {
                                 _ => &mut self.ang_upper_impulse[i],
                             };
                             let speed = (w_b - w_a).dot(way);
-                            let delta = common.stop(step, push, 1.0 / k, room * up, speed, *given);
+                            let mass = common.turned(k);
+                            let delta = common.stop(step, push, mass, room * up, speed, *given);
                             *given += delta;
                             w_a -= g_a * delta;
                             w_b += g_b * delta;
@@ -429,7 +430,9 @@ impl Free {
                             (0.0, 1.0, 0.0)
                         };
                         let cdot = (w_b - w_a).dot(axis);
-                        let delta = -mass_scale * (cdot + bias) / k - impulse_scale * lock_imp[i];
+                        let mass = mass_scale * common.turned(k);
+                        let gives = common.gives_turn() * lock_imp[i];
+                        let delta = -mass * (cdot + bias + gives) - impulse_scale * lock_imp[i];
                         lock_imp[i] += delta;
                         w_a -= g_a * delta;
                         w_b += g_b * delta;
@@ -439,9 +442,10 @@ impl Free {
                     let (a0, a1) = (turning.rows[i0], turning.rows[i1]);
                     let k0 = self.inv_i_sum * a0;
                     let k1 = self.inv_i_sum * a1;
-                    let k00 = a0.dot(k0);
+                    let gives = common.gives_turn();
+                    let k00 = a0.dot(k0) + gives;
                     let k01 = a0.dot(k1);
-                    let k11 = a1.dot(k1);
+                    let k11 = a1.dot(k1) + gives;
                     let (bias, mass_scale, impulse_scale) = if push {
                         (
                             [
@@ -459,7 +463,10 @@ impl Free {
                         k00,
                         k01,
                         k11,
-                        [w_rel.dot(a0) + bias[0], w_rel.dot(a1) + bias[1]],
+                        [
+                            w_rel.dot(a0) + bias[0] + gives * lock_imp[i0],
+                            w_rel.dot(a1) + bias[1] + gives * lock_imp[i1],
+                        ],
                     );
                     let d0 = -mass_scale * sol[0] - impulse_scale * lock_imp[i0];
                     let d1 = -mass_scale * sol[1] - impulse_scale * lock_imp[i1];
@@ -502,7 +509,7 @@ impl Free {
                         let speed = common.wanted(step, push, speed, room);
                         let old = self.lin_drive_impulse[i];
                         let max_imp = max_force * step.h;
-                        let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);
+                        let next = held(old - eff * (cdot - speed), max_imp);
                         self.lin_drive_impulse[i] = next;
                         next - old
                     }
@@ -517,7 +524,7 @@ impl Free {
                         let mut next = old + delta;
                         if let Some(max_f) = max_force {
                             let max_imp = max_f * step.h;
-                            next = next.clamp(-max_imp, max_imp);
+                            next = held(next, max_imp);
                             delta = next - old;
                         }
                         self.lin_drive_impulse[i] = next;

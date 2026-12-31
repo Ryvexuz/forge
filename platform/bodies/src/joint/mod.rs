@@ -17,11 +17,12 @@ pub mod wide;
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::math::{
-    HELD, Mat3, PLAIN, Pose, Quat, Vec3, invert, near_one, skew, solve_what_moves, unit,
+    HELD, Mat3, PLAIN, Pose, Quat, Vec3, invert, near_one, skew, solve_what_moves, some, unit,
+    usable, usable_vec,
 };
 use crate::solver::HARD_HIT_SQ;
 use crate::step::{Soft, Step};
-use crate::tuning::{CLOSING_SPEED, CLOSING_TURN};
+use crate::tuning::{CLOSING_SPEED, CLOSING_TURN, MASSES, MOST_CARRIED};
 
 pub use ball::Ball;
 pub use coupled::{Gear, Pulley, RackAndPinion};
@@ -69,11 +70,16 @@ pub enum Drive {
     },
 }
 
+/// Whether something can push with at most this much. Any number will do, but it needs one.
+pub(crate) fn is_force(most: f32) -> bool {
+    (0.0..=f32::MAX).contains(&most)
+}
+
 impl Drive {
     pub fn check(&self) -> Result<(), JointError> {
         match *self {
             Drive::Motor { speed, max_force } => {
-                if speed.is_finite() && max_force.is_finite() && max_force >= 0.0 {
+                if usable(speed) && is_force(max_force) {
                     Ok(())
                 } else {
                     Err(JointError::Invalid("motor drive"))
@@ -85,14 +91,8 @@ impl Drive {
                 damping,
                 max_force,
             } => {
-                let force_ok = max_force.is_none_or(|f| f.is_finite() && f >= 0.0);
-                if target.is_finite()
-                    && hertz.is_finite()
-                    && hertz > 0.0
-                    && damping.is_finite()
-                    && damping >= 0.0
-                    && force_ok
-                {
+                let force_ok = max_force.is_none_or(is_force);
+                if usable(target) && some(hertz) && hertz > 0.0 && some(damping) && force_ok {
                     Ok(())
                 } else {
                     Err(JointError::Invalid("spring drive"))
@@ -144,12 +144,12 @@ impl Muscle {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        let valid = |v: f32| v.is_finite() && v >= 0.0;
+        let valid = |v: f32| (0.0..=MASSES[1]).contains(&v);
         if self.target.is_finite()
             && (self.target.norm() - 1.0).abs() < 1e-3
             && valid(self.stiffness)
             && valid(self.damping)
-            && valid(self.max_torque)
+            && is_force(self.max_torque)
             && self.stiffness + self.damping > 0.0
         {
             Ok(())
@@ -208,8 +208,24 @@ pub struct Joint {
     pub user: u64,
 }
 
+/// `push`, but not harder than `most` either way. What is not a number goes on as it is, see
+/// [`Joint::strains`]; `clamp` would end the program.
+#[inline]
+pub(crate) fn held(push: f32, most: f32) -> f32 {
+    if push < -most {
+        -most
+    } else if push > most {
+        most
+    } else {
+        push
+    }
+}
+
 /// See [`Common::gives`]: this part of what moves the easiest.
 const GIVES: f32 = 1e-3;
+/// With an axis about which one may not turn it is the same for turning, so many times [`Common::least_turn`]:
+/// a hinge can stand so that its two hardly turn any more in a way that it forbids.
+pub(crate) const TURN_GIVES: f32 = GIVES / HELD;
 
 /// Per-step quantities computed in [`Joint::prepare`] and read in `warm` and `solve`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -321,10 +337,8 @@ impl Joint {
             return Err(JointError::SameBody);
         }
         for frame in &frames {
-            if !frame.at.is_finite()
-                || !frame.turn.is_finite()
-                || (frame.turn.norm() - 1.0).abs() > 1e-2
-            {
+            let turn = (frame.turn.norm() - 1.0).abs();
+            if !usable_vec(frame.at) || turn.is_nan() || turn > 1e-2 {
                 return Err(JointError::Invalid("joint frame"));
             }
         }
@@ -353,10 +367,11 @@ impl Joint {
     /// Reads the bodies' poses and masses once per step, before substeps begin.
     pub fn prepare(&mut self, a: &Body, b: &Body, step: &Step) {
         self.common = Common::prepare(a, b, &self.frames, self.softness, step);
-        // A fixed joint is moved first.
+        // A fixed joint is moved first, and a pulley pulls each of the two another way.
         self.common.torn = self.torn;
-        if !matches!(self.kind, JointKind::Fixed(_)) {
-            let open = self.kind.open(self.common.apart(), self.common.q_a);
+        if !matches!(self.kind, JointKind::Fixed(_) | JointKind::Pulley(_)) {
+            let ends = [Vec3::ZERO, self.common.apart()];
+            let open = self.kind.open(ends, self.common.q_a);
             self.common.ease(open, step);
         }
         match &mut self.kind {
@@ -369,7 +384,7 @@ impl Joint {
             JointKind::Free(j) => j.prepare(&self.common, step),
             JointKind::Gear(j) => j.prepare(&self.common, step),
             JointKind::RackAndPinion(j) => j.prepare(&self.common, b.centre, step),
-            JointKind::Pulley(j) => j.prepare(&mut self.common, a.centre, b.centre),
+            JointKind::Pulley(j) => j.prepare(&mut self.common, [a.centre, b.centre], step),
         }
     }
 
@@ -393,15 +408,13 @@ impl Joint {
                 j.weigh(common);
             }
             JointKind::Slider(j) => j.weigh(common),
-            JointKind::Distance(j) => {
-                let (r_a, r_b) = common.anchors(a, b);
-                let axis = normalize_or_zero(common.separation(a, b, r_a, r_b));
-                j.weigh(common, [r_a, r_b], axis);
-            }
             JointKind::SwingTwist(j) => j.weigh(common),
             JointKind::Free(j) => j.weigh(common),
             // These work out what they need each time.
-            JointKind::Gear(_) | JointKind::RackAndPinion(_) | JointKind::Pulley(_) => {}
+            JointKind::Distance(_)
+            | JointKind::Gear(_)
+            | JointKind::RackAndPinion(_)
+            | JointKind::Pulley(_) => {}
         }
     }
 
@@ -457,9 +470,21 @@ impl Joint {
 
     /// Whether going through it once in a substep is not enough: what it carries would make the lighter of the two
     /// much faster in that time, as a light link does that hangs between heavy ones, or its ends are apart.
-    pub(crate) fn strains(&self, a: &Body, b: &Body, step: &Step) -> bool {
-        let push = self.load(step).0 * (step.h * a.inverse_mass.max(b.inverse_mass));
-        self.torn || push.length_sq() > HARD_HIT_SQ
+    ///
+    /// If it carries more than any load it forgets that. Joints that want opposite things of a body that can
+    /// hardly move push harder in each step, until no number says how hard any more.
+    pub(crate) fn strains(&mut self, a: &Body, b: &Body, step: &Step) -> bool {
+        let (force, torque) = self.load(step);
+        let push = force * (step.h * a.inverse_mass.max(b.inverse_mass));
+        let twist = torque * step.h;
+        let turns = [a, b].map(|body| (body.inverse_inertia * twist).length_sq());
+        let most = MOST_CARRIED * MOST_CARRIED;
+        // Neither if one of them is not a number.
+        let fine = push.length_sq() <= most && turns[0] <= most && turns[1] <= most;
+        if !fine {
+            self.reset_impulses();
+        }
+        self.torn || !fine || push.length_sq() > HARD_HIT_SQ
     }
 
     /// Magnitude of the muscle torque held in the last substep, in newton metres (zero if the
@@ -593,9 +618,10 @@ impl Joint {
 }
 
 impl JointKind {
-    /// How much of the way `apart` from the end on the first to that on the second must not be, for a
-    /// frame on the first that is turned like this.
-    pub(crate) fn open(&self, apart: Vec3, turn: Quat) -> Vec3 {
+    /// How much of the way from the end on the first to that on the second must not be, for a frame on the
+    /// first that is turned like this. For a pulley how much rope is too much, along that on the first.
+    pub(crate) fn open(&self, ends: [Vec3; 2], turn: Quat) -> Vec3 {
+        let apart = ends[1] - ends[0];
         let beyond = |at: f32, [low, high]: [f32; 2]| at - at.min(high).max(low);
         match self {
             JointKind::Ball(_) | JointKind::Hinge(_) | JointKind::SwingTwist(_) => apart,
@@ -626,6 +652,11 @@ impl JointKind {
                     open += axis * beyond(apart.dot(axis), limits);
                 }
                 open
+            }
+            JointKind::Pulley(j) => {
+                let [a, b] = [ends[0] - j.fixed_a, ends[1] - j.fixed_b];
+                let long = a.length() + j.ratio * b.length();
+                normalize_or_zero(a) * beyond(long, [j.min_length, j.max_length])
             }
             _ => Vec3::ZERO,
         }
@@ -722,6 +753,16 @@ impl Common {
         }
     }
 
+    /// What it weighs to turn the two about an axis about which a twist of one makes them turn this fast.
+    pub(crate) fn turned(&self, k: f32) -> f32 {
+        1.0 / (k + self.gives_turn())
+    }
+
+    /// See [`TURN_GIVES`].
+    pub(crate) fn gives_turn(&self) -> f32 {
+        self.least_turn * TURN_GIVES
+    }
+
     /// As [`Common::prepare`], for joints that hold two ends together.
     pub(crate) fn of_ends(a: &Body, b: &Body, joint: &Joint, step: &Step) -> Self {
         let mut common = Self::prepare(a, b, &joint.frames, joint.softness, step);
@@ -749,9 +790,7 @@ impl Common {
         let close = open * self.soft.bias;
         let close_sq = close.length_sq();
         let least = self.r_a.length_sq().min(self.r_b.length_sq());
-        let turn = CLOSING_TURN * step.per_h;
-        // The faster they spin, the more of it goes elsewhere.
-        let most = CLOSING_SPEED * (turn / self.spins.max(turn));
+        let [most, turn] = self.closing(step);
         if close_sq <= most * most && close_sq <= turn * turn * least {
             return;
         }
@@ -771,6 +810,13 @@ impl Common {
         if part < 1.0 {
             self.soft.bias *= part;
         }
+    }
+
+    /// How fast the ends of a joint may close, and how fast that may turn the two.
+    pub(crate) fn closing(&self, step: &Step) -> [f32; 2] {
+        let turn = CLOSING_TURN * step.per_h;
+        // The faster they spin, the more of it goes elsewhere.
+        [CLOSING_SPEED * (turn / self.spins.max(turn)), turn]
     }
 
     /// What a limit gives on top of what it has `given`, so that the two do not go further than the `room` that

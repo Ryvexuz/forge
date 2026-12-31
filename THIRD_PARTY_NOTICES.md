@@ -562,6 +562,10 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 - [Jolt Physics](https://github.com/jrouwe/JoltPhysics), 5.7.0, MIT, Copyright 2021 Jorrit Rouwe
 - [Parry](https://github.com/dimforge/parry), Apache-2.0 (section 5), Copyright 2020 Sébastien Crozet
 
+Three of its searches for the closest points are methods from a book, which `src/distance.rs` and `src/surface/triangle.rs` name:
+
+- Christer Ericson, "Real-Time Collision Detection", Morgan Kaufmann, 2005, ISBN 1-55860-732-3: the closest points of a triangle (5.1.5), of a tetrahedron (5.1.6) and between two lines (5.1.9). They are written in Rust after what the book says there; the first keeps the names that its numbers have in the book.
+
 The MIT licence of the first two:
 
 > Permission is hereby granted, free of charge, to any person obtaining a copy

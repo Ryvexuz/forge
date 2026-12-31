@@ -27,7 +27,7 @@ use crate::events::{Event, Pair};
 use crate::graph::Graph;
 use crate::island::Islands;
 use crate::joint::{Joint, JointError};
-use crate::math::{Aabb, Mat3, Pose, Quat, Vec3};
+use crate::math::{Aabb, Mat3, Pose, Quat, Vec3, usable_vec};
 use crate::query::Space;
 use crate::shape::{Mass, Shape, ShapeError};
 use crate::step::Step;
@@ -252,12 +252,13 @@ pub struct World {
 
 impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
-        need(config.gravity.is_finite(), "gravity")?;
+        need(usable_vec(config.gravity), "gravity")?;
         need((1..=64).contains(&config.substeps), "number of substeps")?;
         need(
             config.most_speed > 0.0 && config.most_speed <= 1e5,
             "top speed",
         )?;
+        need(config.room <= 1 << 24, "room")?;
         let room = config.room;
         Ok(Self {
             config,
@@ -323,7 +324,7 @@ impl World {
 
     /// Wakes everything, because everything falls another way.
     pub fn set_gravity(&mut self, gravity: Vec3) -> Result<(), Error> {
-        need(gravity.is_finite(), "gravity")?;
+        need(usable_vec(gravity), "gravity")?;
         self.config.gravity = gravity;
         for body in 0..self.bodies.len() as u32 {
             if self.bodies[body as usize].generation % 2 == 1 {

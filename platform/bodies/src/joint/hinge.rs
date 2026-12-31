@@ -6,9 +6,10 @@ use core::f32::consts::PI;
 
 use crate::body::{Body, State};
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, hold_ends, quat_axis_x, twist_angle_x, write_back,
+    Common, Drive, JointError, Muscle, TURN_GIVES, add_mat3, held, hold_ends, quat_axis_x,
+    twist_angle_x, write_back,
 };
-use crate::math::{Mat3, Quat, Vec3, solve2, unwind};
+use crate::math::{Mat3, Quat, Vec3, solve2, some, unwind, usable};
 use crate::step::{Soft, Step};
 
 const ROW_LIMIT_LOW: u8 = 1 << 0;
@@ -111,11 +112,11 @@ impl Hinge {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if !self.friction.is_finite() || self.friction < 0.0 {
+        if !some(self.friction) {
             return Err(JointError::Invalid("hinge friction"));
         }
         if let Some([low, high]) = self.limits
-            && (!low.is_finite() || !high.is_finite() || low > high)
+            && (!usable(low) || !usable(high) || low > high)
         {
             return Err(JointError::Invalid("hinge limits"));
         }
@@ -296,7 +297,7 @@ impl Hinge {
                             let old = self.drive_impulse;
                             let delta = -eff * (axial_cdot + beta * c + gamma * old);
                             let max_imp = muscle.max_torque * step.h;
-                            let next = (old + delta).clamp(-max_imp, max_imp);
+                            let next = held(old + delta, max_imp);
                             let applied = next - old;
                             self.drive_impulse = next;
                             axial_cdot += k * applied;
@@ -319,7 +320,7 @@ impl Hinge {
                         let cdot = axial_cdot - common.wanted(step, push, speed, [low, high]);
                         let old = self.drive_impulse;
                         let max_imp = max_force * step.h;
-                        let next = (old - axial_mass * cdot).clamp(-max_imp, max_imp);
+                        let next = held(old - axial_mass * cdot, max_imp);
                         let applied = next - old;
                         self.drive_impulse = next;
                         axial_cdot += k * applied;
@@ -339,7 +340,7 @@ impl Hinge {
                     let mut next = old + delta;
                     if let Some(max_f) = max_force {
                         let max_imp = max_f * step.h;
-                        next = next.clamp(-max_imp, max_imp);
+                        next = held(next, max_imp);
                         delta = next - old;
                     }
                     self.drive_impulse = next;
@@ -390,8 +391,13 @@ impl Hinge {
             let kzz = perp_z.dot(kz);
 
             let w_rel = w_b - w_a;
-            let rhs = [w_rel.dot(perp_y) + bias[0], w_rel.dot(perp_z) + bias[1]];
-            let sol = solve2(kyy, kyz, kzz, rhs);
+            let gives = common.gives_turn();
+            let given = self.perp_impulse.map(|given| gives * given);
+            let rhs = [
+                w_rel.dot(perp_y) + bias[0] + given[0],
+                w_rel.dot(perp_z) + bias[1] + given[1],
+            ];
+            let sol = solve2(kyy + gives, kyz, kzz + gives, rhs);
             let delta = [
                 -mass_scale * sol[0] - impulse_scale * self.perp_impulse[0],
                 -mass_scale * sol[1] - impulse_scale * self.perp_impulse[1],
@@ -415,7 +421,7 @@ impl Hinge {
                     self.friction * (HINGE_BEARING_RADIUS * lin_mag + HINGE_PERP_SCALE * perp_mag);
                 let cdot = (w_b - w_a).dot(self.axis);
                 let old = self.friction_impulse;
-                let next = (old - self.axial_mass * cdot).clamp(-max_f, max_f);
+                let next = held(old - self.axial_mass * cdot, max_f);
                 let delta = next - old;
                 self.friction_impulse = next;
                 w_a -= self.g_a * delta;
@@ -473,7 +479,8 @@ impl Hinge {
 #[inline]
 pub(crate) fn axial(axis: Vec3, turned: [Vec3; 2], least: f32) -> (f32, f32) {
     let k = axis.dot(turned[0] + turned[1]);
-    (k, if k > least { 1.0 / k } else { 0.0 })
+    let gives = least * TURN_GIVES;
+    (k, if k > least { 1.0 / (k + gives) } else { 0.0 })
 }
 
 /// Jacobian directions for `[rel_q.y, rel_q.z] = 0` (collinearity of local `+X` axes).

@@ -9,7 +9,7 @@ use foundation::vec::DVec3;
 
 use super::build::{Faces, build};
 use super::{Hull, Plane, weigh};
-use crate::math::{Aabb, Mat3, Pose, Vec3};
+use crate::math::{Aabb, Mat3, Pose, Vec3, usable_vec};
 use crate::shape::{Shape, ShapeError};
 use crate::tuning::{MOST_HULL, MOST_LARGE};
 
@@ -199,7 +199,7 @@ impl Large {
             .iter()
             .map(|&p| pose.point(p * scale))
             .collect();
-        if corners.iter().any(|p| !p.is_finite()) {
+        if corners.iter().any(|p| !usable_vec(*p)) {
             return Err(ShapeError::NotFinite);
         }
         let mirrored = scale.x * scale.y * scale.z < 0.0;

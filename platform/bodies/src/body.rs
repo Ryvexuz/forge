@@ -140,10 +140,11 @@ pub struct Body {
 const _: () = assert!(size_of::<Body>() == 6 * 64);
 
 impl Body {
-    /// One of its boxes in the tree is new.
+    /// One of its boxes in the tree is new. The next step looks how much room it has in there, even if it does
+    /// not move: with its middle far away it is rounded to another place.
     pub(crate) fn boxes_changed(&mut self) {
         self.flags |= flag::NEW_BOX;
-        self.roam = 0.0;
+        self.roam = -1.0;
     }
 
     pub fn is_awake(&self) -> bool {

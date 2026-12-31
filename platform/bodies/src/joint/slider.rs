@@ -3,8 +3,8 @@
 //! Follows Box3D's `prismatic_joint.c` (MIT, © Erin Catto).
 
 use crate::body::{Body, State};
-use crate::joint::{Common, Drive, JointError, add_mat3, delta_quat_to_rotation, write_back};
-use crate::math::{Mat3, Quat, Vec3, invert, solve2};
+use crate::joint::{Common, Drive, JointError, add_mat3, delta_quat_to_rotation, held, write_back};
+use crate::math::{Mat3, Quat, Vec3, invert, solve2, usable};
 use crate::step::{Soft, Step};
 
 const ROW_LIMIT_LOW: u8 = 1 << 0;
@@ -75,7 +75,7 @@ impl Slider {
 
     pub fn check(&self) -> Result<(), JointError> {
         if let Some([low, high]) = self.limits
-            && (!low.is_finite() || !high.is_finite() || low > high)
+            && (!usable(low) || !usable(high) || low > high)
         {
             return Err(JointError::Invalid("slider limits"));
         }
@@ -249,7 +249,7 @@ impl Slider {
                     let mut next = old + delta;
                     if let Some(max_f) = max_force {
                         let max_imp = max_f * step.h;
-                        next = next.clamp(-max_imp, max_imp);
+                        next = held(next, max_imp);
                         delta = next - old;
                     }
                     self.drive_impulse = next;
@@ -273,7 +273,7 @@ impl Slider {
                 let speed = common.wanted(step, push, speed, [low, high]);
                 let old = self.drive_impulse;
                 let max_imp = max_force * step.h;
-                let next = (old - axial_mass * (cdot - speed)).clamp(-max_imp, max_imp);
+                let next = held(old - axial_mass * (cdot - speed), max_imp);
                 let delta = next - old;
                 self.drive_impulse = next;
                 cdot += ka * delta;

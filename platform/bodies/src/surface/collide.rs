@@ -323,8 +323,9 @@ fn touches_cells_wide<W: Wide>(
             let touch = ball_on(&t, &seams, ends[0], radius, spots);
             tell(&t, touch, first, spots);
         }),
-        Shape::Capsule(_) => patch.each_below::<W>(ends, radius + SPECULATIVE, |t| {
+        Shape::Capsule(_) => patch.each_below::<W>(ends, radius + SPECULATIVE, |mut t| {
             let first = spots.len();
+            t.in_front = t.plane.distance((ends[0] + ends[1]) * 0.5 + seen.back) >= 0.0;
             let touch = capsule_on(&t, &seams, ends, radius, spots);
             tell(&t, touch, first, spots);
         }),
@@ -387,6 +388,7 @@ fn touches_wide<W: Wide>(
     let middle = match convex {
         Shape::Hull(h) if surface.has_backs() => Some(h.centre),
         Shape::Large(h) if surface.has_backs() => Some(h.centre),
+        Shape::Capsule(c) => Some((c.a + c.b) * 0.5),
         _ => None,
     }
     .map(|middle| middle + pose.way_in(seen.back));
@@ -395,10 +397,15 @@ fn touches_wide<W: Wide>(
         let number = seen.caches[place].0;
         let mut t = Triangle::new(&between, number, &near.there, near.corners);
         if let Some(middle) = middle {
-            match side_of(&mut seen.caches, place, t.plane.distance(middle)) {
-                Some(false) => continue,
-                known => t.in_front = known.is_some(),
-            }
+            let above = t.plane.distance(middle);
+            t.in_front = if !surface.has_backs() {
+                above >= 0.0
+            } else {
+                match side_of(&mut seen.caches, place, above) {
+                    Some(false) => continue,
+                    known => known.is_some(),
+                }
+            };
         }
         let cache = &mut seen.caches[place].1;
         let first = spots.len();

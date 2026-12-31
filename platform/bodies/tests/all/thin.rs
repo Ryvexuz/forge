@@ -3,12 +3,13 @@
 use std::sync::Arc;
 
 use crate::common::*;
+use bodies::body::BodyId;
 use bodies::hull::Hull;
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
 use bodies::round::Round;
 use bodies::shape::Shape;
 use bodies::surface::{Height, Mesh};
-use bodies::world::{NewBody, NewCollider, Weight, World};
+use bodies::world::{Config, NewBody, NewCollider, Weight, World};
 
 const STARTS: usize = 8;
 
@@ -158,5 +159,42 @@ fn a_card_made_of_points_is_a_hull() {
         let hull = Hull::of(&points).unwrap();
         assert_eq!(hull.planes.len(), 6, "start {start}");
         assert!((hull.volume / (8.0 * 0.03 * 0.000_05 * 0.04) - 1.0).abs() < 1e-3);
+    }
+}
+
+/// A capsule as thin as a pin that hits a sheet begins to whirl, so that where its middle will be a little later
+/// may lie beyond. That must not make it belong there: some in a hundred slipped through.
+#[test]
+fn pins_do_not_slip_through_a_sheet() {
+    let corners = [v(0.0, -5.0, -5.0), v(0.0, -5.0, 5.0), v(0.0, 5.0, 0.0)];
+    let mesh = Arc::new(Mesh::two_sided(&corners, &[[0, 1, 2]], &[]).unwrap());
+    let scale = Vec3::ONE;
+    let sheet = Shape::Mesh { mesh, scale };
+    for radius in [0.0005, 0.001, 0.004] {
+        let mut world = World::new(Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        })
+        .unwrap();
+        add(&mut world, &NewBody::default(), sheet.clone());
+        let mut dice = Dice(5);
+        // Far enough from each other.
+        let pins: Vec<_> = (0..400)
+            .map(|i| {
+                let (y, z) = ((i / 20) as f32 * 0.2 - 4.5, (i % 20) as f32 * 0.02 - 0.2);
+                let place = v(-0.1 - 0.08 * dice.side().abs(), y, z);
+                let thrown = NewBody {
+                    velocity: v(5.0, dice.side(), 0.5 * dice.side()),
+                    spin: v(dice.side(), dice.side(), dice.side()) * 20.0,
+                    ..dynamic(Pose::new(place, dice.turn()))
+                };
+                let shape = capsule(2.5 * radius, radius);
+                add(&mut world, &thrown, shape).0
+            })
+            .collect();
+        steps(&mut world, 12);
+        let through = |&&pin: &&BodyId| world.body(pin).unwrap().pose.at.x > 0.0;
+        let through = pins.iter().filter(through).count();
+        assert_eq!(through, 0, "of 400 pins with a radius of {radius} m");
     }
 }

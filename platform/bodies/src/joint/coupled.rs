@@ -6,8 +6,19 @@
 
 use crate::body::State;
 use crate::joint::{Common, JointError, normalize_or_zero, twist_angle_x, write_back};
-use crate::math::{Quat, Vec3};
+use crate::math::{Quat, Vec3, some, usable_vec};
 use crate::step::Step;
+
+/// Whether one can be so many times as fast as the other.
+fn is_ratio(ratio: f32) -> bool {
+    (1e-6..=1e6).contains(&ratio.abs())
+}
+
+/// Where the axes of the two point now.
+fn axes(common: &Common, a: &State, b: &State) -> [Vec3; 2] {
+    let (a, b) = common.rotations(a, b);
+    [a, b].map(|turn| turn.rotate_vec(Vec3::X))
+}
 
 /// Couples two rotating bodies about their local `+X` axes with gear ratio `ratio`:
 /// `w_a · axis_a + ratio * (w_b · axis_b) = 0`.
@@ -42,7 +53,7 @@ impl Gear {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if self.ratio.is_finite() && self.ratio != 0.0 {
+        if is_ratio(self.ratio) {
             Ok(())
         } else {
             Err(JointError::Invalid("gear ratio"))
@@ -76,8 +87,7 @@ impl Gear {
         if common.fixed_rotation {
             return;
         }
-        let axis_a = a.turn().rotate_vec(self.axis_a);
-        let axis_b = b.turn().rotate_vec(self.axis_b);
+        let [axis_a, axis_b] = axes(common, a, b);
         let w_a = a.spin + common.inv_i_a * (axis_a * self.impulse);
         let w_b = b.spin + common.inv_i_b * (axis_b * (self.ratio * self.impulse));
         write_back(a, a.velocity, w_a);
@@ -96,8 +106,7 @@ impl Gear {
             return;
         }
         let (quat_a, quat_b) = common.rotations(a, b);
-        let axis_a = quat_a.rotate_vec(Vec3::X);
-        let axis_b = quat_b.rotate_vec(Vec3::X);
+        let [axis_a, axis_b] = axes(common, a, b);
         self.axis_a = axis_a;
         self.axis_b = axis_b;
 
@@ -143,10 +152,15 @@ pub struct RackAndPinion {
     pub(crate) impulse: f32,
     axis_a: Vec3,
     axis_b: Vec3,
+    /// How A was turned when this was pushed last.
     prev_q_a: Quat,
     theta_a: f32,
-    origin_b: Vec3,
-    b_centre: Vec3,
+    /// How far B went along its axis, wherever that pointed at the time. As one way from where it began,
+    /// a rack that turns would be somewhere else without having moved, and be thrown back.
+    travel_b: f32,
+    /// Where B was when the step began, and how far it had gone from there when this was pushed last.
+    centre_b: Vec3,
+    seen_b: Vec3,
     initialized: bool,
 }
 
@@ -159,14 +173,15 @@ impl RackAndPinion {
             axis_b: Vec3::X,
             prev_q_a: Quat::IDENTITY,
             theta_a: 0.0,
-            origin_b: Vec3::ZERO,
-            b_centre: Vec3::ZERO,
+            travel_b: 0.0,
+            centre_b: Vec3::ZERO,
+            seen_b: Vec3::ZERO,
             initialized: false,
         }
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if self.ratio.is_finite() && self.ratio != 0.0 {
+        if is_ratio(self.ratio) {
             Ok(())
         } else {
             Err(JointError::Invalid("rack and pinion ratio"))
@@ -177,25 +192,32 @@ impl RackAndPinion {
         self.impulse = 0.0;
         self.initialized = false;
         self.theta_a = 0.0;
+        self.travel_b = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &Common, b_centre: Vec3, _step: &Step) {
+    pub(crate) fn prepare(&mut self, common: &Common, centre_b: Vec3, _step: &Step) {
+        if self.initialized {
+            self.go(common.q_a, centre_b - self.centre_b);
+        } else {
+            self.initialized = true;
+            self.prev_q_a = common.q_a;
+        }
         self.axis_a = common.q_a.rotate_vec(Vec3::X);
         self.axis_b = common.q_b.rotate_vec(Vec3::X);
-        self.b_centre = b_centre;
-        let anchor_b = b_centre + common.r_b;
-        if self.initialized {
-            self.theta_a += delta_twist_x(self.prev_q_a, common.q_a);
-        } else {
-            self.origin_b = anchor_b;
-            self.initialized = true;
-        }
-        self.prev_q_a = common.q_a;
+        self.centre_b = centre_b;
+        self.seen_b = Vec3::ZERO;
+    }
+
+    /// Adds up what the two did since it was pushed last: B went along the axis as that was then.
+    fn go(&mut self, q_a: Quat, moved_b: Vec3) {
+        self.theta_a += delta_twist_x(self.prev_q_a, q_a);
+        self.travel_b += (moved_b - self.seen_b).dot(self.axis_b);
+        self.prev_q_a = q_a;
+        self.seen_b = moved_b;
     }
 
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
-        let axis_a = a.turn().rotate_vec(self.axis_a);
-        let axis_b = b.turn().rotate_vec(self.axis_b);
+        let [axis_a, axis_b] = axes(common, a, b);
         let w_a = a.spin + common.inv_i_a * (axis_a * self.impulse);
         let v_b = b.velocity - common.inv_m_b * (axis_b * (self.ratio * self.impulse));
         write_back(a, a.velocity, w_a);
@@ -210,11 +232,13 @@ impl RackAndPinion {
         _step: &Step,
         push: bool,
     ) {
-        let (quat_a, quat_b) = common.rotations(a, b);
-        let axis_a = quat_a.rotate_vec(Vec3::X);
-        let axis_b = quat_b.rotate_vec(Vec3::X);
-        self.axis_a = axis_a;
-        self.axis_b = axis_b;
+        let quat_a = common.rotations(a, b).0;
+        let [axis_a, axis_b] = axes(common, a, b);
+        if push {
+            self.go(quat_a, b.moved);
+            self.axis_a = axis_a;
+            self.axis_b = axis_b;
+        }
 
         let g_a = common.inv_i_a * axis_a;
         let m_b_axis = common.inv_m_b * axis_b;
@@ -225,11 +249,7 @@ impl RackAndPinion {
         let eff = 1.0 / k;
 
         let (bias, mass_scale, impulse_scale) = if push {
-            let sub_a = delta_twist_x(common.q_a, quat_a);
-            let r_b = b.turn().rotate_vec(common.r_b);
-            let pos_b = self.b_centre + b.moved + r_b;
-            let travel_b = (pos_b - self.origin_b).dot(axis_b);
-            let c = (self.theta_a + sub_a) - self.ratio * travel_b;
+            let c = self.theta_a - self.ratio * self.travel_b;
             (common.soft.bias * c, common.soft.mass, common.soft.impulse)
         } else {
             (0.0, 1.0, 0.0)
@@ -294,13 +314,12 @@ impl Pulley {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if !self.fixed_a.is_finite()
-            || !self.fixed_b.is_finite()
-            || !self.ratio.is_finite()
-            || self.ratio <= 0.0
-            || !self.min_length.is_finite()
-            || self.min_length < 0.0
-            || !self.max_length.is_finite()
+        if !usable_vec(self.fixed_a)
+            || !usable_vec(self.fixed_b)
+            || !is_ratio(self.ratio)
+            || self.ratio < 0.0
+            || !some(self.min_length)
+            || !some(self.max_length)
             || self.max_length < self.min_length
         {
             return Err(JointError::Invalid("pulley"));
@@ -313,9 +332,19 @@ impl Pulley {
         self.upper_impulse = 0.0;
     }
 
-    pub(crate) fn prepare(&mut self, common: &mut Common, a_centre: Vec3, b_centre: Vec3) {
-        self.delta_a0 = (a_centre + common.r_a) - self.fixed_a;
-        self.delta_b0 = (b_centre + common.r_b) - self.fixed_b;
+    /// How much it moves the two along the rope, with [`Self::normal_a`] and the other, to pull with one.
+    fn moves(&self, common: &Common, [r_a, r_b]: [Vec3; 2]) -> f32 {
+        let (n_a, n_b) = (self.normal_a, self.normal_b * self.ratio);
+        let (r_a_n, r_b_n) = (r_a.cross(n_a), r_b.cross(n_b));
+        n_a.dot(common.inv_m_a * n_a)
+            + r_a_n.dot(common.inv_i_a * r_a_n)
+            + n_b.dot(common.inv_m_b * n_b)
+            + r_b_n.dot(common.inv_i_b * r_b_n)
+    }
+
+    pub(crate) fn prepare(&mut self, common: &mut Common, centres: [Vec3; 2], step: &Step) {
+        self.delta_a0 = (centres[0] + common.r_a) - self.fixed_a;
+        self.delta_b0 = (centres[1] + common.r_b) - self.fixed_b;
         let len_a = self.delta_a0.length();
         let len_b = self.delta_b0.length();
         if len_a > 1e-6 {
@@ -325,6 +354,25 @@ impl Pulley {
             self.normal_b = self.delta_b0 * (1.0 / len_b);
         }
         common.position = len_a + self.ratio * len_b;
+        if common.torn {
+            self.ease(common, step);
+        }
+    }
+
+    /// [`Common::ease`] for a rope that somebody made too long or too short.
+    fn ease(&self, common: &mut Common, step: &Step) {
+        let long = common.position;
+        let close = common.soft.bias * (long - long.min(self.max_length).max(self.min_length));
+        let moves = self.moves(common, [common.r_a, common.r_b]);
+        if close == 0.0 || moves == 0.0 {
+            return;
+        }
+        let pull = close.abs() / moves;
+        let turns_a = common.inv_i_a * common.r_a.cross(self.normal_a);
+        let turns_b = common.inv_i_b * common.r_b.cross(self.normal_b * self.ratio);
+        let turns = pull * turns_a.length_sq().max(turns_b.length_sq()).sqrt();
+        let [most, turn] = common.closing(step);
+        common.soft.bias *= (most / close.abs()).min(turn / turns).min(1.0);
     }
 
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
@@ -380,10 +428,7 @@ impl Pulley {
 
         let r_a_n = r_a.cross(n_a);
         let r_b_n = r_b.cross(n_b) * self.ratio;
-        let k = n_a.dot(common.inv_m_a * n_a)
-            + r_a_n.dot(common.inv_i_a * r_a_n)
-            + self.ratio * self.ratio * n_b.dot(common.inv_m_b * n_b)
-            + r_b_n.dot(common.inv_i_b * r_b_n);
+        let k = self.moves(common, [r_a, r_b]);
         if k <= common.least_move * (1.0 + self.ratio * self.ratio) {
             return;
         }

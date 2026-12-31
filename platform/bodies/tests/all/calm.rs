@@ -646,3 +646,43 @@ fn flat_high_speed_landings_do_not_skid_or_spin() {
         "slab/2box-seam v=150: skid={skid} tilt={tilt}"
     );
 }
+
+/// Whoever touches more than there are colours is solved one contact at a time, see `solver/plain.rs`: a plate on
+/// very many things, and the plates on that.
+#[test]
+fn a_plate_lies_on_a_hundred_things() {
+    let supports = [
+        ("cubes", cube(Vec3::splat(0.1))),
+        ("balls", ball(0.1)),
+        (
+            "hulls",
+            Shape::Hull(Arc::new(Hull::cylinder(0.1, 0.1, 12).unwrap())),
+        ),
+    ];
+    for (name, shape) in supports {
+        let mut world = restless();
+        floor(&mut world);
+        for i in 0..100 {
+            let place = at(
+                0.4 * (i % 10) as f32 - 1.8,
+                0.1,
+                0.4 * (i / 10) as f32 - 1.8,
+            );
+            add(&mut world, &dynamic(place), shape.clone());
+        }
+        let plates = [0, 1, 2].map(|i| {
+            let place = dynamic(at(0.0, 0.3 + 0.2 * i as f32, 0.0));
+            add(&mut world, &place, cube(v(2.0, 0.1, 2.0))).0
+        });
+        steps(&mut world, 300);
+        for (i, plate) in plates.into_iter().enumerate() {
+            let body = world.body(plate).unwrap();
+            let off = body.pose.at - Vec3::Y * (0.3 + 0.2 * i as f32);
+            let speed = body.velocity.length() + body.spin.length();
+            assert!(
+                off.length() < 0.02 && speed < 0.005,
+                "{name} {i}: off by {off:?}, {speed} m/s"
+            );
+        }
+    }
+}

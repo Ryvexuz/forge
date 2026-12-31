@@ -27,13 +27,13 @@ use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
 use crate::refresh::follow;
-use crate::shared::{Shared, fetch};
+use crate::shared::{Shared, fetch_at};
 use crate::step::Step;
 use crate::team::Team;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
-pub(crate) use moves::{free, free_to_turn, short_way, swing};
+pub(crate) use moves::{at_most, free, free_to_turn, short_way, swing};
 use plain::Plain;
 use struck::Struck;
 use sym::Sym;
@@ -391,14 +391,14 @@ impl Run<'_> {
                     match stage {
                         Stage::Prepare => {
                             for joint in joints::ids(&work, range.clone()) {
-                                let joint = self.joints.get(joint as usize);
+                                let joint = self.joints.get_mut(joint as usize);
                                 let [a, b] = joint.bodies.map(|body| self.body(body));
                                 self.strain(joint, a, b);
                             }
                             joints::prepare(
                                 work,
                                 range,
-                                self.joints.all(),
+                                self.joints,
                                 self.bodies.all(),
                                 &self.world,
                                 self.places.all(),
@@ -529,8 +529,8 @@ impl Run<'_> {
     #[inline(always)]
     fn fetch_body(&self, place: usize) {
         if let Some(&index) = self.awake.get(place) {
-            // SAFETY: the awake are bodies. Of this one only the address is used.
-            fetch(unsafe { self.bodies.get(index as usize) }, 0..BODY_LINES);
+            // SAFETY: the awake are bodies. Another thread may be changing this one, so it is not looked at.
+            fetch_at(unsafe { self.bodies.place(index as usize) }, 0..BODY_LINES);
         }
     }
 
@@ -549,8 +549,8 @@ impl Run<'_> {
     /// Marks the bodies of a joint that carries too much for them.
     ///
     /// # Safety
-    /// Nobody changes the joint or the bodies meanwhile.
-    unsafe fn strain(&self, joint: &Joint, a: &Body, b: &Body) {
+    /// Nobody changes the bodies meanwhile.
+    unsafe fn strain(&self, joint: &mut Joint, a: &Body, b: &Body) {
         if !joint.strains(a, b, self.step) {
             return;
         }
