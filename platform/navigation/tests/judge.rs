@@ -9,6 +9,7 @@ mod scenes;
 
 use std::sync::Arc;
 
+use foundation::rng::Rng;
 use foundation::vec::Vec3;
 use judge::Truth;
 use navigation::{AgentShape, BuildSettings, Filter, Geometry, Method, NavMesh};
@@ -226,4 +227,31 @@ places! {
         rough [0.93, 0.006, 0.96, 1.06], [0.998, 0.001, 1.0, 1.02];
     kerbs_holes_and_posts:
         holes [0.95, 0.001, 1.0, 1.05], [0.998, 0.0, 1.0, 1.02];
+}
+
+/// Where a way goes through a corner of the ground or along an edge of it, no height may be missed.
+#[test]
+fn a_way_follows_the_ground_under_it() {
+    let filter = Filter::default();
+    for scene in [scenes::stairs(), scenes::ceilings(), scenes::storeys()] {
+        let mut mesh = scene.mesh_in(Pool::one());
+        mesh.rebuild();
+        let mut rng = Rng::from_seed(5);
+        let mut off = Vec::new();
+        for _ in 0..200 {
+            let from = mesh.random_point(&mut rng, &filter).unwrap();
+            let to = mesh.random_reachable_point(from, 30.0, &mut rng, &filter);
+            let path = mesh.find_path(from.position, to.unwrap().position, &filter);
+            for leg in path.unwrap().points.windows(2) {
+                for part in 1..20 {
+                    let at = leg[0].position.lerp(leg[1].position, part as f32 / 20.0);
+                    let ground = mesh.nearest(at, v(0.05, 1.0, 0.05), &filter).unwrap();
+                    off.push((ground.position.y - at.y).abs());
+                }
+            }
+        }
+        off.sort_by(f32::total_cmp);
+        let most = off[off.len() * 99 / 100];
+        assert!(most <= 0.05, "{}: {most}", scene.name);
+    }
 }

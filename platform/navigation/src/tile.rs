@@ -279,7 +279,12 @@ impl Tile {
     }
 
     pub(crate) fn edge(&self, poly: usize, edge: usize) -> (Vec3, Vec3) {
-        let next = (edge + 1) % self.data.polys[poly].count();
+        let next = edge + 1;
+        let next = if next < self.data.polys[poly].count() {
+            next
+        } else {
+            0
+        };
         (self.corner(poly, edge), self.corner(poly, next))
     }
 

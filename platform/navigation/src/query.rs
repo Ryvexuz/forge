@@ -6,7 +6,7 @@ use std::collections::{BinaryHeap, HashSet, VecDeque};
 use foundation::rng::Rng;
 use foundation::vec::{Vec2, Vec3};
 
-use crate::geom::{closest_on_segment, cross, crossing_on_portal, flat, side};
+use crate::geom::{closest_on_segment, cross, crossing_on_portal, down, flat, side};
 use crate::mesh::NavMesh;
 use crate::path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 use crate::regions::{Patch, area_of};
@@ -66,6 +66,8 @@ pub(crate) struct Search {
     open: BinaryHeap<Open>,
     goal: Option<NavPoint>,
     order: u32,
+    /// The lowest price of a metre.
+    cheapest: f32,
     /// The node closest to the goal, and how far it is from it.
     closest: (f32, u32),
 }
@@ -144,11 +146,8 @@ impl NavMesh {
         let low = point - extent.abs();
         let high = point + extent.abs();
         let size = self.tile_size();
-        let first = ((low.x / size).floor() as i64, (low.z / size).floor() as i64);
-        let last = (
-            (high.x / size).floor() as i64,
-            (high.z / size).floor() as i64,
-        );
+        let first = (down(low.x / size) as i64, down(low.z / size) as i64);
+        let last = (down(high.x / size) as i64, down(high.z / size) as i64);
         let mut best: Option<((f32, f32), NavPoint)> = None;
         let mut visit = |slot: u32, tile: &Tile| {
             for (index, &(min, max)) in tile.bounds.iter().enumerate() {
@@ -295,6 +294,7 @@ impl NavMesh {
         search.open.clear();
         search.goal = Some(goal);
         search.order = 0;
+        search.cheapest = filter.cheapest();
         if self.poly(start.poly).is_none() {
             return;
         }
@@ -312,7 +312,7 @@ impl NavMesh {
         });
         search.index.insert(start.poly, 0);
         search.open.push(Open {
-            total: remaining * filter.cheapest(),
+            total: remaining * search.cheapest,
             remaining,
             order: 0,
             node: 0,
@@ -337,6 +337,7 @@ impl NavMesh {
             open,
             goal,
             order,
+            cheapest,
             closest,
         } = search;
         let Some(goal) = *goal else {
@@ -345,7 +346,7 @@ impl NavMesh {
         if nodes.is_empty() {
             return (0, Some((Vec::new(), false)));
         }
-        let cheapest = filter.cheapest();
+        let cheapest = *cheapest;
         let remaining = |at: Vec3| at.distance(goal.position);
         let mut reached = None;
         let mut used = 0;
@@ -555,10 +556,11 @@ impl NavMesh {
                 profile.clear();
                 let low = first.saturating_sub(1).min(polys.len() - 1);
                 let high = last.min(polys.len() - 1);
-                for &poly in &polys[low..=high.max(low)] {
-                    self.sample_below(poly, from, to, &mut profile);
+                let high = high.max(low);
+                if !self.is_level(&polys[low..=high], from.y, to.y) {
+                    let portals = &portals[low..high.min(portals.len())];
+                    self.ground_below(from, to, portals, &polys[low..=high], &mut profile);
                 }
-                profile.sort_by(|a, b| a.0.total_cmp(&b.0));
                 bends(from, to, (0.0, from.y), (1.0, to.y), &profile, out);
             }
             out.push(PathPoint {
@@ -568,45 +570,159 @@ impl NavMesh {
         }
     }
 
-    /// Where the line from `from` to `to` passes over an edge of the polygon's
-    /// triangles: how far along, and how high the ground is there.
+    /// Whether no ground of `polys` can be further than the tolerance from a line between two
+    /// places as high as `one` and `two`.
+    fn is_level(&self, polys: &[PolyRef], one: f32, two: f32) -> bool {
+        let (least, most) = (
+            one.max(two) - GROUND_TOLERANCE,
+            one.min(two) + GROUND_TOLERANCE,
+        );
+        polys.iter().all(|&poly| {
+            self.poly(poly).is_none_or(|(tile, number)| {
+                let (low, high) = tile.bounds[number];
+                low.y >= least && high.y <= most
+            })
+        })
+    }
+
+    /// How high the ground is along the line from `from` to `to`, which goes through `polys` and
+    /// the `portals` between them, wherever that can change its slope.
+    fn ground_below(
+        &self,
+        from: Vec3,
+        to: Vec3,
+        portals: &[(Vec3, Vec3)],
+        polys: &[PolyRef],
+        profile: &mut Vec<(f32, f32)>,
+    ) {
+        // The height of ground that is the same all over the polygon.
+        let height = |index: usize| {
+            let (tile, number) = self.poly(*polys.get(index)?)?;
+            let (low, high) = tile.bounds[number];
+            (high.y - low.y <= 1.0e-4).then_some(low.y)
+        };
+        let (start, way) = (flat(from), flat(to) - flat(from));
+        // How far along the line goes through a portal, unless it goes along it.
+        let through = |index: usize| {
+            let &(right, left) = portals.get(index)?;
+            let edge = flat(left) - flat(right);
+            let across = cross(way, edge);
+            (across * across > 1.0e-6 * way.length_sq() * edge.length_sq())
+                .then(|| cross(flat(right) - start, edge) / across)
+        };
+        let mut before = None;
+        let mut here = height(0);
+        for (index, &poly) in polys.iter().enumerate() {
+            let after = height(index + 1);
+            let last = index + 1 == polys.len();
+            if let Some(y) = here {
+                let same =
+                    |other: Option<f32>| other.is_some_and(|other| (other - y).abs() <= 1.0e-4);
+                // Nothing changes where the next one is as high. The ends are known.
+                let enters = index > 0 && !same(before);
+                let leaves = !last && !same(after);
+                let begin = if enters {
+                    through(index - 1)
+                } else {
+                    Some(0.0)
+                };
+                let end = if leaves { through(index) } else { Some(0.0) };
+                if let (Some(begin), Some(end)) = (begin, end) {
+                    for (there, t) in [(enters, begin), (leaves, end)] {
+                        if there && t > 1.0e-3 && t < 0.999 {
+                            profile.push((t, y));
+                        }
+                    }
+                } else {
+                    self.sample_below(poly, from, to, profile);
+                }
+            } else {
+                self.sample_below(poly, from, to, profile);
+            }
+            (before, here) = (here, after);
+        }
+    }
+
+    /// Where the line from `from` to `to` comes onto each of the polygon's triangles, and where it
+    /// leaves the last one: how far along, and how high the ground is there.
     fn sample_below(&self, poly: PolyRef, from: Vec3, to: Vec3, profile: &mut Vec<(f32, f32)>) {
         let Some((tile, number)) = self.poly(poly) else {
             return;
         };
         let start = flat(from);
         let way = flat(to) - start;
+        let length_sq = way.length_sq();
+        if length_sq <= 1.0e-12 {
+            return;
+        }
+        let per = 1.0 / length_sq;
         const SLACK: f32 = 1.0e-3;
         // Which side of the way the corners of a box are on.
         let beside = |[low, high]: [Vec2; 2]| {
             let (middle, half) = ((low + high) * 0.5 - start, (high - low) * 0.5);
             cross(way, middle).abs() <= half.x * way.y.abs() + half.y * way.x.abs() + SLACK
         };
-        for corners in tile.ground_in(number, beside) {
+        let begin = profile.len();
+        let mut keep = |along: f32, y: f32| {
+            let t = along * per;
+            if t > 1.0e-3 && t < 0.999 {
+                profile.push((t, y));
+            }
+        };
+        let along = |at: Vec3| (flat(at) - start).dot(way);
+        // Where the way leaves the last triangle: how far along the two ends of that edge are, how
+        // high, and how far beside the way.
+        let mut most = f32::MIN;
+        let mut out = [(0.0, 0.0, 0.0); 2];
+        for [a, b, c] in tile.ground_in(number, beside) {
             // Most triangles are on one side of the way as a whole.
-            let sides = corners.map(|at| cross(way, flat(at) - start));
-            if sides.iter().all(|&side| side > SLACK) || sides.iter().all(|&side| side < -SLACK) {
+            let aside = |at: Vec3| cross(way, flat(at) - start);
+            let (one, two, three) = (aside(a), aside(b), aside(c));
+            let (low, high) = (one.min(two).min(three), one.max(two).max(three));
+            if low > SLACK || high < -SLACK {
                 continue;
             }
-            for (i, k) in [(0, 1), (1, 2), (2, 0)] {
-                let (p, q) = (corners[i], corners[k]);
-                let edge = flat(q) - flat(p);
-                let offset = flat(p) - start;
-                let (one, two) = (sides[i], sides[k]);
-                if (one > SLACK && two > SLACK) || (one < -SLACK && two < -SLACK) {
-                    continue;
-                }
-                let denominator = cross(way, edge);
-                if denominator.abs() < 1.0e-9 {
-                    continue;
-                }
-                let t = cross(offset, edge) / denominator;
-                let u = cross(offset, way) / denominator;
-                if (0.0..=1.0).contains(&u) && t > 1.0e-3 && t < 0.999 {
-                    profile.push((t, p.y + (q.y - p.y) * u));
+            // A corner on the way, or an edge along it: there may be no triangle on the other side
+            // that has the same.
+            if one.abs().min(two.abs()).min(three.abs()) <= SLACK {
+                for (side, at) in [(one, a), (two, b), (three, c)] {
+                    if side.abs() <= SLACK {
+                        keep(along(at), at.y);
+                    }
                 }
             }
+            if low > 0.0 || high <= 0.0 {
+                continue;
+            }
+            // The inside is on the left of every edge, so the way comes in over the one from its left
+            // to its right. Where it goes out it comes into the next triangle, which has the same two
+            // corners.
+            let (p, q, r) = match (one > 0.0, two > 0.0) {
+                (true, false) => ((a, one), (b, two), (c, three)),
+                (_, true) if three <= 0.0 => ((b, two), (c, three), (a, one)),
+                _ => ((c, three), (a, one), (b, two)),
+            };
+            let over = p.1 / (p.1 - q.1);
+            let (from, to) = (along(p.0), along(q.0));
+            let place = from + (to - from) * over;
+            keep(place, p.0.y + (q.0.y - p.0.y) * over);
+            if place > most {
+                most = place;
+                // The third corner is on either side.
+                let ends = if r.1 > 0.0 { (q, r) } else { (r, p) };
+                out = [ends.0, ends.1].map(|(at, side)| (along(at), at.y, side));
+            }
         }
+        // Only the last one has none after it, and the ground of the next polygon may be higher or
+        // lower, as at a kerb.
+        if most > f32::MIN {
+            let [p, q] = out;
+            let over = p.2 / (p.2 - q.2);
+            keep(p.0 + (q.0 - p.0) * over, p.1 + (q.1 - p.1) * over);
+        }
+        // The polygons follow each other along the way. Sorting them together could turn round the
+        // two heights that there are where one ends and the next begins.
+        profile[begin..].sort_by(|a, b| a.0.total_cmp(&b.0));
     }
 
     /// Walks in a straight line over the surface from `from` towards `target`.
