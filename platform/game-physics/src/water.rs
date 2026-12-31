@@ -127,6 +127,7 @@ impl Part {
         let (points, triangles) = match shape {
             Shape::Hull(own) => hull(own),
             Shape::Round(own) => hull(&own.hull),
+            Shape::Large(own) => (own.corners.clone(), own.triangles()),
             Shape::Sphere(ball) => {
                 let (mut points, triangles) = round(ball.radius, 0.0);
                 points.iter_mut().for_each(|point| *point += ball.centre);
