@@ -3,7 +3,7 @@
 
 use crate::common::*;
 use bodies::body::BodyId;
-use bodies::joint::{Ball, Fixed, Hinge, Joint, JointKind, Slider, SwingTwist};
+use bodies::joint::{AxisMotion, Ball, Fixed, Free, Hinge, Joint, JointKind, Slider, SwingTwist};
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
 use bodies::world::{NewBody, NewCollider, NewJoint, Weight, World};
 
@@ -53,12 +53,28 @@ fn swing_twist(dice: &mut Dice) -> JointKind {
     JointKind::SwingTwist(SwingTwist::elliptical(y, z, twist))
 }
 
-const KINDS: [(&str, Kind); 5] = [
+/// Its ends stay together, and it may turn about each axis freely, not at all or a little.
+fn free(dice: &mut Dice) -> JointKind {
+    let mut free = Free::new();
+    free.linear = [AxisMotion::Locked; 3];
+    free.angular = [0; 3].map(|_| match dice.below(3) {
+        0 => AxisMotion::Free,
+        1 => AxisMotion::Locked,
+        _ => AxisMotion::Limited {
+            lower: -within(dice, 0.0, 2.0),
+            upper: within(dice, 0.0, 2.0),
+        },
+    });
+    JointKind::Free(Box::new(free))
+}
+
+const KINDS: [(&str, Kind); 6] = [
     ("ball", ball),
     ("fixed", fixed),
     ("hinge", hinge),
     ("slider", slider),
     ("swing-twist", swing_twist),
+    ("free", free),
 ];
 
 /// Any number from `low` to `high`.
@@ -196,7 +212,7 @@ fn worst(count: u64, made: Made) -> [f32; 2] {
 #[test]
 fn what_is_locked_and_joined_gains_no_energy() {
     for (name, kind) in KINDS {
-        for locked in [None, Some(0b100), Some(0b01_1100), Some(0b11_0000)] {
+        for locked in [None, Some(0), Some(0b100), Some(0b01_1100), Some(0b11_0000)] {
             let [more, gap] = worst(
                 40,
                 Made {
