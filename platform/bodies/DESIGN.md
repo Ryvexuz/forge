@@ -285,6 +285,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept: first those that
   it lies on, then the deepest and those farthest apart. The lowest point of a plane is always among those
   that stay, or a body sinks in at each edge between triangles.
+- Capsules side by side, up to 11° from parallel, are held at both ends of what they have in common as long
+  as both are within reach, and where they cross if that is closer. Box3D does so up to 3°. Between those a shin
+  on a shin in a heap had one point that jumped from end to end, and one heap of 33 took more than 900 steps to rest.
 - A capsule that is nearest at an edge is held at its ends as well. Held at the edge alone it tips over
   until an end is in the ground.
 - `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is

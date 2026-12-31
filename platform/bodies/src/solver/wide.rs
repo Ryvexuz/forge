@@ -1973,10 +1973,12 @@ fn swung<W: Wide>(axle: Wide3<W>, by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
 /// See [`super::plain::turned_by`].
 #[inline(always)]
 fn turned_by<W: Wide>(by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
-    let there = arm + by.cross(arm);
-    let sq = there.dot(there);
-    let long = arm.dot(arm).mul(one_over(sq, W::zero().less(sq)));
-    there * long.sqrt() - arm
+    let (one, aside) = (W::all(1.0), by.cross(arm));
+    let sq = arm.dot(arm);
+    let more = aside.dot(aside).mul(one_over(sq, W::zero().less(sq)));
+    let long = one.add(more).sqrt();
+    let less = more.div(one.add(long));
+    (aside - arm * less) * one.div(long)
 }
 
 /// Fills in the axles of `turning`. Gives the axles and how far their ends will have swung

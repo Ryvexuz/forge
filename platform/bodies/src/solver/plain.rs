@@ -177,10 +177,12 @@ pub(super) fn swung(axle: Vec3, by: Vec3, arm: Vec3) -> Vec3 {
     by * (along - more) - axle * (2.0 * more) - (axle * 2.0 + by) * bent
 }
 
-/// How an arm changes with a turn by so much, which is little.
+/// How an arm changes with a turn by so much, which is little. No turn changes nothing to the last bit.
 fn turned_by(by: Vec3, arm: Vec3) -> Vec3 {
-    let there = arm + by.cross(arm);
-    there * (arm.length_sq() * one_over(there.length_sq())).sqrt() - arm
+    let aside = by.cross(arm);
+    let more = aside.length_sq() * one_over(arm.length_sq());
+    let long = (1.0 + more).sqrt();
+    (aside - arm * (more / (1.0 + long))) * (1.0 / long)
 }
 
 fn one_over(v: f32) -> f32 {
