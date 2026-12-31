@@ -12,7 +12,7 @@ use crate::spatial::{
     ContactHit, MeshSpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit,
     SpatialBackendKind, SpatialQueryError,
 };
-use crate::tree::{Feature, Nearest, Sides, Tree, power_below};
+use crate::tree::{Feature, Nearest, Sides, Tree, power_below, sort_numbers};
 use crate::vec3::Vec3;
 use std::sync::Arc;
 
@@ -391,7 +391,7 @@ impl FoundationBvhSpatialBackend {
     pub fn intersect_aabb(&self, min: Vec3, max: Vec3) -> Vec<u32> {
         let mut found = Vec::new();
         self.mesh.tree.in_box(min, max, &mut found);
-        found.sort_unstable();
+        sort_numbers(&mut found);
         found
     }
 
@@ -404,10 +404,7 @@ impl FoundationBvhSpatialBackend {
 
     /// Every pair of a triangle of this mesh and one of the other whose boxes meet, in order.
     pub fn bvh_overlap_pairs(&self, other: &Self) -> Vec<(u32, u32)> {
-        let mut pairs = Vec::new();
-        self.mesh.tree.pairs(&other.mesh.tree, &mut pairs);
-        pairs.sort_unstable();
-        pairs
+        self.mesh.tree.pairs(&other.mesh.tree)
     }
 
     /// Where a ball touches the mesh or is at most `prediction` away.

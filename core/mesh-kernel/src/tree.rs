@@ -959,8 +959,59 @@ impl Four {
     }
 }
 
+/// Numbers up to zero for the boxes that meet.
+#[inline(always)]
+fn apart<T: Copy + std::ops::Sub<Output = T>>(
+    low: &[[T; 4]; 3],
+    high: &[[T; 4]; 3],
+    from: [T; 3],
+    to: [T; 3],
+    more: impl Fn(T, T) -> T,
+) -> [T; 4] {
+    let gap = |k: usize, i: usize| more(low[k][i] - to[k], from[k] - high[k][i]);
+    std::array::from_fn(|i| more(more(gap(0, i), gap(1, i)), gap(2, i)))
+}
+
+/// Puts different numbers in order: by a bit for each if they lie close together, which is much faster.
+pub(crate) fn sort_numbers(ids: &mut Vec<u32>) {
+    let (Some(&low), Some(&high)) = (ids.iter().min(), ids.iter().max()) else {
+        return;
+    };
+    let words = ((high - low) / 64 + 1) as usize;
+    if ids.len() < 32 || words > 4 * ids.len() {
+        ids.sort_unstable();
+        return;
+    }
+    let mut there = vec![0_u64; words];
+    for &id in ids.iter() {
+        there[((id - low) / 64) as usize] |= 1 << ((id - low) % 64);
+    }
+    ids.clear();
+    for (word, mut bits) in (0_u32..).zip(there) {
+        while bits != 0 {
+            ids.push(low + word * 64 + bits.trailing_zeros());
+            bits &= bits - 1;
+        }
+    }
+}
+
 impl Tree {
-    /// Every triangle whose box meets the one from `low` to `high`, in the order of the tree.
+    /// The triangles below a child. Its leaves lie next to each other.
+    fn all_below(&self, child: u32, out: &mut Vec<u32>) {
+        let end = |mut child: u32, last: bool| {
+            while child & LEAF == 0 {
+                let next = &self.nodes[child as usize].next;
+                let taken = next.iter().take_while(|n| **n != NONE).count();
+                child = next[if last { taken - 1 } else { 0 }];
+            }
+            (child & !LEAF) as usize
+        };
+        for four in &self.leaves[end(child, false)..=end(child, true)] {
+            out.extend(four.ids.iter().filter(|id| **id != NONE));
+        }
+    }
+
+    /// Every triangle whose box meets the one from `low` to `high`, in no order.
     pub fn in_box(&self, low: Vec3, high: Vec3, out: &mut Vec<u32>) {
         if self.nodes.is_empty()
             || [low, high]
@@ -970,29 +1021,31 @@ impl Tree {
             return;
         }
         let (low, high) = (low * self.scale, high * self.scale);
-        let (quick_low, quick_high) = (
-            axes(low - self.middle).map(down),
-            axes(high - self.middle).map(up),
-        );
+        let (from, to) = (axes(low - self.middle), axes(high - self.middle));
+        let (quick_low, quick_high) = (from.map(down), to.map(up));
+        // What is between these is inside for certain.
+        let (sure_low, sure_high) = (from.map(up), to.map(down));
         let (low, high) = (axes(low), axes(high));
-        let mut stack = [0_u32; STACK];
+        let mut stack = [0_u32; STACK + 1];
         let mut count = 1;
         while count > 0 {
             count -= 1;
             let next = stack[count];
             if next & LEAF == 0 {
                 let node = &self.nodes[next as usize];
-                let mut meets = [true; 4];
-                for axis in 0..3 {
-                    for (i, meets) in meets.iter_mut().enumerate() {
-                        *meets &= (node.low[axis][i] <= quick_high[axis])
-                            & (node.high[axis][i] >= quick_low[axis]);
-                    }
-                }
+                let gaps = apart(&node.low, &node.high, quick_low, quick_high, more);
                 for i in 0..4 {
-                    if meets[i] {
-                        stack[count] = node.next[i];
-                        count += 1;
+                    stack[count] = node.next[i];
+                    let meets = gaps[i] <= 0.0;
+                    count += usize::from(meets);
+                    if meets
+                        && node.next[i] & LEAF == 0
+                        && (0..3).all(|k| {
+                            node.low[k][i] >= sure_low[k] && node.high[k][i] <= sure_high[k]
+                        })
+                    {
+                        count -= 1;
+                        self.all_below(node.next[i], out);
                     }
                 }
             } else {
@@ -1078,18 +1131,105 @@ impl Tree {
         }
     }
 
-    /// Every pair of a triangle here and one there whose boxes meet, in any order.
-    pub fn pairs(&self, other: &Self, out: &mut Vec<(u32, u32)>) {
-        let mut found = Vec::new();
-        for four in &self.leaves {
-            let [low, high] = four.bounds();
-            for i in (0..4).filter(|&i| four.ids[i] != NONE) {
-                let pick =
-                    |v: &[Lanes; 3]| from_axes([v[0][i], v[1][i], v[2][i]]) * (1.0 / self.scale);
-                found.clear();
-                other.in_box(pick(&low), pick(&high), &mut found);
-                out.extend(found.iter().map(|&there| (four.ids[i], there)));
+    /// The four boxes to look at next: those in a node, or the one around a leaf.
+    fn boxes(&self, next: u32) -> Node {
+        if next & LEAF == 0 {
+            return self.nodes[next as usize];
+        }
+        let [low, high] = self.leaves[(next & !LEAF) as usize].bounds();
+        let middle = axes(self.middle);
+        let mut one = Node::EMPTY;
+        one.next[0] = next;
+        for k in 0..3 {
+            // A place that is not taken is not a number, and these leave such out.
+            let least = low[k].iter().fold(f64::INFINITY, |a, &b| a.min(b));
+            let most = high[k].iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            one.low[k][0] = down(least - middle[k]);
+            one.high[k][0] = up(most - middle[k]);
+        }
+        one
+    }
+
+    /// Every pair of a triangle here and one there whose boxes meet, in order.
+    pub fn pairs(&self, other: &Self) -> Vec<(u32, u32)> {
+        let mut out = Vec::new();
+        if self.nodes.is_empty() || other.nodes.is_empty() {
+            return out;
+        }
+        // From the numbers of the other tree to those of this one, for all but the triangles.
+        let unit = self.scale / other.scale;
+        let shift = axes(other.middle * unit - self.middle);
+        // Where that does not fit, everything is looked at.
+        let fits = unit.is_normal() && shift.iter().all(|x| x.is_finite());
+        let place = |x: f32, k: usize| f64::from(x) * unit + shift[k];
+        let mut waiting = vec![(0_u32, 0_u32)];
+        while let Some((here, there)) = waiting.pop() {
+            if here & there & LEAF != 0 {
+                let (four, others) = (
+                    &self.leaves[(here & !LEAF) as usize],
+                    &other.leaves[(there & !LEAF) as usize],
+                );
+                let mut world = [four.bounds(), others.bounds()];
+                for (bounds, scale) in world.iter_mut().zip([self.scale, other.scale]) {
+                    let back = 1.0 / scale;
+                    bounds
+                        .iter_mut()
+                        .flatten()
+                        .flatten()
+                        .for_each(|x| *x *= back);
+                }
+                let [[low, high], [from, to]] = &world;
+                for i in 0..4 {
+                    let mut meets = [true; 4];
+                    for k in 0..3 {
+                        for (j, meets) in meets.iter_mut().enumerate() {
+                            *meets &= (low[k][i] <= to[k][j]) & (high[k][i] >= from[k][j]);
+                        }
+                    }
+                    let found = (0..4).filter(|&j| meets[j]);
+                    out.extend(found.map(|j| (four.ids[i], others.ids[j])));
+                }
+                continue;
+            }
+            let (mine, theirs) = (self.boxes(here), other.boxes(there));
+            for j in (0..4).filter(|&j| theirs.next[j] != NONE) {
+                let low = std::array::from_fn(|k| down(place(theirs.low[k][j], k)));
+                let high = std::array::from_fn(|k| up(place(theirs.high[k][j], k)));
+                let gaps = apart(&mine.low, &mine.high, low, high, more);
+                for (i, gap) in gaps.into_iter().enumerate() {
+                    if mine.next[i] != NONE && (gap <= 0.0 || !fits) {
+                        waiting.push((mine.next[i], theirs.next[j]));
+                    }
+                }
             }
         }
+        in_order(out, self.leaves.len() * 4)
     }
+}
+
+/// Puts pairs in order. Many of them are first sorted into one group for each first number, all of
+/// which are below `most`.
+fn in_order(mut pairs: Vec<(u32, u32)>, most: usize) -> Vec<(u32, u32)> {
+    if pairs.len() < most / 8 {
+        pairs.sort_unstable();
+        return pairs;
+    }
+    let mut begins = vec![0_usize; most + 1];
+    for &(first, _) in &pairs {
+        begins[first as usize + 1] += 1;
+    }
+    for i in 0..most {
+        begins[i + 1] += begins[i];
+    }
+    let mut sorted = vec![(0, 0); pairs.len()];
+    let mut next = begins.clone();
+    for pair in pairs {
+        let at = &mut next[pair.0 as usize];
+        sorted[*at] = pair;
+        *at += 1;
+    }
+    for group in begins.windows(2).filter(|g| g[1] - g[0] > 1) {
+        sorted[group[0]..group[1]].sort_unstable();
+    }
+    sorted
 }
