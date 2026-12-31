@@ -847,7 +847,9 @@ fn again<W: Wide>(
                 return Some(None);
             }
             let (least, flat) = on_front(t, hull, corner, work, out)?;
-            let beside = gap < least - BESIDE;
+            // What slides over slopes has corners below the plane of a triangle all the time, but these
+            // are over the next one. Three times as much finds what tips over as well, and searches less.
+            let beside = gap < least - 3.0 * BESIDE;
             (steady(Some(least)) && !beside).then_some(Some(Touch {
                 flat,
                 apart: gap,
