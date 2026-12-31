@@ -339,7 +339,7 @@ pub fn unit(q: Quat) -> Quat {
 
 /// Any direction square to the unit vector `n`, and the one square to both. `n`, the first and the
 /// second are right-handed. The same for the same `n` always.
-#[inline]
+#[inline(always)]
 pub fn square(n: Vec3) -> (Vec3, Vec3) {
     // One of the components is at least 1/√3.
     let first = if n.x.abs() >= 0.57735 || n.y.abs() >= 0.57735 {
