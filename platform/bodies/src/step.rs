@@ -68,7 +68,8 @@ impl Step {
         let per_h = if h > 0.0 { 1.0 / h } else { 0.0 };
         // Stiffer than the substeps can follow would shake.
         let hertz = 30f32.min(0.125 * per_h);
-        // Box3D uses 60 Hz / damping 2 at 4 substeps and scales up to 0.25 / h with more substeps.
+        // Box3D uses 60 Hz at 4 substeps and scales up to 0.25 / h with more substeps; damping 3
+        // keeps mass ~0.92 close to fixed contacts without over-driving thin limbs.
         let joint_hertz = 120f32.min(0.25 * per_h);
         Self {
             dt,
@@ -78,7 +79,7 @@ impl Step {
             gravity,
             contact: Soft::new(hertz, 10.0, h),
             fixed: Soft::new(2.0 * hertz, 5.0, h),
-            joint: Soft::new(joint_hertz, 2.0, h),
+            joint: Soft::new(joint_hertz, 3.0, h),
             part_speed: 3.0,
         }
     }

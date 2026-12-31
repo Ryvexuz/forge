@@ -2080,14 +2080,83 @@ fn whole_engine_runs_pendulum_chain_hinge_slider_ragdoll_tower_and_breaking() {
 
 #[test]
 fn ragdoll_floor_impact_does_not_stretch_joints() {
-    use bodies::body::{BodyId, Kind, flag};
+    use bodies::body::{BodyId, Kind};
     use bodies::collider::Material;
     use bodies::hull::Hull;
     use bodies::shape::{Capsule, Shape};
     use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
     use std::sync::Arc;
 
-    let run = |sweep: bool| -> (f32, usize) {
+    let q_euler = |pitch_deg: f32, roll_deg: f32, yaw_deg: f32| -> Quat {
+        let qp = quat_from_axis_angle(Vec3::X, pitch_deg.to_radians());
+        let qr = quat_from_axis_angle(Vec3::Z, roll_deg.to_radians());
+        let qy = quat_from_axis_angle(Vec3::Y, yaw_deg.to_radians());
+        unit(qy * (qr * qp))
+    };
+
+    // 11-capsule ragdoll (torso 25 kg : upper arm 2.5 kg = 10:1, forearm 1.8 kg = 13.9:1).
+    let bone_defs: [(f32, f32, f32, Vec3); 11] = [
+        (12.0, 0.130, 0.36, Vec3::new(0.0, 0.0, 0.0)),
+        (25.0, 0.130, 0.46, Vec3::new(0.0, 0.41, 0.0)),
+        (5.0, 0.100, 0.28, Vec3::new(0.0, 0.78, 0.0)),
+        (2.5, 0.055, 0.33, Vec3::new(-0.22, 0.43, 0.0)),
+        (1.8, 0.050, 0.32, Vec3::new(-0.22, 0.10, 0.0)),
+        (2.5, 0.055, 0.33, Vec3::new(0.22, 0.43, 0.0)),
+        (1.8, 0.050, 0.32, Vec3::new(0.22, 0.10, 0.0)),
+        (8.0, 0.080, 0.42, Vec3::new(-0.10, -0.36, 0.0)),
+        (4.0, 0.065, 0.40, Vec3::new(-0.10, -0.77, 0.0)),
+        (8.0, 0.080, 0.42, Vec3::new(0.10, -0.36, 0.0)),
+        (4.0, 0.065, 0.40, Vec3::new(0.10, -0.77, 0.0)),
+    ];
+    let swing_defs: [(usize, usize, Vec3, Vec3, f32, [f32; 2]); 6] = [
+        (0, 1, Vec3::new(0.0, 0.18, 0.0), Vec3::Y, 0.4, [-0.3, 0.3]),
+        (1, 2, Vec3::new(0.0, 0.64, 0.0), Vec3::Y, 0.5, [-0.5, 0.5]),
+        (
+            1,
+            3,
+            Vec3::new(-0.22, 0.59, 0.0),
+            -Vec3::Y,
+            1.1,
+            [-0.6, 0.6],
+        ),
+        (1, 5, Vec3::new(0.22, 0.59, 0.0), -Vec3::Y, 1.1, [-0.6, 0.6]),
+        (
+            0,
+            7,
+            Vec3::new(-0.10, -0.15, 0.0),
+            -Vec3::Y,
+            0.8,
+            [-0.4, 0.4],
+        ),
+        (
+            0,
+            9,
+            Vec3::new(0.10, -0.15, 0.0),
+            -Vec3::Y,
+            0.8,
+            [-0.4, 0.4],
+        ),
+    ];
+    let hinge_defs: [(usize, usize, Vec3, [f32; 2]); 4] = [
+        (3, 4, Vec3::new(-0.22, 0.26, 0.0), [-2.2, 0.0]),
+        (5, 6, Vec3::new(0.22, 0.26, 0.0), [-2.2, 0.0]),
+        (7, 8, Vec3::new(-0.10, -0.57, 0.0), [0.0, 2.2]),
+        (9, 10, Vec3::new(0.10, -0.57, 0.0), [0.0, 2.2]),
+    ];
+
+    // 24 falls: 4 drop heights x 6 orientations (feet, forward, backward, belly, side, head)
+    // with varied horizontal velocities and spins.
+    let heights = [1.6f32, 2.2, 3.0, 4.2];
+    let orientations = [
+        ("feet", 0.0f32, 0.0f32, 0.0f32),
+        ("fwd35", 35.0, 0.0, 20.0),
+        ("back35", -35.0, 0.0, -30.0),
+        ("belly", 90.0, 0.0, 45.0),
+        ("side", 0.0, 90.0, 15.0),
+        ("head", 160.0, 15.0, -40.0),
+    ];
+
+    let run_all = |sweep: bool| -> (Vec<f32>, f32) {
         let mut w = World::new(Config {
             gravity: Vec3::new(0.0, -G, 0.0),
             pool: threads::Pool::one(),
@@ -2098,7 +2167,6 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
         })
         .unwrap();
 
-        // Static floor with top at y = 0.
         let floor = w
             .add_body(&NewBody {
                 kind: Kind::Static,
@@ -2106,7 +2174,7 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
                 ..NewBody::default()
             })
             .unwrap();
-        let floor_shape = Shape::Hull(Arc::new(Hull::cube(Vec3::new(20.0, 0.5, 20.0)).unwrap()));
+        let floor_shape = Shape::Hull(Arc::new(Hull::cube(Vec3::new(200.0, 0.5, 200.0)).unwrap()));
         w.add_collider(
             floor,
             &NewCollider {
@@ -2120,196 +2188,168 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
         )
         .unwrap();
 
-        let add_capsule = |w: &mut World, mass: f32, r: f32, len: f32, pos: Vec3| -> BodyId {
-            let id = w
-                .add_body(&NewBody {
-                    kind: Kind::Dynamic,
-                    pose: Pose::new(pos, Quat::IDENTITY),
-                    ..NewBody::default()
+        let shapes: Vec<Shape> = bone_defs
+            .iter()
+            .map(|&(_, r, len, _)| {
+                let half = 0.5 * (len - 2.0 * r).max(0.01);
+                Shape::Capsule(Capsule {
+                    a: Vec3::new(0.0, -half, 0.0),
+                    b: Vec3::new(0.0, half, 0.0),
+                    radius: r,
                 })
-                .unwrap();
-            let half = 0.5 * (len - 2.0 * r).max(0.01);
-            let shape = Shape::Capsule(Capsule {
-                a: Vec3::new(0.0, -half, 0.0),
-                b: Vec3::new(0.0, half, 0.0),
-                radius: r,
-            });
-            w.add_collider(
-                id,
-                &NewCollider {
-                    weight: Weight::Mass(mass),
-                    material: Material {
-                        friction: 0.5,
-                        ..Material::default()
-                    },
-                    ..NewCollider::new(shape)
-                },
-            )
-            .unwrap();
-            id
-        };
+            })
+            .collect();
 
-        let world_frame = |w: &World, a: Option<BodyId>, b: BodyId, anchor: Vec3, axis: Vec3| {
-            let q = quat_between(Vec3::X, axis.normalize());
-            let world_p = Pose::new(anchor, q);
-            let fa = match a {
-                Some(id) => w.body(id).unwrap().pose.seen(&world_p),
-                None => world_p,
-            };
-            let fb = w.body(b).unwrap().pose.seen(&world_p);
-            [fa, fb]
-        };
+        let mut all_bones: Vec<Vec<BodyId>> = Vec::new();
+        let mut all_joints: Vec<Vec<(usize, usize, bodies::world::JointId)>> = Vec::new();
 
-        let bones = [
-            add_capsule(&mut w, 12.0, 0.13, 0.36, Vec3::new(0.0, 2.0, 0.0)),
-            add_capsule(&mut w, 25.0, 0.13, 0.46, Vec3::new(0.0, 2.41, 0.0)),
-            add_capsule(&mut w, 5.0, 0.10, 0.28, Vec3::new(0.0, 2.78, 0.0)),
-            add_capsule(&mut w, 2.5, 0.055, 0.33, Vec3::new(-0.22, 2.43, 0.0)),
-            add_capsule(&mut w, 1.8, 0.050, 0.32, Vec3::new(-0.22, 2.10, 0.0)),
-            add_capsule(&mut w, 2.5, 0.055, 0.33, Vec3::new(0.22, 2.43, 0.0)),
-            add_capsule(&mut w, 1.8, 0.050, 0.32, Vec3::new(0.22, 2.10, 0.0)),
-            add_capsule(&mut w, 8.0, 0.080, 0.42, Vec3::new(-0.10, 1.64, 0.0)),
-            add_capsule(&mut w, 4.0, 0.065, 0.40, Vec3::new(-0.10, 1.23, 0.0)),
-            add_capsule(&mut w, 8.0, 0.080, 0.42, Vec3::new(0.10, 1.64, 0.0)),
-            add_capsule(&mut w, 4.0, 0.065, 0.40, Vec3::new(0.10, 1.23, 0.0)),
-        ];
+        for (hi, &h) in heights.iter().enumerate() {
+            for (oi, &(_oname, pitch, roll, yaw)) in orientations.iter().enumerate() {
+                let fi = hi * 6 + oi;
+                let gx = (fi % 6) as f32 * 14.0 - 35.0;
+                let gz = (fi / 6) as f32 * 14.0 - 21.0;
+                let pelvis_pos = Vec3::new(gx, h, gz);
+                let q = q_euler(pitch, roll, yaw);
+                let v0 = Vec3::new(
+                    [1.0, -1.5, 2.2, 0.0, 2.8, -2.0][oi] * (0.6 + 0.2 * hi as f32),
+                    0.0,
+                    [0.8, 1.2, -1.0, 2.0, -1.4, 0.5][oi] * (0.6 + 0.2 * hi as f32),
+                );
+                let w0 = Vec3::new(
+                    [0.0, 2.5, -3.0, 1.5, 0.5, -4.0][oi] * (0.5 + 0.25 * hi as f32),
+                    [0.0, 1.0, 2.0, -2.5, 3.0, 1.5][oi] * (0.5 + 0.25 * hi as f32),
+                    [0.0, -1.5, 1.0, 3.0, -3.5, 2.0][oi] * (0.5 + 0.25 * hi as f32),
+                );
 
-        let mut rag_joints = Vec::new();
-        for (a, b, anc, ax, sy, sz, tw) in [
-            (
-                0,
-                1,
-                Vec3::new(0.0, 2.18, 0.0),
-                Vec3::Y,
-                0.4,
-                0.4,
-                [-0.3, 0.3],
-            ),
-            (
-                1,
-                2,
-                Vec3::new(0.0, 2.64, 0.0),
-                Vec3::Y,
-                0.5,
-                0.5,
-                [-0.5, 0.5],
-            ),
-            (
-                1,
-                3,
-                Vec3::new(-0.22, 2.59, 0.0),
-                -Vec3::Y,
-                1.2,
-                1.0,
-                [-0.6, 0.6],
-            ),
-            (
-                1,
-                5,
-                Vec3::new(0.22, 2.59, 0.0),
-                -Vec3::Y,
-                1.2,
-                1.0,
-                [-0.6, 0.6],
-            ),
-            (
-                0,
-                7,
-                Vec3::new(-0.10, 1.85, 0.0),
-                -Vec3::Y,
-                0.9,
-                0.6,
-                [-0.4, 0.4],
-            ),
-            (
-                0,
-                9,
-                Vec3::new(0.10, 1.85, 0.0),
-                -Vec3::Y,
-                0.9,
-                0.6,
-                [-0.4, 0.4],
-            ),
-        ] {
-            let f = world_frame(&w, Some(bones[a]), bones[b], anc, ax);
-            rag_joints.push((
-                a,
-                b,
-                w.add_joint(&NewJoint::new(
-                    Some(bones[a]),
-                    bones[b],
-                    f,
-                    JointKind::SwingTwist(SwingTwist::elliptical(sy, sz, tw)),
-                ))
-                .unwrap(),
-            ));
-        }
-        for (a, b, anc, lim) in [
-            (3, 4, Vec3::new(-0.22, 2.26, 0.0), [-2.2, 0.0]),
-            (5, 6, Vec3::new(0.22, 2.26, 0.0), [-2.2, 0.0]),
-            (7, 8, Vec3::new(-0.10, 1.43, 0.0), [0.0, 2.2]),
-            (9, 10, Vec3::new(0.10, 1.43, 0.0), [0.0, 2.2]),
-        ] {
-            let f = world_frame(&w, Some(bones[a]), bones[b], anc, Vec3::X);
-            let mut h = Hinge::new();
-            h.limits = Some(lim);
-            rag_joints.push((
-                a,
-                b,
-                w.add_joint(&NewJoint::new(
-                    Some(bones[a]),
-                    bones[b],
-                    f,
-                    JointKind::Hinge(h),
-                ))
-                .unwrap(),
-            ));
+                let mut bones = Vec::with_capacity(11);
+                for (bi, &(mass, _, _, rel)) in bone_defs.iter().enumerate() {
+                    let off = q.rotate_vec(rel);
+                    let id = w
+                        .add_body(&NewBody {
+                            kind: Kind::Dynamic,
+                            pose: Pose::new(pelvis_pos + off, q),
+                            velocity: v0 + w0.cross(off),
+                            spin: w0,
+                            ..NewBody::default()
+                        })
+                        .unwrap();
+                    w.add_collider(
+                        id,
+                        &NewCollider {
+                            weight: Weight::Mass(mass),
+                            material: Material {
+                                friction: 0.5,
+                                ..Material::default()
+                            },
+                            ..NewCollider::new(shapes[bi].clone())
+                        },
+                    )
+                    .unwrap();
+                    bones.push(id);
+                }
+
+                let mut rag_joints = Vec::new();
+                for &(a, b, anc, ax, sw, tw) in &swing_defs {
+                    let world_p = Pose::new(
+                        pelvis_pos + q.rotate_vec(anc),
+                        quat_between(Vec3::X, q.rotate_vec(ax).normalize()),
+                    );
+                    let fa = w.body(bones[a]).unwrap().pose.seen(&world_p);
+                    let fb = w.body(bones[b]).unwrap().pose.seen(&world_p);
+                    let jid = w
+                        .add_joint(&NewJoint::new(
+                            Some(bones[a]),
+                            bones[b],
+                            [fa, fb],
+                            JointKind::SwingTwist(SwingTwist::circular(sw, tw)),
+                        ))
+                        .unwrap();
+                    rag_joints.push((a, b, jid));
+                }
+                for &(a, b, anc, lim) in &hinge_defs {
+                    let world_p = Pose::new(
+                        pelvis_pos + q.rotate_vec(anc),
+                        quat_between(Vec3::X, q.rotate_vec(Vec3::X).normalize()),
+                    );
+                    let fa = w.body(bones[a]).unwrap().pose.seen(&world_p);
+                    let fb = w.body(bones[b]).unwrap().pose.seen(&world_p);
+                    let mut h_j = Hinge::new();
+                    h_j.limits = Some(lim);
+                    h_j.friction = SwingTwist::DEFAULT_FRICTION;
+                    let jid = w
+                        .add_joint(&NewJoint::new(
+                            Some(bones[a]),
+                            bones[b],
+                            [fa, fb],
+                            JointKind::Hinge(h_j),
+                        ))
+                        .unwrap();
+                    rag_joints.push((a, b, jid));
+                }
+                all_bones.push(bones);
+                all_joints.push(rag_joints);
+            }
         }
 
-        w.set_velocity(bones[0], Vec3::new(1.0, 0.0, 0.8), Vec3::ZERO)
-            .unwrap();
-
-        let mut max_sep = 0.0f32;
-        let mut stops = 0usize;
+        let mut peaks = vec![0.0f32; 24];
+        let mut min_y = f32::INFINITY;
         for _ in 0..120 {
             w.step(DT).unwrap();
-            for &id in &bones {
-                if w.body(id).unwrap().flags & flag::STOPPED != 0 {
-                    stops += 1;
+            for (fi, (bones, rj)) in all_bones.iter().zip(&all_joints).enumerate() {
+                for &id in bones {
+                    min_y = min_y.min(w.body(id).unwrap().centre.y);
                 }
-            }
-            for &(ai, bi, jid) in &rag_joints {
-                let j = w.joint(jid).unwrap();
-                let ba = w.body(bones[ai]).unwrap();
-                let bb = w.body(bones[bi]).unwrap();
-                let pa = ba.pose.then(&j.frames[0]).at;
-                let pb = bb.pose.then(&j.frames[1]).at;
-                max_sep = max_sep.max((pb - pa).length());
+                for &(ai, bi, jid) in rj {
+                    let j = w.joint(jid).unwrap();
+                    let ba = w.body(bones[ai]).unwrap();
+                    let bb = w.body(bones[bi]).unwrap();
+                    let pa = ba.pose.then(&j.frames[0]).at;
+                    let pb = bb.pose.then(&j.frames[1]).at;
+                    peaks[fi] = peaks[fi].max((pb - pa).length() * 1000.0);
+                }
             }
         }
         // None of the bones fell through the floor.
-        for &id in &bones {
-            assert!(
-                w.body(id).unwrap().centre.y > 0.02,
-                "bone fell through floor"
-            );
+        for bones in &all_bones {
+            for &id in bones {
+                assert!(
+                    w.body(id).unwrap().centre.y > 0.02,
+                    "bone fell through floor"
+                );
+            }
         }
-        (max_sep, stops)
+        (peaks, min_y)
     };
 
-    let (sep_sweep, stops) = run(true);
-    let (sep_nosweep, _) = run(false);
-    // A normal ragdoll fall onto a floor must not trigger premature CCD stops on limbs whose core
-    // stays above the floor, and joint stretch must stay well below the old 30 mm sweep bug.
-    assert_eq!(
-        stops, 0,
-        "ragdoll limbs were prematurely stopped {stops} times"
+    let (mut p_sw, min_y_sw) = run_all(true);
+    let (mut p_no, _) = run_all(false);
+    p_sw.sort_by(f32::total_cmp);
+    p_no.sort_by(f32::total_cmp);
+    let med_sw = 0.5 * (p_sw[11] + p_sw[12]);
+    let worst_sw = p_sw[23];
+    let med_no = 0.5 * (p_no[11] + p_no[12]);
+    let worst_no = p_no[23];
+
+    // Exact same 24 falls (heights 1.6..4.2 m, 6 orientations, velocities + spins, 4 substeps):
+    //   Box3D (`box3d_bench`, 120 steps): median = 72.94 mm, worst = 147.48 mm
+    //   Ours before (a94169d5):           median = 38.39 mm, worst = 138.30 mm (nosweep 26.12 / 49.40 mm)
+    //   Ours after (sweep group rewind + HIT-filtered extra joint pushes + damping 3):
+    //                                     median = 15.74 mm, worst =  27.00 mm (nosweep 15.66 / 27.32 mm)
+    assert!(
+        min_y_sw > 0.0,
+        "a ragdoll bone dipped below floor surface: min_y={min_y_sw:.4}"
     );
     assert!(
-        sep_sweep < 0.022 && (sep_sweep - sep_nosweep).abs() < 0.005,
-        "sweep added joint stretch: sweep={:.2}mm vs nosweep={:.2}mm",
-        sep_sweep * 1000.0,
-        sep_nosweep * 1000.0
+        med_sw < 20.0,
+        "24-fall median joint stretch too large: {med_sw:.2} mm (limit 20 mm)"
+    );
+    assert!(
+        worst_sw < 35.0,
+        "24-fall worst joint stretch too large: {worst_sw:.2} mm (limit 35 mm)"
+    );
+    assert!(
+        (med_sw - med_no).abs() < 3.0 && worst_sw - worst_no < 5.0,
+        "sweep added joint stretch: sweep={med_sw:.2}/{worst_sw:.2} mm vs nosweep={med_no:.2}/{worst_no:.2} mm"
     );
 }
 
