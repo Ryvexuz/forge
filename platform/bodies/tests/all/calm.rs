@@ -243,6 +243,77 @@ fn a_ball_bounces_to_the_height_it_should() {
     }
 }
 
+#[test]
+fn slow_things_bounce_too() {
+    // A billiard ball meets one at rest: with a bounce of 0.95 that one leaves with 0.975 of the speed.
+    for (speed, start) in [0.02f32, 0.1, 0.5, 0.9, 2.0]
+        .into_iter()
+        .flat_map(|speed| (0..4).map(move |start| (speed, start as f32)))
+    {
+        let mut world = World::new(Config {
+            gravity: Vec3::ZERO,
+            sleep: false,
+            ..Config::default()
+        })
+        .expect("a world");
+        let smooth = of(0.05, 0.95);
+        let far = 0.0572 + (3.3 + 0.27 * start) * speed / 60.0;
+        let comes = NewBody {
+            velocity: v(speed, 0.0, 0.0),
+            ..dynamic(at(-far, 0.0, 0.0))
+        };
+        put(&mut world, &comes, ball(0.0286), smooth, 0.17);
+        let rests = dynamic(at(0.0, 0.0, 0.0));
+        let struck = put(&mut world, &rests, ball(0.0286), smooth, 0.17);
+        steps(&mut world, 12);
+        let leaves = world.body(struck).expect("it is there").velocity.x / speed;
+        assert!((leaves - 0.975).abs() < 0.01, "{speed} {start}: {leaves}");
+    }
+    // Where in its step a ball lands decides how much of so small a height is lost.
+    for (fall, start) in [0.02f32, 0.04, 0.06, 0.1]
+        .into_iter()
+        .flat_map(|fall| (0..8).map(move |start| (fall, start as f32)))
+    {
+        let mut world = restless();
+        ground(&mut world, of(0.5, 1.0));
+        let fall = fall * (1.0 + 0.04 * start);
+        let body = dynamic(at(0.0, 0.1 + fall, 0.0));
+        let ball = put(&mut world, &body, ball(0.1), of(0.5, 1.0), 1.0);
+        let comes_back = (0..60).any(|_| {
+            steps(&mut world, 1);
+            world.body(ball).expect("it is there").velocity.y > 0.0
+        });
+        assert!(comes_back, "{fall}: it stays down");
+        let mut highest = 0.0f32;
+        for _ in 0..12 {
+            highest = highest.max(height(&world, ball) - 0.1);
+            steps(&mut world, 1);
+        }
+        let part = highest / fall;
+        assert!((0.5..1.05).contains(&part), "{fall}: {part} of the height");
+    }
+}
+
+#[test]
+fn a_tower_of_bouncy_boxes_comes_to_rest() {
+    for start in 0..4 {
+        let mut world = world();
+        ground(&mut world, of(0.5, 1.0));
+        let boxes: Vec<BodyId> = (0..10)
+            .map(|i| {
+                let aside = 0.004 * ((i * 7 + start * 3) % 5) as f32 - 0.008;
+                let body = dynamic(at(aside, 0.252 + 0.502 * i as f32, -aside));
+                let shape = cube(Vec3::splat(0.25));
+                put(&mut world, &body, shape, of(0.5, 1.0), 1.0)
+            })
+            .collect();
+        steps(&mut world, 240);
+        assert_eq!(world.awake().count(), 0, "{start}");
+        let top = height(&world, boxes[9]);
+        assert!((top - 4.75).abs() < 0.03, "{start}: {top}");
+    }
+}
+
 /// Momentum and momentum of turning about the origin.
 fn motion(world: &World) -> (Vec3, Vec3, f32) {
     let mut sum = (Vec3::ZERO, Vec3::ZERO, 0.0);

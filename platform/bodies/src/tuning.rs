@@ -58,8 +58,9 @@ pub const CLOSING_TURN: f32 = 0.1;
 /// Joints of what was put somewhere are closed by moving if they are open further than this, or a tenth
 /// of what hangs on them.
 pub const JUMP_WAY: f32 = 0.1;
-/// Slower impacts than this do not bounce.
-pub const BOUNCE_SPEED: f32 = 1.0;
+/// Slower impacts than this do not bounce. Heaps of bouncy things come to rest as soon with 0 as with 1 m/s,
+/// so it only keeps numbers that are too small to see from being worked on.
+pub const BOUNCE_SPEED: f32 = 0.01;
 /// Slow is what moves less than so many times the speed below which it sleeps. With less, pushing apart
 /// what was found to be deep would make it fast again, it would sink back unseen, and so on: of
 /// 192 heaps eight took more than ten seconds to rest, instead of one.
