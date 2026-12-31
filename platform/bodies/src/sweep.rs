@@ -792,13 +792,19 @@ pub fn stop_fast<'s>(
         }
     }
     for group in &groups.all {
-        let lifted = group.lift != Vec3::ZERO;
+        let len = group.lift.length();
+        let lifted = len > 0.0;
         let members = &groups.members[group.members.clone()];
         if lifted {
+            let dir = group.lift * (1.0 / len);
             for &body in members {
                 let body = &mut bodies[body as usize];
                 body.pose.at += group.lift;
                 body.centre += group.lift;
+                let enters = body.velocity.dot(dir);
+                if enters < 0.0 {
+                    body.velocity -= dir * enters;
+                }
             }
         }
         if lifted || group.part <= 1.0 {
