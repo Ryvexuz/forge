@@ -366,3 +366,67 @@ fn ground_put_moved_and_taken_between_steps_holds_as_it_is_then() {
     let y = reach(&mut w, 5);
     assert!(y < -20.0, "taken: {y}");
 }
+
+/// Coins, cards and panes can be added, or made by scaling, and lie on every kind of ground where they
+/// should: neither sunk into it nor seen above it.
+#[test]
+fn what_is_as_thin_as_paper_works_and_lies_on_the_ground() {
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for i in 0..11u32 {
+        for j in 0..11u32 {
+            points.push(v(i as f32 - 5.0, 0.0, j as f32 - 5.0));
+            if i < 10 && j < 10 {
+                let a = i * 11 + j;
+                triangles.extend([[a, a + 1, a + 11], [a + 1, a + 12, a + 11]]);
+            }
+        }
+    }
+    let mesh = Shape::TriMesh {
+        vertices: points,
+        indices: triangles,
+    };
+    let heights = Shape::Heightfield {
+        heights: vec![0.0; 121],
+        columns: 11,
+        size: v(10.0, 1.0, 10.0),
+    };
+    let floors = [
+        ("block", cube(v(10.0, 2.0, 10.0)), -1.0),
+        ("pane", cube(v(10.0, 0.001, 10.0)), -0.0005),
+        ("mesh", mesh, 0.0),
+        ("heights", heights, 0.0),
+    ];
+    let coin = Shape::Cylinder {
+        radius: 0.012,
+        height: 0.001,
+    };
+    // Its thickness, and by how much it is made thinner once it lies there.
+    let things = [
+        ("coin", coin, 0.001, 1.0),
+        ("card", cube(v(0.063, 0.0003, 0.088)), 0.0003, 1.0),
+        ("pane", cube(v(1.0, 0.001, 1.0)), 0.001, 1.0),
+        ("pressed box", cube(v(0.4, 0.4, 0.4)), 0.4, 0.00075),
+    ];
+    for (ground, floor, middle) in &floors {
+        for (name, shape, thick, scale) in &things {
+            for start in 0..12 {
+                let part = start as f32;
+                let mut w = world();
+                w.add(1, &fixed(floor.clone(), v(0.0, *middle, 0.0)))
+                    .unwrap();
+                let at = v(0.11 * part, 0.6 * thick + 0.02 * part, 0.07 * part);
+                let mut spec = dynamic(shape.clone(), 0.05, at);
+                spec.transform.rotation = Quat::from_axis_angle(Vec3::Y, 0.2 * part);
+                spec.velocity = v(0.0, -0.5 * part, 0.0);
+                w.add(2, &spec).unwrap();
+                run(&mut w, 2.0);
+                w.set_scale(2, v(1.0, *scale, 1.0)).unwrap();
+                run(&mut w, 2.0);
+                let under = w.body(2).unwrap().transform.translation.y - 0.5 * thick * scale;
+                let good = (-0.0005..0.0005).contains(&under);
+                assert!(good, "{name} on {ground}, start {start}: {under} m above");
+            }
+        }
+    }
+}

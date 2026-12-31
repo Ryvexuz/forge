@@ -759,6 +759,7 @@ impl World {
         if let Some(character) = self.characters.get_mut(&id) {
             character.land_afresh();
         }
+        self.wake_vehicles_on(id);
         Ok(())
     }
 
@@ -847,6 +848,7 @@ impl World {
             entity.scale = scale;
         }
         self.volumes.remove(&id);
+        self.wake_vehicles_on(id);
         Ok(())
     }
 

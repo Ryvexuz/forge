@@ -287,6 +287,18 @@ impl World {
         })
     }
 
+    /// Wakes the vehicles whose wheels stand on what was just moved or changed. Only their wheels feel
+    /// it, so the engine does not know.
+    pub(crate) fn wake_vehicles_on(&mut self, ground: Id) {
+        let stands = |wheel: &Wheel| wheel.ground.as_ref().is_some_and(|on| on.id == ground);
+        let stand =
+            |(id, vehicle): (&Id, &Vehicle)| vehicle.wheels.iter().any(stands).then_some(*id);
+        let above: Vec<Id> = self.vehicles.iter().filter_map(stand).collect();
+        for id in above {
+            self.wake(id);
+        }
+    }
+
     pub(crate) fn step_vehicles(&mut self, dt: f32) {
         let mut vehicles = std::mem::take(&mut self.vehicles);
         for (id, vehicle) in &mut vehicles {

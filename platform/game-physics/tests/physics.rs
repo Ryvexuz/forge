@@ -1450,6 +1450,65 @@ fn a_parked_vehicle_sleeps_until_its_ground_moves() {
     assert!(at(&w, 10).y < stood - 1.0);
 }
 
+/// What stands on a fixed floor wakes when the floor is changed under it: a car, which only feels it with
+/// its wheels, as well as a box.
+#[test]
+fn sleepers_wake_when_the_fixed_floor_under_them_changes() {
+    type Change = fn(&mut World);
+    let changes: [(&str, f32, Change); 6] = [
+        ("moved away", -5.0, |w| {
+            w.teleport(1, v(200.0, -1.0, 0.0), Quat::IDENTITY).unwrap()
+        }),
+        ("put lower", -1.0, |w| {
+            w.set_transform(1, v(-10.0, -2.0, 0.0), Quat::IDENTITY)
+                .unwrap()
+        }),
+        ("put higher", 0.1, |w| {
+            w.teleport(1, v(-10.0, -0.9, 0.0), Quat::IDENTITY).unwrap()
+        }),
+        ("narrower", -5.0, |w| {
+            w.set_scale(1, v(0.01, 1.0, 0.01)).unwrap()
+        }),
+        ("lower", -0.5, |w| w.set_scale(1, v(1.0, 0.5, 1.0)).unwrap()),
+        ("gone", -5.0, |w| w.remove(1).unwrap()),
+    ];
+    for start in 0..4 {
+        for (name, sinks, change) in changes {
+            let mut w = world();
+            w.add(1, &fixed(cube(v(40.0, 2.0, 40.0)), v(-10.0, -1.0, 0.0)))
+                .unwrap();
+            car(&mut w);
+            let aside = 0.13 * start as f32;
+            w.teleport(10, v(aside, 0.9, -aside), Quat::IDENTITY)
+                .unwrap();
+            let brake = VehicleInput {
+                brake: 1.0,
+                ..VehicleInput::default()
+            };
+            w.drive(10, brake).unwrap();
+            w.add(
+                11,
+                &dynamic(cube(v(0.5, 0.5, 0.5)), 5.0, v(4.0 + aside, 0.26, 2.0)),
+            )
+            .unwrap();
+            run(&mut w, 4.0);
+            let stood = [10, 11].map(|id| {
+                assert!(w.body(id).unwrap().sleeping, "{name} {start}: {id}");
+                at(&w, id).y
+            });
+            change(&mut w);
+            run(&mut w, 1.5);
+            for (id, stood) in [10, 11].into_iter().zip(stood) {
+                let sank = at(&w, id).y - stood;
+                match sinks < -4.0 {
+                    true => assert!(sank < sinks, "{name} {start}: {id} went {sank}"),
+                    false => close(sank, sinks, 0.03),
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_low_centre_of_mass_rights_what_stands_on_a_round_foot() {
     // Two balls lie on their side. One has its weight near its bottom.
