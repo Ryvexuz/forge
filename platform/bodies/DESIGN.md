@@ -219,6 +219,9 @@ them, and what players could walk through after one blast may need a second one.
 - Inertia is scaled to numbers near one before it is inverted (`math::near_one`): a turn weighs with the
   fifth power of the size, 1e-11 for a grain and 1e13 for a ship, and a determinant of three of them
   leaves what `f32` can hold.
+- A joint closes at 15 m/s at most, and more slowly if that turns one of the two by more than a tenth of a
+  radian in a substep: what it pushes over a long way is not all taken back, and what is left is energy from
+  nowhere. So what hangs on something that is put elsewhere is put there with it (`world/jumps.rs`).
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
@@ -240,7 +243,7 @@ them, and what players could walk through after one blast may need a second one.
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
 hulls of twelve sides or more about one line. Turning about that goes nowhere, so nothing limits it but
 the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quarter turn in a substep
-(`MOST_TURN`), 377 radians per second as games step, and an eighth in a step for what has joints.
+(`MOST_TURN`), 377 radians per second as games step.
 
 - The arms of a contact stay as they were when the step began, which is right for all that turns
   little. What turns more than `FAR_TURN` in a substep gets its inertia and its arms worked out anew in

@@ -15,6 +15,7 @@ mod ghosts;
 mod hanging;
 mod heaps;
 mod joints;
+mod jumps;
 mod limbs;
 mod rolling;
 mod scenes;

@@ -146,6 +146,7 @@ impl World {
         self.events.append(&mut self.waiting);
 
         self.set_off(dt);
+        self.follow();
         self.find_pairs(team);
         self.times.pairs = clock.lap();
         self.collide(dt, team, &mut scratch);

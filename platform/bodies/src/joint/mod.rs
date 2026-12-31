@@ -18,6 +18,7 @@ use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::math::{Mat3, Pose, Quat, SINGULAR, Vec3, invert_or_zero, near_one, skew, unit};
 use crate::step::{Soft, Step};
+use crate::tuning::{CLOSING_SPEED, CLOSING_TURN};
 
 pub use ball::Ball;
 pub use coupled::{Gear, Pulley, RackAndPinion};
@@ -223,6 +224,8 @@ pub(crate) struct Common {
     pub soft: Soft,
     /// Last measured joint coordinate (hinge angle, slider travel, distance length).
     pub position: f32,
+    /// Fastest spin of the two.
+    pub spins: f32,
     /// True when neither body can rotate about any axis.
     pub fixed_rotation: bool,
     /// True when either dynamic body has at least one locked linear axis.
@@ -243,6 +246,7 @@ impl Default for Common {
             q_b: Quat::IDENTITY,
             soft: Soft::RIGID,
             position: 0.0,
+            spins: 0.0,
             fixed_rotation: true,
             linear_locked: false,
         }
@@ -326,6 +330,11 @@ impl Joint {
     /// Reads the bodies' poses and masses once per step, before substeps begin.
     pub fn prepare(&mut self, a: &Body, b: &Body, step: &Step) {
         self.common = Common::prepare(a, b, &self.frames, self.softness, step);
+        // A fixed joint is moved first.
+        if !matches!(self.kind, JointKind::Fixed(_)) {
+            let open = self.kind.open(self.common.apart(), self.common.q_a);
+            self.common.ease(open, step);
+        }
         match &mut self.kind {
             JointKind::Fixed(j) => j.prepare(&mut self.common, step),
             JointKind::Ball(j) => j.prepare(&self.common, step),
@@ -553,6 +562,53 @@ impl Joint {
 }
 
 impl JointKind {
+    /// How much of the way `apart` from the end on the first to that on the second must not be, for a
+    /// frame on the first that is turned like this.
+    pub(crate) fn open(&self, apart: Vec3, turn: Quat) -> Vec3 {
+        let beyond = |at: f32, [low, high]: [f32; 2]| at - at.min(high).max(low);
+        match self {
+            JointKind::Ball(_) | JointKind::Hinge(_) | JointKind::SwingTwist(_) => apart,
+            JointKind::Fixed(j) if j.linear_hertz == 0.0 => apart,
+            JointKind::Slider(j) => {
+                let axis = turn.rotate_vec(Vec3::X);
+                let along = apart.dot(axis);
+                let limits = j.limits.unwrap_or([f32::NEG_INFINITY, f32::INFINITY]);
+                apart - axis * (along - beyond(along, limits))
+            }
+            JointKind::Distance(j) => {
+                let long = apart.length();
+                let rod = j.spring.is_none().then_some([j.length; 2]);
+                match j.limits.or(rod) {
+                    Some(limits) if long > 0.0 => apart * (beyond(long, limits) / long),
+                    _ => Vec3::ZERO,
+                }
+            }
+            JointKind::Free(j) => {
+                let axes = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| turn.rotate_vec(axis));
+                let mut open = Vec3::ZERO;
+                for (axis, motion) in axes.into_iter().zip(&j.linear) {
+                    let limits = match *motion {
+                        AxisMotion::Free => continue,
+                        AxisMotion::Locked => [0.0; 2],
+                        AxisMotion::Limited { lower, upper } => [lower, upper],
+                    };
+                    open += axis * beyond(apart.dot(axis), limits);
+                }
+                open
+            }
+            _ => Vec3::ZERO,
+        }
+    }
+
+    /// Whether the two go the same way in the long run.
+    pub(crate) fn holds(&self) -> bool {
+        match self {
+            JointKind::Gear(_) | JointKind::RackAndPinion(_) | JointKind::Pulley(_) => false,
+            JointKind::Free(j) => !j.linear.iter().any(|m| matches!(m, AxisMotion::Free)),
+            _ => true,
+        }
+    }
+
     pub fn check(&self) -> Result<(), JointError> {
         match self {
             JointKind::Fixed(j) => j.check(),
@@ -612,8 +668,60 @@ impl Common {
             q_b,
             soft,
             position: 0.0,
+            spins: a.spin.length_sq().max(b.spin.length_sq()).sqrt(),
             fixed_rotation,
             linear_locked,
+        }
+    }
+
+    /// As [`Common::prepare`], for joints that hold two ends together.
+    pub(crate) fn of_ends(
+        a: &Body,
+        b: &Body,
+        frames: &[Pose; 2],
+        softness: Option<(f32, f32)>,
+        step: &Step,
+    ) -> Self {
+        let mut common = Self::prepare(a, b, frames, softness, step);
+        common.ease(common.apart(), step);
+        common
+    }
+
+    /// From the end on the first to that on the second when the step begins.
+    pub(crate) fn apart(&self) -> Vec3 {
+        (self.r_b - self.r_a) + self.delta_centre
+    }
+
+    /// Closes what is far open more slowly. `open` is what must close.
+    ///
+    /// The speed with which a joint closes is taken away again at the end of a substep, but only as long
+    /// as the two lie as before. If closing turns them far, what is taken away is something else than what
+    /// was given: a lamp that was pulled over three metres circled at 339 m/s for ever.
+    pub(crate) fn ease(&mut self, open: Vec3, step: &Step) {
+        let close = open * self.soft.bias;
+        let close_sq = close.length_sq();
+        let least = self.r_a.length_sq().min(self.r_b.length_sq());
+        let turn = CLOSING_TURN * step.per_h;
+        // The faster they spin, the more of it goes elsewhere.
+        let most = CLOSING_SPEED * (turn / self.spins.max(turn));
+        if close_sq <= most * most && close_sq <= turn * turn * least {
+            return;
+        }
+        let push = solve_point_constraint(
+            self.inv_m_a,
+            self.inv_m_b,
+            &self.inv_i_a,
+            &self.inv_i_b,
+            self.r_a,
+            self.r_b,
+            close,
+        );
+        let turns_a = (self.inv_i_a * self.r_a.cross(push)).length_sq();
+        let turns_b = (self.inv_i_b * self.r_b.cross(push)).length_sq();
+        let turns = turns_a.max(turns_b).sqrt();
+        let part = (most / close_sq.sqrt()).min(turn / turns);
+        if part < 1.0 {
+            self.soft.bias *= part;
         }
     }
 

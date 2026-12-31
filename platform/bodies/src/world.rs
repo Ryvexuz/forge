@@ -8,6 +8,7 @@ mod change;
 mod check;
 mod contacts;
 mod joints;
+mod jumps;
 mod passing;
 mod sleep;
 mod step;
@@ -225,6 +226,8 @@ pub struct World {
     /// the last one.
     going: Vec<(BodyId, Pose)>,
     went: Vec<BodyId>,
+    /// Bodies with joints that somebody put somewhere else since the last step.
+    jumped: Vec<BodyId>,
     /// Bodies that get up, while [`World::rouse`] is at it.
     rising: Vec<u32>,
     passing: Passing,
@@ -270,6 +273,7 @@ impl World {
             begun: Vec::new(),
             going: Vec::new(),
             went: Vec::new(),
+            jumped: Vec::new(),
             rising: Vec::new(),
             passing: Passing::default(),
             broken: Vec::new(),
