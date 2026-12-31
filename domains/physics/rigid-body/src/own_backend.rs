@@ -12,7 +12,6 @@ use bodies::joint::{Ball, Distance, Hinge, JointKind as Hold};
 use bodies::math::{Mat3, Pose, Quat as Turn, Vec3 as Small, quat_between};
 use bodies::shape::{Capsule, Mass, Shape as Form, Sphere};
 use bodies::surface::Mesh;
-use bodies::tuning::MOST_HULL;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 
 use crate::body::{Body, BodyArena, BodyId, BodyKind, Shape};
@@ -81,18 +80,15 @@ fn refused(what: &str) -> impl Fn(bodies::world::Error) -> PhysicsError + '_ {
     }
 }
 
-/// One, or several that fill it if it has more corners than the engine takes in one.
-fn hull(vertices: &[Vec3]) -> Result<Vec<Form>, PhysicsError> {
+fn hull(vertices: &[Vec3]) -> Result<Form, PhysicsError> {
     let points: Result<Vec<Small>, _> =
         vertices.iter().map(|&v| vector(v, "hull corner")).collect();
-    let pieces = Hull::pieces(&points?, MOST_HULL).map_err(|e| refused("hull")(e.into()))?;
-    let form = |hull| Form::Hull(Arc::new(hull));
-    Ok(pieces.hulls.into_iter().map(form).collect())
+    Form::hull(&points?).map_err(|error| refused("hull")(error.into()))
 }
 
 /// What the shape is made of.
-fn forms(shape: &Shape) -> Result<Vec<Form>, PhysicsError> {
-    let one = match shape {
+fn form(shape: &Shape) -> Result<Form, PhysicsError> {
+    Ok(match shape {
         Shape::Box { half_extents: h } => {
             let half = Small::new(
                 above_zero(h.x, "box half_extents.x")?,
@@ -117,8 +113,8 @@ fn forms(shape: &Shape) -> Result<Vec<Form>, PhysicsError> {
                 radius: above_zero(*radius, "capsule radius")?,
             })
         }
-        Shape::Tetrahedron { vertices } => return hull(vertices),
-        Shape::ConvexHull { vertices } => return hull(vertices),
+        Shape::Tetrahedron { vertices } => hull(vertices)?,
+        Shape::ConvexHull { vertices } => hull(vertices)?,
         Shape::TriMesh { vertices, indices } => {
             let points: Result<Vec<Small>, _> =
                 vertices.iter().map(|&v| vector(v, "mesh corner")).collect();
@@ -140,8 +136,7 @@ fn forms(shape: &Shape) -> Result<Vec<Form>, PhysicsError> {
             let block = Hull::of(&corners).map_err(|error| refused("plane")(error.into()))?;
             Form::Hull(Arc::new(block))
         }
-    };
-    Ok(vec![one])
+    })
 }
 
 fn pose(body: &Body) -> Result<Pose, PhysicsError> {
@@ -220,17 +215,14 @@ impl OwnBackend {
                 inertia: Mat3::from_diagonal(inertia),
             });
         }
-        // The first part has the whole weight.
-        let part = |form| NewCollider {
-            weight: weight.take().map_or(Weight::Density(0.0), Weight::Exact),
+        let collider = NewCollider {
+            weight: weight.map_or(Weight::Density(0.0), Weight::Exact),
             material,
-            ..NewCollider::new(form)
+            ..NewCollider::new(form(&body.shape)?)
         };
-        let parts: Vec<NewCollider> = forms(&body.shape)?.into_iter().map(part).collect();
         let own = if body.active {
             let own = self.world.add_body(&new).map_err(refused("body"))?;
-            let mut added = parts.iter().map(|part| self.world.add_collider(own, part));
-            if let Some(error) = added.find_map(Result::err) {
+            if let Err(error) = self.world.add_collider(own, &collider) {
                 self.world.remove_body(own).map_err(refused("body"))?;
                 return Err(refused("body")(error));
             }

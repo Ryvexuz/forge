@@ -581,8 +581,17 @@ fn heap(world: &mut World, many: usize) -> Any<()> {
 
 /// Stones of a thousand corners each.
 fn stones(world: &mut World, many: usize) -> Any<()> {
+    heap_of_stones(world, many, 1000)
+}
+
+/// The same with four times as many.
+fn fine_stones(world: &mut World, many: usize) -> Any<()> {
+    heap_of_stones(world, many, 4096)
+}
+
+fn heap_of_stones(world: &mut World, many: usize, corners: usize) -> Any<()> {
     world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.6, 0.0))?;
-    let shape = round(1000, 0.45);
+    let shape = round(corners, 0.45);
     for i in 0..many {
         let (x, y, z) = (i % 5, i / 25, i / 5 % 5);
         let middle = Vec3::new(1.1 * x as f64, 1.0 + 1.1 * y as f64, 1.1 * z as f64);
@@ -620,7 +629,7 @@ fn chains(world: &mut World, many: usize) -> Any<()> {
 
 fn time(only: &str, rounds: usize) {
     type Scene = (&'static str, usize, usize, fn(&mut World, usize) -> Any<()>);
-    let scenes: [Scene; 7] = [
+    let scenes: [Scene; 8] = [
         ("one box", 1, 600, boxes),
         ("boxes", 100, 300, boxes),
         ("boxes", 1000, 180, boxes),
@@ -628,6 +637,7 @@ fn time(only: &str, rounds: usize) {
         ("heap", 1000, 240, heap),
         ("chains", 1000, 240, chains),
         ("stones", 100, 240, stones),
+        ("fine stones", 100, 240, fine_stones),
     ];
     println!("scene          bodies  steps  engine      build ms    a step, us: best   middle");
     for (name, many, steps, fill) in scenes {
