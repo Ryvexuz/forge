@@ -4,9 +4,9 @@
 use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Filter;
-use bodies::joint::{Ball, JointKind};
-use bodies::math::{Pose, Vec3};
-use bodies::world::{Config, NewBody, NewCollider, NewJoint, World};
+use bodies::joint::{Ball, JointKind, Muscle};
+use bodies::math::{Pose, Vec3, cos, quat_from_axis_angle, sin};
+use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 use threads::Pool;
 
 #[test]
@@ -219,4 +219,71 @@ fn random_body(world: &mut World, dice: &mut Dice) -> BodyId {
         world.add_collider(id, &sensor).unwrap();
     }
     id
+}
+
+/// Somebody flies through empty space and presses an arm against their own trunk, or a plate that nobody
+/// holds against it. Nothing pushes from outside, so together they go on as they were.
+#[test]
+fn nobody_stops_themselves_in_the_air() {
+    for start in 0..16 {
+        let plate = start % 2 == 1;
+        let way = std::f32::consts::FRAC_PI_4 * (start / 2) as f32;
+        let mut world = World::new(Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        })
+        .expect("a world");
+        let velocity = v(8.0 * cos(way), 8.0 * sin(way), 0.1);
+        let mut part = |place: Vec3, half: Vec3, mass: f32| {
+            let body = NewBody {
+                velocity,
+                bullet: true,
+                ..dynamic(at(place.x, place.y, place.z))
+            };
+            let id = world.add_body(&body).expect("a body");
+            let collider = NewCollider {
+                weight: Weight::Mass(mass),
+                ..NewCollider::new(cube(half))
+            };
+            world.add_collider(id, &collider).expect("a collider");
+            id
+        };
+        let trunk = part(Vec3::ZERO, v(0.1, 0.4, 0.1), 40.0);
+        let upper = part(v(0.3, 0.35, 0.0), v(0.15, 0.04, 0.04), 2.0);
+        let lower = part(v(0.45, 0.16, 0.0), v(0.04, 0.19, 0.04), 1.5);
+        if plate {
+            part(v(0.13, 0.1, 0.0), v(0.02, 0.2, 0.1), 1.0);
+        }
+        let ends = [
+            (trunk, upper, [v(0.15, 0.35, 0.0), v(-0.15, 0.0, 0.0)], 0.0),
+            (upper, lower, [v(0.15, 0.0, 0.0), v(0.0, 0.19, 0.0)], -1.3),
+        ];
+        for (a, b, ends, bent) in ends {
+            let frames = ends.map(|end| at(end.x, end.y, end.z));
+            let [one, bent] = [0.0, bent].map(|angle| quat_from_axis_angle(Vec3::Z, angle));
+            let pull = Muscle::from_poses(one, bent, one, one, 3000.0, 40.0, 400.0);
+            let mut ball = Ball::default();
+            ball.muscle = Some(pull.expect("a muscle"));
+            let joint = NewJoint::new(Some(a), b, frames, JointKind::Ball(ball));
+            world.add_joint(&joint).expect("a joint");
+        }
+        let sum = |world: &World| {
+            let all = world.bodies().map(|(_, body)| body);
+            all.fold(Vec3::ZERO, |sum, body| {
+                sum + body.velocity * (1.0 / body.inverse_mass)
+            })
+        };
+        let before = sum(&world);
+        let mut touched = false;
+        for step in 0..90 {
+            steps(&mut world, 1);
+            touched |= world.contacts_of(lower).count() > 0;
+            let lost = (sum(&world) - before).length();
+            assert!(
+                lost < 0.01 * before.length(),
+                "{start}, step {step}: {lost}"
+            );
+        }
+        assert!(touched, "{start}");
+    }
 }

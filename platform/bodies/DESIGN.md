@@ -344,6 +344,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - A limb that meets something takes all that hangs together with it back to that moment, or the joints
   would open. If it lay there already it does not: one under a heavy trunk is stopped in every step, and
   the figure would stand still in time, weigh nothing and glide. It is lifted by what the limb went in.
+  But not by its own leg, and what is loose takes no speed from it: only the contact may do that, since it
+  gives the other body the same. Before, somebody who fell with a hand on their own trunk lost four fifths of
+  their momentum in one step.
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of
