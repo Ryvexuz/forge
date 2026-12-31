@@ -49,9 +49,15 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     }
     let poses = bodies.map(|b| b.pose);
     let b_in_a = poses[0].seen(&poses[1]);
+    // Most contacts are kept, and those should need no more memory than they must.
+    if contact.flags & flag::KNOWN == 0 {
+        let rocks = colliders.iter().any(|c| c.shape.rocks());
+        contact.flags &= !flag::ROCKS;
+        contact.flags |= if rocks { flag::ROCKS } else { 0 };
+    }
     // Where a limb goes is up to its joints as well.
-    let free = bodies.iter().all(|b| b.joints.is_empty());
-    let rocks = free && colliders.iter().any(|c| c.shape.rocks());
+    let free = || bodies.iter().all(|b| b.joints.is_empty());
+    let rocks = contact.flags & flag::ROCKS != 0 && free();
     let pressed = if rocks {
         pressed(contact, bodies, dt)
     } else {

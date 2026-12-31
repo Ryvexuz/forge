@@ -26,7 +26,7 @@ use crate::contact::{Contact, flag as contact_flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
-use crate::shared::Shared;
+use crate::shared::{Shared, fetch};
 use crate::step::Step;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
@@ -607,22 +607,6 @@ impl Run<'_> {
 
 /// What a body is long.
 const BODY_LINES: usize = size_of::<Body>().div_ceil(64);
-
-/// Asks for some lines, of 64 bytes, of what is needed soon.
-#[inline(always)]
-fn fetch<T>(thing: &T, lines: Range<usize>) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        let start: *const i8 = std::ptr::from_ref(thing).cast();
-        for line in lines {
-            // SAFETY: SSE belongs to x86-64, and asking for memory in advance does nothing else.
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(64 * line)) };
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = thing;
-}
 
 /// Makes a list as long as `len`, whatever is in it.
 fn resize<T: Clone + Default>(list: &mut Vec<T>, len: usize) {

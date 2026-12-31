@@ -9,7 +9,7 @@ use crate::axle::Axle;
 use crate::contact::flag as contact;
 use crate::hidden::{self, Around};
 use crate::refresh::refresh;
-use crate::shared::each_of;
+use crate::shared::{each_of, fetch};
 use crate::solver::{self, Solving};
 use crate::step::Step;
 use crate::sweep::{self, Stopping, stop_fast};
@@ -196,6 +196,11 @@ impl World {
             &mut scratch.changed,
             CONTACTS,
             |one| {
+                for body in one.bodies {
+                    fetch(&bodies[body as usize], 0..1);
+                }
+            },
+            |one| {
                 let pair = one.colliders.map(|c| &colliders[c as usize]);
                 let owners = one.bodies.map(|b| &bodies[b as usize]);
                 let mut changed = roused(one, owners, substeps);
@@ -265,6 +270,7 @@ impl World {
             &self.awake,
             &mut scratch.bodies,
             BODIES,
+            |_| {},
             |body| {
                 (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
                 let turn = body.pose.turn * body.last_turn.conjugate();
@@ -365,6 +371,7 @@ impl World {
             &scratch.left,
             &mut scratch.done,
             BODIES,
+            |collider| fetch(&bodies[collider.body as usize], 0..1),
             |collider| {
                 let pose = &bodies[collider.body as usize].pose;
                 collider.fat = near(&collider.shape, pose).expand(collider.margin);

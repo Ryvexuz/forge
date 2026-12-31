@@ -23,6 +23,8 @@ pub mod flag {
     pub const FIXED: u32 = 1 << 8;
     /// `rested` says what it carried when one of its bodies began to rest beside others that move.
     pub const RESTED: u32 = 1 << 9;
+    /// One of the shapes rocks, see [`crate::shape::Shape::rocks`]. Only right with [`KNOWN`].
+    pub const ROCKS: u32 = 1 << 10;
 }
 
 /// Contacts are many and lie scattered, so what is needed together shares lines of the cache: the
