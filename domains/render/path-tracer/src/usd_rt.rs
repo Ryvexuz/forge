@@ -44,7 +44,9 @@ use crate::color_pipeline::{
     bake_khronos_gpu_lut3d, peak_rss_mib,
 };
 use crate::cpu_rt::{cpu_trace_with_accel, rays_expected};
-use crate::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
+use crate::accel::CpuRtAccel;
+use crate::tree::Use;
+use crate::tree_accel::TreeAccel;
 use crate::env::EnvironmentMap;
 use crate::hair::sigma_a_from_melanin;
 use crate::hash::sha256_hex;
@@ -174,7 +176,6 @@ pub struct RtJobParams {
     pub backend: RenderBackend,
     pub color_pipeline: ColorPipeline,
     pub rt_backend: RayTracingBackend,
-    pub cpu_rt_backend: CpuRtBackend,
     pub denoise: bool,
     pub denoiser_mode: DenoiserMode,
     pub output_aovs: bool,
@@ -212,7 +213,6 @@ impl Default for RtJobParams {
             backend: RenderBackend::Gpu,
             color_pipeline: ColorPipeline::OcioAces2,
             rt_backend: RayTracingBackend::Auto,
-            cpu_rt_backend: CpuRtBackend::Auto,
             denoise: false,
             denoiser_mode: DenoiserMode::Auto,
             output_aovs: false,
@@ -231,7 +231,6 @@ pub struct RtJobOutput {
     pub spp: u32,
     pub backend: RenderBackend,
     pub active_rt_backend: RayTracingBackend,
-    pub cpu_rt_backend: Option<CpuRtBackend>,
     pub adapter_name: String,
     pub color_pipeline: ColorPipeline,
     pub triangle_count: usize,
@@ -264,9 +263,10 @@ impl RtJobOutput {
             RayTracingBackend::HardwareRayQuery => "hw_ray_query",
             RayTracingBackend::ComputeBvh => "compute_bvh",
         };
-        let cpu_rt_str = self
-            .cpu_rt_backend
-            .map_or("none", CpuRtBackend::as_str);
+        let cpu_rt_str = match self.backend {
+            RenderBackend::Cpu => "builtin_bvh",
+            RenderBackend::Gpu => "none",
+        };
         let mut s = String::with_capacity(768);
         let _ = writeln!(s, "{{");
         let _ = writeln!(s, "  \"backend\": \"{}\",", json_escape(self.backend.as_str()));
@@ -2353,7 +2353,6 @@ impl RenderSession {
                     spp: out.total_samples,
                     backend: RenderBackend::Gpu,
                     active_rt_backend: out.active_backend,
-                    cpu_rt_backend: None,
                     adapter_name,
                     color_pipeline: params.color_pipeline,
                     triangle_count: scene.triangle_count,
@@ -2409,8 +2408,8 @@ impl RenderSession {
                     output_aovs: need_aovs,
                     readback_display: false,
                 };
-                let accel = build_cpu_rt_accel(&scene.rt_scene, params.cpu_rt_backend, rays_expected(&rt_options.params))
-                    .map_err(|e| format!("CPU BVH/Embree build failed ({:?}): {e}", params.cpu_rt_backend))?;
+                let accel = TreeAccel::for_use(&scene.rt_scene, Use::Rays(rays_expected(&rt_options.params)))
+                    .map_err(|e| e.to_string())?;
                 let bvh_prep_ms = accel.build_ms();
                 let gpu_hdri_ref = if scene.env.hdri_enabled {
                     scene.gpu_hdri.as_ref()
@@ -2419,7 +2418,7 @@ impl RenderSession {
                 };
                 let out = cpu_trace_with_accel(
                     &scene.rt_scene,
-                    accel.as_ref(),
+                    &accel,
                     &rt_cam,
                     &scene.env,
                     gpu_hdri_ref,
@@ -2479,7 +2478,6 @@ impl RenderSession {
                     spp: out.total_samples,
                     backend: RenderBackend::Cpu,
                     active_rt_backend: RayTracingBackend::ComputeBvh,
-                    cpu_rt_backend: Some(accel.backend()),
                     adapter_name: format!("{} + OCIO2.6 parallel", accel.backend_label()),
                     color_pipeline: params.color_pipeline,
                     triangle_count: scene.triangle_count,

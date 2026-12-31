@@ -1,16 +1,17 @@
 //! How fast rays find what they hit, Embree and ours in turns.
 //!
 //! `tracing SCENE [ROUNDS]` with SCENE one of room, hall, street, copies, slivers, bending, hair;
-//! `tracing picture SCENE [SAMPLES]` for whole pictures. `FORGE_THREADS` says how many threads.
+//! `tracing picture SCENE [SAMPLES] [ROUNDS]` for whole pictures, how far they are from Embree's, and how far
+//! Embree's own are from each other with other dice; SCENE may be one of `cleaning` as well. `FORGE_THREADS` says how many threads.
 //! At the end stands what somebody waits for: a tree and the rays of a picture of 1920x1080.
-//! `FORGE_FILM_EMBREE=folder` takes another build of Embree. Times are the best and the middle of all rounds.
+//! `FORGE_FILM_EMBREE` names the folder with the library of Embree 4. Times are the best and the middle of all rounds.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use gpu::compute_rt::{RtRenderOptions, RtRenderParams};
+use gpu::compute_rt::{RtRenderOptions, RtRenderOutput, RtRenderParams};
+use path_tracer::accel::CpuRtAccel;
 use path_tracer::cpu_rt::cpu_trace_with_accel;
-use path_tracer::embree_rt::{CpuRtAccel, Embree4Accel, EmbreeApi, EmbreeDevice, EmbreeScene};
 use path_tracer::hair::{CompactHairSegment, intersect_hair_segment};
 use path_tracer::math::{Ray, Vec3};
 use path_tracer::studio_bvh::StudioBvh;
@@ -18,9 +19,15 @@ use path_tracer::tree::{Ask, Tree, Use};
 use path_tracer::tree_accel::TreeAccel;
 use threads::Pool;
 
+#[path = "../tests/film/embree.rs"]
+mod embree;
 #[path = "../tests/film/mod.rs"]
 mod film;
+use embree::{Embree4Accel, EmbreeApi, EmbreeDevice, EmbreeScene};
+#[path = "../tests/film/stages.rs"]
+mod stages;
 use film::{Rays, Shot, TestRay, V};
+use stages::{NAMES, Stage, stage};
 
 /// So many rays go to a thread at once.
 const PIECE: usize = 1024;
@@ -39,18 +46,10 @@ impl Times {
 }
 
 fn embree_device() -> std::sync::Arc<EmbreeDevice> {
-    // Never unloaded: the threads of a build with TBB may only just be starting.
-    static API: std::sync::OnceLock<std::sync::Arc<EmbreeApi>> = std::sync::OnceLock::new();
-    let api = API.get_or_init(|| {
-        let api = match std::env::var_os("FORGE_FILM_EMBREE") {
-            Some(folder) => EmbreeApi::load_from_dir(&PathBuf::from(folder)),
-            None => EmbreeApi::load_default(),
-        };
-        api.expect("Embree")
-    });
+    let api = EmbreeApi::named().expect("FORGE_FILM_EMBREE names the folder with Embree");
     let config =
         std::ffi::CString::new(format!("threads={}", Pool::shared().size())).expect("config");
-    EmbreeDevice::with_config(api.clone(), &config).expect("Embree device")
+    EmbreeDevice::with_config(api, &config).expect("Embree device")
 }
 
 /// Traces all rays on the shared threads. Gives seconds and a sum that must be the same for all.
@@ -476,15 +475,21 @@ fn measure_hair(rounds: usize) {
     );
 }
 
-fn picture(shot: &mut Shot, samples: u32) {
+fn picture(stage: Stage, samples: u32, rounds: usize) {
+    let Stage {
+        mut shot,
+        sky,
+        bounces,
+    } = stage;
+    let shot = &mut shot;
     shot.scene.ensure_lights_ready().expect("lights");
     let all = contenders(shot, 1);
-    let options = RtRenderOptions {
+    let mut options = RtRenderOptions {
         params: RtRenderParams {
             width: 640,
             height: 360,
             samples_per_dispatch: samples,
-            max_bounces: 5,
+            max_bounces: bounces,
             ..RtRenderParams::default()
         },
         output_aovs: true,
@@ -498,37 +503,38 @@ fn picture(shot: &mut Shot, samples: u32) {
     );
     let mut times: Vec<Times> = all.iter().map(|_| Times(Vec::new())).collect();
     let mut pictures = vec![None; all.len()];
-    for _ in 0..3 {
+    let finish = |accel: &dyn CpuRtAccel, options: &RtRenderOptions| {
+        cpu_trace_with_accel(
+            &shot.scene,
+            accel,
+            &shot.camera,
+            &shot.env,
+            sky.as_ref(),
+            None,
+            options,
+        )
+        .expect("a picture")
+    };
+    for _ in 0..rounds {
         for (i, c) in all.iter().enumerate() {
             let begun = Instant::now();
-            let out = cpu_trace_with_accel(
-                &shot.scene,
-                c.accel.as_ref(),
-                &shot.camera,
-                &shot.env,
-                None,
-                None,
-                &options,
-            );
+            let out = finish(c.accel.as_ref(), &options);
             times[i].0.push(begun.elapsed().as_secs_f64() * 1e3);
-            pictures[i] = Some(out.expect("a picture"));
+            pictures[i] = Some(out);
         }
     }
-    let judge = pictures[0]
-        .as_ref()
-        .and_then(|p| p.hdr_rgba32f.as_ref())
-        .expect("a picture");
+    options.params.base_seed += 1;
+    let other_dice = finish(all[0].accel.as_ref(), &options);
+    let judge = pictures[0].as_ref().expect("a picture");
     for (i, c) in all.iter().enumerate() {
         let Some(p) = &pictures[i] else { continue };
-        let ours = p.hdr_rgba32f.as_ref().expect("colours");
-        let other = judge.iter().zip(ours).filter(|(a, b)| a != b).count();
-        let (error, _) = gpu::compute_rt::compute_rmse_hdr(judge, ours);
         println!(
-            "  picture    {:<10} best {:>8.1}  middle {:>8.1} ms   {} rays, {other} pixels other than Embree's, difference {error:.5}",
+            "  picture    {:<10} best {:>8.1}  middle {:>8.1} ms   {} rays, {}",
             c.name,
             times[i].best(),
             times[i].middle(),
             p.total_rays,
+            apart(judge, p),
         );
         if let Some(folder) = std::env::var_os("FORGE_FILM_PICTURES") {
             let name = PathBuf::from(folder).join(format!("{}-{}.ppm", shot.name, c.name));
@@ -543,6 +549,41 @@ fn picture(shot: &mut Shot, samples: u32) {
             std::fs::write(name, file).expect("write a picture");
         }
     }
+    println!(
+        "  picture    embree with other dice: {}",
+        apart(judge, &other_dice)
+    );
+}
+
+/// How far a picture is from Embree's: in light, and in the 255 steps of what is shown.
+fn apart(judge: &RtRenderOutput, p: &RtRenderOutput) -> String {
+    let light = |p: &RtRenderOutput| p.hdr_rgba32f.clone().expect("colours");
+    let (a, b) = (light(judge), light(p));
+    let other = a.iter().zip(&b).filter(|(a, b)| a != b).count();
+    let mut light = (0.0_f64, 0.0_f64);
+    for (a, b) in a.iter().zip(&b) {
+        for channel in 0..3 {
+            let far = f64::from((a[channel] - b[channel]).abs());
+            light = (light.0 + far, light.1.max(far));
+        }
+    }
+    let bright: f64 = a.iter().map(|a| f64::from(a[0] + a[1] + a[2])).sum();
+    let mut shown = (0_u64, 0_u8);
+    for (a, b) in judge.display_rgba8.iter().zip(&p.display_rgba8) {
+        shown = (
+            shown.0 + u64::from(a.abs_diff(*b)),
+            shown.1.max(a.abs_diff(*b)),
+        );
+    }
+    format!(
+        "{other} of {} pixels other than Embree's; light apart by {:.4} % in the mean, {:.4} at most; shown apart by {:.4} of 255 in the mean, {} at most",
+        a.len(),
+        100.0 * light.0 / bright,
+        light.1,
+        // Three of four are colours, the fourth is always the same.
+        shown.0 as f64 / (3 * a.len()) as f64,
+        shown.1,
+    )
 }
 
 fn shot(name: &str) -> Option<Shot> {
@@ -567,8 +608,13 @@ fn main() {
         Some("bending") => measure_bending(),
         Some("picture") => {
             let name = args.get(1).map_or("", String::as_str);
-            match shot(name) {
-                Some(mut shot) => picture(&mut shot, number(2, 4) as u32),
+            let plain = |shot| Stage {
+                shot,
+                sky: None,
+                bounces: 5,
+            };
+            match shot(name).map(plain).or_else(|| stage(name)) {
+                Some(stage) => picture(stage, number(2, 4) as u32, number(3, 3)),
                 None => missing(name),
             }
         }
@@ -577,7 +623,8 @@ fn main() {
             None => missing(name),
         },
         None => println!(
-            "tracing room|hall|street|copies|slivers|bending|hair, or tracing picture SCENE"
+            "tracing room|hall|street|copies|slivers|bending|hair, or tracing picture SCENE, which may be one of {} too",
+            NAMES.join("|")
         ),
     }
 }

@@ -207,7 +207,7 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
     assert!(meshopt_rep.metrics["simplified_tris"] < meshopt_rep.metrics["source_tris"]);
     assert!(meshopt_rep.metrics["meshlet_count"] >= 1.0);
 
-    // 4. Path-tracer CPU RT: StudioBvh + Embree4
+    // 4. Path-tracer CPU RT: our own tree
     let mut bvh_params = BTreeMap::new();
     bvh_params.insert("width".into(), JsonValue::Int(16));
     bvh_params.insert("height".into(), JsonValue::Int(16));
@@ -227,28 +227,6 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
     );
     assert!(bvh_rep.metrics["total_rays"] >= 256.0);
     assert_eq!(bvh_rep.details["active_backend"], "Forge tree CPU");
-
-    if path_tracer::embree_rt::EmbreeApi::load_default().is_ok() {
-        let mut emb_params = BTreeMap::new();
-        emb_params.insert("width".into(), JsonValue::Int(16));
-        emb_params.insert("height".into(), JsonValue::Int(16));
-        emb_params.insert("samples_per_pixel".into(), JsonValue::Int(2));
-        emb_params.insert(
-            "output_uri".into(),
-            JsonValue::String("renders/stage6_embree.hdr".into()),
-        );
-        let emb_rep = dispatch_json(
-            &pipe,
-            &mut sess,
-            "rt-embree",
-            "rendering.invoke_headless",
-            "embree4",
-            "trace_rt_scene",
-            emb_params,
-        );
-        assert!(emb_rep.metrics["total_rays"] >= 256.0);
-        assert_eq!(emb_rep.details["active_backend"], "Intel Embree 4.5.0 CPU");
-    }
 
     // 5. Code Intelligence: tree-sitter CST + SemanticIndex
     let mut cst_params = BTreeMap::new();
@@ -633,7 +611,7 @@ fn provider_registry_deterministic_selection_and_honest_maturity() {
     // GAP-08 registered the four Studio UI pipelines (one provider each).
     assert_eq!(reg.capabilities.len(), 19);
     assert_eq!(preg.capability_count(), 13);
-    assert_eq!(preg.len(), 24);
+    assert_eq!(preg.len(), 23);
 
     for prov in preg.providers() {
         assert_ne!(

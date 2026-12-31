@@ -11,6 +11,7 @@
 //!
 //! The nearest hit is the one with the smallest distance, and of equal ones that with the lowest copy
 //! and number, so the answer does not depend on how the tree was made. How it is made: `tree_build.rs`.
+//! How fast both are, and where Embree was faster: `docs/TRACING.md`.
 
 use std::mem::MaybeUninit;
 use std::ops::Range;

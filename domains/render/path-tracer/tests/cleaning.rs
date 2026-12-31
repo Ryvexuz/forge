@@ -4,7 +4,6 @@
 use gpu::compute_rt::{RayTracingBackend, RtCamera};
 use mediaio::denoise::{AovBuffer, DenoiseInput, OidnConfig, OidnDenoiser, OidnDevicePreference};
 use path_tracer::camera::ThinLensCamera;
-use path_tracer::embree_rt::CpuRtBackend;
 use path_tracer::math::Vec3;
 use path_tracer::usd_rt::{
     DenoiserMode, PreparedRtScene, RenderBackend, RenderSession, RtJobParams,
@@ -126,7 +125,6 @@ fn a_lens_makes_the_helpers_noisy_and_the_cleaner_hears_so() {
             max_bounces: 4,
             backend: RenderBackend::Cpu,
             rt_backend: RayTracingBackend::Auto,
-            cpu_rt_backend: CpuRtBackend::BuiltinBvh,
             denoiser_mode,
             output_aovs: true,
             ..RtJobParams::default()

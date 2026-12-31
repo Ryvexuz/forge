@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use foundation::rng::Rng;
 use gpu::compute_rt::{GpuRtMaterial, MAT_EMISSIVE, RtCamera, RtEnvironment, RtInstance, RtScene};
-use path_tracer::embree_rt::{CpuRtAccel, resolve_hit_triangle};
+use path_tracer::accel::{CpuRtAccel, resolve_hit_triangle};
 use path_tracer::hair::CompactHairSegment;
 use scene::gltf::{GlbDocument, import_gltf_file};
 

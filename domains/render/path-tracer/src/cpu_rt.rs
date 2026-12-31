@@ -3,7 +3,7 @@
 //! Mirrors `platform/gpu/shaders/hw_ray_query.wgsl` 1:1 (including instanced scene
 //! transforms, dielectric Beer-Lambert absorption without artificial density scaling,
 //! unbiased rough dielectric NEE, and MIS direct lighting) while running across CPU
-//! worker threads on top of either Intel Embree 4 (`Embree4Accel`) or our own `TreeAccel`.
+//! worker threads on top of our own `TreeAccel`.
 
 use std::cell::UnsafeCell;
 use std::f32::consts::PI;
@@ -19,7 +19,7 @@ use gpu::compute_rt::{
     RtRenderOutput, RtScene, RtToneMapMode, white_balance_rgb,
 };
 
-use crate::embree_rt::{CpuRtAccel, resolve_hit_triangle};
+use crate::accel::{CpuRtAccel, resolve_hit_triangle};
 
 const INV_PI: f32 = std::f32::consts::FRAC_1_PI;
 const EPS_HIT: f32 = 1e-4;
@@ -1196,7 +1196,7 @@ pub fn rays_expected(params: &gpu::compute_rt::RtRenderParams) -> u64 {
     paths.saturating_mul(1 + 2 * u64::from(params.max_bounces.min(3)))
 }
 
-/// Multi-threaded CPU path tracer using any [`CpuRtAccel`] (Embree 4 or our own [`TreeAccel`](crate::tree_accel::TreeAccel)).
+/// Multi-threaded CPU path tracer using any [`CpuRtAccel`], as our own [`TreeAccel`](crate::tree_accel::TreeAccel).
 pub fn cpu_trace_with_accel(
     scene: &RtScene,
     accel: &dyn CpuRtAccel,

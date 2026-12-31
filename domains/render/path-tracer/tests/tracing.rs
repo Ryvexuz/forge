@@ -3,28 +3,26 @@
 
 use foundation::rng::Rng;
 use gpu::compute_rt::{GpuRtMaterial, INVALID_ID, RtInstance, RtScene};
-use path_tracer::embree_rt::{CpuRtAccel, CpuRtBackend, Embree4Accel, EmbreeError};
+use path_tracer::accel::CpuRtAccel;
 use path_tracer::tree::{Tree, Use};
 use path_tracer::tree_accel::TreeAccel;
 
+#[path = "film/embree.rs"]
+#[expect(dead_code, reason = "`examples/tracing.rs` uses the rest")]
+mod embree;
 mod film;
 use film::{V, add, any_direction, cross, sub, times, unit};
 
+/// Ours, made with care and made quickly, and Embree if `FORGE_FILM_EMBREE` names its folder.
 fn all_ways(scene: &RtScene) -> Vec<Box<dyn CpuRtAccel>> {
     let mut all: Vec<Box<dyn CpuRtAccel>> = vec![Use::MANY_RAYS, Use::Rays(0)]
         .into_iter()
         .map(|to| Box::new(TreeAccel::for_use(scene, to).expect("our tree")) as _)
         .collect();
-    match Embree4Accel::from_rt_scene(scene, None) {
-        Ok(embree) => all.push(Box::new(embree)),
-        Err(e @ (EmbreeError::MissingDirectory { .. } | EmbreeError::NativeResolve(_))) => {
-            assert!(
-                std::env::var_os("FORGE_NATIVE_ROOT").is_none(),
-                "set, but no Embree: {e}"
-            );
-            eprintln!("without Embree: {e}");
-        }
-        Err(e) => panic!("{e}"),
+    if let Some(api) = embree::EmbreeApi::named() {
+        let device = embree::EmbreeDevice::with_config(api, c"").expect("Embree");
+        let theirs = embree::Embree4Accel::with_device(scene, device).expect("Embree's tree");
+        all.push(Box::new(theirs));
     }
     all
 }
@@ -305,7 +303,7 @@ fn check_seams(round: impl Fn(V, f32) -> V) {
                 way.backend_label()
             );
             assert!(
-                lost == 0 || way.backend() == CpuRtBackend::Embree4,
+                lost == 0 || way.backend_label() == embree::LABEL,
                 "{}: {lost}",
                 way.backend_label()
             );

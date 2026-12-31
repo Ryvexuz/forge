@@ -3,13 +3,13 @@
 //! Strict Rust `std`-only physically based BVH + NEE + MIS path tracer, joint edge-aware
 //! à-trous denoiser, and Khronos metallic-roughness real-time material parity judge.
 
+pub mod accel;
 pub mod bvh;
 pub mod camera;
 pub mod color_pipeline;
 pub mod config;
 pub mod cpu_rt;
 pub mod denoise;
-pub mod embree_rt;
 pub mod env;
 pub mod hair;
 pub mod hash;

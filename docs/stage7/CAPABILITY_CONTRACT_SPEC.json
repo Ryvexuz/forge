@@ -3547,22 +3547,13 @@
       "descriptor": {
         "backends": [
           {
-            "crate_path": "domains/render/path-tracer::embree_rt::Embree4Accel",
-            "id": "embree4",
-            "is_default": false,
-            "license": "Apache-2.0",
-            "maturity": "integrated",
-            "provider": "Intel Embree v4.5.0",
-            "summary": "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend"
-          },
-          {
             "crate_path": "domains/render/path-tracer::tree_accel::TreeAccel",
             "id": "studio_bvh",
             "is_default": false,
             "license": "FirstParty",
             "maturity": "integrated",
             "provider": "Forge tree",
-            "summary": "Our own tree of eight boxes a node for tracing on the processor, also used where Embree is missing"
+            "summary": "Our own tree of eight boxes a node for tracing on the processor"
           },
           {
             "crate_path": "domains/render/path-tracer::integrator::render_candidate",
@@ -3659,14 +3650,12 @@
           "max_samples_per_pixel": 4096,
           "max_timeout_ms": 120000
         },
-        "summary": "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs via Embree4 or StudioBvh.",
+        "summary": "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs on the processor.",
         "supported_features": [
           "headless_render",
           "aov_export",
           "locked_seed",
-          "deterministic_frame",
-          "embree4_cpu_rt",
-          "studio_bvh_fallback"
+          "deterministic_frame"
         ],
         "supported_formats": [
           "exr",
@@ -3849,245 +3838,6 @@
             "headless_only"
           ]
         },
-        "embree4": {
-          "actions": [
-            "trace_rt_scene"
-          ],
-          "backend": {
-            "crate_path": "domains/render/path-tracer::embree_rt::Embree4Accel",
-            "id": "embree4",
-            "is_default": false,
-            "license": "Apache-2.0",
-            "maturity": "integrated",
-            "provider": "Intel Embree v4.5.0",
-            "summary": "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend"
-          },
-          "backend_id": "embree4",
-          "capability_id": "rendering.invoke_headless",
-          "domain": "rendering",
-          "error_codes": [
-            "budget_exceeded",
-            "policy_denied",
-            "unknown_entity",
-            "validation_failed",
-            "unsupported_schema_version",
-            "unsupported_capability",
-            "serialization_error"
-          ],
-          "output_shape": {
-            "details": [
-              {
-                "description": "Resolved CPU RT backend label",
-                "field_type": "string",
-                "name": "active_backend"
-              },
-              {
-                "description": "SHA-256 of BSHDRF32 payload",
-                "field_type": "string",
-                "name": "sha256"
-              },
-              {
-                "description": "Denoiser applied to the beauty (none, atrous, oidn_cpu, oidn_cuda)",
-                "field_type": "string",
-                "name": "denoiser"
-              }
-            ],
-            "metrics": [
-              {
-                "description": "Rendered image width",
-                "field_type": "f64",
-                "name": "width"
-              },
-              {
-                "description": "Rendered image height",
-                "field_type": "f64",
-                "name": "height"
-              },
-              {
-                "description": "Total rays traced",
-                "field_type": "f64",
-                "name": "total_rays"
-              },
-              {
-                "description": "BVH/TLAS build time (ms)",
-                "field_type": "f64",
-                "name": "build_ms"
-              },
-              {
-                "description": "Trace wall-clock time (ms)",
-                "field_type": "f64",
-                "name": "wall_ms"
-              },
-              {
-                "description": "Scene triangle count",
-                "field_type": "f64",
-                "name": "triangle_count"
-              }
-            ],
-            "payload_kind": "backend_completed",
-            "produces_output_uri": true
-          },
-          "parameters": [
-            {
-              "bounds_policy": "clamp_finite",
-              "clamp_max": 512.0,
-              "clamp_min": 4.0,
-              "default": 24,
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": true,
-              "spec": {
-                "allowed_values": [],
-                "description": "Image width in pixels (clamped 4..=512)",
-                "max_value": 512.0,
-                "min_value": 4.0,
-                "name": "width",
-                "param_type": "integer",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "clamp_finite",
-              "clamp_max": 512.0,
-              "clamp_min": 4.0,
-              "default": 24,
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": true,
-              "spec": {
-                "allowed_values": [],
-                "description": "Image height in pixels (clamped 4..=512)",
-                "max_value": 512.0,
-                "min_value": 4.0,
-                "name": "height",
-                "param_type": "integer",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "clamp_finite",
-              "clamp_max": 64.0,
-              "clamp_min": 1.0,
-              "default": 2,
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": true,
-              "spec": {
-                "allowed_values": [],
-                "description": "Path-tracer samples per pixel (clamped 1..=64)",
-                "max_value": 64.0,
-                "min_value": 1.0,
-                "name": "samples_per_pixel",
-                "param_type": "integer",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "strict_reject",
-              "clamp_max": null,
-              "clamp_min": null,
-              "default": 42,
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": true,
-              "spec": {
-                "allowed_values": [],
-                "description": "Deterministic u32 RNG seed",
-                "max_value": 4294967295.0,
-                "min_value": 0.0,
-                "name": "seed",
-                "param_type": "integer",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "unbounded",
-              "clamp_max": null,
-              "clamp_min": null,
-              "default": "renders/stage6_cpu_rt.hdr",
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": false,
-              "spec": {
-                "allowed_values": [],
-                "description": "Destination AssetDb URI for rendered HDR frame",
-                "max_value": null,
-                "min_value": null,
-                "name": "output_uri",
-                "param_type": "string",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "strict_reject",
-              "clamp_max": null,
-              "clamp_min": null,
-              "default": "none",
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": false,
-              "spec": {
-                "allowed_values": [
-                  "none",
-                  "atrous",
-                  "oidn_cpu",
-                  "auto"
-                ],
-                "description": "Post-trace HDR denoiser: none (raw beauty), atrous (built-in joint a-trous), oidn_cpu (Intel OIDN 2.5.1 CPU, fails if unavailable), auto (workload-aware selector)",
-                "max_value": null,
-                "min_value": null,
-                "name": "denoise_mode",
-                "param_type": "string",
-                "required": false
-              }
-            },
-            {
-              "bounds_policy": "unbounded",
-              "clamp_max": null,
-              "clamp_min": null,
-              "default": false,
-              "exclusive_min": null,
-              "max_decoded_bytes": null,
-              "require_finite": false,
-              "spec": {
-                "allowed_values": [],
-                "description": "Add the sky gradient and, if unconfigured, a default sun (off keeps an unconfigured scene unlit)",
-                "max_value": null,
-                "min_value": null,
-                "name": "sky_lighting",
-                "param_type": "boolean",
-                "required": false
-              }
-            }
-          ],
-          "permission": {
-            "allow_generative_hallucination": false,
-            "allowed_modes": [
-              "deterministic",
-              "headless"
-            ],
-            "denied_operations": [
-              "gui_window_spawn"
-            ],
-            "requires_explicit_approval": false,
-            "scope": "compute"
-          },
-          "resource_budget": {
-            "max_batch_items": 16,
-            "max_memory_mb": 2048,
-            "max_resolution": [
-              8192,
-              8192
-            ],
-            "max_samples_per_pixel": 4096,
-            "max_timeout_ms": 120000
-          },
-          "security_policies": [
-            "reject_unknown_keys",
-            "reject_wrong_types",
-            "headless_only"
-          ]
-        },
         "studio_bvh": {
           "actions": [
             "trace_rt_scene"
@@ -4099,7 +3849,7 @@
             "license": "FirstParty",
             "maturity": "integrated",
             "provider": "Forge tree",
-            "summary": "Our own tree of eight boxes a node for tracing on the processor, also used where Embree is missing"
+            "summary": "Our own tree of eight boxes a node for tracing on the processor"
           },
           "backend_id": "studio_bvh",
           "capability_id": "rendering.invoke_headless",
@@ -5056,7 +4806,7 @@
       "variant": "AgentError::ValidationFailed"
     }
   },
-  "provider_count": 24,
+  "provider_count": 23,
   "registry_id": "broadsword.agent_api.v1",
   "schema_version": "v1",
   "selection_policy": {

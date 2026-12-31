@@ -74,8 +74,6 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch oidn
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch embree
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch sdl3
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch openusd-native

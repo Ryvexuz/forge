@@ -202,7 +202,6 @@ fn native_lib_metadata_and_walk_up_resolution() {
     assert_eq!(NativeLib::UsdFixtures.env_var(), "FORGE_USD_FIXTURES_DIR");
     assert_eq!(NativeLib::OpenUsd.env_var(), "FORGE_OPENUSD_DIR");
     assert_eq!(NativeLib::Oidn.env_var(), "FORGE_OIDN_DIR");
-    assert_eq!(NativeLib::Embree.env_var(), "FORGE_EMBREE_DIR");
 
     assert_eq!(NativeLib::Base.compat_env_var(), "BROADSWORD_NATIVE_DIR");
     assert_eq!(NativeLib::Ffmpeg.compat_env_var(), "BROADSWORD_FFMPEG_DIR");
@@ -220,8 +219,7 @@ fn native_lib_metadata_and_walk_up_resolution() {
     );
     assert_eq!(NativeLib::OpenUsd.config_key(), "native_openusd_dir");
     assert_eq!(NativeLib::Oidn.config_key(), "native_oidn_dir");
-    assert_eq!(NativeLib::Embree.config_key(), "native_embree_dir");
-    assert_eq!(NativeLib::ALL.len(), 11);
+    assert_eq!(NativeLib::ALL.len(), 10);
 
     let tmp = TempDir::new("walkup");
     let toml_path = tmp.path().join("forge.toml");
@@ -238,7 +236,6 @@ native_proj_gdal_dir = "shared/native/proj-gdal-3.13.3"
 native_usd_fixtures_dir = "shared/native/openusd-fixtures"
 native_openusd_dir = "shared/native/openusd-26.08"
 native_oidn_dir = "shared/native/oidn-2.5.1"
-native_embree_dir = "shared/native/embree-4.5.0"
 "#,
     )
     .unwrap();
@@ -332,7 +329,6 @@ fn forge_native_root_and_harness_opt_in_resolution_order() {
     let no_cfg = TempDir::new("native_root_direct");
     let direct_root = no_cfg.path().join("native_root");
     fs::create_dir_all(direct_root.join("ffmpeg-lgpl-9.1")).unwrap();
-    fs::create_dir_all(direct_root.join("embree-4.5.0")).unwrap();
     let orphan = no_cfg.path().join("isolated").join("crate");
     fs::create_dir_all(&orphan).unwrap();
 
@@ -766,10 +762,10 @@ native_openusd_dir = "shared/native/openusd-26.08"
 
     // Missing config key in forge.toml still errors loudly instead of masking with SDK prefix.
     assert!(matches!(
-        resolve_with_env(NativeLib::Embree, &ws, |k| {
+        resolve_with_env(NativeLib::Oidn, &ws, |k| {
             (k == BROADSWORD_SDK_PREFIX_ENV).then(|| custom_sdk_str.clone())
         }),
-        Err(NativeError::MissingKey { key, .. }) if key == "native_embree_dir"
+        Err(NativeError::MissingKey { key, .. }) if key == "native_oidn_dir"
     ));
 
     // Once staged `shared/native/proj-gdal-3.13.3` exists, it wins over SDK prefixes.

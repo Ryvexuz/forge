@@ -5,7 +5,7 @@ use std::time::Instant;
 use gpu::compute_rt::{GpuRtTriangle, RtScene};
 use threads::Pool;
 
-use crate::embree_rt::{CpuRtAccel, CpuRtBackend, CpuRtHit, EmbreeError, valid_ray};
+use crate::accel::{AccelError, CpuRtAccel, CpuRtHit, valid_ray};
 use crate::tree::{Tree, Use};
 
 pub struct TreeAccel {
@@ -18,16 +18,16 @@ pub struct TreeAccel {
 
 impl TreeAccel {
     /// For a picture with many rays for each triangle.
-    pub fn from_rt_scene(scene: &RtScene) -> Result<Self, EmbreeError> {
+    pub fn from_rt_scene(scene: &RtScene) -> Result<Self, AccelError> {
         Self::for_use(scene, Use::MANY_RAYS)
     }
 
-    pub fn for_use(scene: &RtScene, to: Use) -> Result<Self, EmbreeError> {
+    pub fn for_use(scene: &RtScene, to: Use) -> Result<Self, AccelError> {
         let count = scene
             .checked_triangle_count()
-            .map_err(|e| EmbreeError::InvalidInput(e.to_string()))?;
+            .map_err(|e| AccelError::InvalidInput(e.to_string()))?;
         if count == 0 {
-            return Err(EmbreeError::InvalidInput(
+            return Err(AccelError::InvalidInput(
                 "scene contains zero triangles".into(),
             ));
         }
@@ -40,7 +40,7 @@ impl TreeAccel {
                 .proto_triangles
                 .get(from..from + mesh.tri_count as usize);
             meshes.push(part.ok_or_else(|| {
-                EmbreeError::InvalidInput("prototype triangle range out of bounds".into())
+                AccelError::InvalidInput("prototype triangle range out of bounds".into())
             })?);
         }
         if scene
@@ -48,7 +48,7 @@ impl TreeAccel {
             .iter()
             .any(|copy| copy.prototype_id as usize >= meshes.len())
         {
-            return Err(EmbreeError::InvalidInput(
+            return Err(AccelError::InvalidInput(
                 "instance prototype_id out of bounds".into(),
             ));
         }
@@ -66,7 +66,7 @@ impl TreeAccel {
                 .each(pieces.len(), |i| pieces[i].iter().all(finite))
                 .contains(&false)
             {
-                return Err(EmbreeError::NonFiniteData(
+                return Err(AccelError::NonFiniteData(
                     "a corner of a triangle is not a number".into(),
                 ));
             }
@@ -76,7 +76,7 @@ impl TreeAccel {
             .iter()
             .any(|copy| copy.transform.iter().any(|v| !v.is_finite()))
         {
-            return Err(EmbreeError::NonFiniteData(
+            return Err(AccelError::NonFiniteData(
                 "instance transform contains NaN or Inf".into(),
             ));
         }
@@ -102,9 +102,6 @@ impl TreeAccel {
 }
 
 impl CpuRtAccel for TreeAccel {
-    fn backend(&self) -> CpuRtBackend {
-        CpuRtBackend::BuiltinBvh
-    }
     fn backend_label(&self) -> &'static str {
         "Forge tree CPU"
     }

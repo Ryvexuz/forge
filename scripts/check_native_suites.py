@@ -21,7 +21,6 @@ MINIMUM = {
     ("gis-core", "proj_gdal_native"): 5,
     ("scene", "openusd_bridge"): 4,
     ("mediaio", "denoise"): 4,
-    ("path-tracer", "embree_adversarial"): 3,
 }
 RUNNING = re.compile(r"\s*Running\s+(.+?)\s+\((.+)\)\s*")
 COUNT = re.compile(r"running (\d+) tests?")

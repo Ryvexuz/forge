@@ -610,7 +610,6 @@ All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL l
 | `openusd-fixtures` | `Kitchen_set` | `TOST-1.0` | `header-only` | `shared/native/openusd-fixtures` | `5ebb2de6bce973af9ab96da362ad2e7732337062acf3a4b8e782d076aec1625f` | `LICENSE.txt` |
 | `openusd-native` | `26.08-py313` | `TOST-1.0 AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND JSON AND BSL-1.0` | `dynamic-permissive` | `shared/native/openusd-26.08` | `72ba0c0f2999cb8a09cfd9990dd837e1126db84e985e8be51b2ed07616d9cea9 (8 components)` | `licenses/openusd/LICENSE.txt`, `licenses/tbb/LICENSE.txt`, `licenses/tbb/third-party-programs.txt`, `licenses/tbb-devel/LICENSE.txt`, `licenses/libmaterialx/LICENSE.txt`, `licenses/libmaterialx/THIRD-PARTY.md`, `info/licenses/LICENSE.txt`, `licenses/libhwloc/COPYING`, `licenses/python/LICENSE`, `licenses/libzlib/LICENSE` |
 | `oidn` | `2.5.1` | `Apache-2.0` | `dynamic-permissive` | `shared/native/oidn-2.5.1` | `f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f` | `doc/LICENSE.txt`, `doc/third-party-programs.txt` |
-| `embree` | `4.5.0` | `Apache-2.0` | `dynamic-permissive` | `shared/native/embree-4.5.0` | `06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6` | `share/doc/Embree_superbuild/LICENSE.txt`, `share/doc/Embree_superbuild/third-party-programs.txt`, `share/doc/Embree_superbuild/third-party-programs-TBB.txt` |
 
 ### Vendored C++ Sources
 
@@ -832,7 +831,7 @@ SPDX-License-Identifier: Unicode-3.0
 
 ## 5. Apache License, Version 2.0 (Full Text)
 
-The following full Apache License 2.0 text applies to all Apache-2.0 licensed crates, native components (`oidn`, `embree`, `opencolorio` OpenSSL, `openusd` TBB/MaterialX, `proj-gdal` lerc/xerces-c), and embedded NeDO weights (`zhojyu/nedo`, `jethac/nedo-strix`):
+The following full Apache License 2.0 text applies to all Apache-2.0 licensed crates, native components (`oidn`, `opencolorio` OpenSSL, `openusd` TBB/MaterialX, `proj-gdal` lerc/xerces-c), and embedded NeDO weights (`zhojyu/nedo`, `jethac/nedo-strix`):
 
 ```text
 Apache License
