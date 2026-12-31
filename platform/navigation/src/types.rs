@@ -40,8 +40,8 @@ impl Default for AgentShape {
 /// Whose way of finding the ground that can be walked on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Method {
-    #[default]
     Recast,
+    #[default]
     Own,
 }
 

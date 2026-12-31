@@ -20,6 +20,10 @@ use crate::types::{Error, Filter, usable_point};
 
 /// Polygons ahead that steering looks at.
 const LOOK_AHEAD: usize = 32;
+/// So close to a corner of its way, in metres, a walker has reached it and goes for the next one.
+const AT_CORNER: f32 = 0.01;
+/// Others may push a walker this far over a wall, in metres, without the wall losing its hold.
+const OUTSIDE: f32 = 0.05;
 /// Seconds an agent takes over the last stretch to its goal, at least.
 const ARRIVAL_TIME: f32 = 0.2;
 /// Turning right by 20 degrees, to pass someone who comes the other way.
@@ -230,6 +234,8 @@ struct Body {
     walking: bool,
     /// Where it is going, or has arrived.
     spot: Option<Vec2>,
+    /// Metres of path left.
+    remaining: f32,
 }
 
 /// My part in getting out of the way of `other`; the two parts of a pair of
@@ -247,8 +253,23 @@ fn share(me: &Body, other: &Body) -> f32 {
     match (same_spot, me.walking, other.walking) {
         (true, false, true) => 0.0,
         (true, true, false) => 1.0,
+        // Neither gets on: side by side in front of a door, each would wait for the other to give
+        // way for ever. Whoever has less of its way left goes first.
+        _ if in_line(me, other) => {
+            let first = me.remaining.total_cmp(&other.remaining);
+            if first.then(me.id.cmp(&other.id)).is_lt() {
+                0.0
+            } else {
+                1.0
+            }
+        }
         _ => other.weight / (me.weight + other.weight),
     }
+}
+
+/// Whether of the two one goes first and the other makes room, as one of them does not get on.
+fn in_line(me: &Body, other: &Body) -> bool {
+    me.stuck.or(other.stuck).is_some() && me.walking && other.walking && me.weight == other.weight
 }
 
 struct Neighborhood {
@@ -832,6 +853,7 @@ impl Crowd {
                 weight: agent.weight(),
                 walking: agent.walking(),
                 spot: (agent.status == Status::Arrived || agent.walking()).then(|| flat(agent.end)),
+                remaining: agent.remaining,
             })
             .collect();
         bodies.extend(self.obstacles.iter().map(|(&id, obstacle)| Body {
@@ -844,6 +866,7 @@ impl Crowd {
             weight: f32::INFINITY,
             walking: false,
             spot: None,
+            remaining: 0.0,
         }));
         let cell = bodies
             .iter()
@@ -898,7 +921,7 @@ impl Crowd {
             (gap, normal, (agents[i].wanted - theirs).dot(normal))
         };
         // First share the correction between the two, so that both go on.
-        for _ in 0..8 {
+        for round in 0..8 {
             let mut changed = false;
             for &(i, j) in &pairs {
                 let (gap, normal, closing) = closing(&self.agents, i, j);
@@ -913,7 +936,12 @@ impl Crowd {
                     continue;
                 }
                 changed = true;
-                let mine = share(&bodies[i], &bodies[j]);
+                let mut mine = share(&bodies[i], &bodies[j]);
+                // Who had to make room for the first in line may be wedged in. That one then goes
+                // around it.
+                if round >= 4 && in_line(&bodies[i], &bodies[j]) {
+                    mine = 1.0 - mine;
+                }
                 self.agents[i].wanted -= normal * (excess * mine);
                 if j < count {
                     self.agents[j].wanted += normal * (excess * (1.0 - mine));
@@ -1435,7 +1463,7 @@ fn follow_corridor(agent: &mut Agent, mesh: &NavMesh, step: u64) -> Option<Vec2>
     let corner = points
         .iter()
         .skip(1)
-        .find(|p| flat_distance(p.position, from) > 1.0e-2)
+        .find(|p| flat_distance(p.position, from) > AT_CORNER)
         .map_or(target, |p| p.position);
 
     let ahead: f32 = points
@@ -1545,15 +1573,16 @@ fn avoid(
     let params = &agent.params;
     let me = flat(agent.position);
     let mut lines: Vec<Line> = Vec::new();
+    let mut fronts: Vec<Line> = Vec::new();
     let reach = params.max_speed * settings.wall_horizon;
-    for &(a, b) in &agent.walls {
+    for (number, &(a, b)) in agent.walls.iter().enumerate() {
         let t = closest_on_segment(a, b, me);
         let along = b - a;
         let inward = Vec2::new(-along.y, along.x).normalize();
         let offset = me - a.lerp(b, t);
         let (away, distance) = if t > 0.0 && t < 1.0 {
             let distance = (me - a).dot(inward);
-            if distance < -0.05 {
+            if distance < -OUTSIDE {
                 continue;
             }
             (inward, distance.max(0.0))
@@ -1567,14 +1596,27 @@ fn avoid(
         if distance > reach {
             continue;
         }
+        // The way already leads on from a corner this close, and so past the wall that ends there.
+        let onward = agent.preferred.dot(along);
+        let close = if (me - a).dot(inward) < 0.0 {
+            OUTSIDE
+        } else {
+            AT_CORNER
+        };
+        if (me.distance(b) <= close && onward > 0.0 && goes_around(&agent.walls, number, true))
+            || (me.distance(a) <= close && onward < 0.0 && goes_around(&agent.walls, number, false))
+        {
+            continue;
+        }
         let front = wall_line(away, distance, settings.wall_horizon);
         let line = if front.forbids(agent.preferred) > 0.0 {
             // Ways lead close by the ends of walls. Whoever goes past one need not slow down.
-            past_wall(me, a, b, agent.preferred).unwrap_or(front)
+            past_wall(me, &agent.walls, number, agent.preferred).unwrap_or(front)
         } else {
             front
         };
         lines.push(line);
+        fronts.push(front);
     }
     let walls = lines.len();
 
@@ -1640,7 +1682,13 @@ fn avoid(
         preferred += Vec2::new(part(noise), part(noise >> 16)) * (0.02 * params.max_speed);
     }
     let speed = params.max_speed;
-    agent.wanted = solve(&lines, walls, speed, preferred);
+    let (mut wanted, all_met) = solve(&lines, walls, speed, preferred);
+    if !all_met {
+        // To make room for others it may have to step back from a corner instead of going past it.
+        lines[..walls].copy_from_slice(&fronts);
+        wanted = solve(&lines, walls, speed, preferred).0;
+    }
+    agent.wanted = wanted;
 }
 
 fn scramble(a: u64, b: u64) -> u64 {
@@ -1650,14 +1698,52 @@ fn scramble(a: u64, b: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Whether one can walk around an end of wall `number`, the second or the first: in an inner corner
+/// the next wall closes that way.
+fn goes_around(walls: &[(Vec2, Vec2)], number: usize, second: bool) -> bool {
+    let (a, b) = walls[number];
+    let end = if second { b } else { a };
+    !walls.iter().any(|&(c, d)| {
+        let (joint, far) = if second { (c, d) } else { (d, c) };
+        joint.distance(end) < 1.0e-3 && side(a, b, far) > 1.0e-3
+    })
+}
+
 /// Takes out of the velocity what would carry the agent over a wall within the
 /// step.
 fn keep_off_walls(agent: &mut Agent, dt: f32) {
+    // In a sharp inner corner, what one wall takes out may lead over the other.
+    let mut free = false;
+    for _ in 0..4 {
+        free = keep_off_each(agent, dt);
+        if free {
+            break;
+        }
+    }
+    if !free && !keep_off_each(agent, dt) {
+        agent.wanted = Vec2::ZERO;
+    }
+    let speed = agent.params.max_speed;
+    if agent.wanted.length_sq() > speed * speed {
+        agent.wanted = agent.wanted.normalize() * speed;
+    }
+}
+
+/// One round over all walls. Whether none of them was in the way.
+fn keep_off_each(agent: &mut Agent, dt: f32) -> bool {
     let me = flat(agent.position);
-    for &(a, b) in &agent.walls {
+    let mut free = true;
+    for (number, &(a, b)) in agent.walls.iter().enumerate() {
         let along = b - a;
         let t = closest_on_segment(a, b, me);
-        if t <= 0.0 || t >= 1.0 || side(a, b, me) < -0.05 {
+        // Beside an end the wall stops nobody, but in an inner corner somebody may stand right on it.
+        let inner = |end: Vec2, second| {
+            me.distance(end) <= OUTSIDE && !goes_around(&agent.walls, number, second)
+        };
+        if (t <= 0.0 && !inner(a, false))
+            || (t >= 1.0 && !inner(b, true))
+            || side(a, b, me) < -OUTSIDE
+        {
             continue;
         }
         let inward = Vec2::new(-along.y, along.x).normalize();
@@ -1668,14 +1754,15 @@ fn keep_off_walls(agent: &mut Agent, dt: f32) {
             let length = along.length();
             let there = me + agent.wanted * (distance / towards) - a;
             let at = there.dot(along) / length;
-            if at < 0.01 || at > length - 0.01 {
+            if (at < AT_CORNER && goes_around(&agent.walls, number, false))
+                || (at > length - AT_CORNER && goes_around(&agent.walls, number, true))
+            {
                 continue;
             }
+            // Rounding leaves a trace of it.
+            free &= towards - distance / dt < 1.0e-3;
             agent.wanted += inward * (towards - distance / dt);
         }
     }
-    let speed = agent.params.max_speed;
-    if agent.wanted.length_sq() > speed * speed {
-        agent.wanted = agent.wanted.normalize() * speed;
-    }
+    free
 }
