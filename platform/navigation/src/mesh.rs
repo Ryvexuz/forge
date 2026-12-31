@@ -6,7 +6,8 @@ use std::sync::Arc;
 use foundation::hash::Fnv1a64Hasher;
 use foundation::vec::Vec3;
 
-use crate::build::{Grid, Triangle, build_tile};
+use crate::again::{Part, Workings};
+use crate::build::{Grid, Remembered, Triangle, build_tile};
 use crate::changes::{Changes, News};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
@@ -19,6 +20,8 @@ use crate::types::{
 
 /// The most tiles one triangle may lie over.
 const MAX_TILES_PER_TRIANGLE: i64 = 1 << 16;
+/// So many tiles that play changes are remembered as they were built, each about half a megabyte.
+const MOST_WORKINGS: usize = 8;
 
 /// Which side of a tile a border edge is on, and where the tile behind it is.
 const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
@@ -249,20 +252,30 @@ pub struct TileJob {
     store: Option<Arc<dyn TileStore>>,
     /// Whether the store gets this tile if it does not have it.
     keep: bool,
+    /// How many triangles each source has here, and their hash.
+    parts: Vec<Part>,
+    /// How the tile was built the last time that play changed it.
+    workings: Option<Arc<Workings>>,
 }
 
 impl TileJob {
     /// The slow part, on whatever thread has time.
-    pub fn build(self) -> BuiltTile {
+    pub fn build(mut self) -> BuiltTile {
         profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
-        let make = || {
+        // What play changes once it may change again.
+        let mut make = || {
+            let remembered = (!self.keep).then_some(Remembered {
+                parts: &self.parts,
+                workings: &mut self.workings,
+            });
             build_tile(
                 self.coord,
                 &self.grid,
                 &self.settings,
                 &self.triangles,
                 &volumes,
+                remembered,
             )
         };
         let mut found = false;
@@ -294,6 +307,7 @@ impl TileJob {
             hash: self.hash,
             data,
             found,
+            workings: self.workings.filter(|_| !self.keep),
         }
     }
 }
@@ -304,6 +318,7 @@ pub struct BuiltTile {
     hash: u64,
     data: Result<TileData, String>,
     found: bool,
+    workings: Option<Arc<Workings>>,
 }
 
 /// The walkable surface for one [`AgentShape`].
@@ -326,6 +341,8 @@ pub struct NavMesh {
     unkept: BTreeSet<(i32, i32)>,
     /// Tiles whose jobs were taken and are not installed yet.
     building: BTreeSet<(i32, i32)>,
+    /// How those tiles were built that play changed last, the latest at the end.
+    workings: Vec<((i32, i32), Arc<Workings>)>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) coords: BTreeMap<(i32, i32), u32>,
     free: Vec<u32>,
@@ -352,6 +369,7 @@ impl NavMesh {
             keeping: true,
             unkept: BTreeSet::new(),
             building: BTreeSet::new(),
+            workings: Vec::new(),
             slots: Vec::new(),
             coords: BTreeMap::new(),
             free: Vec::new(),
@@ -590,16 +608,35 @@ impl NavMesh {
     /// [`NavMesh::install_built`], another change to it waits, so tiles never
     /// arrive out of order.
     pub fn take_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
-        let mut report = BuildReport::default();
-        let free = self
-            .dirty
-            .iter()
-            .filter(|coord| !self.building.contains(coord));
-        let batch: Vec<(i32, i32)> = if near.is_empty() {
-            free.copied().take(limit).collect()
+        let batch = self.next_tiles(&self.dirty, limit, near);
+        self.take(batch)
+    }
+
+    /// The same for those tiles only that changed while [`NavMesh::keep_changes`] was off: what
+    /// play has just opened or closed, which walkers should know at once.
+    pub fn take_played_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
+        let batch = self.next_tiles(&self.unkept, limit, near);
+        self.take(batch)
+    }
+
+    /// Those of `waiting` that come next.
+    fn next_tiles(
+        &self,
+        waiting: &BTreeSet<(i32, i32)>,
+        limit: usize,
+        near: &[Vec3],
+    ) -> Vec<(i32, i32)> {
+        let free = waiting.iter().copied();
+        let free = free.filter(|coord| !self.building.contains(coord));
+        if near.is_empty() {
+            free.take(limit).collect()
         } else {
-            closest_first(free.copied(), near, self.grid.tile_size(), limit)
-        };
+            closest_first(free, near, self.grid.tile_size(), limit)
+        }
+    }
+
+    fn take(&mut self, batch: Vec<(i32, i32)>) -> (Vec<TileJob>, BuildReport) {
+        let mut report = BuildReport::default();
         let mut jobs = Vec::new();
         let mut removed = BTreeSet::new();
         for coord in batch {
@@ -624,7 +661,10 @@ impl NavMesh {
                 .cloned()
                 .collect();
             self.building.insert(coord);
+            let known = self.workings.iter().find(|(at, _)| *at == coord);
             jobs.push(TileJob {
+                parts: self.parts(coord),
+                workings: known.map(|(_, workings)| workings.clone()),
                 coord,
                 hash,
                 grid: self.grid,
@@ -657,9 +697,16 @@ impl NavMesh {
             hash,
             data,
             found,
+            workings,
         } in built
         {
             self.building.remove(&coord);
+            if let Some(workings) = workings {
+                self.workings.retain(|(at, _)| *at != coord);
+                self.workings.push((coord, workings));
+                let most = self.workings.len().saturating_sub(MOST_WORKINGS);
+                self.workings.drain(..most);
+            }
             // What lay over it may have been taken away meanwhile.
             let data = self.tile_sources.contains_key(&coord).then_some(data);
             match data {
@@ -704,6 +751,16 @@ impl NavMesh {
             add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
         }
         triangles
+    }
+
+    fn parts(&self, coord: (i32, i32)) -> Vec<Part> {
+        let ids = self.tile_sources.get(&coord).into_iter().flatten();
+        let buckets = ids.map(|id| &self.sources[id].tiles[&coord]);
+        let part = |bucket: &Bucket| Part {
+            hash: bucket.hash,
+            count: bucket.triangles.len(),
+        };
+        buckets.map(part).collect()
     }
 
     fn input_hash(&self, coord: (i32, i32)) -> u64 {

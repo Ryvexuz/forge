@@ -66,6 +66,20 @@ pub(crate) struct Spot {
     pub area: u8,
 }
 
+/// Triangles cut into their parts over each column.
+pub(crate) struct Cut {
+    faces: Vec<Face>,
+    /// With the number of the face among these triangles.
+    pieces: Vec<Piece>,
+}
+
+/// What a field was before a change, and the columns in which it is not so any more.
+pub(crate) struct Earlier<'a> {
+    pub start: &'a [u32],
+    pub spots: &'a [Spot],
+    pub changed: &'a [bool],
+}
+
 pub(crate) struct Field {
     /// Columns along each side.
     pub width: usize,
@@ -81,6 +95,53 @@ pub(crate) struct Field {
     pieces: Vec<Piece>,
 }
 
+impl Cut {
+    /// Cuts every triangle into its parts over each column of a field.
+    pub(crate) fn new(low: [f32; 2], width: usize, grid: &Grid, triangles: &[Triangle]) -> Self {
+        let mut faces = Vec::with_capacity(triangles.len());
+        let mut pieces = Vec::with_capacity(2 * triangles.len());
+        let mut cutter = Cutter::new(width);
+        let far = width as f32 * grid.cell;
+        let missed = Face {
+            area: 0,
+            bank: false,
+            level: f32::NAN,
+            rise: [0.0; 2],
+        };
+        for body in triangles.chunk_by(|a, b| a.solid == b.solid) {
+            let begun = pieces.len();
+            for triangle in body {
+                let index = faces.len() as u32;
+                let corners = triangle
+                    .corners
+                    .map(|at| Vec3::new(at.x - low[0], at.y, at.z - low[1]));
+                let [a, b, c] = corners;
+                let (from, to) = (a.min(b).min(c), a.max(b).max(c));
+                if to.x < 0.0 || to.z < 0.0 || from.x > far || from.z > far {
+                    faces.push(missed);
+                    continue;
+                }
+                let face = face_of(corners, triangle.area, grid);
+                faces.push(face);
+                cutter.cut(corners, index, &face, grid.cell, &mut pieces);
+            }
+            // The faces of a solid body leave its inside open, where the ground that it stands
+            // on would stay. Each column is full from its lowest face to its highest.
+            if body[0].solid != 0 {
+                cutter.fill(begun, &mut pieces);
+            }
+        }
+        Self { faces, pieces }
+    }
+
+    /// Marks the columns that it lies over.
+    pub(crate) fn touch(&self, columns: &mut [bool]) {
+        for piece in &self.pieces {
+            columns[piece.column as usize] = true;
+        }
+    }
+}
+
 impl Field {
     /// The ground over a square of `width` columns a side whose low corner is at `low`.
     pub(crate) fn new(
@@ -90,6 +151,21 @@ impl Field {
         triangles: &[Triangle],
         volumes: &[&Volume],
     ) -> Self {
+        let cut = Cut::new(low, width, grid, triangles);
+        let mut field = Self::of(low, width, grid, &[&cut], None);
+        field.join(grid, triangles, volumes);
+        field
+    }
+
+    /// The places to stand over triangles that are cut up, not joined yet: `cuts` in the order of
+    /// their triangles. Where nothing changed the places are taken from `earlier`.
+    pub(crate) fn of(
+        low: [f32; 2],
+        width: usize,
+        grid: &Grid,
+        cuts: &[&Cut],
+        earlier: Option<&Earlier>,
+    ) -> Self {
         let mut field = Self {
             width,
             low,
@@ -97,17 +173,21 @@ impl Field {
             start: Vec::new(),
             spots: Vec::new(),
             stacked: false,
-            faces: Vec::with_capacity(triangles.len()),
+            faces: Vec::with_capacity(cuts.iter().map(|cut| cut.faces.len()).sum()),
             piece_start: Vec::new(),
             pieces: Vec::new(),
         };
-        field.cut_up(grid, triangles);
-        field.find_spots(grid);
-        field.link(grid, triangles);
-        for volume in volumes.iter().filter(|volume| volume.area.is_none()) {
-            field.mark(volume, 0, grid);
-        }
+        field.lay_out(cuts);
+        field.find_spots(grid, earlier);
         field
+    }
+
+    /// Finds the ways between the places, and takes away those in volumes that block.
+    pub(crate) fn join(&mut self, grid: &Grid, triangles: &[Triangle], volumes: &[&Volume]) {
+        self.link(grid, triangles);
+        for volume in volumes.iter().filter(|volume| volume.area.is_none()) {
+            self.mark(volume, 0, grid);
+        }
     }
 
     pub(crate) fn column(&self, x: usize, z: usize) -> std::ops::Range<usize> {
@@ -138,44 +218,12 @@ impl Field {
             .collect()
     }
 
-    /// Cuts every triangle into its parts over each column.
-    fn cut_up(&mut self, grid: &Grid, triangles: &[Triangle]) {
-        let mut pieces = Vec::with_capacity(self.width * self.width * 2);
-        let mut cutter = Cutter::new(self.width);
-        let far = self.width as f32 * self.cell;
-        let missed = Face {
-            area: 0,
-            bank: false,
-            level: f32::NAN,
-            rise: [0.0; 2],
-        };
-        for body in triangles.chunk_by(|a, b| a.solid == b.solid) {
-            let begun = pieces.len();
-            for triangle in body {
-                let index = self.faces.len() as u32;
-                let corners = triangle
-                    .corners
-                    .map(|at| Vec3::new(at.x - self.low[0], at.y, at.z - self.low[1]));
-                let [a, b, c] = corners;
-                let (from, to) = (a.min(b).min(c), a.max(b).max(c));
-                if to.x < 0.0 || to.z < 0.0 || from.x > far || from.z > far {
-                    self.faces.push(missed);
-                    continue;
-                }
-                let face = face_of(corners, triangle.area, grid);
-                self.faces.push(face);
-                cutter.cut(corners, index, &face, self.cell, &mut pieces);
-            }
-            // The faces of a solid body leave its inside open, where the ground that it stands
-            // on would stay. Each column is full from its lowest face to its highest.
-            if body[0].solid != 0 {
-                cutter.fill(begun, &mut pieces);
-            }
-        }
+    /// Sorts the pieces of all triangles by column.
+    fn lay_out(&mut self, cuts: &[&Cut]) {
         // By column.
         let columns = self.width * self.width;
         let mut start = vec![0u32; columns + 1];
-        for piece in &pieces {
+        for piece in cuts.iter().flat_map(|cut| &cut.pieces) {
             start[piece.column as usize + 1] += 1;
         }
         for column in 0..columns {
@@ -188,19 +236,28 @@ impl Field {
             middle: 0.0,
             face: NONE,
         };
-        let mut sorted = vec![empty; pieces.len()];
+        let count = cuts.iter().map(|cut| cut.pieces.len()).sum();
+        let mut sorted = vec![empty; count];
         let mut next = start.clone();
-        for piece in pieces {
-            let at = &mut next[piece.column as usize];
-            sorted[*at as usize] = piece;
-            *at += 1;
+        for cut in cuts {
+            let first = self.faces.len() as u32;
+            self.faces.extend_from_slice(&cut.faces);
+            for piece in &cut.pieces {
+                let at = &mut next[piece.column as usize];
+                let place = &mut sorted[*at as usize];
+                *place = *piece;
+                if piece.face != NONE {
+                    place.face += first;
+                }
+                *at += 1;
+            }
         }
         self.pieces = sorted;
         self.piece_start = start;
     }
 
     /// Finds where in each column one can stand.
-    fn find_spots(&mut self, grid: &Grid) {
+    fn find_spots(&mut self, grid: &Grid, earlier: Option<&Earlier>) {
         let columns = self.width * self.width;
         self.start.reserve(columns + 1);
         self.spots.reserve(columns + columns / 4);
@@ -230,6 +287,13 @@ impl Field {
                     let order = a.low.total_cmp(&b.low).then(a.high.total_cmp(&b.high));
                     order.then(a.face.cmp(&b.face))
                 });
+            }
+            if let Some(earlier) = earlier.filter(|earlier| !earlier.changed[column]) {
+                let range = earlier.start[column] as usize..earlier.start[column + 1] as usize;
+                self.spots.extend_from_slice(&earlier.spots[range]);
+                self.stacked |= self.spots.len() > before + 1;
+                self.start.push(self.spots.len() as u32);
+                continue;
             }
             let middle = Vec2::new(
                 ((column % self.width) as f32 + 0.5) * self.cell,

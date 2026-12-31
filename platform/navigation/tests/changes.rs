@@ -2,10 +2,15 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use common::*;
-use navigation::{AgentParams, Crowd, CrowdSettings, Geometry, NavMesh, Status};
+use foundation::rng::Rng;
+use navigation::{
+    AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Geometry, Method, NavMesh,
+    Status, Volume,
+};
 
 /// 80 walkers that all go from one side of a floor of 60 by 40 m to the other, side by side.
 fn walkers() -> Crowd {
@@ -168,5 +173,94 @@ fn a_way_that_a_change_does_not_touch_stays_as_it_is() {
         tick(&mut other, &still);
         let at = |crowd: &Crowd| crowd.state(1).unwrap().position;
         assert!(at(&crowd).distance(at(&other)) < 0.02);
+    }
+}
+
+/// Play changes the same tiles over and over, and only what is new is worked out: the ground has
+/// to be the same to the last bit as if it were built at once from what is there now.
+#[test]
+fn what_is_built_again_in_part_is_the_same_as_built_whole() {
+    let settings = BuildSettings {
+        method: Method::Own,
+        ..BuildSettings::default()
+    };
+    let mut rng = Rng::from_seed(77);
+    let mut between = move |low: f32, high: f32| rng.range_f32(low, high);
+    let side = 24usize;
+    let mut ground = Geometry::default();
+    for z in 0..=side {
+        for x in 0..=side {
+            let y = between(0.0, 0.25);
+            ground.vertices.push(v(x as f32, y, z as f32));
+        }
+    }
+    let at = |x: usize, z: usize| (z * (side + 1) + x) as u32;
+    for z in 0..side {
+        for x in 0..side {
+            let (a, b, c, d) = (at(x, z), at(x, z + 1), at(x + 1, z + 1), at(x + 1, z));
+            ground.triangles.extend([[a, b, c], [a, c, d]]);
+        }
+    }
+    let ground = Arc::new(ground);
+    let make = || NavMesh::new(AgentShape::default(), settings.clone()).unwrap();
+    let mut played = make();
+    played.set_source(5, ground.clone()).unwrap();
+    played.rebuild();
+    played.keep_changes(false);
+    let mut things: BTreeMap<u64, Arc<Geometry>> = BTreeMap::new();
+    let mut volumes: BTreeMap<u64, Volume> = BTreeMap::new();
+    for round in 0..80 {
+        // Before and after the ground in the order of the sources.
+        let id = between(1.0, 12.9) as u64;
+        let (x, z) = (between(0.0, 23.0), between(0.0, 23.0));
+        match between(0.0, 10.0) as u32 {
+            0..=6 if id != 5 => {
+                let y = between(-0.3, 2.6);
+                let size = v(between(0.05, 4.0), between(0.1, 2.0), between(0.05, 4.0));
+                let mut thing = Geometry::default();
+                solid(&mut thing, v(x, y, z), v(x, y, z) + size);
+                thing.solid = round % 3 != 0;
+                // Askew, or as straight as most things are.
+                if round % 2 == 0 {
+                    for at in &mut thing.vertices {
+                        *at = v(at.x + 0.3 * (at.z - z), at.y + 0.2 * (at.x - x), at.z);
+                    }
+                }
+                let thing = Arc::new(thing);
+                played.set_source(id, thing.clone()).unwrap();
+                things.insert(id, thing);
+            }
+            7..=8 if id != 5 => {
+                played.remove_source(id);
+                things.remove(&id);
+            }
+            _ if volumes.len() > 1 => {
+                let (first, _) = volumes.pop_first().unwrap();
+                played.remove_volume(first);
+            }
+            _ => {
+                let (far_x, far_z) = (x + between(0.5, 5.0), z + between(0.5, 5.0));
+                let volume = Volume {
+                    outline: vec![[x, z], [far_x, z], [far_x, far_z], [x, far_z]],
+                    min_y: -1.0,
+                    max_y: between(0.5, 3.0),
+                    area: (round % 2 == 0).then_some(3),
+                };
+                played.set_volume(id, volume.clone()).unwrap();
+                volumes.insert(id, volume);
+            }
+        }
+        played.rebuild();
+        let mut whole = make();
+        whole.set_source(5, ground.clone()).unwrap();
+        for (&id, thing) in &things {
+            whole.set_source(id, thing.clone()).unwrap();
+        }
+        for (&id, volume) in &volumes {
+            whole.set_volume(id, volume.clone()).unwrap();
+        }
+        whole.rebuild();
+        assert!(whole.polygon_count() >= 4, "{}", whole.polygon_count());
+        assert!(played.to_bytes() == whole.to_bytes(), "round {round}");
     }
 }

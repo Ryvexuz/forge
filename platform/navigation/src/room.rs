@@ -10,16 +10,18 @@
 use foundation::vec::{Vec2, Vec3};
 
 use crate::build::{Grid, Triangle};
-use crate::field::{Field, NONE, SIDES, inside};
+use crate::field::{Earlier, Field, NONE, SIDES, inside};
 use crate::geom::{closest_on_segment, cross};
 use crate::types::Volume;
 
-/// From heights closer than this a face looks the same, in metres.
+/// Faces are seen from heights this far apart, in metres. Which one does not depend on who else
+/// looks at them, so that a part of a tile can be built again by itself.
 const ALIKE: f32 = 0.02;
 /// Slack for what touches, in metres.
 const TOUCH: f32 = 1.0e-3;
 
 /// How much room each place has, and what the closest thing to it is.
+#[derive(Clone)]
 pub(crate) struct Room {
     /// By place of the field: metres, `f32::MAX` where nothing is near.
     pub away: Vec<f32>,
@@ -42,6 +44,7 @@ struct Seen {
 }
 
 /// Outlines of what is in the way, seen from above: convex, or a line, or a point.
+#[derive(Clone)]
 struct Shapes {
     /// Shape `i` has `corners[ends[i]..ends[i + 1]]`.
     ends: Vec<u32>,
@@ -158,7 +161,9 @@ impl Faces {
         y: f32,
         shapes: &mut Shapes,
     ) {
-        let (low, high) = (y + grid.max_climb + TOUCH, y + grid.tall - TOUCH);
+        let above = |y: f32| (y + grid.max_climb + TOUCH, y + grid.tall - TOUCH);
+        let (low, high) = above(y);
+        let level = (y / ALIKE).round() * ALIKE;
         let middle = field.middle(x, z);
         let around = Vec2::splat((0.5 + TOUCH) * field.cell);
         let (from, to) = (middle - around, middle + around);
@@ -167,15 +172,15 @@ impl Faces {
                 continue;
             }
             let face = piece.face as usize;
-            let known = &self.seen[face];
-            if known.y.is_nan() || (known.y - y).abs() > ALIKE {
+            if self.seen[face].y != level {
                 let first = self.shapes.count();
+                let (low, high) = above(level);
                 self.slice(&triangles[face].corners, low, high, field.low);
                 if !self.outline.is_empty() {
                     self.shapes.add(&self.outline);
                 }
                 self.seen[face] = Seen {
-                    y,
+                    y: level,
                     shapes: first..self.shapes.count(),
                 };
             }
@@ -247,6 +252,21 @@ impl Room {
         triangles: &[Triangle],
         blocked: &[&Volume],
     ) -> Self {
+        let mut room = Self::beside(field, grid, reach, triangles, blocked, None);
+        room.spread(field, reach);
+        room
+    }
+
+    /// The first part of that: only those beside something know of it. Where nothing changed they
+    /// know what they did `earlier`.
+    pub(crate) fn beside(
+        field: &Field,
+        grid: &Grid,
+        reach: f32,
+        triangles: &[Triangle],
+        blocked: &[&Volume],
+        earlier: Option<(Earlier, &Self)>,
+    ) -> Self {
         let mut room = Self {
             away: vec![f32::MAX; field.spots.len()],
             nearest: vec![NONE; field.spots.len()],
@@ -254,10 +274,14 @@ impl Room {
             aside: Vec::new(),
             shapes: Shapes::new(),
         };
-        room.look_beside(field, grid, reach, triangles, blocked);
-        room.hand_on(field, reach + 1.5 * field.cell);
-        room.aside = vec![[0; 2]; field.spots.len()];
+        room.look_beside(field, grid, reach, triangles, blocked, earlier);
         room
+    }
+
+    /// The second part: they tell those around them.
+    pub(crate) fn spread(&mut self, field: &Field, reach: f32) {
+        self.hand_on(field, reach + 1.5 * field.cell);
+        self.aside = vec![[0; 2]; field.spots.len()];
     }
 
     /// Finds the way through where it is hardly wider than an agent: the middle of a column may
@@ -405,6 +429,7 @@ impl Room {
         reach: f32,
         triangles: &[Triangle],
         blocked: &[&Volume],
+        earlier: Option<(Earlier, &Self)>,
     ) {
         let width = field.width;
         let half = 0.5 * field.cell;
@@ -422,8 +447,39 @@ impl Room {
         let mut beside = vec![unseen.clone(); width * width];
         let mut ends = vec![unseen; width * width];
         let mut offered = Vec::new();
+        // By shape that was known earlier: the same one now.
+        let mut kept = vec![
+            NONE;
+            earlier
+                .as_ref()
+                .map_or(0, |(_, old)| old.shapes.count() as usize)
+        ];
         for z in 0..width {
             for x in 0..width {
+                if let Some((earlier, old)) = &earlier
+                    && !earlier.changed[z * width + x]
+                {
+                    let from = earlier.start[z * width + x] as usize;
+                    for (index, from) in field.column(x, z).zip(from..) {
+                        if old.nearest[from] == NONE {
+                            continue;
+                        }
+                        let mut known = |shape: u32| {
+                            if shape == NONE {
+                                return NONE;
+                            }
+                            let now = &mut kept[shape as usize];
+                            if *now == NONE {
+                                *now = self.shapes.add(old.shapes.get(shape));
+                            }
+                            *now
+                        };
+                        self.nearest[index] = known(old.nearest[from]);
+                        self.opposite[index] = known(old.opposite[from]);
+                        self.away[index] = old.away[from];
+                    }
+                    continue;
+                }
                 for index in field.column(x, z) {
                     let spot = &field.spots[index];
                     if spot.area == 0 {

@@ -2,6 +2,8 @@
 //! stages of Recast. A tile depends on nothing but what is handed in here, so
 //! tiles can be built in any order and on any thread.
 
+use std::sync::Arc;
+
 use foundation::vec::Vec3;
 use glam::{Vec2 as GVec2, Vec3 as GVec3, Vec3A};
 use rerecast::{
@@ -9,6 +11,7 @@ use rerecast::{
     Heightfield, HeightfieldBuilder, PolygonNavmesh,
 };
 
+use crate::again::{self, Part, Workings};
 use crate::erode::erode;
 use crate::field::Field;
 use crate::geom::{cross, flat};
@@ -179,12 +182,21 @@ pub(crate) fn voxels(
     Ok(Some(open))
 }
 
+/// For a tile that play changes: how it was built before, if that is known, and then how it was
+/// built now.
+pub(crate) struct Remembered<'a> {
+    /// The sources that the triangles come from, one after the other.
+    pub parts: &'a [Part],
+    pub workings: &'a mut Option<Arc<Workings>>,
+}
+
 pub(crate) fn build_tile(
     coord: (i32, i32),
     grid: &Grid,
     settings: &BuildSettings,
     triangles: &[Triangle],
     volumes: &[&Volume],
+    remembered: Option<Remembered>,
 ) -> Result<TileData, String> {
     let cell = grid.cell;
     let origin_x = coord.0 as f32 * grid.tile_size();
@@ -192,7 +204,8 @@ pub(crate) fn build_tile(
     let corner = (origin_x - grid.margin(), origin_z - grid.margin());
     let width = grid.tile_cells + 2 * grid.border;
     if settings.method == Method::Own {
-        return own_tile([origin_x, origin_z], grid, settings, triangles, volumes);
+        let origin = [origin_x, origin_z];
+        return own_tile(origin, grid, settings, triangles, volumes, remembered);
     }
     let Some(mut open) = voxels(corner, width, grid, triangles, volumes)? else {
         return Ok(TileData::default());
@@ -240,19 +253,29 @@ fn own_tile(
     settings: &BuildSettings,
     triangles: &[Triangle],
     volumes: &[&Volume],
+    remembered: Option<Remembered>,
 ) -> Result<TileData, String> {
     let width = usize::from(grid.tile_cells + 2 * grid.border);
     let low = origin.map(|v| v - grid.margin());
-    let mut field = Field::new(low, width, grid, triangles, volumes);
+    let (mut field, mut room) = if let Some(Remembered { parts, workings }) = remembered {
+        let before = workings.take();
+        let before = before.as_deref();
+        let (field, room, now) = again::lay(low, width, grid, triangles, parts, volumes, before);
+        *workings = Some(Arc::new(now));
+        (field, room)
+    } else {
+        let field = Field::new(low, width, grid, triangles, volumes);
+        let blocked: Vec<&Volume> = volumes
+            .iter()
+            .copied()
+            .filter(|volume| volume.area.is_none())
+            .collect();
+        let room = Room::new(&field, grid, grid.agent_radius, triangles, &blocked);
+        (field, room)
+    };
     if field.spots.is_empty() {
         return Ok(TileData::default());
     }
-    let blocked: Vec<&Volume> = volumes
-        .iter()
-        .copied()
-        .filter(|volume| volume.area.is_none())
-        .collect();
-    let mut room = Room::new(&field, grid, grid.agent_radius, triangles, &blocked);
     room.squeeze(&field, grid.agent_radius, false);
     for volume in volumes {
         if let Some(area) = volume.area {
