@@ -131,6 +131,8 @@ pub struct Scratch {
     overflow: Plain,
     blocks: Vec<Block>,
     times: Times,
+    /// Whether to fill `times`.
+    pub timed: bool,
 }
 
 /// How long the parts of a step took, in milliseconds, all substeps together.
@@ -188,14 +190,17 @@ impl Scratch {
     }
 }
 
-struct Clock(Instant);
+/// Nothing if nobody wants to know: a step of a single body would take half as long again.
+struct Clock(Option<Instant>);
 
 impl Clock {
     /// Adds what has passed since the last time.
     fn lap(&mut self, to: &mut f32) {
-        let now = Instant::now();
-        *to += (now - self.0).as_secs_f32() * 1000.0;
-        self.0 = now;
+        if let Some(last) = &mut self.0 {
+            let now = Instant::now();
+            *to += (now - *last).as_secs_f32() * 1000.0;
+            *last = now;
+        }
     }
 }
 
@@ -633,9 +638,10 @@ pub fn solve(solving: Solving) {
         overflow,
         blocks,
         times,
+        timed,
     } = scratch;
     *times = Times::default();
-    let clock = Clock(Instant::now());
+    let clock = Clock(timed.then(Instant::now));
     let count = awake.len();
     let still = count + resting.len();
     states.resize(still + 1, State::STILL);

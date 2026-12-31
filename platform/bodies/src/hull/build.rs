@@ -133,7 +133,8 @@ impl<'a> Build<'a> {
             }
             (best, far)
         };
-        let least = 2.0 * f64::from(LEAST_THICKNESS).max(flat);
+        // Faces that are nearly flat to each other cannot be told apart any closer: 0.05 mm for a metre.
+        let least = 2.0 * f64::from(LEAST_THICKNESS).max(64.0 * flat);
         let (mut a, mut b, mut length) = (0, 0, 0.0);
         for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
             let (low, l) = farthest(&|p| -p.dot(axis));

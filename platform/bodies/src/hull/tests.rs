@@ -264,7 +264,7 @@ fn points_without_thickness_are_an_error() {
     bad[7].y = f32::NAN;
     assert_eq!(Hull::of(&bad), Err(ShapeError::NotFinite));
     // Slabs from far too thin to thick: an error or something sound that fits.
-    for thickness in [2e-5, 1e-4, 3e-4, 1e-3, 5e-3, 0.05, 0.2, 1.0f32] {
+    for thickness in [1e-5, 4e-5, 1e-4, 3e-4, 1e-3, 5e-3, 0.05, 0.2, 1.0f32] {
         for _ in 0..40 {
             let size = Vec3::new(5.0, 0.5 * thickness, 5.0);
             let count = if thickness < 1e-3 { 400 } else { 40 };
@@ -272,10 +272,10 @@ fn points_without_thickness_are_an_error() {
             match Hull::of(&points) {
                 Err(e) => {
                     assert_eq!(e, ShapeError::TooThin);
-                    assert!(thickness < 4e-3, "{thickness}");
+                    assert!(thickness < 1e-3, "{thickness}");
                 }
                 Ok(hull) => {
-                    assert!(thickness > 1.9e-3, "{thickness}");
+                    assert!(thickness > 2e-4, "{thickness}");
                     holds(&hull, &points);
                 }
             }

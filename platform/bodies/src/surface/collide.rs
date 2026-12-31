@@ -173,7 +173,7 @@ struct OnePlane {
 
 /// Whether a shape lies on what is this far from it, or nearly.
 fn carries(gap: f32) -> bool {
-    gap <= SURFACE_REST + 0.5 * SLOP
+    gap <= 1.5 * SLOP
 }
 
 /// How far ahead of a moving shape triangles are looked up, in parts of its longest side.
@@ -351,9 +351,23 @@ fn touches_wide<W: Wide>(
     memory.spots.clear();
     memory.touches.clear();
     let (work, spots) = (&mut memory.work, &mut memory.spots);
+    let middle = match convex {
+        Shape::Hull(h) if surface.has_backs() => Some(h.centre),
+        Shape::Large(h) if surface.has_backs() => Some(h.centre),
+        _ => None,
+    }
+    .map(|middle| middle + pose.way_in(seen.back));
     for near in &memory.left {
-        let (number, cache) = &mut seen.caches[near.place as usize];
-        let t = Triangle::new(&between, *number, &near.there, near.corners);
+        let place = near.place as usize;
+        let number = seen.caches[place].0;
+        let mut t = Triangle::new(&between, number, &near.there, near.corners);
+        if let Some(middle) = middle {
+            match side_of(&mut seen.caches, place, t.plane.distance(middle)) {
+                Some(false) => continue,
+                known => t.in_front = known.is_some(),
+            }
+        }
+        let cache = &mut seen.caches[place].1;
         let first = spots.len();
         let touch = match convex {
             Shape::Sphere(s) => ball_on(&t, &seams, s.centre, s.radius, spots),
@@ -377,6 +391,38 @@ fn touches_wide<W: Wide>(
         Shape::Large(hull) => drop_what_lies_lower(&**hull, &memory.spots, &mut memory.touches),
         _ => {}
     }
+}
+
+/// Whether a hull is in front of a triangle that holds things on both sides, or behind it, with its middle
+/// this far above. The two sides are neighbours in the list; `None` if only one is there.
+///
+/// It stays on its side until its middle is well on the other. With both at once a coin or a needle, whose
+/// middle is never far from what it lies on, would be pushed from one to the other and get stuck between.
+#[inline(always)]
+fn side_of(caches: &mut [(u32, Cache)], place: usize, above: f32) -> Option<bool> {
+    let is = |cache: &Cache| matches!(cache, Cache::Behind { .. });
+    let number = caches[place].0;
+    let other = if number & 1 == 0 {
+        place + 1
+    } else {
+        place.wrapping_sub(1)
+    };
+    let other = caches.get(other).filter(|o| o.0 == number ^ 1)?;
+    let (was, other) = (is(&caches[place].1), is(&other.1));
+    let behind = if number & 1 != 0 {
+        // The front has been asked just before.
+        !other
+    } else if was != other {
+        above < if was { SLOP } else { -SLOP }
+    } else {
+        above < 0.0
+    };
+    if behind {
+        caches[place].1 = Cache::Behind { gap: above };
+    } else if was {
+        caches[place].1 = Cache::Nothing;
+    }
+    Some(!behind)
 }
 
 /// Where a ball touches a triangle, if the triangles around it let it push that way.

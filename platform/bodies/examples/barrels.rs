@@ -126,6 +126,7 @@ fn main() -> Any<()> {
     std::fs::write(scene_file, scene.write())?;
     let config = Config {
         pool: Pool::new(threads.parse()?),
+        times: true,
         ..Config::default()
     };
     let (mut world, ids) = bench::build(&scene, config)?;
