@@ -12,7 +12,13 @@ use crate::quant::{FxHashMap, cross3, dot3, sub3};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+mod nearest;
+mod stands;
 mod wider;
+
+use nearest::{Grid, to_triangle};
+pub(crate) use stands::{Known, Stand, stands};
+use wider::thickness;
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
@@ -158,21 +164,21 @@ fn form(a: &[f32; 6], [x, y, z]: V3) -> V3 {
 }
 
 impl Planes {
-    /// A plane through a point, of all points `p` with `n · (p - through) = 0`.
-    fn add_plane(&mut self, n: V3, through: V3, weight: f32, counts: f32) {
-        let d = -dot3(n, through);
+    /// A plane through where all is relative to, upright on `n`. Of its weight so much `counts`.
+    fn plane(n: V3, weight: f32, counts: f32) -> Self {
         let m = n.map(|v| v * weight);
-        self.a[0] += n[0] * m[0];
-        self.a[1] += n[1] * m[1];
-        self.a[2] += n[2] * m[2];
-        self.a[3] += n[0] * m[1];
-        self.a[4] += n[0] * m[2];
-        self.a[5] += n[1] * m[2];
-        for k in 0..3 {
-            self.b[k] += m[k] * d;
+        Self {
+            a: [
+                n[0] * m[0],
+                n[1] * m[1],
+                n[2] * m[2],
+                n[0] * m[1],
+                n[0] * m[2],
+                n[1] * m[2],
+            ],
+            w: counts,
+            ..Self::default()
         }
-        self.c += weight * d * d;
-        self.w += counts;
     }
 
     #[inline]
@@ -392,10 +398,6 @@ impl Around {
     fn open(&self) -> bool {
         self.near.iter().any(Near::open)
     }
-
-    fn find(&self, place: u32) -> Option<&Near> {
-        self.near.iter().find(|n| n.place == place)
-    }
 }
 
 impl Near {
@@ -423,13 +425,19 @@ const NEVER: Best = Best {
 /// Triangles that hang together.
 #[derive(Clone, Default)]
 struct Island {
-    triangles: Vec<u32>,
+    /// The first of its places.
+    place: u32,
+    /// Where its triangles begin in `Work::parts`, and how many it has and has left.
+    first: u32,
+    count: u32,
     left: u32,
     middle: V3,
     /// Half of the way across.
     reach: f32,
     /// How much surface it stands for.
     area: f32,
+    /// How much of that can be seen from one side: half for a leaf with a front and a back.
+    side: f32,
     /// How much more surface that is than there is around a place, and what counts for as much.
     much: f32,
     /// Whether something in it has to stay where it is, and all of it with that.
@@ -444,6 +452,8 @@ struct Island {
     thinned: bool,
     /// Whether it is gone as a whole.
     gone: bool,
+    /// How far it reaches away from all larger ones, if that is known already.
+    free: Option<f32>,
     /// How thick it is if it is a closed body without hollows, or else nothing, see `wider`.
     thick: f32,
     /// Whether it is much longer than thick.
@@ -501,6 +511,8 @@ struct Work<'a, const L: usize, const D: usize> {
     /// What was too far off for the version before.
     later: Vec<Reverse<u64>>,
     islands: Vec<Island>,
+    /// The triangles of all of them, one after the other.
+    parts: Vec<u32>,
     /// The one that each place belongs to.
     island: Vec<u32>,
     /// How much surface is around a place in the middle.
@@ -522,6 +534,18 @@ fn thinning(reach: f32, i: u32) -> f32 {
 /// tip of a twig that is gone shows less than a leaf of the same length, and by distance alone the leaves would go first.
 fn shown(off: f32, area: f32) -> f32 {
     off * area.min(off).sqrt()
+}
+
+/// Whether a part is flat and not only a strip. A sheet faces one way and back, and a twig every way. `faces` is the sum of
+/// that by surface, and `reach` half of the way across.
+fn is_sheet(faces: V3, area: f32, reach: f32) -> bool {
+    dot3(faces, faces).sqrt() > 0.75 * area && area > WIDE * 4.0 * reach.powi(2)
+}
+
+/// A number that has nothing to do with the one it is made from, so that sums of them only are the same if those are.
+fn mixed(a: u32) -> u64 {
+    let mixed = (u64::from(a) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed ^ mixed >> 32).wrapping_mul(0xd6e8_feb8_6659_fd93)
 }
 
 /// Goes through all places in pieces, on all cores. What each piece adds to its list is in the order of the places.
@@ -549,8 +573,8 @@ fn numbers<const K: usize>(all: &[f32], width: usize, i: usize) -> [f32; K] {
 }
 
 impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
-    /// So many sheets have to be alike to be leaves.
-    fn new(of: &'a Whole<'a>, crowd: usize) -> Self {
+    /// So many sheets have to be alike to be leaves. `known` is what somebody has found out already.
+    fn new(of: &'a Whole<'a>, known: Known, crowd: usize) -> Self {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for i in of.indices {
             let p = of.positions[*i as usize];
@@ -597,6 +621,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             queue: BinaryHeap::new(),
             later: Vec::new(),
             islands: Vec::new(),
+            parts: Vec::new(),
             island: Vec::new(),
             usual: 1.0,
             around: Around::default(),
@@ -604,22 +629,40 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             beside: Vec::new(),
         };
         // Vertices and their places, numbered as the triangles come to them.
-        let mut known = vec![NONE; of.positions.len()];
+        let some = of.positions.len();
+        out.vertex.reserve(some);
+        out.place.reserve(some);
+        out.also.reserve(some);
+        out.lit.reserve(some);
+        out.slid.reserve(some);
+        out.at.reserve(some);
+        out.first.reserve(some);
+        out.held.reserve(some);
+        let mut vertices = vec![NONE; of.positions.len()];
+        let some = if known.places.is_empty() {
+            of.indices.len() / 4
+        } else {
+            0
+        };
         let mut places: FxHashMap<[u32; 3], u32> =
-            FxHashMap::with_capacity_and_hasher(of.indices.len() / 4, Default::default());
+            FxHashMap::with_capacity_and_hasher(some, Default::default());
         for i in of.indices {
             let i = *i as usize;
-            if known[i] == NONE {
-                known[i] = out.vertex(i, &mut places, &lo, small);
+            if vertices[i] == NONE {
+                let next = out.at.len() as u32;
+                let bits = || of.positions[i].map(|v| (v + 0.0).to_bits());
+                let place = known.places.get(i).copied();
+                let place = place.unwrap_or_else(|| *places.entry(bits()).or_insert(next));
+                vertices[i] = out.vertex(i, place, &lo, small);
             }
-            out.corners.push(known[i]);
+            out.corners.push(vertices[i]);
         }
         let count = out.at.len();
         out.was = out.at.clone();
-        for v in &mut known {
+        for v in &mut vertices {
             *v = out.place.get(*v as usize).copied().unwrap_or(NONE);
         }
-        out.spot = known;
+        out.spot = vertices;
         out.planes = vec![Planes::default(); count];
         out.stale = vec![false; count];
         out.flat = vec![false; count];
@@ -637,11 +680,15 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         ];
         out.fill();
         out.borders();
-        out.find_islands(crowd);
+        out.find_islands(known, crowd);
         let best = in_pieces(count, |range, around, best: &mut Vec<Best>| {
             for a in range {
-                out.see(a, around);
-                best.push(out.find_best(a, around));
+                if out.held[a as usize] || out.single(a) {
+                    best.push(NEVER);
+                } else {
+                    out.see(a, around);
+                    best.push(out.find_best(a, around));
+                }
             }
         });
         out.best = best.concat();
@@ -650,21 +697,12 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         out
     }
 
-    /// Takes a vertex in. One that has the same as another in the same place is the same.
-    fn vertex(
-        &mut self,
-        i: usize,
-        places: &mut FxHashMap<[u32; 3], u32>,
-        lo: &V3,
-        small: f32,
-    ) -> u32 {
+    /// Takes a vertex in at a place. One that has the same as another in the same place is the same.
+    fn vertex(&mut self, i: usize, place: u32, lo: &V3, small: f32) -> u32 {
         let of = self.of;
         let p = of.positions[i];
         let held = of.held.get(i).is_some_and(|held| *held);
         let own = self.vertex.len() as u32;
-        let place = *places
-            .entry(p.map(|v| (v + 0.0).to_bits()))
-            .or_insert(self.at.len() as u32);
         let part = |i: usize| of.parts.get(i).copied().unwrap_or(0);
         if place as usize == self.at.len() {
             self.at
@@ -744,9 +782,12 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let gd = slopes(&slid, u, w);
             // At each corner the numbers are its own there.
             let fits = (Fit::new(gl, [0.0; L], area), Fit::new(gd, [0.0; D], area));
+            let plane = Planes {
+                area,
+                ..Planes::plane(n, weight, weight)
+            };
             for k in 0..3 {
-                self.planes[place[k] as usize].add_plane(n, [0.0; 3], weight, weight);
-                self.planes[place[k] as usize].area += area;
+                self.planes[place[k] as usize].add(&plane);
                 let paint = &mut self.paint[v[k] as usize];
                 paint.light.add(&fits.0);
                 paint.far.add(&fits.1);
@@ -766,10 +807,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// Where a surface or a material ends, or a picture, its places should stay on that line.
     fn borders(&mut self) {
-        let found = in_pieces(self.at.len(), |range, around, found: &mut Vec<_>| {
+        let found = in_pieces(self.at.len(), |range, _, found: &mut Vec<_>| {
+            let mut sides = Vec::new();
             for a in range {
-                self.see(a, around);
-                self.border(a, around, found);
+                self.border(a, &mut sides, found);
             }
         });
         for [a, b, third, weight] in found.into_iter().flatten() {
@@ -778,42 +819,63 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     }
 
     /// All edges from a place where something ends: both ends, the third corner of the triangle and the bits of its weight.
-    fn border(&self, a: u32, around: &Around, found: &mut Vec<[u32; 4]>) {
-        let plain = |n: &Near| !n.open() && !self.several(n.place);
-        if !self.several(a) && around.near.iter().all(plain) {
+    fn border(&self, a: u32, sides: &mut Vec<[u32; 3]>, found: &mut Vec<[u32; 4]>) {
+        // For each triangle here its corner, and the places of the next one and the one before.
+        sides.clear();
+        let several = self.several(a);
+        let (mut ends, mut open, mut corner) = (several, 0_u64, self.from[a as usize]);
+        while corner != NONE {
+            let (t, k) = (corner as usize / 3 * 3, corner as usize % 3);
+            let [after, ahead] = [1, 2].map(|i| self.place[self.corners[t + (k + i) % 3] as usize]);
+            // A front and a back share all of their corners.
+            ends |= self.several(after)
+                || self.several(ahead)
+                || sides.iter().any(|[_, x, y]| [*x, *y] == [ahead, after]);
+            // Each neighbour comes once after and once ahead of it, and then this comes to nothing.
+            open = open.wrapping_add(mixed(after)).wrapping_sub(mixed(ahead));
+            sides.push([corner, after, ahead]);
+            corner = self.ring[corner as usize];
+        }
+        // It is quick to see that nothing ends here.
+        if !ends && open == 0 {
             return;
         }
-        let mut corner = self.from[a as usize];
-        while corner != NONE {
-            let t = corner / 3 * 3;
-            let next = self.corners[(t + (corner + 1) % 3) as usize];
-            let own = self.corners[corner as usize];
-            let b = self.place[next as usize];
+        for [corner, b, third] in &*sides {
+            let next = self.corners[(corner / 3 * 3 + (corner + 1) % 3) as usize];
+            let own = self.corners[*corner as usize];
+            // The surface ends where as many edges do not come back as go there. It does too where it has a front and a back
+            // that share their corners.
+            let (mut out, mut back, mut more) = (0, 0, false);
+            for [_, after, ahead] in &*sides {
+                if after == b {
+                    out += 1;
+                    more |= ahead != third;
+                }
+                if ahead == b {
+                    back += 1;
+                    more |= after != third;
+                }
+            }
             let mut weight = 0.0;
-            if around.find(b).is_none_or(Near::open) {
+            if out != back || !more {
                 weight = OPEN;
-            } else if self.several(a) || self.several(b) {
+            } else if several || self.several(*b) {
                 // Whoever is on the other side has other vertices here if something ends.
-                let mut other = self.from[a as usize];
-                while other != NONE {
-                    let to = other / 3 * 3;
-                    let before = self.corners[(to + (other + 2) % 3) as usize];
-                    if self.place[before as usize] == b {
-                        let mine = self.corners[other as usize];
+                for [other, _, ahead] in &*sides {
+                    if ahead == b {
+                        let before = self.corners[(other / 3 * 3 + (other + 2) % 3) as usize];
+                        let mine = self.corners[*other as usize];
                         if self.part(mine) != self.part(own) {
                             weight = LINE;
                         } else if mine != own || before != next {
                             weight = f32::max(weight, SEAM);
                         }
                     }
-                    other = self.ring[other as usize];
                 }
             }
             if weight > 0.0 {
-                let third = self.corners[(t + (corner + 2) % 3) as usize];
-                found.push([a, b, self.place[third as usize], weight.to_bits()]);
+                found.push([a, *b, *third, weight.to_bits()]);
             }
-            corner = self.ring[corner as usize];
         }
     }
 
@@ -838,14 +900,18 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         }
         let (out, n) = (out.map(|v| v / length), across.map(|v| v / double));
         let own = squared.sqrt() * weight;
+        let planes = [
+            Planes::plane(out, own, own),
+            Planes::plane(n, double.sqrt() * weight, 0.0),
+        ];
         for i in [a, b] {
-            let to = &mut self.planes[i as usize];
-            to.add_plane(out, [0.0; 3], own, own);
-            to.add_plane(n, [0.0; 3], double.sqrt() * weight, 0.0);
+            for plane in &planes {
+                self.planes[i as usize].add(plane);
+            }
         }
     }
 
-    fn find_islands(&mut self, crowd: usize) {
+    fn find_islands(&mut self, known: Known, crowd: usize) {
         let mut root: Vec<u32> = (0..self.at.len() as u32).collect();
         fn find(root: &mut [u32], mut i: u32) -> u32 {
             while root[i as usize] != i {
@@ -863,7 +929,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             }
         }
         // The root is the first place of each part, so those before any place know theirs already.
-        let mut boxes: Vec<(V3, V3, V3)> = Vec::new();
+        let mut boxes: Vec<(V3, V3, V3, V3)> = Vec::new();
         self.island = vec![NONE; self.at.len()];
         for a in 0..self.at.len() {
             if self.from[a] == NONE {
@@ -872,28 +938,32 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let first = find(&mut root, a as u32) as usize;
             if first == a {
                 self.island[a] = self.islands.len() as u32;
-                self.islands.push(Island::default());
-                boxes.push(([f32::MAX; 3], [f32::MIN; 3], [0.0; 3]));
+                self.islands.push(Island {
+                    place: a as u32,
+                    ..Island::default()
+                });
+                boxes.push(([f32::MAX; 3], [f32::MIN; 3], [0.0; 3], [0.0; 3]));
             }
             let own = self.island[first];
             self.island[a] = own;
             self.islands[own as usize].held |= self.held[a];
-            let (lo, hi, _) = &mut boxes[own as usize];
+            let (lo, hi, ..) = &mut boxes[own as usize];
             for k in 0..3 {
                 lo[k] = lo[k].min(self.at[a][k]);
                 hi[k] = hi[k].max(self.at[a][k]);
             }
         }
+        let mut whose: Vec<(u32, u32)> = Vec::with_capacity(self.left);
         for (t, corners) in triangles.iter().enumerate().filter(|(_, t)| t[0] != NONE) {
             let places = corners.map(|v| self.place[v as usize] as usize);
             let p = places.map(|i| self.at[i]);
             let across = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let own = self.island[places[0]] as usize;
             let island = &mut self.islands[own];
-            island.triangles.push(t as u32);
             island.left += 1;
+            whose.push((own as u32, t as u32));
             island.area += 0.5 * dot3(across, across).sqrt();
-            let faces = &mut boxes[own].2;
+            let (_, _, faces, sum) = &mut boxes[own];
             // Backs count as fronts.
             let side = if dot3(*faces, across) < 0.0 {
                 -0.5
@@ -902,30 +972,59 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             };
             for k in 0..3 {
                 faces[k] += side * across[k];
+                sum[k] += 0.5 * across[k];
             }
+        }
+        let mut begin = 0;
+        for island in &mut self.islands {
+            (island.first, island.count) = (begin, 0);
+            begin += island.left;
+        }
+        self.parts = vec![0; whose.len()];
+        for (own, t) in whose {
+            let island = &mut self.islands[own as usize];
+            self.parts[(island.first + island.count) as usize] = t;
+            island.count += 1;
         }
         let all: f64 = self.planes.iter().map(|p| f64::from(p.area)).sum();
         self.usual = ((all / self.at.len().max(1) as f64) as f32).max(f32::MIN_POSITIVE);
         let solid = if self.of.moving {
-            threads::each(self.islands.len(), |i| self.thickness(i))
+            threads::each(self.islands.len(), |i| {
+                let island = &self.islands[i];
+                match known.stand(island.place) {
+                    // No piece of what is no solid body is one.
+                    Some(stand) if island.count < 4 || stand.thick <= 0.0 => {
+                        (0.0, false, stand.free)
+                    }
+                    Some(stand) if !island.held => {
+                        (stand.thick / self.scale, stand.bar, stand.free)
+                    }
+                    stand => {
+                        let own = self.part_of(island).iter().map(|t| self.places(*t));
+                        let (thick, bar) =
+                            thickness(&own.collect::<Vec<_>>(), &self.at, island.area);
+                        (thick, bar, stand.and_then(|stand| stand.free))
+                    }
+                }
+            })
         } else {
-            vec![(0.0, false); self.islands.len()]
+            vec![(0.0, false, None); self.islands.len()]
         };
         let mut crowds: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
-        for (i, (lo, hi, faces)) in boxes.iter().enumerate() {
+        for (i, (lo, hi, faces, sum)) in boxes.iter().enumerate() {
             let across = sub3(*hi, *lo);
             let island = &mut self.islands[i];
             island.reach = 0.5 * dot3(across, across).sqrt();
             island.middle = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
             island.much = (3.0 * island.area / self.usual).sqrt();
+            island.side =
+                (dot3(*sum, *sum).sqrt() / island.area.max(f32::MIN_POSITIVE)).clamp(0.5, 1.0);
             island.off = (island.reach * PART).powi(2);
             (island.before, island.after) = (NONE, NONE);
-            (island.thick, island.bar) = solid[i];
-            // A sheet faces one way and back, and a twig every way.
-            let sheet = dot3(*faces, *faces).sqrt() > 0.75 * island.area
-                && island.area > WIDE * 4.0 * island.reach.powi(2);
-            if self.of.moving && sheet && island.triangles.len() <= LEAF && !island.held {
-                let first = island.triangles[0];
+            (island.thick, island.bar, island.free) = solid[i];
+            let sheet = is_sheet(*faces, island.area, island.reach);
+            if self.of.moving && sheet && island.count as usize <= LEAF && !island.held {
+                let first = self.parts[island.first as usize];
                 let part = self.part(self.corners[first as usize * 3]);
                 crowds.entry(part).or_default().push(i as u32);
             }
@@ -961,40 +1060,19 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     /// Finds how far each part reaches away from all larger ones. One that lies on another, such as a pane on a wall, leaves
     /// less behind when it goes than a trunk or a beam that stands free.
     fn lean(&mut self) {
-        if self.islands.iter().filter(|i| !i.leaf).count() < 2 {
+        // What stays needs no price, except where a bar would become a spike.
+        let counts = |i: &Island| !i.leaf && (!i.held || i.bar);
+        if self.islands.len() < 2 || !self.islands.iter().any(counts) {
             return;
         }
-        let place = |t: u32| self.place[self.corners[t as usize * 3] as usize] as usize;
-        let count = self.corners.len() as u32 / 3;
-        let there: Vec<u32> = (0..count)
-            .filter(|t| self.corners[*t as usize * 3] != NONE)
-            .collect();
-        let at = |v: u32| self.at[self.place[v as usize] as usize];
-        let corners = |t: &u32| std::array::from_fn(|k| at(self.corners[*t as usize * 3 + k]));
-        let grid = Grid::new(there.iter().map(corners));
-        let whose: Vec<u32> = there.iter().map(|t| self.island[place(*t)]).collect();
-        let free = threads::each(self.islands.len(), |i| {
-            let own = &self.islands[i];
-            if own.leaf {
-                return 1.0;
-            }
-            let larger = |t: usize| {
-                let j = whose[t] as usize;
-                let other = &self.islands[j];
-                other.reach > own.reach || other.reach == own.reach && j > i
-            };
-            // From a few of its corners. As far as half of its size is all that counts.
-            let (most, mut far) = (own.reach * own.reach, 0.0);
-            for t in own.triangles.iter().step_by(own.triangles.len() / 8 + 1) {
-                let [p, ..] = corners(t);
-                far = grid.nearest(p, most, far, larger).0.max(far);
-                if far >= most {
-                    break;
-                }
-            }
-            (far / most).sqrt()
-        });
+        let parts = self.islands.iter().map(|i| (self.part_of(i), i.reach));
+        let free = stands::free(
+            &parts.collect::<Vec<_>>(),
+            |t: u32| self.places(t).map(|a| self.at[a as usize]),
+            |i| counts(&self.islands[i]) && self.islands[i].free.is_none(),
+        );
         for (island, free) in self.islands.iter_mut().zip(free) {
+            let free = island.free.unwrap_or(free);
             if !island.leaf {
                 // What is thin covers less than its length says. A tube is this wide.
                 let part = if island.thick > 0.0 {
@@ -1010,8 +1088,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// Takes an island away. What it covered, the leaf next to it covers too, if it is one.
     fn drown(&mut self, i: usize) {
-        for t in std::mem::take(&mut self.islands[i].triangles) {
-            let first = &mut self.corners[t as usize * 3];
+        let Island { first, count, .. } = self.islands[i];
+        for t in first..first + count {
+            let first = &mut self.corners[self.parts[t as usize] as usize * 3];
             if *first != NONE {
                 *first = NONE;
                 self.left -= 1;
@@ -1042,7 +1121,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let other = &self.islands[j as usize];
             let away = sub3(other.middle, middle);
             // Rather one that has not grown much yet.
-            dot3(away, away) + 4.0 * other.area
+            dot3(away, away) + 4.0 * other.side * other.area
         };
         let heir = [before, after].into_iter().filter(|j| *j != NONE);
         let heir = heir.min_by(|x, y| far(*x).total_cmp(&far(*y)));
@@ -1058,6 +1137,17 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         }
     }
 
+    /// The places of a triangle.
+    fn places(&self, t: u32) -> [u32; 3] {
+        let corners = t as usize * 3..t as usize * 3 + 3;
+        std::array::from_fn(|k| self.place[self.corners[corners.start + k] as usize])
+    }
+
+    /// The triangles that an island had at first.
+    fn part_of(&self, island: &Island) -> &[u32] {
+        &self.parts[island.first as usize..][..island.count as usize]
+    }
+
     /// How much a leaf stands apart from the next ones, from nought to one.
     fn apart(&self, i: u32) -> f32 {
         let own = &self.islands[i as usize];
@@ -1066,7 +1156,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let away = sub3(self.islands[j as usize].middle, own.middle);
             dot3(away, away)
         });
-        let times = away.fold(f32::MAX, f32::min) / own.area;
+        let times = away.fold(f32::MAX, f32::min) / (own.side * own.area);
         ((times - APART[0]) / (APART[1] - APART[0])).clamp(0.0, 1.0)
     }
 
@@ -1075,7 +1165,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let mut places: Vec<u32> = Vec::with_capacity(16);
         let mut now = 0.0;
         let island = &self.islands[i as usize];
-        for t in &island.triangles {
+        for t in self.part_of(island) {
             let t = *t as usize * 3;
             if self.corners[t] != NONE {
                 let own: [u32; 3] =
@@ -1120,8 +1210,16 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         island.off = thinning(island.reach, i);
         self.queue
             .push(key(island.off * island.much, self.at.len() as u32 + i));
+        if self.islands[i as usize].left == 1 {
+            return;
+        }
+        // Whatever it costs now is more than before, so it is early enough to look when it is their turn.
         for p in places {
-            self.judge(p);
+            if self.best[p as usize].to == NONE {
+                self.judge(p);
+            } else {
+                self.stale[p as usize] = true;
+            }
         }
     }
 
@@ -1226,9 +1324,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             };
             // A large face next to a narrow slope, such as a rounded edge, keeps its own light when the slope goes, and a
             // sharp edge remains. That shows only as far as the slope was wide.
-            let wide = CREASE * (dot3(d, d) / paint.w).sqrt();
-            if wide < 1.0 && cost > TURNED * paint.w {
-                let alone = alone();
+            if cost > TURNED * paint.w {
+                let wide = CREASE * (dot3(d, d) / paint.w).sqrt();
+                let alone = if wide < 1.0 { alone() } else { cost };
                 if cost - alone > TURNED * paint.w {
                     return Some((NONE, alone + (cost - alone) * wide));
                 }
@@ -1312,8 +1410,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let edge = sub3(q, p);
             let before = cross3(edge, sub3(from, p));
             let after = cross3(edge, sub3(to, p));
+            let same = dot3(before, after);
             let both = dot3(before, before) * dot3(after, after);
-            if dot3(before, after) <= 0.25 * both.sqrt() {
+            if same <= 0.0 || same * same <= 0.0625 * both {
                 return true;
             }
         }
@@ -1337,9 +1436,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 count += 1;
             }
         }
-        // The rest only adds to that, so all after the best one are worse.
-        let all = &mut all[..count];
-        all.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
         let (mut least, mut best) = (f32::INFINITY, NEVER);
         let island = &self.islands[self.island[a as usize] as usize];
         let floor = if island.bar && island.left <= 4 {
@@ -1347,15 +1443,24 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         } else {
             0.0
         };
-        for (planes, i) in all {
-            if *planes >= least {
+        for begin in 0..count {
+            // The next by that. The rest only adds to it, so all after the best one are worse, and few have a turn.
+            let mut next = begin;
+            for i in begin + 1..count {
+                if all[i].0 < all[next].0 || all[i].0 == all[next].0 && all[i].1 < all[next].1 {
+                    next = i;
+                }
+            }
+            all.swap(begin, next);
+            let (planes, i) = all[begin];
+            if planes >= least {
                 break;
             }
-            let near = &around.near[*i as usize];
+            let near = &around.near[i as usize];
             // Where nothing else decides, the shortest way.
             let d = sub3(self.at[near.place as usize], self.at[a as usize]);
             let short = 1e-7 * dot3(d, d);
-            let off = self.cost(a, near, &around.pairs, *planes, least - short);
+            let off = self.cost(a, near, &around.pairs, planes, least - short);
             if off + short < least && !self.turns(a, near.place) {
                 least = off + short;
                 best = Best {
@@ -1370,6 +1475,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             best.cost = floor * self.much(a);
         }
         best
+    }
+
+    /// Whether an island is a single triangle, which no corner of it leaves.
+    fn single(&self, a: u32) -> bool {
+        self.islands[self.island[a as usize] as usize].left == 1
     }
 
     /// Whether a place is a corner of the last triangle of an island. That goes only as a whole, for what the island is
@@ -1597,7 +1707,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 // It may have grown since, or be gone.
                 let there = |t: &u32| self.corners[*t as usize * 3] != NONE;
                 let same = (own.off * own.much).to_bits() == cost.to_bits();
-                if same && own.triangles.iter().any(there) {
+                if same && self.part_of(own).iter().any(there) {
                     if own.off.is_nan() || own.off > limit {
                         self.later.push(Reverse(top));
                         continue;
@@ -1798,7 +1908,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let far = |p: V3, a: u32, most: f32| {
             let near = self.walk(p, self.end(a as usize), most);
             if near > most {
-                most.max(grid.nearest(p, near, most, |_| true).0)
+                most.max(grid.nearest(p, near, most, NONE).0)
             } else {
                 most
             }
@@ -1900,6 +2010,12 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     /// The square of how far a point is from what is left around a place, going from one corner to the next as long as that
     /// is nearer, until it is near enough. The nearest triangle of all can only be nearer still.
     fn walk(&self, p: V3, mut b: usize, enough: f32) -> f32 {
+        // Often the corner itself is near enough.
+        let away = sub3(p, self.at[b]);
+        let away = dot3(away, away);
+        if away <= enough && self.alive(b) {
+            return away;
+        }
         let mut least = f32::INFINITY;
         for _ in 0..8 {
             let mut next = b;
@@ -1966,107 +2082,6 @@ pub(crate) struct Halved {
     pub beside: Vec<u32>,
 }
 
-/// Triangles between 0 and 1 by the cells that they touch, to find the nearest.
-struct Grid {
-    wide: usize,
-    /// Where the triangles of each cell begin.
-    start: Vec<u32>,
-    all: Vec<u32>,
-    triangles: Vec<[V3; 3]>,
-}
-
-impl Grid {
-    fn new(triangles: impl Iterator<Item = [V3; 3]>) -> Self {
-        let triangles: Vec<_> = triangles.collect();
-        let wide = ((triangles.len() as f64).sqrt() as usize / 3).clamp(12, 64);
-        let mut start = vec![0_u32; wide * wide * wide + 1];
-        for t in &triangles {
-            Self::cells(wide, t, |cell| start[cell + 1] += 1);
-        }
-        for i in 1..start.len() {
-            start[i] += start[i - 1];
-        }
-        let mut next = start.clone();
-        let mut all = vec![0; start[start.len() - 1] as usize];
-        for (i, t) in triangles.iter().enumerate() {
-            Self::cells(wide, t, |cell| {
-                all[next[cell] as usize] = i as u32;
-                next[cell] += 1;
-            });
-        }
-        Self {
-            wide,
-            start,
-            all,
-            triangles,
-        }
-    }
-
-    /// Every cell in the box around a triangle that its plane goes through.
-    fn cells(wide: usize, t: &[V3; 3], mut each: impl FnMut(usize)) {
-        let [a, b, c] = t.map(|p| Self::cell(wide, p));
-        let lo: [usize; 3] = std::array::from_fn(|k| a[k].min(b[k]).min(c[k]));
-        let hi: [usize; 3] = std::array::from_fn(|k| a[k].max(b[k]).max(c[k]));
-        let n = cross3(sub3(t[1], t[0]), sub3(t[2], t[0]));
-        let size = 1.0 / wide as f32;
-        // A little more, as numbers are rounded.
-        let reach = 0.51 * size * (n[0].abs() + n[1].abs() + n[2].abs());
-        for z in lo[2]..=hi[2] {
-            for y in lo[1]..=hi[1] {
-                for x in lo[0]..=hi[0] {
-                    let middle = [x, y, z].map(|v| (v as f32 + 0.5) * size);
-                    if lo == hi || dot3(n, sub3(middle, t[0])).abs() <= reach {
-                        each((z * wide + y) * wide + x);
-                    }
-                }
-            }
-        }
-    }
-
-    fn cell(wide: usize, p: V3) -> [usize; 3] {
-        p.map(|v| ((v * wide as f32) as usize).min(wide - 1))
-    }
-
-    /// The square of how far the nearest triangle that counts is from a point, and which that is, or `within` if none is nearer
-    /// than that. One that is near enough will do.
-    fn nearest(&self, p: V3, within: f32, enough: f32, of: impl Fn(usize) -> bool) -> (f32, u32) {
-        let own = Self::cell(self.wide, p);
-        let size = 1.0 / self.wide as f32;
-        let (mut least, mut which) = (within, NONE);
-        for ring in 0..self.wide {
-            // All that is further out than the cells up to here is at least this far away.
-            let sure = (0..3).map(|k| {
-                let low = p[k] - (own[k] + 1).saturating_sub(ring) as f32 * size;
-                let high = (own[k] + ring) as f32 * size - p[k];
-                let ends = (own[k] + 1 > ring, own[k] + ring < self.wide);
-                let low = if ends.0 { low } else { f32::INFINITY };
-                if ends.1 { low.min(high) } else { low }
-            });
-            let sure = sure.fold(f32::INFINITY, f32::min);
-            if ring > 0 && sure > 0.0 && sure * sure > least || least <= enough {
-                break;
-            }
-            let [x, y, z] = own.map(|c| c.saturating_sub(ring)..=(c + ring).min(self.wide - 1));
-            for k in z {
-                for j in y.clone() {
-                    let far = k.abs_diff(own[2]) == ring || j.abs_diff(own[1]) == ring;
-                    for i in x.clone().filter(|i| far || i.abs_diff(own[0]) == ring) {
-                        let cell = (k * self.wide + j) * self.wide + i;
-                        let range = self.start[cell] as usize..self.start[cell + 1] as usize;
-                        for t in self.all[range].iter().filter(|t| of(**t as usize)) {
-                            let far = to_triangle(p, self.triangles[*t as usize]).0;
-                            if far < least {
-                                (least, which) = (far, *t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        (least, which)
-    }
-}
-
 /// Where a point has to be so that `m · x = -r`, for a symmetric `m`.
 fn solve(m: &[f32; 6], r: V3) -> Option<V3> {
     let [xx, yy, zz, xy, xz, yz] = m.map(f64::from);
@@ -2096,54 +2111,6 @@ fn slopes<const K: usize>(at: &[[f32; K]; 3], u: V3, w: V3) -> [[f32; K]; 3] {
     out
 }
 
-/// The square of how far a point is from a triangle, and how much each corner has of the nearest point (Ericson,
-/// Real-Time Collision Detection, 5.1.5).
-fn to_triangle(p: V3, [a, b, c]: [V3; 3]) -> (f32, V3) {
-    let (ab, ac, ap) = (sub3(b, a), sub3(c, a), sub3(p, a));
-    let share = 'share: {
-        let (d1, d2) = (dot3(ab, ap), dot3(ac, ap));
-        if d1 <= 0.0 && d2 <= 0.0 {
-            break 'share [1.0, 0.0, 0.0];
-        }
-        let bp = sub3(p, b);
-        let (d3, d4) = (dot3(ab, bp), dot3(ac, bp));
-        if d3 >= 0.0 && d4 <= d3 {
-            break 'share [0.0, 1.0, 0.0];
-        }
-        let cp = sub3(p, c);
-        let (d5, d6) = (dot3(ab, cp), dot3(ac, cp));
-        if d6 >= 0.0 && d5 <= d6 {
-            break 'share [0.0, 0.0, 1.0];
-        }
-        let vc = d1 * d4 - d3 * d2;
-        if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-            let v = d1 / (d1 - d3);
-            break 'share [1.0 - v, v, 0.0];
-        }
-        let vb = d5 * d2 - d1 * d6;
-        if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-            let w = d2 / (d2 - d6);
-            break 'share [1.0 - w, 0.0, w];
-        }
-        let va = d3 * d6 - d5 * d4;
-        if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 {
-            let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
-            break 'share [0.0, 1.0 - w, w];
-        }
-        let sum = 1.0 / (va + vb + vc);
-        [1.0 - (vb + vc) * sum, vb * sum, vc * sum]
-    };
-    let at: V3 = std::array::from_fn(|k| a[k] * share[0] + b[k] * share[1] + c[k] * share[2]);
-    let away = sub3(p, at);
-    let squared = dot3(away, away);
-    if squared.is_finite() {
-        (squared, share)
-    } else {
-        // Without any surface its corner is as good as anything.
-        (dot3(ap, ap), [1.0, 0.0, 0.0])
-    }
-}
-
 impl Whole<'_> {
     /// One version for each of these, in their order. Each has to ask for less than the one before.
     ///
@@ -2169,17 +2136,17 @@ impl Whole<'_> {
     }
 
     /// One version of a piece of a model that is known to fit, without how far off it is.
-    pub(crate) fn piece(&self, triangles: usize) -> Halved {
+    pub(crate) fn piece(&self, known: Known, triangles: usize) -> Halved {
         match (self.light, self.far) {
-            (0..=3, 0..=2) => self.halve::<3, 2>(triangles),
-            (0..=4, 0..=8) => self.halve::<4, 8>(triangles),
-            (_, 0..=2) => self.halve::<8, 2>(triangles),
-            _ => self.halve::<8, 20>(triangles),
+            (0..=3, 0..=2) => self.halve::<3, 2>(known, triangles),
+            (0..=4, 0..=8) => self.halve::<4, 8>(known, triangles),
+            (_, 0..=2) => self.halve::<8, 2>(known, triangles),
+            _ => self.halve::<8, 20>(known, triangles),
         }
     }
 
-    fn halve<const L: usize, const D: usize>(&self, triangles: usize) -> Halved {
-        let mut work = Work::<L, D>::new(self, FEW);
+    fn halve<const L: usize, const D: usize>(&self, known: Known, triangles: usize) -> Halved {
+        let mut work = Work::<L, D>::new(self, known, FEW);
         let error = f32::MAX;
         work.run(Until { triangles, error });
         Halved {
@@ -2204,7 +2171,7 @@ impl Whole<'_> {
     }
 
     fn with<const L: usize, const D: usize>(&self, until: &[Until]) -> Vec<Simpler> {
-        let mut work = Work::<L, D>::new(self, CROWD);
+        let mut work = Work::<L, D>::new(self, Known::default(), CROWD);
         let version = |until: &Until| {
             work.run(*until);
             work.version(true)

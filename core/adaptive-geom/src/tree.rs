@@ -9,7 +9,7 @@ use crate::Surface;
 use crate::cluster::morton_code_3d;
 use crate::pieces::{Bound, PIECE_TRIANGLES, Piece, Pieces};
 use crate::quant::{FxHashMap, cross3, dot3, sub3};
-use crate::simpler::{Moved, TINT, TURN, Unfit, Until, Whole};
+use crate::simpler::{Known, Moved, Stand, TINT, TURN, Unfit, Until, Whole, stands};
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
@@ -77,6 +77,9 @@ struct Maker<'a> {
     new: Vertices,
     /// For each vertex, the new ones too, the first that is in the same place.
     places: Vec<u32>,
+    /// The part of the surface that each of those places belongs to, and what that is to it.
+    parts: Vec<u32>,
+    stands: Vec<Stand>,
     /// How long one unit of the pictures is on the surface, and how many numbers more a vertex has.
     slid: f32,
     more: usize,
@@ -96,12 +99,21 @@ fn around(all: &[(V3, f32)]) -> (V3, f32) {
             |most, (i, far)| if far > most.1 { (i, far) } else { most },
         )
     };
-    let Some((first, _)) = all.first() else {
+    sphere(all.first().map(|(p, _)| *p), furthest, |i| all[i].0)
+}
+
+/// A small sphere around things of which `furthest` says which reaches furthest away from a point, and how far.
+fn sphere(
+    first: Option<V3>,
+    furthest: impl Fn(V3) -> (usize, f32),
+    at: impl Fn(usize) -> V3,
+) -> (V3, f32) {
+    let Some(first) = first else {
         return ([0.0; 3], 0.0);
     };
     // From one end to the other, and then a little towards whatever is furthest away, less each time.
-    let a = all[furthest(*first).0].0;
-    let b = all[furthest(a).0].0;
+    let a = at(furthest(first).0);
+    let b = at(furthest(a).0);
     let mut middle: V3 = std::array::from_fn(|k| 0.5 * (a[k] + b[k]));
     let mut best = (middle, f32::INFINITY);
     for step in 0..12 {
@@ -109,15 +121,31 @@ fn around(all: &[(V3, f32)]) -> (V3, f32) {
         if far < best.1 {
             best = (middle, far);
         }
-        let by = 1.0 / (step + 3) as f32;
-        middle = std::array::from_fn(|k| middle[k] + (all[i].0[k] - middle[k]) * by);
+        let (by, to) = (1.0 / (step + 3) as f32, at(i));
+        middle = std::array::from_fn(|k| middle[k] + (to[k] - middle[k]) * by);
     }
     // A little more, for those who calculate less precisely.
     (best.0, best.1 * 1.000_01)
 }
 
+/// The same around points.
+fn around_points(all: &[V3]) -> (V3, f32) {
+    let furthest = |from: V3| {
+        let mut most = (0, 0.0);
+        for (i, p) in all.iter().enumerate() {
+            let d = sub3(*p, from);
+            let far = dot3(d, d);
+            if far > most.1 {
+                most = (i, far);
+            }
+        }
+        (most.0, most.1.sqrt())
+    };
+    sphere(all.first().copied(), furthest, |i| all[i])
+}
+
 /// The box around points: where it begins, and one over its sides.
-fn frame(points: impl Iterator<Item = V3>) -> (V3, V3) {
+pub(crate) fn frame(points: impl Iterator<Item = V3>) -> (V3, V3) {
     let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
     for p in points {
         for k in 0..3 {
@@ -261,14 +289,21 @@ impl Edge {
             let d = [x[i] - middle[0], y[i] - middle[1], z[i] - middle[2]];
             scores[i] = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / reach + costs[i];
         }
-        let mut best = (f32::INFINITY, None);
-        for (i, score) in scores.iter().enumerate() {
-            let same = |at: usize| *score == best.0 && self.all[i] < self.all[at];
-            if *score < best.0 || best.1.is_some_and(same) {
-                best = (*score, Some(i));
+        // The least of eight rows at once, and then where that is.
+        let (rows, rest) = scores.as_chunks::<8>();
+        let mut least = [f32::INFINITY; 8];
+        for row in rows {
+            for (least, score) in least.iter_mut().zip(row) {
+                *least = if *score < *least { *score } else { *least };
             }
         }
-        best.1
+        let least = least
+            .iter()
+            .chain(rest)
+            .copied()
+            .fold(f32::INFINITY, f32::min);
+        let same = (0..count).filter(|i| scores[*i] == least && least < f32::INFINITY);
+        same.min_by_key(|i| self.all[*i])
     }
 }
 
@@ -378,9 +413,50 @@ impl Cutter {
     }
 }
 
+/// Gives things numbers from nought in the order in which they come.
+struct Numbers {
+    all: Vec<u32>,
+    /// The number of each, or none, at or after a place that its own number gives. More than half are none.
+    table: Vec<u32>,
+    shift: u32,
+}
+
+impl Numbers {
+    /// For at most so many.
+    fn new(count: usize) -> Self {
+        let size = (2 * count).next_power_of_two().max(2);
+        Self {
+            all: Vec::with_capacity(count),
+            table: vec![NONE; size],
+            shift: 32 - size.trailing_zeros(),
+        }
+    }
+
+    /// The number of a thing, and whether it is new.
+    fn of(&mut self, thing: u32) -> (u32, bool) {
+        let mut at = (thing.wrapping_mul(0x9e37_79b9) >> self.shift) as usize;
+        loop {
+            let number = self.table[at];
+            if number == NONE {
+                let next = self.all.len() as u32;
+                self.table[at] = next;
+                self.all.push(thing);
+                return (next, true);
+            }
+            if self.all[number as usize] == thing {
+                return (number, false);
+            }
+            at = (at + 1) & (self.table.len() - 1);
+        }
+    }
+}
+
 /// What becomes of some pieces. Vertices that come after all others are new.
 struct Halved {
     indices: Vec<u32>,
+    /// The places of its corners by numbers of their own, below `count`.
+    corners: Vec<[u32; 3]>,
+    count: usize,
     /// How much of it can be seen, as [`crate::simpler::Halved::shows`].
     shows: f32,
     new: Vertices,
@@ -478,28 +554,21 @@ impl Maker<'_> {
         (normals[i], uvs[i], colors.get(i), more)
     }
 
-    /// Cuts triangles into pieces. Without `own` they are those of the surface itself. `new` are the last vertices, and
-    /// `places` theirs.
-    fn cut(&self, indices: &[u32], new: &[V3], places: &[u32], own: Option<Bound>) -> Vec<Cluster> {
+    /// Cuts triangles into pieces. `corners` are the places of theirs, numbered below `count`. Without `own` they are those of
+    /// the surface itself. `new` are the last vertices.
+    fn cut(
+        &self,
+        indices: &[u32],
+        (corners, count): (Vec<[u32; 3]>, usize),
+        new: &[V3],
+        own: Option<Bound>,
+    ) -> Vec<Cluster> {
         let at = |i: u32| self.where_with(new, i);
         let triangles = indices.as_chunks::<3>().0;
         let mut out: Vec<Vec<u32>> = Vec::new();
         if triangles.len() <= PIECE_TRIANGLES {
             out.push(indices.to_vec());
         } else {
-            let mut known: FxHashMap<u32, u32> =
-                FxHashMap::with_capacity_and_hasher(triangles.len(), Default::default());
-            let mut number = |i: u32| {
-                let (i, before, next) = (i as usize, self.places.len(), known.len() as u32);
-                let place = if i < before {
-                    self.places[i]
-                } else {
-                    places[i - before]
-                };
-                *known.entry(place).or_insert(next)
-            };
-            let corners: Vec<[u32; 3]> = triangles.iter().map(|t| t.map(&mut number)).collect();
-            let count = known.len();
             let points = |t: &[u32; 3]| t.map(at);
             let middle = |[a, b, c]: [V3; 3]| std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0);
             let area = |[a, b, c]: [V3; 3]| {
@@ -531,8 +600,8 @@ impl Maker<'_> {
             let mut own_places = indices.clone();
             own_places.sort_unstable();
             own_places.dedup();
-            let points: Vec<_> = own_places.iter().map(|i| (at(*i), 0.0)).collect();
-            let (center, radius) = around(&points);
+            let points: Vec<_> = own_places.iter().map(|i| at(*i)).collect();
+            let (center, radius) = around_points(&points);
             let own = own.unwrap_or(Bound {
                 center,
                 radius,
@@ -551,8 +620,23 @@ impl Maker<'_> {
     /// The pieces of the surface itself. Those of large ones are made in several places at once.
     fn first(&self) -> Vec<Cluster> {
         let all = self.of.indices.as_chunks::<3>().0;
+        // The places of each part get numbers in the order in which its triangles come to them.
+        let cut = |own: &[u32]| {
+            let (mut known, mut count) = (vec![NONE; self.places.len()], 0);
+            let number = |i: &u32| {
+                let known = &mut known[self.places[*i as usize] as usize];
+                if *known == NONE {
+                    *known = count;
+                    count += 1;
+                }
+                *known
+            };
+            let corners: Vec<u32> = own.iter().map(number).collect();
+            let corners = corners.as_chunks::<3>().0.to_vec();
+            self.cut(own, (corners, count as usize), &[], None)
+        };
         if all.len() <= AT_ONCE {
-            return self.cut(all.as_flattened(), &[], &[], None);
+            return cut(all.as_flattened());
         }
         let middle = |t: &[u32; 3]| {
             let [a, b, c] = t.map(|i| self.at(i));
@@ -562,7 +646,7 @@ impl Maker<'_> {
         let parts: Vec<&[u32]> = order.chunks(AT_ONCE).collect();
         let cut = threads::each(parts.len(), |i| {
             let own: Vec<u32> = parts[i].iter().flat_map(|t| all[*t as usize]).collect();
-            self.cut(&own, &[], &[], None)
+            cut(&own)
         });
         cut.into_iter().flatten().collect()
     }
@@ -783,20 +867,38 @@ impl Maker<'_> {
 
     /// Half as many triangles for the same surface. `None` when it cannot be done.
     fn halve(&self, group: &[Cluster], shared: &[bool]) -> Option<Halved> {
-        let mut known: FxHashMap<u32, u32> = FxHashMap::default();
-        let mut all: Vec<u32> = Vec::new();
-        let mut indices: Vec<u32> = Vec::new();
+        // Vertices and places get numbers in the order in which its triangles come to them.
+        let count = group.iter().map(|c| c.indices.len()).sum();
+        let (mut known, mut there) = (Numbers::new(count), Numbers::new(count));
+        let mut places = Vec::<u32>::with_capacity(count);
+        let mut parts: Vec<u32> = Vec::new();
+        let own = self.of.positions.len();
+        let mut indices: Vec<u32> = Vec::with_capacity(count);
         for i in group.iter().flat_map(|c| &c.indices) {
-            indices.push(*known.entry(*i).or_insert_with(|| {
-                all.push(*i);
-                all.len() as u32 - 1
-            }));
+            let (vertex, new) = known.of(*i);
+            indices.push(vertex);
+            if !new {
+                continue;
+            }
+            let (place, new) = there.of(self.places[*i as usize]);
+            places.push(place);
+            if new && self.moving {
+                let was = (*i as usize).checked_sub(own).map(|i| self.new.was[i]);
+                let place = self.places[was.unwrap_or(*i) as usize];
+                parts.push(self.parts[place as usize]);
+            }
         }
+        let all = known.all;
         let positions: Vec<V3> = all.iter().map(|i| self.at(*i)).collect();
         let (lit, slid) = self.numbers(all.iter().copied());
         let held = |i: &u32| {
             let i = *i as usize;
             shared[self.places[i] as usize] || self.of.held.get(i).is_some_and(|held| *held)
+        };
+        let known = Known {
+            places: &places,
+            parts: &parts,
+            stands: &self.stands,
         };
         let made = Whole {
             indices: &indices,
@@ -809,7 +911,7 @@ impl Maker<'_> {
             held: &all.iter().map(held).collect::<Vec<_>>(),
             moving: self.moving,
         };
-        let made = made.piece(indices.len() / 6);
+        let made = made.piece(known, indices.len() / 6);
         let before: f32 = group.iter().map(|c| self.area(&c.indices, &[])).sum();
         let (shows, beside, made) = (made.shows, made.beside, made.made);
         let number = |i: &u32| {
@@ -818,11 +920,12 @@ impl Maker<'_> {
                 .copied()
                 .unwrap_or((self.places.len() + i - all.len()) as u32)
         };
-        let mut out: Vec<u32> = made.indices.iter().map(number).collect();
-        if out.is_empty() {
+        let mut left = made.indices;
+        if left.is_empty() {
             // Something has to stand for it.
-            out.extend(&group[0].indices[..3]);
+            left.extend(&indices[..3]);
         }
+        let out: Vec<u32> = left.iter().map(number).collect();
         let new = made.moved;
         let bare = !self.moving && self.area(&out, &new.positions) < LEFT * before;
         if out.len() * 100 > indices.len() * STUCK || bare {
@@ -832,7 +935,18 @@ impl Maker<'_> {
             let at = number(i);
             self.places.get(at as usize).copied().unwrap_or(at)
         };
+        // Those of new vertices come after all others.
+        let old = there.all.len() as u32;
+        for i in &beside {
+            let i = *i as usize;
+            let new = |i: usize| old + (i - all.len()) as u32;
+            places.push(places.get(i).copied().unwrap_or_else(|| new(i)));
+        }
+        let corner = |i: &u32| places[*i as usize];
+        let corners: Vec<u32> = left.iter().map(corner).collect();
         Some(Halved {
+            corners: corners.as_chunks::<3>().0.to_vec(),
+            count: old as usize + beside.len(),
             places: beside.iter().map(place).collect(),
             indices: out,
             shows,
@@ -852,6 +966,8 @@ impl Maker<'_> {
         };
         let Some(Halved {
             indices,
+            corners,
+            count,
             shows,
             new,
             places,
@@ -864,7 +980,7 @@ impl Maker<'_> {
                 places: Vec::new(),
             };
         };
-        let mut clusters = self.cut(&indices, &new.positions, &places, Some(next));
+        let mut clusters = self.cut(&indices, (corners, count), &new.positions, Some(next));
         let before = group.iter().map(|c| c.own.error).fold(0.0, f32::max);
         next.error = shows.max(before);
         for cluster in &mut clusters {
@@ -948,6 +1064,8 @@ impl Surface<'_> {
             moving,
             new: Vertices::default(),
             places: Vec::new(),
+            parts: Vec::new(),
+            stands: Vec::new(),
             slid: self.length_of_uv(),
             more,
         })
@@ -965,6 +1083,9 @@ impl Surface<'_> {
             return Ok(Tree::default());
         }
         maker.places = first_there(self.positions);
+        if moving {
+            (maker.parts, maker.stands) = stands(self.positions, &maker.places, self.indices);
+        }
         let mut out = Pieces::default();
         // Each round has half as many as the one before.
         out.indices.reserve(2 * self.indices.len());

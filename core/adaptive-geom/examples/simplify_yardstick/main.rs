@@ -59,7 +59,9 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         "time" => {
-            println!("| case | triangles | what | best ms | middle ms |\n|---|--:|---|--:|--:|");
+            println!(
+                "| case | triangles | what | best ms | middle ms | best work, ms | middle work | ns for each triangle made |\n|---|--:|---|--:|--:|--:|--:|--:|"
+            );
             for case in &cases {
                 time(&load(case)?, &only);
             }
@@ -363,58 +365,76 @@ fn put(image: &mut image::RgbImage, picture: &Picture, at: (usize, usize)) {
     }
 }
 
+/// How long all threads together have been on a processor, in milliseconds, where the system tells. It says more than the time
+/// that has passed while the computer does other things.
+fn worked() -> f64 {
+    let Ok(all) = std::fs::read_dir("/proc/self/task") else {
+        return 0.0;
+    };
+    let one = |thread: std::io::Result<std::fs::DirEntry>| -> Option<f64> {
+        let says = std::fs::read_to_string(thread.ok()?.path().join("schedstat")).ok()?;
+        says.split(' ').next()?.parse().ok()
+    };
+    all.filter_map(one).sum::<f64>() / 1e6
+}
+
 /// How long each method takes: all of them in turns, at least five times, so that whatever else the computer does meets
-/// all of them.
+/// all of them. The work is that of all threads, also for each triangle in what it made, as some go further than others.
 fn time(shape: &Shape, only: &[usize]) {
     type Work<'a> = Box<dyn Fn() -> usize + 'a>;
-    let mut all: Vec<(String, Work, Vec<f64>)> = Vec::new();
+    let mut all: Vec<(String, Work, [Vec<f64>; 2], usize)> = Vec::new();
     for (i, method) in Method::ALL.into_iter().enumerate() {
         if !method.suits(shape) || !only.is_empty() && !only.contains(&i) {
             continue;
         }
         let name = method.name().to_owned();
+        let mut add = |name, work| all.push((name, work, Default::default(), 0));
         if let Method::Ours | Method::OursMoved = method {
-            let nine = move || methods::ours_nine(shape, method == Method::OursMoved);
-            all.push((format!("{name}, nine versions"), Box::new(nine), Vec::new()));
+            let nine = move || methods::ours_nine(shape, method == Method::OursMoved) / 3;
+            add(format!("{name}, nine versions"), Box::new(nine));
         }
-        all.push((name, Box::new(move || work(shape, method)), Vec::new()));
+        add(name, Box::new(move || work(shape, method)));
     }
     let begin = Instant::now();
     for round in 0..15 {
         if round >= 5 && begin.elapsed().as_secs_f32() > 5.0 {
             break;
         }
-        for (_, work, took) in &mut all {
-            let start = Instant::now();
-            std::hint::black_box(work());
+        for (_, work, [took, on], made) in &mut all {
+            let (start, before) = (Instant::now(), worked());
+            *made = std::hint::black_box(work());
             took.push(start.elapsed().as_secs_f64() * 1e3);
+            on.push(worked() - before);
         }
     }
     let count = shape.indices.len() / 3;
-    for (what, _, mut took) in all {
-        took.sort_by(f64::total_cmp);
-        let (best, middle) = (took[0], took[took.len() / 2]);
+    for (what, _, took, made) in all {
+        let [[best, middle], [least, usual]] = took.map(|mut all| {
+            all.sort_by(f64::total_cmp);
+            [all[0], all[all.len() / 2]]
+        });
         println!(
-            "| {} | {count} | {what} | {best:.1} | {middle:.1} |",
-            shape.name
+            "| {} | {count} | {what} | {best:.1} | {middle:.1} | {least:.1} | {usual:.1} | {:.0} |",
+            shape.name,
+            least * 1e6 / made.max(1) as f64
         );
     }
 }
 
 /// What is asked for when a model is loaded: nine versions that stray further and further, or all pieces. Of what is
-/// made for a number of triangles, one version with a tenth.
+/// made for a number of triangles, one version with a tenth. Says how many triangles there are in all of it.
 fn work(shape: &Shape, method: Method) -> usize {
     match method {
         Method::Versions => {
             let Maker::Versions(parts) = Maker::new(method, shape) else {
                 return 0;
             };
-            methods::nine(&parts)
+            methods::nine(&parts) / 3
         }
         Method::Pieces | Method::OursPieces | Method::OursPiecesMoved => {
             match Maker::new(method, shape) {
                 Maker::Pieces(_, made) | Maker::Trees(_, made, _) => {
-                    made.iter().map(|p| p.all.len()).sum()
+                    made.iter().map(|p| p.indices.len() / 3).sum()
                 }
                 _ => 0,
             }
@@ -424,6 +444,7 @@ fn work(shape: &Shape, method: Method) -> usize {
                 .version(shape.indices.len() / 30)
                 .indices
                 .len()
+                / 3
         }
     }
 }

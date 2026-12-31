@@ -446,6 +446,13 @@ fn what_is_painted_on_a_flat_sheet_stays() {
 /// left did not grow.
 #[test]
 fn leaves_that_stand_apart_cover_as_much_with_fewer() {
+    for back in [false, true] {
+        leaves_apart(back);
+    }
+}
+
+/// Leaves with a front only, or a front and a back that share their corners.
+fn leaves_apart(back: bool) {
     let mut crown = Ball {
         positions: Vec::new(),
         normals: Vec::new(),
@@ -467,6 +474,9 @@ fn leaves_that_stand_apart_cover_as_much_with_fewer() {
             crown.uvs.push([0.0; 2]);
         }
         (crown.indices).extend([0, 1, 2, 0, 2, 3].map(|k| first + k));
+        if back {
+            (crown.indices).extend([2, 1, 0, 3, 2, 0].map(|k| first + k));
+        }
     }
     let area = |of: &Ball, indices: &[u32]| {
         let own = |t: &[u32; 3]| {
