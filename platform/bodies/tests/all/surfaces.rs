@@ -295,10 +295,9 @@ fn things_lie_as_low_on_triangles_as_on_a_box() {
 /// Where the ground really bends, what it is made of must not matter either.
 #[test]
 fn a_shallow_valley_or_ridge_is_the_same_whatever_it_is_made_of() {
-    let mut bad = Vec::new();
-    let (mut hops, mut all) = (Vec::new(), 0);
-    let starts = (0..8).map(|start| 0.0137 * start as f32);
-    for from in starts {
+    let starts = Pool::new(4).each(8, |start| {
+        let (mut bad, mut hops, mut all) = (Vec::new(), Vec::new(), 0);
+        let from = 0.0137 * start as f32;
         for (name, body, high) in bodies() {
             for speed in [1.0, 10.0, 40.0] {
                 for slope in [0.03, 0.1, -0.03, -0.1] {
@@ -346,6 +345,13 @@ fn a_shallow_valley_or_ridge_is_the_same_whatever_it_is_made_of() {
                 }
             }
         }
+        (bad, hops, all)
+    });
+    let (mut bad, mut hops, mut all) = (Vec::new(), Vec::new(), 0);
+    for one in starts {
+        bad.extend(one.0);
+        hops.extend(one.1);
+        all += one.2;
     }
     assert!(bad.is_empty(), "{bad:#?}");
     // From some starts it does so at the very end, or an end of a tile takes 0.03 m/s from it. With things
