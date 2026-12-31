@@ -52,8 +52,8 @@ class Net(nn.Module):
         # Back to full pixels, where what was told is seen once more: so thin lines are not lost.
         self.fine = conv(w[0], 4 * DETAIL, 1)
         self.last = conv(DETAIL + KNOWN, LAST)
-        # For each full pixel: nine weights for light, one for the scale below, nine for colour, one trust.
-        self.say = conv(LAST, 20, 1)
+        # For each full pixel: 25 weights for light, one for the scale below, nine for colour, one trust.
+        self.say = conv(LAST, 36, 1)
         # The same for each pixel of the smaller scales: nine weights, and one for the scale below.
         self.coarse = nn.ModuleList(conv(w[i], 10, 1) for i in range(LEVELS))
 
@@ -75,16 +75,16 @@ class Net(nn.Module):
         return self.say(F.relu(self.last(x))), says
 
 
-def neighbours(x):
+def neighbours(x, side):
     b, c, h, w = x.shape
-    return F.unfold(F.pad(x, (1, 1, 1, 1), mode="replicate"), 3).view(b, c, 9, h, w)
+    return F.unfold(F.pad(x, (side // 2,) * 4, mode="replicate"), side).view(b, c, side * side, h, w)
 
 
 def mixed(x, weights):
-    """Nine neighbours by weights that sum up to one."""
+    """The nine or 25 neighbours by weights that sum up to one."""
     w = positive(weights)
     w = w / w.sum(1, keepdim=True)
-    return (neighbours(x) * w[:, None]).sum(2)
+    return (neighbours(x, 3 if w.shape[1] == 9 else 5) * w[:, None]).sum(2)
 
 
 def exposure(color):
@@ -124,7 +124,7 @@ def clean(net, first, second, albedo, normal, depth, samples, sharp):
     known, light = prepare(first, second, albedo, normal, depth, samples, sharp)
     fine, says = net(known)
     fine, says = fine.float(), [s.float() for s in says]
-    trust = positive(fine[:, 19:20])
+    trust = positive(fine[:, 35:36])
     scales, weight = [light], trust
     for _ in range(LEVELS):
         less = halved(weight)
@@ -134,9 +134,10 @@ def clean(net, first, second, albedo, normal, depth, samples, sharp):
     for own, says in zip(reversed(scales[:LEVELS]), [*reversed(says[:-1]), fine]):
         # First what is seen on this scale and on the one below together, then the kernel: so the squares
         # of the scale below do not show.
-        part = share(says[:, 9:10])
-        out = mixed(part * own + (1 - part) * doubled(out), says[:, :9])
-    return out * (mixed(albedo, fine[:, 10:19]) + NONE)
+        near = 25 if says is fine else 9
+        part = share(says[:, near : near + 1])
+        out = mixed(part * own + (1 - part) * doubled(out), says[:, :near])
+    return out * (mixed(albedo, fine[:, 26:35]) + NONE)
 
 
 def share(x):

@@ -169,7 +169,7 @@ fn trust(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let p = id.y * size.x + id.x;
-    light[p].w = positive(f32(fine[p * DEEP + 4].w));
+    light[p].w = positive(f32(fine[p * DEEP + DEEP - 1].w));
 }
 
 //# smaller
@@ -204,30 +204,25 @@ fn both(@builtin(global_invocation_id) id: vec3<u32>) {
         return;
     }
     let p = id.y * size.x + id.x;
-    let part = positive(f32(says[p * DEEP + 2].y));
+    let part = positive(f32(says[p * DEEP + NEAR * NEAR / 4].y));
     let low = below[id.y / 2 * (size.x / 2) + id.x / 2];
     light[p] = mix(low, light[p], part / (part + 1.0));
 }
 
 //# mixed
-// Each pixel out of its nine neighbours, by weights that are made to sum up to one.
+// Each pixel out of a square around it, by weights that are made to sum up to one.
 @group(0) @binding(2) var<storage, read> says: array<half4>;
 @group(0) @binding(3) var<storage, read> light: array<vec4<f32>>;
 @group(0) @binding(4) var<storage, read> surface: array<vec4<f32>>;
 @group(0) @binding(5) var<storage, read_write> after: array<vec4<f32>>;
 
-fn nine(id: vec2<u32>, first: u32) -> array<f32, 9> {
-    var all: array<f32, 9>;
-    let p = (id.y * size.x + id.x) * DEEP;
-    for (var k = 0u; k < 9; k++) {
-        let at = first + k;
-        all[k] = positive(f32(says[p + at / 4][at % 4]));
-    }
-    return all;
+/// One of the weights that the net says for a pixel.
+fn weight(p: u32, at: u32) -> f32 {
+    return positive(f32(says[p * DEEP + at / 4][at % 4]));
 }
 
-fn neighbour(id: vec2<u32>, k: u32) -> u32 {
-    let at = vec2<i32>(id) + vec2(i32(k % 3), i32(k / 3)) - 1;
+fn neighbour(id: vec2<u32>, k: u32, side: u32) -> u32 {
+    let at = vec2<i32>(id) + vec2(i32(k % side), i32(k / side)) - i32(side / 2);
     let inside = vec2<u32>(clamp(at, vec2(0), vec2<i32>(size.xy) - 1));
     return inside.y * size.x + inside.x;
 }
@@ -237,23 +232,24 @@ fn mixed(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= size.x || id.y >= size.y {
         return;
     }
-    var by = nine(id.xy, 0u);
+    let p = id.y * size.x + id.x;
     var sum = vec4(0.0);
     var all = 0.0;
-    for (var k = 0u; k < 9; k++) {
-        sum += light[neighbour(id.xy, k)] * by[k];
-        all += by[k];
+    for (var k = 0u; k < NEAR * NEAR; k++) {
+        let by = weight(p, k);
+        sum += light[neighbour(id.xy, k, NEAR)] * by;
+        all += by;
     }
     var out = sum.xyz / all;
     if FULL {
-        by = nine(id.xy, 10u);
         sum = vec4(0.0);
         all = 0.0;
         for (var k = 0u; k < 9; k++) {
-            sum += surface[neighbour(id.xy, k)] * by[k];
-            all += by[k];
+            let by = weight(p, NEAR * NEAR + 1 + k);
+            sum += surface[neighbour(id.xy, k, 3u)] * by;
+            all += by;
         }
         out *= sum.xyz / all + NONE;
     }
-    after[id.y * size.x + id.x] = vec4(out, 1.0);
+    after[p] = vec4(out, 1.0);
 }

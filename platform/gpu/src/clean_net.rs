@@ -201,8 +201,8 @@ impl CleanNet {
             coarse: net.coarse.iter().map(|l| numbers(l, 0, false)).collect(),
         };
         let full = |name| {
-            [(true, &steps.say), (false, &steps.coarse[0])].map(|(full, says)| {
-                let deep = [("DEEP", says.to as usize)];
+            [(true, &steps.say, 5), (false, &steps.coarse[0], 3)].map(|(full, says, near)| {
+                let deep = [("DEEP", says.to as usize), ("NEAR", near)];
                 pipeline(name, &deep, &format!("const FULL = {full};\n"))
             })
         };
@@ -246,7 +246,8 @@ impl CleanNet {
         let pixels = |scale: usize| u64::from(of(scale)[0]) * u64::from(of(scale)[1]);
         let most = self.context.limits.max_storage_buffer_binding_size;
         let four = if self.half { 8 } else { 16 };
-        let largest = pixels(0) * u64::from(self.steps.last.to) * four;
+        let deepest = self.steps.last.to.max(self.steps.say.to);
+        let largest = pixels(0) * u64::from(deepest) * four;
         if largest > most {
             return Err(GpuError::InvalidInput(format!(
                 "a picture of {wide} by {high} is too large to be cleaned on this card at once"

@@ -27,9 +27,10 @@ const KNOWN: usize = 14;
 /// together with what was told: so thin lines are not lost.
 const DETAIL: usize = 16;
 const LAST: usize = 32;
-/// What it says for each pixel: nine weights for light, one for this scale, nine for colour, one for trust.
-const FINE: usize = 20;
-/// The same for pixels of smaller scales, without the last two.
+/// What it says for each pixel: weights for the light of 25 around it, one for this scale, nine weights for
+/// colour, one for trust.
+const FINE: usize = 36;
+/// For pixels of smaller scales: weights for nine around it, one for this scale.
 const COARSE: usize = 10;
 /// Added to the colour of surfaces, so that black ones can be divided by.
 pub const NONE: f32 = 0.03;
@@ -223,7 +224,7 @@ impl Net {
         let trust = Map::new(size, 1, &bench, |y, row| {
             row.iter_mut()
                 .enumerate()
-                .for_each(|(x, to)| *to = positive(fine.at(x, y)[19]));
+                .for_each(|(x, to)| *to = positive(fine.at(x, y)[FINE - 1]));
         });
         let mut scales = vec![light];
         let mut weight = trust;
@@ -259,30 +260,30 @@ impl Net {
         }
         // From the smallest scale up.
         let smallest = scales.pop().expect("six scales");
-        let mut out = mixed(&smallest, &bench, |x, y, to| {
-            to.copy_from_slice(&says[LEVELS - 1].at(x, y)[..9])
-        });
+        let mut out = mixed::<9>(&smallest, &bench, &says[LEVELS - 1], 0);
         for level in (0..LEVELS).rev() {
             let own = scales.pop().expect("six scales");
-            let of = if level == 0 { &fine } else { &says[level - 1] };
+            let (of, near) = match level {
+                0 => (&fine, 25),
+                _ => (&says[level - 1], 9),
+            };
             let both = Map::new((own.wide, own.high), 3, &bench, |y, row| {
                 for (x, to) in row.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-                    let part = positive(of.at(x, y)[9]);
+                    let part = positive(of.at(x, y)[near]);
                     let part = part / (part + 1.0);
                     let (a, b) = (own.at(x, y), out.at(x / 2, y / 2));
                     *to = std::array::from_fn(|k| part * a[k] + (1.0 - part) * b[k]);
                 }
             });
-            let next = mixed(&both, &bench, |x, y, to| {
-                to.copy_from_slice(&of.at(x, y)[..9])
-            });
+            let next = match level {
+                0 => mixed::<25>(&both, &bench, of, 0),
+                _ => mixed::<9>(&both, &bench, of, 0),
+            };
             for map in [own, both, std::mem::replace(&mut out, next)] {
                 bench.give(map);
             }
         }
-        let color = mixed(&albedo, &bench, |x, y, to| {
-            to.copy_from_slice(&fine.at(x, y)[10..19])
-        });
+        let color = mixed::<9>(&albedo, &bench, &fine, 26);
         let rows = pool.each(high, |y| {
             let one = |x: usize| {
                 let (a, b) = (out.at(x, y), color.at(x, y));
@@ -333,20 +334,24 @@ fn joined(small: &Map, other: &Map, bench: &Bench<'_>) -> Map {
     )
 }
 
-/// Each pixel out of its nine neighbours, by weights that are made to sum up to one.
-fn mixed(x: &Map, bench: &Bench<'_>, weights: impl Fn(usize, usize, &mut [f32; 9]) + Sync) -> Map {
+/// Each pixel out of the `N` in a square around it, by weights that are made to sum up to one. They stand in
+/// `says` from `first` on.
+fn mixed<const N: usize>(x: &Map, bench: &Bench<'_>, says: &Map, first: usize) -> Map {
+    let side = if N == 25 { 5 } else { 3 };
+    // Beyond the border it goes on as at the border.
+    let near = |at: usize, end: usize| -> [usize; 5] {
+        std::array::from_fn(|k| (at + k).saturating_sub(side / 2).min(end - 1))
+    };
     Map::new((x.wide, x.high), 3, bench, |y, out| {
-        let rows =
-            [y.saturating_sub(1), y, (y + 1).min(x.high - 1)].map(|y| x.row(y).as_chunks::<3>().0);
-        for (i, to) in out.as_chunks_mut::<3>().0.iter_mut().enumerate() {
-            let columns = [i.saturating_sub(1), i, (i + 1).min(x.wide - 1)];
-            let mut w = [0.0; 9];
-            weights(i, y, &mut w);
-            let w = w.map(positive);
+        let rows = near(y, x.high).map(|y| x.row(y).as_chunks::<3>().0);
+        let says = says.row(y).chunks_exact(says.deep);
+        for (i, (to, says)) in out.as_chunks_mut::<3>().0.iter_mut().zip(says).enumerate() {
+            let w: [f32; N] = std::array::from_fn(|k| positive(says[first + k]));
             let all: f32 = w.iter().sum();
+            let columns = near(i, x.wide);
             let mut sum = [0.0; 3];
             for (k, w) in w.iter().enumerate() {
-                let v = &rows[k / 3][columns[k % 3]];
+                let v = &rows[k / side][columns[k % side]];
                 sum.iter_mut().zip(v).for_each(|(s, v)| *s += v * (w / all));
             }
             *to = sum;
