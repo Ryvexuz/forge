@@ -90,7 +90,7 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     if old & flag::KNOWN != 0
         && contact.placed == 0.0
         && !rolls
-        && hardly_moved(contact, &b_in_a, bodies)
+        && hardly_moved(contact, &b_in_a, bodies, dt)
     {
         if known != old | flag::RECYCLED {
             contact.flags = old | flag::RECYCLED;
@@ -340,10 +340,11 @@ fn clear(contact: &mut Contact) {
 
 /// Whether nothing of the two can have moved farther against the other than what the points they
 /// have allow for.
-fn hardly_moved(contact: &Contact, b_in_a: &Pose, bodies: [&Body; 2]) -> bool {
-    if (bodies[0].flags | bodies[1].flags) & body_flag::FAST != 0
-        || contact.flags & flag::SENSOR != 0
-    {
+///
+/// Only how the two go against each other counts. Once nothing that was fast kept its points, as in Box3D: a
+/// tower on a fast wagon fell over then, and bricks that a blow drove together lost their grip on each other.
+fn hardly_moved(contact: &Contact, b_in_a: &Pose, bodies: [&Body; 2], dt: f32) -> bool {
+    if contact.flags & flag::SENSOR != 0 {
         return false;
     }
     let slow = |b: &Body| b.kind != Kind::Dynamic || b.flags & body_flag::SLOW != 0;
@@ -372,7 +373,24 @@ fn hardly_moved(contact: &Contact, b_in_a: &Pose, bodies: [&Body; 2]) -> bool {
         Kind::Static => 0.0,
         _ => b.outer,
     };
-    moved + angle * reach(bodies[0]).max(reach(bodies[1])) < most
+    let reach = reach(bodies[0]).max(reach(bodies[1]));
+    let moved = moved + angle * reach;
+    if moved >= most || (bodies[0].flags | bodies[1].flags) & body_flag::FAST == 0 {
+        return moved < most;
+    }
+    // Where a limb goes is up to its joints as well, so those of what has any are looked for anew.
+    if bodies.iter().any(|b| !b.joints.is_empty()) {
+        return false;
+    }
+    // What goes far for its size within a step comes down on other corners than those it has.
+    let [a, b] = bodies;
+    let runs = b.velocity - a.velocity - a.spin.cross(b.centre - a.centre);
+    let next = (runs.length() + (b.spin - a.spin).length() * reach) * dt;
+    let inner = |b: &Body| match b.kind {
+        Kind::Dynamic => b.inner,
+        _ => f32::MAX,
+    };
+    moved.max(next) <= 0.5 * inner(a).min(inner(b))
 }
 
 fn dot(a: Quat, b: Quat) -> f32 {

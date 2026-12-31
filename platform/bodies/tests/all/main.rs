@@ -32,5 +32,6 @@ mod stones;
 mod structures;
 mod surfaces;
 mod thin;
+mod together;
 mod whole;
 mod world;
