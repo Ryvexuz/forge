@@ -171,6 +171,7 @@ impl Patch {
                 for half in (0..2).filter(|&half| found[half] >> column & 1 != 0) {
                     let here = (2 * (row * POINTS + column) + half) as u32;
                     each(Triangle {
+                        in_front: false,
                         number: 2 * cell as u32 + half as u32,
                         here,
                         corners: Ground::corners(&self, here),

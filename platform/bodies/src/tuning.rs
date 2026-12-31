@@ -6,8 +6,10 @@
 pub const SLOP: f32 = 0.005;
 /// Contacts exist from this far apart, so that nothing arrives unseen between two steps.
 pub const SPECULATIVE: f32 = 4.0 * SLOP;
-/// How far above a surface of triangles things rest, which hides the edges between them.
-pub const SURFACE_REST: f32 = SLOP;
+/// How far above a surface of triangles things rest, which hides the edges between them. Without any
+/// boxes trip over them. With 5 mm coins and cups were seen to float, and small things on waves came to rest
+/// no sooner.
+pub const SURFACE_REST: f32 = 0.05 * SLOP;
 /// A contact is not worked out anew while its bodies moved less than this against each other…
 pub const RECYCLE_DISTANCE: f32 = 10.0 * SLOP;
 /// …or than this if both are slow, as only the points that it has are followed. What creeps on for
@@ -56,8 +58,9 @@ pub const CLOSING_TURN: f32 = 0.1;
 /// Joints of what was put somewhere are closed by moving if they are open further than this, or a tenth
 /// of what hangs on them.
 pub const JUMP_WAY: f32 = 0.1;
-/// Slower impacts than this do not bounce.
-pub const BOUNCE_SPEED: f32 = 1.0;
+/// Slower impacts than this do not bounce. Heaps of bouncy things come to rest as soon with 0 as with 1 m/s,
+/// so it only keeps numbers that are too small to see from being worked on.
+pub const BOUNCE_SPEED: f32 = 0.01;
 /// Slow is what moves less than so many times the speed below which it sleeps. With less, pushing apart
 /// what was found to be deep would make it fast again, it would sink back unseen, and so on: of
 /// 192 heaps eight took more than ten seconds to rest, instead of one.
@@ -67,6 +70,10 @@ pub const SLOW: f32 = 8.0;
 pub const REST_LOAD: f32 = 0.5;
 /// How many contacts away from what is hit or pushed others get up in the same step.
 pub const REST_REACH: usize = 8;
+/// What reaches no farther than this from its centre is held as firmly as the substeps can follow. Gravity
+/// presses a contact in by the same length whatever lies on it, and a tower of ten dice that are pressed
+/// into each other by a tenth of their size bends and falls like a column that is too thin.
+pub const SMALL: f32 = 0.05;
 /// Two edges count as parallel below this part of their lengths' product.
 pub const PARALLEL_EDGES: f32 = 0.005;
 /// Points between two shapes that touch face to face.

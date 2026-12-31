@@ -12,6 +12,11 @@ use crate::tuning::{PARALLEL_EDGES, RECYCLE_DISTANCE, SLOP, SPECULATIVE};
 /// Closer than this the way between two points says nothing.
 const SAME_PLACE: f32 = 1e-6;
 
+/// Capsules side by side have a sine of the angle between them below this, 11°.
+const NEARLY_PARALLEL: f32 = 0.2;
+/// Where they cross they are held there too if they are so much closer than at both ends.
+const BETWEEN: f32 = 0.1 * SLOP;
+
 /// Two spheres, or what is left once the closest points of two capsules are known.
 pub fn balls(a: Vec3, radius_a: f32, b: Vec3, radius_b: f32, out: &mut LocalManifold) {
     let (between, radius) = (b - a, radius_a + radius_b);
@@ -40,8 +45,8 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
         return;
     }
     let (long_a, long_b) = (along_a.length_sq(), along_b.length_sq());
-    // Below 3°. Something without length is not parallel to anything.
-    let parallel = cross.length_sq() < 0.0025 * long_a * long_b;
+    // Something without length is not parallel to anything.
+    let parallel = cross.length_sq() < NEARLY_PARALLEL * NEARLY_PARALLEL * long_a * long_b;
 
     if far <= SAME_PLACE * radius * radius {
         // The middle lines cross. Out is square to both of them, on the side of the centre.
@@ -59,7 +64,8 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
     }
 
     if parallel {
-        // Side by side: hold both ends of what they have in common.
+        // Side by side: hold both ends of what they have in common, as long as both are near. With one point it
+        // jumps to and fro: pressed at one end they turn until the other one is closer.
         let mut ends = b;
         let (low, high) = (along_a.dot(a.a), along_a.dot(a.b));
         let inside =
@@ -83,6 +89,16 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
                     };
                 }
                 out.count = 2;
+                let nearest = far.sqrt();
+                if nearest < lengths[0].min(lengths[1]) - BETWEEN {
+                    let at = (on_a + on_b + normal * (a.radius - radius_b)) * 0.5;
+                    out.points[2] = LocalPoint {
+                        at,
+                        gap: nearest - radius,
+                        feature: 3,
+                    };
+                    out.count = 3;
+                }
                 return;
             }
         }
@@ -240,6 +256,7 @@ fn remember(cache: &mut Cache, nearest: Nearest) {
         a: a as u8,
         b: 0,
         gap: 0.0,
+        lowest: 0.0,
     };
 }
 

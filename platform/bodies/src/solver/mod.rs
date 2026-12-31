@@ -25,6 +25,7 @@ use crate::contact::{Contact, flag as contact_flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
+use crate::refresh::follow;
 use crate::shared::{Shared, fetch};
 use crate::step::Step;
 use crate::team::Team;
@@ -81,6 +82,8 @@ pub struct Solving<'a, 't> {
     pub joints: &'a mut [Joint],
     /// Has every contact and joint that is to be solved.
     pub graph: &'a Graph,
+    /// Whether contacts with [`contact_flag::RECYCLED`] still have the gaps of an earlier step.
+    pub gaps_are_old: bool,
     pub scratch: &'a mut Scratch,
 }
 
@@ -198,6 +201,8 @@ impl Clock {
 
 /// The bodies for those that prepare contacts.
 struct Bodies<'a> {
+    all: &'a [Body],
+    gaps_are_old: bool,
     states: &'a [State],
     weights: &'a [Weight],
     /// Those of bodies with [`flag::ROUND`] or [`flag::ON_BALLS`].
@@ -210,6 +215,14 @@ impl Bodies<'_> {
     #[inline]
     fn place(&self, body: u32) -> u32 {
         self.places[body as usize]
+    }
+
+    /// The gaps of a contact with old points as they are now.
+    #[inline]
+    fn follow(&self, contact: &mut Contact) {
+        if self.gaps_are_old && contact.flags & contact_flag::RECYCLED != 0 {
+            follow(contact, contact.bodies.map(|b| &self.all[b as usize]));
+        }
     }
 
     #[inline]
@@ -294,6 +307,7 @@ fn cut(
 
 /// Everything that the threads of a step share.
 struct Run<'a> {
+    gaps_are_old: bool,
     step: &'a Step,
     graph: &'a Graph,
     awake: &'a [u32],
@@ -398,6 +412,8 @@ impl Run<'_> {
                     match stage {
                         Stage::Prepare => {
                             let bodies = Bodies {
+                                all: self.bodies.all(),
+                                gaps_are_old: self.gaps_are_old,
                                 states: self.states.all(),
                                 weights,
                                 tumbles: self.tumbles.all(),
@@ -595,6 +611,7 @@ pub fn solve(solving: Solving) {
         contacts,
         joints,
         graph,
+        gaps_are_old,
         scratch,
     } = solving;
     if awake.is_empty() || step.h <= 0.0 {
@@ -679,6 +696,7 @@ pub fn solve(solving: Solving) {
     let mut works = [wide::Work::default(); OVERFLOW];
     let (joint_works, slots) = joint_groups.works();
     let run = Run {
+        gaps_are_old,
         step,
         graph,
         awake,
@@ -755,11 +773,16 @@ fn go(
     // SAFETY: as above, here and below.
     bounces |= unsafe {
         let bodies = Bodies {
+            all: run.bodies.all(),
+            gaps_are_old: run.gaps_are_old,
             states: run.states.all(),
             weights: run.weights.all(),
             tumbles: run.tumbles.all(),
             places: run.places.all(),
         };
+        for contact in which.clone() {
+            bodies.follow(run.contacts.get_mut(contact as usize));
+        }
         overflow.prepare(which, run.contacts.all(), &bodies, step)
     };
     clock.lap(&mut times.prepare);

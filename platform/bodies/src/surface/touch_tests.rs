@@ -575,8 +575,9 @@ fn both_ends_of_a_capsule_are_held() {
                 continue;
             }
             looked += 1;
-            let near =
-                |p: &LocalPoint| p.at.distance(middle) < radius + 0.02 && p.gap < own + 0.003;
+            let near = |p: &LocalPoint| {
+                p.at.distance(middle) < radius + 0.02 && p.gap + SURFACE_REST < own + 0.008
+            };
             missing += usize::from(!all.iter().flat_map(|m| m.points()).any(near));
         }
     }

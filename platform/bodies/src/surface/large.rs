@@ -2,7 +2,7 @@
 //! with the same rules but without trying all faces and edges. See `collide/large.rs`.
 
 use super::collide::OnTriangle;
-use super::triangle::{NOTHING, Part, Spot, Touch, Triangle, Work, level, name, own_corner};
+use super::triangle::{self, NOTHING, Part, Spot, Touch, Triangle, Work, level, name, own_corner};
 use crate::collide::BESIDE;
 use crate::collide::large::{self, Last, OF_SECOND, parts};
 use crate::distance::{Cloud, Ends, Place};
@@ -122,15 +122,7 @@ impl OnTriangle for Large {
         work: &mut Work,
         out: &mut Vec<Spot>,
     ) -> Option<Touch> {
-        let above = t.plane.distance(self.centre);
-        // On waves it must not go back and forth.
-        if let Cache::Behind { gap } = *cache
-            && (gap - above).abs() < SLOP
-        {
-            return None;
-        }
-        if above < -SLOP {
-            *cache = Cache::Behind { gap: above };
+        if triangle::is_behind(t, self.centre, cache) {
             return None;
         }
         let begin = out.len();

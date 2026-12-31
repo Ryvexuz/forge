@@ -124,11 +124,12 @@ scenes than the column, a stack of 1 km that falls over in every engine.
 | ragdolls | overlap | 71 / 7 | 61 / 7 | 86 / 22 | 70 / 11 |
 | ragdolls | widest joint gap, mm | 19.6 | 55.6 | 55.0 | 79.9 |
 
-The widest overlap and the widest gap of one run are luck. So here is the mean of 16 copies of a scene in
-which everything starts up to a centimetre elsewhere, ours and Box3D's: hulls 272 and 232 mm at most, for a
-moment while they fall, and 9 and 110 at the end; the pile 125 and 123 at most, 89 and 80 at the end;
-the widest joint gap of ragdolls 26 and 62. Ours are pressed deeper into each other when they land. That none
-stay so is because what is slow is looked at again after a centimetre (`RECYCLE_SLOW`).
+The widest overlap and the widest gap of one run are luck. So here is the mean of 48 copies of a scene in
+which everything starts up to a centimetre elsewhere, looked at after every step, ours and Box3D's: hulls
+306 ± 4 and 318 ± 7 mm at most, for a moment while they fall. All overlaps together are 526 and 570 m then.
+In 16 copies, looked at every tenth step: hulls 9 and 110 mm at the end; the pile 125 and 123 at most, 89
+and 80 at the end; the widest joint gap of ragdolls 26 and 62. That no hulls stay deep in each other is
+because what is slow is looked at again after a centimetre (`RECYCLE_SLOW`).
 
 **Many threads.** Where a mean step of the 10,000 boxes of `rain` goes, in ms, both engines in the same two
 minutes (load 23). In Box3D `solve` has the new poses and boxes in it, which are `finish` in ours.
@@ -238,6 +239,21 @@ them, and what players could walk through after one blast may need a second one.
   pays: all joints that share an eight or a colour with one that was hit once went along, which was a
   third of the time of a heap of ragdolls.
 
+## Small things
+
+A contact is a spring whose stiffness goes with the lighter mass, so gravity presses it in by the same length
+whatever its size: 0.3 mm with something light on top, 2.8 mm below ten boxes. For boxes of 30 cm that is nothing. A
+tower of ten dice of 2 cm bends under itself like a column that is too thin, and falls, in Box3D and in
+Rapier as well. So what reaches no farther than `SMALL` (5 cm) from its centre is held as firmly as the
+substeps can follow (`Step::small`): at a quarter of their rate. Half as much again shakes every tower down.
+From starts that are up to 3 % of a width off, ten of them stand from 16 mm on with four substeps and from
+5 mm on with eight, on a box, a mesh and heights. In Box3D none up to 20 mm do with either; in Rapier some
+of 20 mm with eight.
+
+The fixed lengths (`SLOP`, `SPECULATIVE`, `RECYCLE_DISTANCE`) are large for a die, but do no harm: at rest two of
+5 mm know how deep they are in each other to 0.8 mm at worst, larger ones much better. Letting how
+far a contact may be kept follow the size made nothing better, and making it a tenth made towers fall again.
+
 ## Things that turn fast
 
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
@@ -285,6 +301,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept: first those that
   it lies on, then the deepest and those farthest apart. The lowest point of a plane is always among those
   that stay, or a body sinks in at each edge between triangles.
+- Capsules side by side, up to 11° from parallel, are held at both ends of what they have in common as long
+  as both are within reach, and where they cross if that is closer. Box3D does so up to 3°. Between those a shin
+  on a shin in a heap had one point that jumped from end to end, and one heap of 33 took more than 900 steps to rest.
 - A capsule that is nearest at an edge is held at its ends as well. Held at the edge alone it tips over
   until an end is in the ground.
 - `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is
@@ -302,6 +321,11 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
   stopped where it meets the ground, or it would come out on the wrong side of a thin triangle.
+- Coins, cards and panes are thinner than what contacts let things overlap by. So the sweep keeps the middle
+  of a shape off what it meets by a part of its own thickness, and one that is held like that goes on
+  turning, or a needle that came down on its end would never lie down. And on a sheet that holds things on
+  both sides each stays on its side until its middle is well on the other (`side_of`): pushed from both, it
+  would stick in the sheet. Tested from 0.2 mm on; stacks of them are pressed flat, as in Rapier.
 - A limb that meets something takes all that hangs together with it back to that moment, or the joints
   would open. If it lay there already it does not: one under a heavy trunk is stopped in every step, and
   the figure would stand still in time, weigh nothing and glide. It is lifted by what the limb went in.
@@ -423,5 +447,6 @@ The solver takes what it needs and owns the threads while it runs:
     }
 
 It leaves new velocities, `centre`, `pose`, `last_centre`, `last_turn` and `inverse_inertia` in the
-bodies and impulses in contacts and joints. `force` and `torque` are used up. The gaps of all points,
-also of `RECYCLED` ones, must be right when it begins. Boxes, sweeping and sleep are the world's.
+bodies and impulses in contacts and joints. `force` and `torque` are used up. The gaps of
+`RECYCLED` contacts are still those of an earlier step when it begins if `gaps_are_old` says so: it follows them
+itself (`refresh::follow`), and whoever wants them sooner does the same and takes the flag away. Boxes, sweeping and sleep are the world's.

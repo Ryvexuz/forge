@@ -114,6 +114,11 @@ impl<'a> Surface<'a> {
         }
     }
 
+    /// Whether triangles hold things on both sides. Then number `2 i + 1` is the back of `2 i`.
+    pub(crate) fn has_backs(&self) -> bool {
+        matches!(self, Self::Mesh(mesh, _) if mesh.both)
+    }
+
     /// Adds the numbers of the triangles that may touch the box, in rising order.
     pub fn near(&self, area: &Aabb, out: &mut Vec<u32>) {
         match self {

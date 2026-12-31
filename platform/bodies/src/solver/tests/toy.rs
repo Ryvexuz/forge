@@ -153,6 +153,7 @@ impl Toy {
                 contacts: &mut self.contacts,
                 joints: &mut self.joints,
                 graph: &self.graph,
+                gaps_are_old: false,
                 scratch: &mut self.scratch,
             };
             if self.plain {
@@ -255,6 +256,8 @@ impl Toy {
             flags: contact::flag::TOUCHING,
             colour: NONE,
             place: NONE,
+            brief: 0,
+            spare: 0,
             in_body: [NONE; 2],
             friction: self.friction,
             bounce: self.bounce,
@@ -358,6 +361,8 @@ pub fn solve_plainly(solving: Solving) {
         "joints are not for this"
     );
     let known = Bodies {
+        gaps_are_old: false,
+        all: bodies,
         states: &states,
         weights: &weights,
         tumbles: &tumbles,

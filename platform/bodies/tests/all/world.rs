@@ -320,6 +320,63 @@ fn a_turn_goes_back_in_bit_for_bit_and_parts_come_at_once() {
     }
 }
 
+/// Many at once are what they are one by one, to the last bit, and none is there if one cannot be used.
+#[test]
+fn many_at_once_are_the_same_as_one_by_one() {
+    let mut dice = Dice(5);
+    let rubble: Vec<(NewBody, Vec<NewCollider>)> = (0..300)
+        .map(|i| {
+            let mut pose = at((i % 7) as f32, 1.0 + (i / 49) as f32, (i / 7 % 7) as f32);
+            pose.turn = dice.turn();
+            let kind = match i % 50 {
+                0 => Kind::Kinematic,
+                25 => Kind::Static,
+                _ => Kind::Dynamic,
+            };
+            let body = NewBody {
+                kind,
+                ..dynamic(pose)
+            };
+            let shapes = [cube(v(0.3, 0.2, 0.4)), ball(0.3), capsule(0.2, 0.2)];
+            let parts = shapes[..1 + i % 3].iter().cloned().map(NewCollider::new);
+            (body, parts.collect())
+        })
+        .collect();
+    let mut worlds = [world(), world()];
+    worlds.iter_mut().for_each(|world| {
+        floor(world);
+        heap(world, 40, v(0.0, 8.0, 0.0));
+        steps(world, 20);
+    });
+    let [one_by_one, at_once] = &mut worlds;
+    let mut all: Vec<(NewBody, &[NewCollider])> = (rubble.iter())
+        .map(|(body, parts)| (body.clone(), &parts[..]))
+        .collect();
+
+    let endless = [NewCollider::new(ball(f32::INFINITY))];
+    all.push((dynamic(Pose::IDENTITY), &endless));
+    let before = at_once.bodies().count();
+    assert!(at_once.add_bodies(&all).is_err());
+    assert_eq!(at_once.bodies().count(), before);
+    all.pop();
+    // Those that were taken back leave their places to the next, so the other world has to go through that too.
+    *at_once = one_by_one.clone();
+
+    let ids = at_once.add_bodies(&all).unwrap();
+    for (&id, (body, parts)) in ids.iter().zip(&rubble) {
+        assert_eq!(one_by_one.add_body(body).unwrap(), id);
+        for part in parts {
+            one_by_one.add_collider(id, part).unwrap();
+        }
+    }
+    for _ in 0..120 {
+        let [one, many] = &mut worlds;
+        one.step(DT).unwrap();
+        many.step(DT).unwrap();
+        assert_eq!(hash(one), hash(many));
+    }
+}
+
 #[test]
 fn a_sensor_notices_and_blocks_nothing() {
     let mut world = world();

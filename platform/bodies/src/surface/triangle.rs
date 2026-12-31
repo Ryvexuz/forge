@@ -44,6 +44,8 @@ pub struct Triangle {
     pub corners: [Vec3; 3],
     /// Looks out of the front.
     pub plane: Plane,
+    /// The shape is known to be in front, wherever its middle is just now.
+    pub in_front: bool,
 }
 
 impl Triangle {
@@ -61,6 +63,7 @@ impl Triangle {
                 normal: between.back.mul_vec3(normal.into()),
                 offset: offset as f32,
             },
+            in_front: false,
         }
     }
 
@@ -607,6 +610,7 @@ fn remember(cache: &mut Cache, axis: &Axis, gap: f32) {
         a: axis.a as u8,
         b: axis.b as u8,
         gap,
+        lowest: axis.gap,
     };
 }
 
@@ -881,7 +885,8 @@ fn edge_point(t: &Triangle, hull: &Hull, axis: &Axis, out: &mut Vec<Spot>) -> bo
 fn again<W: Wide>(
     t: &Triangle,
     hull: &Hull,
-    (kind, a, b, was): (AxisKind, usize, usize, f32),
+    (kind, a, b): (AxisKind, usize, usize),
+    (was, before): (f32, f32),
     work: &mut Work,
     out: &mut Vec<Spot>,
 ) -> Option<Option<Touch>> {
@@ -894,9 +899,9 @@ fn again<W: Wide>(
             }
             let (least, flat) = on_front(t, hull, corner, work, out)?;
             // What slides over slopes has corners below the plane of a triangle all the time, but these
-            // are over the next one. Three times as much finds what tips over as well, and searches less.
-            let beside = gap < least - 3.0 * BESIDE;
-            (steady(Some(least)) && !beside).then_some(Some(Touch {
+            // are over the next one. Only one that goes down shows that it tips over an edge.
+            let tips = gap < least - BESIDE && gap < before - SLOP;
+            (steady(Some(least)) && !tips).then_some(Some(Touch {
                 flat,
                 apart: gap,
                 ..Touch::new(t.plane.normal, Part::Front)
@@ -940,6 +945,26 @@ fn again<W: Wide>(
     }
 }
 
+/// Whether a shape with its middle there is behind the triangle, so that this has nothing to do with it.
+#[inline(always)]
+pub(super) fn is_behind(t: &Triangle, middle: Vec3, cache: &mut Cache) -> bool {
+    if t.in_front {
+        return false;
+    }
+    let above = t.plane.distance(middle);
+    // On waves it must not go back and forth.
+    if let Cache::Behind { gap } = *cache
+        && (gap - above).abs() < SLOP
+    {
+        return true;
+    }
+    if above < -SLOP {
+        *cache = Cache::Behind { gap: above };
+        return true;
+    }
+    false
+}
+
 #[inline(always)]
 pub fn hull<W: Wide>(
     t: &Triangle,
@@ -948,21 +973,20 @@ pub fn hull<W: Wide>(
     work: &mut Work,
     out: &mut Vec<Spot>,
 ) -> Option<Touch> {
-    let above = t.plane.distance(hull.centre);
-    // On waves it must not go back and forth.
-    if let Cache::Behind { gap } = *cache
-        && (gap - above).abs() < SLOP
-    {
-        return None;
-    }
-    if above < -SLOP {
-        *cache = Cache::Behind { gap: above };
+    if is_behind(t, hull.centre, cache) {
         return None;
     }
     let begin = out.len();
-    if let Cache::Axis { kind, a, b, gap } = *cache {
-        let axis = (kind, a as usize, b as usize, gap);
-        if let Some(found) = again::<W>(t, hull, axis, work, out) {
+    if let Cache::Axis {
+        kind,
+        a,
+        b,
+        gap,
+        lowest,
+    } = *cache
+    {
+        let axis = (kind, a as usize, b as usize);
+        if let Some(found) = again::<W>(t, hull, axis, (gap, lowest), work, out) {
             return found;
         }
         out.truncate(begin);
@@ -1117,6 +1141,7 @@ mod tests {
             let normal = normal.normalize();
             let offset = normal.dot(corners[0]);
             let t = Triangle {
+                in_front: false,
                 number: 0,
                 here: 0,
                 corners,

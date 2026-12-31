@@ -264,7 +264,7 @@ fn points_without_thickness_are_an_error() {
     bad[7].y = f32::NAN;
     assert_eq!(Hull::of(&bad), Err(ShapeError::NotFinite));
     // Slabs from far too thin to thick: an error or something sound that fits.
-    for thickness in [2e-5, 1e-4, 3e-4, 1e-3, 5e-3, 0.05, 0.2, 1.0f32] {
+    for thickness in [1e-5, 4e-5, 1e-4, 3e-4, 1e-3, 5e-3, 0.05, 0.2, 1.0f32] {
         for _ in 0..40 {
             let size = Vec3::new(5.0, 0.5 * thickness, 5.0);
             let count = if thickness < 1e-3 { 400 } else { 40 };
@@ -272,10 +272,10 @@ fn points_without_thickness_are_an_error() {
             match Hull::of(&points) {
                 Err(e) => {
                     assert_eq!(e, ShapeError::TooThin);
-                    assert!(thickness < 4e-3, "{thickness}");
+                    assert!(thickness < 1e-3, "{thickness}");
                 }
                 Ok(hull) => {
-                    assert!(thickness > 1.9e-3, "{thickness}");
+                    assert!(thickness > 2e-4, "{thickness}");
                     holds(&hull, &points);
                 }
             }
@@ -366,5 +366,38 @@ fn the_corner_farthest_along_a_way_is_found() {
         assert!(points.iter().all(|p| p.dot(way) <= far + 1e-6));
         let most = hull.planes[hull.support_face(way)].normal.dot(way);
         assert!(hull.planes.iter().all(|p| p.normal.dot(way) <= most));
+    }
+}
+
+/// A box is stretched out of one that is made once. Nothing about it may be otherwise than if it were made
+/// from its own corners.
+#[test]
+fn a_box_is_what_its_corners_make() {
+    let sides = [0.013f32, 0.1, 1.0 / 3.0, 0.49, 1.0, 7.3, 1234.5];
+    for x in sides {
+        for y in sides {
+            for z in sides {
+                let cube = Hull::cube(Vec3::new(x, y, z)).unwrap();
+                let halves = cube.edges.chunks(2);
+                let pairs: Vec<Pair> = halves
+                    .map(|e| Pair {
+                        ends: [e[0].from, e[1].from],
+                        faces: [e[0].face, e[1].face],
+                    })
+                    .collect();
+                let made = Hull::finish(cube.corners.clone(), cube.planes.clone(), &pairs).unwrap();
+                let mass = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b;
+                assert!(mass(made.volume, cube.volume) && mass(made.inner, cube.inner));
+                let made = Hull {
+                    cube: cube.cube,
+                    volume: cube.volume,
+                    centre: cube.centre,
+                    inertia: cube.inertia,
+                    inner: cube.inner,
+                    ..made
+                };
+                assert_eq!(made, cube);
+            }
+        }
     }
 }

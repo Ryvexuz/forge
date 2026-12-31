@@ -27,6 +27,19 @@ impl Sym {
         }
     }
 
+    /// The same for an inertia of which only how uneven it is matters: how something tumbles by itself does
+    /// not depend on how heavy it is, and with a ship or a grain the products would not fit into numbers.
+    #[inline]
+    pub fn uneven(inertia: &Mat3) -> Self {
+        let cols = &inertia.cols;
+        let near = near_one(cols[0].x + cols[1].y + cols[2].z);
+        Self::of(&Mat3::from_cols(
+            cols[0] * near,
+            cols[1] * near,
+            cols[2] * near,
+        ))
+    }
+
     #[inline]
     pub fn whole(&self) -> Mat3 {
         Mat3::from_cols(

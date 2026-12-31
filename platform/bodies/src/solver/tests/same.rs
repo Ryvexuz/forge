@@ -172,6 +172,7 @@ impl Tangle {
                 contacts: &mut self.contacts,
                 joints: &mut self.joints,
                 graph: &self.graph,
+                gaps_are_old: false,
                 scratch,
             })
         });
@@ -281,6 +282,8 @@ fn contact(chance: &mut Chance, bodies: [u32; 2], all: &[Body]) -> Contact {
         flags: contact::flag::TOUCHING,
         colour: NONE,
         place: NONE,
+        brief: 0,
+        spare: 0,
         in_body: [NONE; 2],
         friction: chance.between(0.0, 1.0),
         bounce: if chance.one_in(5) {

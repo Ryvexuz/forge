@@ -6,6 +6,8 @@ mod large;
 #[cfg(test)]
 mod tests;
 
+use std::sync::OnceLock;
+
 use foundation::vec::DVec3;
 
 pub use large::Large;
@@ -186,40 +188,38 @@ impl Hull {
         if h.iter().any(|&h| h < LEAST_THICKNESS) {
             return Err(ShapeError::TooThin);
         }
-        let side = |positive: bool| if positive { 1.0 } else { -1.0 };
-        let corners = (0..8)
-            .map(|i| half * Vec3::new(side(i & 1 != 0), side(i & 2 != 0), side(i & 4 != 0)))
-            .collect();
-        let planes = (0..6)
-            .map(|f| {
-                let mut normal = [0.0; 3];
-                normal[f / 2] = side(f & 1 != 0);
-                Plane {
-                    normal: Vec3::from_array(normal),
-                    offset: h[f / 2],
-                }
-            })
-            .collect();
-        let mut pairs = Vec::with_capacity(12);
-        for axis in 0..3 {
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            for i in 0..4 {
-                let (on_u, on_v) = (i & 1, i >> 1);
-                let low = on_u << u | on_v << v;
-                let (face_u, face_v) = (2 * u + on_u, 2 * v + on_v);
-                // Going up the axis, the face is on the left.
-                let (left, right) = if on_u == on_v {
-                    (face_u, face_v)
-                } else {
-                    (face_v, face_u)
-                };
-                pairs.push(Pair {
-                    ends: [low as u8, (low | 1 << axis) as u8],
-                    faces: [left as u8, right as u8],
-                });
+        let mut hull = Self::two_wide()?.clone();
+        for corner in &mut hull.corners {
+            *corner = *corner * half;
+        }
+        for (f, plane) in hull.planes.iter_mut().enumerate() {
+            plane.offset = h[f / 2];
+        }
+        let stretch = |[x, y, z]: &mut [[f32; 8]; 3]| {
+            for (row, h) in [x, y, z].into_iter().zip(h) {
+                row.iter_mut().for_each(|v| *v *= h);
+            }
+        };
+        hull.wide_corners.iter_mut().for_each(stretch);
+        hull.wide_planes[0][3] = std::array::from_fn(|f| h[f.min(5) / 2]);
+        for (block, edges) in hull.wide_edges.iter_mut().enumerate() {
+            stretch(&mut edges.from);
+            for i in 0..8 {
+                // Four along each axis, and the last one again to fill up.
+                let pair = (8 * block + i).min(11);
+                let (axis, on_u, on_v) = (pair / 4, pair & 1, pair >> 1 & 1);
+                let (u, v) = (h[(axis + 1) % 3], h[(axis + 2) % 3]);
+                let (left, right) = if on_u == on_v { (u, v) } else { (v, u) };
+                (edges.left[3][i], edges.right[3][i]) = (left, right);
+                let length = 2.0 * h[axis];
+                edges.length[i] = length;
+                edges.along[axis][i] = length * (1.0 / length);
             }
         }
-        let mut hull = Self::finish(corners, planes, &pairs)?;
+        hull.bounds = Aabb {
+            min: -half,
+            max: half,
+        };
         let square = half * half;
         hull.cube = Some(half);
         hull.volume = 8.0 * half.x * half.y * half.z;
@@ -233,6 +233,50 @@ impl Hull {
         );
         hull.inner = half.x.min(half.y).min(half.z);
         Ok(hull)
+    }
+
+    /// The box of [`Hull::cube`] whose half sides are one. How its parts hang together is the same for all
+    /// of them, so it is worked out once.
+    fn two_wide() -> Result<&'static Self, ShapeError> {
+        static CUBE: OnceLock<Result<Hull, ShapeError>> = OnceLock::new();
+        CUBE.get_or_init(|| {
+            let side = |positive: bool| if positive { 1.0 } else { -1.0 };
+            let corners = (0..8)
+                .map(|i| Vec3::new(side(i & 1 != 0), side(i & 2 != 0), side(i & 4 != 0)))
+                .collect();
+            let planes = (0..6)
+                .map(|f| {
+                    let mut normal = [0.0; 3];
+                    normal[f / 2] = side(f & 1 != 0);
+                    Plane {
+                        normal: Vec3::from_array(normal),
+                        offset: 1.0,
+                    }
+                })
+                .collect();
+            let mut pairs = Vec::with_capacity(12);
+            for axis in 0..3 {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                for i in 0..4 {
+                    let (on_u, on_v) = (i & 1, i >> 1);
+                    let low = on_u << u | on_v << v;
+                    let (face_u, face_v) = (2 * u + on_u, 2 * v + on_v);
+                    // Going up the axis, the face is on the left.
+                    let (left, right) = if on_u == on_v {
+                        (face_u, face_v)
+                    } else {
+                        (face_v, face_u)
+                    };
+                    pairs.push(Pair {
+                        ends: [low as u8, (low | 1 << axis) as u8],
+                        faces: [left as u8, right as u8],
+                    });
+                }
+            }
+            Self::finish(corners, planes, &pairs)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
     }
 
     /// The smallest convex shape with all of `points` in it, in any order and with any of them twice
@@ -325,11 +369,6 @@ impl Hull {
         let mut planes = Vec::with_capacity(faces.len());
         // Which face has an edge from the one corner to the other.
         let mut left = vec![u8::MAX; MOST_HULL * MOST_HULL];
-        let sides = |around: &[u8]| {
-            let next = around.iter().cycle().skip(1);
-            let pairs: Vec<(u8, u8)> = around.iter().copied().zip(next.copied()).collect();
-            pairs
-        };
         for (f, around) in faces.iter().enumerate() {
             let at = |i: u8| DVec3::from(corners[i as usize]);
             let first = at(around[0]);
@@ -519,8 +558,14 @@ fn weigh(
     Ok((volume as f32, Vec3::from(centre + tip), inertia))
 }
 
-/// Thinner than this cannot be simulated: half a side, in metres.
-pub(crate) const LEAST_THICKNESS: f32 = 0.2 * crate::tuning::SLOP;
+/// Thinner than this cannot be simulated: half a side, in metres. Paper has five times as much.
+pub(crate) const LEAST_THICKNESS: f32 = 1e-5;
+
+/// The edges of a face with these corners, each from one to the next.
+fn sides(around: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {
+    let next = around.iter().cycle().skip(1);
+    around.iter().copied().zip(next.copied())
+}
 
 /// Half of the sides if these are the corners of a box around zero with its sides along the axes.
 fn centred_box(corners: &[Vec3]) -> Option<Vec3> {

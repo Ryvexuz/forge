@@ -17,6 +17,7 @@ use crate::collider::Collider;
 use crate::contact::{Contact, flag};
 use crate::manifold::Pushes;
 use crate::math::{Mat3, Vec3};
+use crate::refresh::follow;
 use crate::shape::Shape;
 use crate::surface::{Surface, level};
 use crate::sweep::GRAZES;
@@ -74,6 +75,11 @@ pub fn hide(body: &Body, around: Around, contacts: &mut [Contact]) {
         for side in sides {
             let Some(hidden) = side.hidden else { continue };
             let contact = &mut contacts[side.contact as usize];
+            if contact.flags & flag::RECYCLED != 0 {
+                // The solver would do so later, and take back what is changed here.
+                follow(contact, contact.bodies.map(|b| &around.bodies[b as usize]));
+                contact.flags &= !flag::RECYCLED;
+            }
             let sign = 1.0 - 2.0 * fixed(contact, around).0 as f32;
             let m = &mut contact.manifolds_mut()[side.manifold as usize];
             if let Some(normal) = hidden {
@@ -127,6 +133,11 @@ impl Floors {
             let m = &contacts[side.contact as usize].manifolds()[side.manifold as usize];
             m.points[0].gap < FAR
         });
+    }
+
+    /// Which ways they hold it.
+    pub fn normals(&self) -> impl Iterator<Item = DVec3> {
+        self.sides.iter().map(|side| side.normal.into())
     }
 
     /// Whether one of them hides what the body would meet at `point` of something that has these
