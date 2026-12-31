@@ -69,8 +69,7 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     contact.flags |= flag::KNOWN;
     let shapes = colliders.map(|c| &c.shape);
     let surface = Surface::of(shapes[0]);
-    // Which sides of a surface count depends on where one is now.
-    let (soon, b_in_a) = if rocks && contact.is_solid() && surface.is_none() {
+    let (soon, b_in_a) = if rocks && contact.is_solid() {
         let soon = Soon::after(AHEAD * dt / (1.0 + 20.0 * pressed), bodies);
         let b_in_a = soon.poses[0].seen(&soon.poses[1]);
         (soon, b_in_a)

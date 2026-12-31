@@ -8,7 +8,7 @@ use bodies::body::BodyId;
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle, unit};
 use bodies::round::Round;
 use bodies::shape::{Capsule, Shape};
-use bodies::surface::Height;
+use bodies::surface::{Height, Mesh};
 use bodies::world::{NewBody, World};
 use common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
 
@@ -330,6 +330,89 @@ fn a_barrel_that_tips_over_stays_on_the_floor() {
             }
             println!("{name} {spin} rad/s: {deepest:?}");
             wrong += usize::from(deepest.0 > 0.005);
+        }
+    }
+    assert_eq!(wrong, 0);
+}
+
+/// Two slopes of triangles that meet along z, `steep` in radians.
+fn trough(world: &mut World, steep: f32) -> BodyId {
+    let (mut places, mut triangles) = (Vec::new(), Vec::new());
+    let (out, up) = (4.0 * steep.cos(), 4.0 * steep.sin());
+    for i in 0..=8 {
+        let z = i as f32 - 4.0;
+        places.extend([v(-out, up, z), v(0.0, 0.0, z), v(out, up, z)]);
+    }
+    for i in 0..8 {
+        for side in 0..2 {
+            let [a, b] = [3 * i + side, 3 * i + side + 1];
+            triangles.extend([[a, a + 3, b], [b, a + 3, b + 3]]);
+        }
+    }
+    // The ends are closed.
+    let last = places.len() as u32 - 3;
+    triangles.extend([[0, 1, 2], [last, last + 2, last + 1]]);
+    let shape = Shape::Mesh {
+        mesh: Arc::new(Mesh::new(&places, &triangles).unwrap()),
+        scale: Vec3::ONE,
+    };
+    add(world, &NewBody::default(), shape).0
+}
+
+/// Lying across, each end touches one slope with one place, and it swings about the line through these.
+/// What falls in askew swings a metre to and fro along the trough, which takes most of a minute to die
+/// down.
+#[test]
+fn what_rocks_in_a_trough_of_triangles_comes_to_rest() {
+    let mut wrong = 0;
+    for steep in [25f32, 40.0, 55.0] {
+        for (name, shape, half) in [
+            ("barrel", upright(0.3, 0.3, 0.45), 0.45),
+            ("thin barrel", upright(0.15, 0.15, 0.6), 0.6),
+            (
+                "capsule",
+                Shape::Capsule(Capsule {
+                    a: v(0.0, -0.4, 0.0),
+                    b: v(0.0, 0.4, 0.0),
+                    radius: 0.2,
+                }),
+                0.4,
+            ),
+        ] {
+            for (lean, aside) in [(0.0f32, 0.0f32), (0.3, 0.2), (0.1, 0.7), (0.6, 0.1)] {
+                let mut world = world();
+                trough(&mut world, steep.to_radians());
+                let turn = quat_from_axis_angle(Vec3::Y, aside)
+                    * quat_from_axis_angle(Vec3::Z, 90f32.to_radians() + lean);
+                let high = half * steep.to_radians().tan() + 0.45;
+                let start = NewBody {
+                    spin: v(0.8, 0.5, 0.6),
+                    ..dynamic(Pose::new(v(0.05, high, 0.1), turn))
+                };
+                let (body, _) = add(&mut world, &start, shape.clone());
+                let energy = |world: &World| {
+                    let b = world.body(body).unwrap();
+                    let inertia = b.inverse_inertia.inverse().unwrap();
+                    let turns = b.spin.dot(inertia.mul_vec3(b.spin)) * b.inverse_mass;
+                    0.5 * (b.velocity.length_sq() + turns) + 9.81 * b.centre.y
+                };
+                let (mut least, mut gained, mut rests) = (f32::MAX, 0f32, None);
+                for i in 0..3600 {
+                    steps(&mut world, 1);
+                    // Until here it lands, and is pushed out of what it fell into.
+                    if i >= 90 {
+                        let now = energy(&world);
+                        gained = gained.max(now - least);
+                        least = least.min(now);
+                    }
+                    if world.awake().next().is_none() {
+                        rests = Some(i as f32 * DT);
+                        break;
+                    }
+                }
+                println!("{steep} {name} {lean} {aside}: rests {rests:?}, gained {gained:.4} J/kg");
+                wrong += usize::from(rests.is_none() || gained > 0.003);
+            }
         }
     }
     assert_eq!(wrong, 0);

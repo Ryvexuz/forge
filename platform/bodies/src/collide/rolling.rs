@@ -6,6 +6,8 @@
 //! round thing from outside along exactly that line. Both are then as good as the round thing itself.
 //! Where that line has to be is known once it has been tried, so it is tried until it stays.
 
+use std::cell::RefCell;
+
 use super::{closest_and_cross, hulls, one, round};
 use crate::contact::SurfaceContact;
 use crate::hull::Hull;
@@ -66,6 +68,11 @@ impl Look {
     fn differs(&self, other: &Self) -> bool {
         let [x, z] = [self.way[0] - other.way[0], self.way[1] - other.way[1]];
         self.hulls != other.hulls || x * x + z * z > 1e-6
+    }
+
+    /// The cosine of the turn between this one and another.
+    fn like(&self, other: &Self) -> f32 {
+        self.way[0] * other.way[0] + self.way[1] * other.way[1]
     }
 
     /// The sine of the turn from this one to another.
@@ -757,8 +764,12 @@ pub fn round_sphere(round: &Round, centre: Vec3, radius: f32, out: &mut LocalMan
     }
 }
 
-/// See [`surface::collide`]. Where the ground is not flat, the line is right for the deepest place and
-/// a little too high for the others.
+/// So many ways to turn the hull are tried on one surface. More places are looked at as the nearest of them.
+const MOST_WAYS: usize = 4;
+
+/// See [`surface::collide`]. A hull has its line right for one slope only, so in a trough each side gets a
+/// hull of its own. With one for both, the place on the other side would jump from corner to corner, and
+/// a barrel would rock between them for ever.
 pub fn on_surface(
     surface: &Surface,
     round: &Round,
@@ -766,31 +777,50 @@ pub fn on_surface(
     seen: &mut SurfaceContact,
     out: &mut Vec<LocalManifold>,
 ) {
-    let mut look = Look::FIRST;
-    for _ in 0..2 {
-        let last = look.hulls == Hulls::Inner;
-        let hull = if last { &round.inner } else { &round.outer };
+    thread_local! {
+        static KEPT: RefCell<Vec<LocalManifold>> = RefCell::default();
+    }
+    let mut find = |look: Look, out: &mut Vec<LocalManifold>| {
+        let hull = match look.hulls {
+            Hulls::Inner => &round.inner,
+            Hulls::Outer => &round.outer,
+        };
         let place = round.pose.then(&Pose::new(Vec3::ZERO, look.turn()));
         let shape = Shape::Hull(hull.clone());
         surface::collide(surface, &shape, &b_in_a.then(&place), seen, out);
-        if last {
-            let a_in_b = b_in_a.seen(&Pose::IDENTITY);
-            for one in out.iter_mut() {
-                only_the_line(round, look, &a_in_b, -1.0, one);
-            }
-            return;
+    };
+    let look_at = |normal: Vec3| on_a_face(round.pose.way_in(b_in_a.way_in(-normal)));
+    find(Look::FIRST, out);
+    out.sort_by(|a, b| least_gap(a).total_cmp(&least_gap(b)));
+    let (mut looks, mut count) = ([Look::NONE; MOST_WAYS], 0);
+    for one in out.iter() {
+        let look = look_at(one.normal);
+        if count < MOST_WAYS && looks[..count].iter().all(|l| l.like(&look) < FLAT) {
+            (looks[count], count) = (look, count + 1);
         }
-        let mut deepest = (Vec3::ZERO, f32::MAX);
-        for one in out.iter() {
-            for p in one.points() {
-                if p.gap < deepest.1 {
-                    deepest = (one.normal, p.gap);
+    }
+    let looks = &looks[..count];
+    let a_in_b = b_in_a.seen(&Pose::IDENTITY);
+    KEPT.with_borrow_mut(|kept| {
+        kept.clear();
+        for (i, &look) in looks.iter().enumerate() {
+            find(look, out);
+            for one in out.iter_mut() {
+                // Whether none of the others is nearer to what this one wants.
+                let wanted = look_at(one.normal);
+                let mut best = (0, f32::MIN);
+                for (j, look) in looks.iter().enumerate() {
+                    let like = look.like(&wanted);
+                    if like > best.1 {
+                        best = (j, like);
+                    }
+                }
+                if best.0 == i {
+                    only_the_line(round, look, &a_in_b, -1.0, one);
+                    kept.push(*one);
                 }
             }
         }
-        if deepest.1 == f32::MAX {
-            return;
-        }
-        look = on_a_face(round.pose.way_in(b_in_a.way_in(-deepest.0)));
-    }
+        std::mem::swap(kept, out);
+    });
 }

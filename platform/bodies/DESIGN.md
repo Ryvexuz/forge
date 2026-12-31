@@ -221,10 +221,11 @@ a commit of its own.
 their impulses, and sets `TOUCHING`, `BEGAN`, `ENDED`, `RECYCLED`. It touches one contact only, so any
 number run at once.
 
-Barrels, cones and capsules without joints are looked at two steps ahead, except on surfaces, and anew
-in each step while they roll. The solver keeps
-normals and levers for a whole step; with old ones a barrel that rocks gains energy, with later ones it
-loses some and comes to rest. On straight ways neither is so.
+Barrels, cones and capsules without joints are looked at two steps ahead, and anew in each step while
+they roll. The solver keeps normals and levers for a whole step; with old ones a barrel that rocks gains
+energy, with later ones it loses some and comes to rest. On straight ways neither is so. On a surface a
+hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
+the slopes under it look.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 
