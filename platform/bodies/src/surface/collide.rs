@@ -170,6 +170,13 @@ struct OnePlane {
     away: f32,
 }
 
+impl OnePlane {
+    /// Whether the shape lies on it, or nearly.
+    fn carries(&self) -> bool {
+        self.least <= SURFACE_REST + 0.5 * SLOP
+    }
+}
+
 /// How far ahead of a moving shape triangles are looked up, in parts of its longest side.
 const AHEAD: f32 = 0.25;
 
@@ -614,7 +621,8 @@ fn join(
         ..
     } = memory;
     sort_out(touches, spots, planes, ONE_PLANE);
-    if planes.len() > MOST_MANIFOLDS {
+    // Those that it lies on are not mixed with others unless they alone are too many.
+    if planes.iter().filter(|p| p.carries()).count() > MOST_MANIFOLDS {
         sort_out(touches, spots, planes, ABOUT_ONE_PLANE);
     }
     if planes.len() > MOST_MANIFOLDS {
@@ -691,45 +699,59 @@ fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, c
 
 /// Of too many planes keeps the deepest in each of the eight directions of the surface, and then again
 /// and again the one that is farthest from all of these: a long shape that falls over needs to be held
-/// where it comes down, not only where it is in deepest.
+/// where it comes down, not only where it is in deepest. All of this first for those that it lies on:
+/// without one of them it would sway to and fro for ever.
 fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
-    let mut best = [None; 8];
-    for (i, plane) in planes.iter_mut().enumerate() {
-        plane.keep = false;
-        let n = pose.way(plane.normal).to_array();
-        let direction = (0..3).fold(0, |d, axis| d | usize::from(n[axis] > 0.0) << axis);
-        match &mut best[direction] {
-            Some((_, least)) if *least <= plane.least => {}
-            best => *best = Some((i, plane.least)),
-        }
-    }
     for plane in planes.iter_mut() {
-        plane.away = f32::MAX;
+        (plane.keep, plane.away) = (false, f32::MAX);
     }
-    let keep = |planes: &mut [OnePlane], i: usize| {
+    let mut kept = 0;
+    let mut keep = |planes: &mut [OnePlane], i: usize| {
         planes[i].keep = true;
         let at = planes[i].at;
         for plane in planes {
             plane.away = plane.away.min((plane.at - at).length_sq());
         }
+        kept += 1;
+        kept < MOST_MANIFOLDS
     };
-    let mut kept = 0;
-    for (i, _) in best.into_iter().flatten() {
-        keep(planes, i);
-        kept += 1;
-    }
-    while kept < MOST_MANIFOLDS {
-        let left = (0..planes.len()).filter(|&i| !planes[i].keep);
-        let farthest = left.reduce(|a, b| {
-            let (one, two) = (&planes[a], &planes[b]);
-            let farther = better(two.away, two.least, (one.away, one.least), SAME * SAME);
-            if farther { b } else { a }
-        });
-        let Some(farthest) = farthest else {
-            break;
-        };
-        keep(planes, farthest);
-        kept += 1;
+    let mut held = [false; 8];
+    for carries in [true, false] {
+        let mut best = [None; 8];
+        for (i, plane) in planes.iter().enumerate() {
+            let n = pose.way(plane.normal).to_array();
+            let direction = (0..3).fold(0, |d, axis| d | usize::from(n[axis] > 0.0) << axis);
+            if plane.carries() != carries || held[direction] {
+                continue;
+            }
+            match &mut best[direction] {
+                Some((_, least)) if *least <= plane.least => {}
+                best => *best = Some((i, plane.least)),
+            }
+        }
+        for (held, best) in held.iter_mut().zip(best) {
+            if let Some((i, _)) = best {
+                *held = true;
+                if !keep(planes, i) {
+                    return;
+                }
+            }
+        }
+        loop {
+            let left = (0..planes.len()).filter(|&i| !planes[i].keep);
+            let left = left.filter(|&i| planes[i].carries() == carries);
+            let farthest = left.reduce(|a, b| {
+                let (one, two) = (&planes[a], &planes[b]);
+                let farther = better(two.away, two.least, (one.away, one.least), SAME * SAME);
+                if farther { b } else { a }
+            });
+            let Some(farthest) = farthest else {
+                break;
+            };
+            if !keep(planes, farthest) {
+                return;
+            }
+        }
     }
 }
 
@@ -746,6 +768,9 @@ const MANY: usize = 12;
 /// Lengths and gaps that differ by less than this are the same, and then the lower or the earlier
 /// one counts, so that the choice stays the same from step to step.
 const SAME: f32 = 0.25 * SLOP;
+/// The points that are kept may be higher than the deepest by this much, a tenth of a millimetre: on what
+/// lies flat numbers are off by less, and there the same points should stay.
+const HIGHER: f32 = 0.02 * SLOP;
 
 /// Whether one that scores `score` is better than the best so far, both with their gaps.
 #[inline]
@@ -756,20 +781,15 @@ fn better(score: f32, gap: f32, best: (f32, f32), same: f32) -> bool {
 /// Keeps the up to [`POINTS`] points that hold best: the two farthest from each other, the one
 /// farthest from the line between them, and the one farthest outside of these three.
 fn reduce(points: &mut Vec<Flat>) {
-    if points.len() > POINTS {
-        let deepest = *points
-            .iter()
-            .reduce(|a, b| if b.spot.gap < a.spot.gap { b } else { a })
-            .unwrap_or(&points[0]);
-        if points.len() > MANY {
-            drop_inner(points);
-        }
-        let count = most_useful(points);
-        points.truncate(count);
+    let deepest = points.iter().copied();
+    let deepest = deepest.reduce(|a, b| if b.spot.gap < a.spot.gap { b } else { a });
+    if points.len() > MANY {
+        drop_inner(points);
+    }
+    let count = most_useful(points);
+    points.truncate(count);
+    if let Some(deepest) = deepest {
         keep_deepest(points, deepest);
-    } else {
-        let count = most_useful(points);
-        points.truncate(count);
     }
     // Corners of the shape itself keep their place in the list while it slides from one triangle to
     // the next.
@@ -918,11 +938,15 @@ fn drop_inner(points: &mut Vec<Flat>) {
     });
 }
 
-/// If all points that were kept are clearly above the deepest one and that has not arrived yet, it
-/// takes the place of the one that is missed least.
-fn keep_deepest(points: &mut [Flat], deepest: Flat) {
+/// If all points that were kept are above the deepest one, it joins them, or takes the place of the one that
+/// is missed least. Without it a body would sink in by as much as the others are higher.
+fn keep_deepest(points: &mut Vec<Flat>, deepest: Flat) {
     let least = points.iter().fold(f32::MAX, |m, p| m.min(p.spot.gap));
-    if deepest.spot.gap <= 0.0 || deepest.spot.gap >= least - 0.5 * SLOP {
+    if deepest.spot.gap >= least - HIGHER {
+        return;
+    }
+    if points.len() < POINTS {
+        points.push(deepest);
         return;
     }
     let area = |ring: &[Flat]| {
@@ -942,7 +966,9 @@ fn keep_deepest(points: &mut [Flat], deepest: Flat) {
         let old = std::mem::replace(&mut points[i], deepest);
         let area = area(points);
         points[i] = old;
-        if area > most {
+        // Of those that are missed as little the highest goes, whatever their order.
+        let as_well = area >= most - SAME * SAME && old.spot.gap > points[place].spot.gap;
+        if area > most + SAME * SAME || as_well {
             (place, most) = (i, area);
         }
     }
