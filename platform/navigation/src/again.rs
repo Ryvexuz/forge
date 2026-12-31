@@ -75,9 +75,11 @@ pub(crate) fn lay(
             left = &left[at + 1..];
             cut
         } else {
-            let cut = Arc::new(Cut::new(low, width, grid, own));
+            let mut cut = Cut::new(low, width, grid, own);
             cut.touch(&mut changed);
-            cut
+            // It is kept for the next time.
+            cut.shrink();
+            Arc::new(cut)
         };
         cuts.push((part.hash, cut));
     }

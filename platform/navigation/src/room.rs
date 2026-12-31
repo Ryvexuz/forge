@@ -92,13 +92,17 @@ impl Shapes {
 
 /// The point of a shape that is closest to `at`, and how far that is.
 fn closest(corners: &[Vec2], at: Vec2) -> (f32, Vec2) {
+    // Most are lines.
+    if let &[a, b] = corners {
+        let near = a.lerp(b, closest_on_segment(a, b, at));
+        return ((near - at).length(), near);
+    }
     let count = corners.len();
     let mut best = (f32::MAX, at);
     let (mut left, mut right) = (false, false);
-    let edges = if count == 2 { 1 } else { count };
     // Asked for so often that the division for the rest of `i + 1` would show.
     let after = |i: usize| corners[if i + 1 == count { 0 } else { i + 1 }];
-    for (i, &a) in corners[..edges].iter().enumerate() {
+    for (i, &a) in corners.iter().enumerate() {
         let b = after(i);
         let near = a.lerp(b, closest_on_segment(a, b, at));
         let away = (near - at).length_sq();

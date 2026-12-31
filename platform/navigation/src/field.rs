@@ -100,17 +100,8 @@ impl Cut {
     pub(crate) fn new(low: [f32; 2], width: usize, grid: &Grid, triangles: &[Triangle]) -> Self {
         let mut faces = Vec::with_capacity(triangles.len());
         let far = width as f32 * grid.cell;
-        // About as many as there will be: one for each column below them, and those at their edges.
-        let corners = triangles.iter().flat_map(|triangle| triangle.corners);
-        let nothing = (Vec2::splat(far), Vec2::ZERO);
-        let (from, to) = corners.fold(nothing, |(from, to), at| {
-            let at = Vec2::new(at.x - low[0], at.z - low[1]);
-            let at = at.max(Vec2::ZERO).min(Vec2::splat(far));
-            (from.min(at), to.max(at))
-        });
-        let across = (to - from).max(Vec2::ZERO) * (1.0 / grid.cell);
-        let below = (across.x + 1.0) * (across.y + 1.0);
-        let mut pieces = Vec::with_capacity(2 * (below as usize + triangles.len()));
+        // More than there will be, mostly. What is not written to takes no memory.
+        let mut pieces = Vec::with_capacity(2 * (width * width + triangles.len()));
         let mut cutter = Cutter::new(width);
         let missed = Face {
             area: 0,
@@ -144,6 +135,12 @@ impl Cut {
         Self { faces, pieces }
     }
 
+    /// Gives back the memory that is not used.
+    pub(crate) fn shrink(&mut self) {
+        self.faces.shrink_to_fit();
+        self.pieces.shrink_to_fit();
+    }
+
     /// Marks the columns that it lies over.
     pub(crate) fn touch(&self, columns: &mut [bool]) {
         for piece in &self.pieces {
@@ -161,10 +158,28 @@ impl Field {
         triangles: &[Triangle],
         volumes: &[&Volume],
     ) -> Self {
-        let cut = Cut::new(low, width, grid, triangles);
-        let mut field = Self::of(low, width, grid, &[&cut], None);
+        let mut field = Self::empty(low, width, grid);
+        let mut cut = Cut::new(low, width, grid, triangles);
+        field.lay_out(&[&cut]);
+        field.faces = std::mem::take(&mut cut.faces);
+        drop(cut);
+        field.find_spots(grid, None);
         field.join(grid, triangles, volumes);
         field
+    }
+
+    fn empty(low: [f32; 2], width: usize, grid: &Grid) -> Self {
+        Self {
+            width,
+            low,
+            cell: grid.cell,
+            start: Vec::new(),
+            spots: Vec::new(),
+            stacked: false,
+            faces: Vec::new(),
+            piece_start: Vec::new(),
+            pieces: Vec::new(),
+        }
     }
 
     /// The places to stand over triangles that are cut up, not joined yet: `cuts` in the order of
@@ -176,18 +191,14 @@ impl Field {
         cuts: &[&Cut],
         earlier: Option<&Earlier>,
     ) -> Self {
-        let mut field = Self {
-            width,
-            low,
-            cell: grid.cell,
-            start: Vec::new(),
-            spots: Vec::new(),
-            stacked: false,
-            faces: Vec::with_capacity(cuts.iter().map(|cut| cut.faces.len()).sum()),
-            piece_start: Vec::new(),
-            pieces: Vec::new(),
-        };
+        let mut field = Self::empty(low, width, grid);
         field.lay_out(cuts);
+        field
+            .faces
+            .reserve(cuts.iter().map(|cut| cut.faces.len()).sum());
+        for cut in cuts {
+            field.faces.extend_from_slice(&cut.faces);
+        }
         field.find_spots(grid, earlier);
         field
     }
@@ -249,9 +260,8 @@ impl Field {
         let count = cuts.iter().map(|cut| cut.pieces.len()).sum();
         let mut sorted = vec![empty; count];
         let mut next = start.clone();
+        let mut first = 0;
         for cut in cuts {
-            let first = self.faces.len() as u32;
-            self.faces.extend_from_slice(&cut.faces);
             for piece in &cut.pieces {
                 let at = &mut next[piece.column as usize];
                 let place = &mut sorted[*at as usize];
@@ -261,6 +271,7 @@ impl Field {
                 }
                 *at += 1;
             }
+            first += cut.faces.len() as u32;
         }
         self.pieces = sorted;
         self.piece_start = start;

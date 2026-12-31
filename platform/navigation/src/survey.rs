@@ -213,6 +213,7 @@ impl Surveyor {
             // One that lies over several tiles is there several times.
             found.sort_unstable();
             found.dedup();
+            triangles.reserve(found.len());
             add_triangles(
                 source.geometry(),
                 found.iter().copied(),
@@ -222,6 +223,7 @@ impl Surveyor {
         }
         for geometry in ground {
             let all = 0..geometry.triangles.len() as u32;
+            triangles.reserve(all.len());
             add_triangles(geometry, all, &mut bodies, &mut triangles);
         }
         triangles
