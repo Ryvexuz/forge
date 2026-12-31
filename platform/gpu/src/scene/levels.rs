@@ -47,10 +47,14 @@ pub(super) enum By {
     Us,
 }
 
-/// So many times what our simplifier says a version strays is what the renderer takes it for. Pieces and versions made of
-/// them have some to spare already, as none may stray less than those it is made from. With this, the wood, the Foundry,
-/// the yard and the Bistro look as close to the full models as with those of meshoptimizer, for fewer triangles.
-const SHOWS: f32 = 2.0;
+/// So many times what our simplifier says a version or a piece strays is what the renderer takes it for. Ours uses up what
+/// is allowed everywhere, where meshoptimizer stays below it in many places. With these, the wood, the Foundry, the yard and
+/// the Bistro look at least as close to the full models as with meshoptimizer, for fewer triangles.
+const SHOWS: f32 = 2.2;
+const PIECES: f32 = 1.1;
+/// The same for our pieces where bounced light meets them. What they say is made for being looked at, and light that falls
+/// on a whole wall shows more of it than a picture of its edges does.
+const LIGHT: f32 = 5.0;
 
 /// Until ours is at least as good and as fast for everything.
 pub(super) const BY: By = By::Meshoptimizer;
@@ -426,11 +430,10 @@ fn in_pieces(model: &Model) -> bool {
     model.indices.len() >= 3 * LARGE && model.skin.is_empty() && model.deltas.is_empty()
 }
 
-/// So many times what a version is said to stray counts where light meets it. Those of our pieces are made for being
-/// looked at, and bounced light shows more of them than a picture does.
+/// So many times what a version is said to stray counts where light meets it.
 pub(super) fn in_light(by: By, model: &Model) -> f32 {
     if by == By::Us && in_pieces(model) {
-        SHOWS
+        LIGHT
     } else {
         1.0
     }
@@ -591,7 +594,17 @@ fn cut(
                 pieces: surface.pieces(),
                 ..Tree::default()
             },
-            By::Us => surface.tree(true).unwrap_or_default(),
+            By::Us => {
+                let mut made = surface.tree(true).unwrap_or_default();
+                for piece in &mut made.pieces.all {
+                    piece.own.error *= PIECES;
+                    // The last of all have no next.
+                    if piece.next.error < f32::MAX {
+                        piece.next.error *= PIECES;
+                    }
+                }
+                made
+            }
         };
         cut.push(made.pieces);
         news.push(added.add(model, shape, made.new));
