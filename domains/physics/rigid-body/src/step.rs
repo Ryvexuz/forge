@@ -114,13 +114,7 @@ impl World {
     }
 
     pub fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
-        if self.backend == RigidBackend::BuiltinPgs
-            && matches!(desc.shape, crate::body::Shape::TriMesh { .. })
-        {
-            return Err(PhysicsError::InvalidBody {
-                detail: "TriMesh shape requires RigidBackend::Bodies".to_string(),
-            });
-        }
+        self.check_shape(desc)?;
         let id = self.arena.insert(desc, &self.settings)?;
         if let Some(own) = &mut self.own {
             let body = self.arena.get(id)?.clone();
@@ -130,6 +124,48 @@ impl World {
             }
         }
         Ok(id)
+    }
+
+    /// Adds many at once, such as the pieces of something that breaks. That is less work than one after the
+    /// other. If one cannot be used, none is added.
+    pub fn add_bodies(&mut self, all: &[BodyDesc]) -> Result<Vec<BodyId>, PhysicsError> {
+        let mut added = Vec::with_capacity(all.len());
+        let done = self.add_each(all, &mut added);
+        if let Err(error) = done {
+            for id in added.into_iter().rev() {
+                self.arena.remove(id)?;
+            }
+            return Err(error);
+        }
+        Ok(added)
+    }
+
+    fn add_each(&mut self, all: &[BodyDesc], added: &mut Vec<BodyId>) -> Result<(), PhysicsError> {
+        let mut bodies = Vec::with_capacity(all.len());
+        for desc in all {
+            self.check_shape(desc)?;
+            let id = self.arena.insert(desc, &self.settings)?;
+            added.push(id);
+            if self.own.is_some() {
+                bodies.push(self.arena.get(id)?.clone());
+            }
+        }
+        match &mut self.own {
+            Some(own) => own.insert_bodies(&bodies),
+            None => Ok(()),
+        }
+    }
+
+    /// The exact solver takes no meshes.
+    fn check_shape(&self, desc: &BodyDesc) -> Result<(), PhysicsError> {
+        if self.backend == RigidBackend::BuiltinPgs
+            && matches!(desc.shape, crate::body::Shape::TriMesh { .. })
+        {
+            return Err(PhysicsError::InvalidBody {
+                detail: "TriMesh shape requires RigidBackend::Bodies".to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn remove_body(&mut self, id: BodyId) -> Result<Body, PhysicsError> {

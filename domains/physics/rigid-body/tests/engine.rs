@@ -638,3 +638,47 @@ fn a_fall_stays_at_the_limit_of_the_settings() {
     let speed = -world.arena.get(ball).unwrap().linear_velocity.y;
     assert!((speed / limit - 1.0).abs() < 1e-6, "{speed} m/s");
 }
+
+/// Many at once are what they are one by one, with either solver, and none is there if one cannot be used.
+#[test]
+fn many_at_once_are_the_same_as_one_by_one() {
+    let (_, settings) = load_crate_settings();
+    for backend in [RigidBackend::Bodies, RigidBackend::BuiltinPgs] {
+        let world = || {
+            let mut world =
+                World::with_backend(settings.clone(), Vec3::new(0.0, -9.81, 0.0), backend).unwrap();
+            world.add_body(&BodyDesc::static_plane(Vec3::Y, 0.0)).unwrap();
+            world
+        };
+        let mut pieces: Vec<BodyDesc> = (0..60)
+            .map(|i| {
+                let middle = Vec3::new(1.1 * f64::from(i % 5), 0.6 + 1.1 * f64::from(i / 5), 0.0);
+                match i % 3 {
+                    0 => BodyDesc::dynamic_sphere(1.0, 0.5, middle),
+                    // Of two sizes, so that what was made last is not always the right one.
+                    n => BodyDesc::dynamic_box(1.0, Vec3::splat(0.2 + 0.1 * f64::from(n)), middle),
+                }
+            })
+            .collect();
+        let (mut one_by_one, mut at_once, mut refused) = (world(), world(), world());
+
+        pieces.push(BodyDesc::dynamic_box(-1.0, Vec3::splat(0.5), Vec3::ZERO));
+        assert!(refused.add_bodies(&pieces).is_err());
+        assert_eq!(refused.arena.len(), 1);
+        pieces.pop();
+
+        let ids = at_once.add_bodies(&pieces).unwrap();
+        let singly: Vec<BodyId> = (pieces.iter())
+            .map(|piece| one_by_one.add_body(piece).unwrap())
+            .collect();
+        assert_eq!(ids, singly);
+        for _ in 0..30 {
+            one_by_one.step(1.0 / 60.0).unwrap();
+            at_once.step(1.0 / 60.0).unwrap();
+        }
+        for id in ids {
+            let [a, b] = [&one_by_one, &at_once].map(|world| world.arena.get(id).unwrap());
+            assert_eq!((a.position, a.orientation), (b.position, b.orientation));
+        }
+    }
+}

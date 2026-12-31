@@ -39,7 +39,12 @@ struct Entry {
 pub struct OwnBackend {
     world: World,
     entries: Vec<Option<Entry>>,
+    /// The boxes and hulls that were made last. Many bodies of one shape share what it is made of.
+    made: Vec<(Shape, Form)>,
 }
+
+/// So many different shapes that take turns are made once.
+const MADE: usize = 4;
 
 fn number(x: f64, what: &str) -> Result<f32, PhysicsError> {
     let small = x as f32;
@@ -175,6 +180,7 @@ impl OwnBackend {
         Ok(Self {
             world: World::new(config).map_err(refused("world"))?,
             entries: Vec::with_capacity(settings.rigid31_max_bodies.min(1024)),
+            made: Vec::new(),
         })
     }
 
@@ -184,6 +190,48 @@ impl OwnBackend {
     }
 
     pub fn insert_body(&mut self, body: &Body) -> Result<(), PhysicsError> {
+        let (new, collider) = self.parts(body)?;
+        let own = if body.active {
+            let own = self.world.add_body(&new).map_err(refused("body"))?;
+            if let Err(error) = self.world.add_collider(own, &collider) {
+                self.world.remove_body(own).map_err(refused("body"))?;
+                return Err(refused("body")(error));
+            }
+            Some(own)
+        } else {
+            None
+        };
+        self.enter(body.id, own);
+        Ok(())
+    }
+
+    fn enter(&mut self, id: BodyId, own: Option<bodies::body::BodyId>) {
+        let slot = id.index as usize;
+        if slot >= self.entries.len() {
+            self.entries.resize(slot + 1, None);
+        }
+        self.entries[slot] = Some(Entry { id, own });
+    }
+
+    /// Many at once are less work. If one cannot be used, none is added.
+    pub fn insert_bodies(&mut self, bodies: &[Body]) -> Result<(), PhysicsError> {
+        let parts: Result<Vec<_>, _> = bodies.iter().map(|body| self.parts(body)).collect();
+        let parts = parts?;
+        let active = bodies.iter().zip(&parts).filter(|(body, _)| body.active);
+        let new: Vec<_> = active
+            .map(|(_, (new, collider))| (new.clone(), std::slice::from_ref(collider)))
+            .collect();
+        let mut added = (self.world.add_bodies(&new))
+            .map_err(refused("body"))?
+            .into_iter();
+        for body in bodies {
+            let own = if body.active { added.next() } else { None };
+            self.enter(body.id, own);
+        }
+        Ok(())
+    }
+
+    fn parts(&mut self, body: &Body) -> Result<(NewBody, NewCollider), PhysicsError> {
         let material = Material {
             friction: number(body.friction, "body friction")?,
             bounce: number(body.restitution, "body restitution")?,
@@ -218,24 +266,24 @@ impl OwnBackend {
         let collider = NewCollider {
             weight: weight.map_or(Weight::Density(0.0), Weight::Exact),
             material,
-            ..NewCollider::new(form(&body.shape)?)
+            ..NewCollider::new(self.form(&body.shape)?)
         };
-        let own = if body.active {
-            let own = self.world.add_body(&new).map_err(refused("body"))?;
-            if let Err(error) = self.world.add_collider(own, &collider) {
-                self.world.remove_body(own).map_err(refused("body"))?;
-                return Err(refused("body")(error));
-            }
-            Some(own)
-        } else {
-            None
-        };
-        let slot = body.id.index as usize;
-        if slot >= self.entries.len() {
-            self.entries.resize(slot + 1, None);
+        Ok((new, collider))
+    }
+
+    fn form(&mut self, shape: &Shape) -> Result<Form, PhysicsError> {
+        if !matches!(shape, Shape::Box { .. } | Shape::ConvexHull { .. }) {
+            return form(shape);
         }
-        self.entries[slot] = Some(Entry { id: body.id, own });
-        Ok(())
+        if let Some((_, made)) = self.made.iter().find(|(like, _)| like == shape) {
+            return Ok(made.clone());
+        }
+        let made = form(shape)?;
+        if self.made.len() == MADE {
+            self.made.remove(0);
+        }
+        self.made.push((shape.clone(), made.clone()));
+        Ok(made)
     }
 
     fn find(&self, id: BodyId) -> Result<Option<bodies::body::BodyId>, PhysicsError> {

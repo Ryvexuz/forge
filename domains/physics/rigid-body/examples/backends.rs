@@ -53,6 +53,14 @@ impl World {
         }
     }
 
+    /// All of them in one go, where the engine can.
+    fn add_bodies(&mut self, all: &[BodyDesc]) -> Any<()> {
+        match self {
+            Self::Ours(world) => world.add_bodies(all).map(|_| ()),
+            Self::Rapier(world) => all.iter().try_for_each(|b| world.add_body(b).map(|_| ())),
+        }
+    }
+
     fn add_joint(&mut self, joint: JointKind) -> Any<()> {
         match self {
             Self::Ours(world) => world.add_joint(joint).map(|_| ()),
@@ -545,16 +553,28 @@ fn answers() {
 /// So many boxes in stacks of ten, a little apart, that fall on each other and then lie still.
 fn boxes(world: &mut World, many: usize) -> Any<()> {
     world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.6, 0.0))?;
+    stacked(many).try_for_each(|block| world.add_body(&block).map(|_| ()))
+}
+
+/// The same, all added in one go.
+fn boxes_at_once(world: &mut World, many: usize) -> Any<()> {
+    world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.6, 0.0))?;
+    world.add_bodies(&stacked(many).collect::<Vec<_>>())
+}
+
+fn stacked(many: usize) -> impl Iterator<Item = BodyDesc> {
     let side = (many as f64 / 10.0).sqrt().ceil() as usize;
-    for i in 0..many {
+    (0..many).map(move |i| {
         let (stack, layer) = (i / 10, i % 10);
         let place = |i: usize| 2.0 * (i as f64 - 0.5 * side as f64);
         let y = 0.52 + 1.02 * layer as f64;
         let middle = Vec3::new(place(stack % side), y, place(stack / side));
-        let block = BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), middle);
-        world.add_body(&with(block, 0.6, 0.0))?;
-    }
-    Ok(())
+        with(
+            BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), middle),
+            0.6,
+            0.0,
+        )
+    })
 }
 
 /// Boxes, balls, capsules and stones that fall into a heap on a floor of triangles.
@@ -629,17 +649,21 @@ fn chains(world: &mut World, many: usize) -> Any<()> {
 
 fn time(only: &str, rounds: usize) {
     type Scene = (&'static str, usize, usize, fn(&mut World, usize) -> Any<()>);
-    let scenes: [Scene; 8] = [
+    let scenes: [Scene; 10] = [
         ("one box", 1, 600, boxes),
         ("boxes", 100, 300, boxes),
         ("boxes", 1000, 180, boxes),
         ("boxes", 4000, 60, boxes),
+        ("boxes, at once", 1000, 180, boxes_at_once),
+        ("boxes, at once", 4000, 60, boxes_at_once),
         ("heap", 1000, 240, heap),
         ("chains", 1000, 240, chains),
         ("stones", 100, 240, stones),
         ("fine stones", 100, 240, fine_stones),
     ];
-    println!("scene          bodies  steps  engine      build ms    a step, us: best   middle");
+    println!(
+        "scene          bodies  steps  engine      build ms   and first step    a step, us: best   middle"
+    );
     for (name, many, steps, fill) in scenes {
         if only != "all" && !format!("{name} {many}").contains(only) {
             continue;
@@ -653,16 +677,19 @@ fn time(only: &str, rounds: usize) {
                 if refused[i].is_some() || i == 0 && many > 100 {
                     continue;
                 }
-                let once = || -> Any<[f64; 2]> {
+                let once = || -> Any<[f64; 3]> {
                     let mut world = world(ENGINES[i].1, DOWN)?;
                     let begun = Instant::now();
                     fill(&mut world, many)?;
                     let built = begun.elapsed().as_secs_f64() * 1e3;
                     let begun = Instant::now();
-                    for _ in 0..steps {
+                    world.step(DT)?;
+                    let first = built + begun.elapsed().as_secs_f64() * 1e3;
+                    for _ in 1..steps {
                         world.step(DT)?;
                     }
-                    Ok([built, begun.elapsed().as_secs_f64() * 1e6 / steps as f64])
+                    let each = begun.elapsed().as_secs_f64() * 1e6 / steps as f64;
+                    Ok([built, each, first])
                 };
                 match once() {
                     Ok(one) => took[i].push(one),
@@ -679,12 +706,14 @@ fn time(only: &str, rounds: usize) {
             if steps_took.is_empty() {
                 continue;
             }
-            steps_took.sort_by(f64::total_cmp);
-            built.sort_by(f64::total_cmp);
+            let mut first: Vec<f64> = took[i].iter().map(|t| t[2]).collect();
+            for all in [&mut steps_took, &mut built, &mut first] {
+                all.sort_by(f64::total_cmp);
+            }
             let half = steps_took.len() / 2;
             println!(
-                "{name:14} {many:6} {steps:6}  {engine:10} {:8.2} {:17.1} {:8.1}",
-                built[0], steps_took[0], steps_took[half]
+                "{name:14} {many:6} {steps:6}  {engine:10} {:8.2} {:16.2} {:19.1} {:8.1}",
+                built[0], first[0], steps_took[0], steps_took[half]
             );
         }
     }
