@@ -159,7 +159,7 @@ fn what_is_made_from_something_else_is_built_anew() {
     }
 
     // The size of the walker and every setting change all of them.
-    let others: [fn(&mut Inputs); 11] = [
+    let others: [fn(&mut Inputs); 9] = [
         |it| it.shape.radius += 0.01,
         |it| it.shape.height += 0.3,
         |it| it.shape.max_climb += 0.3,
@@ -167,8 +167,6 @@ fn what_is_made_from_something_else_is_built_anew() {
         |it| it.settings.cell_size = 0.2,
         |it| it.settings.cell_height = 0.15,
         |it| it.settings.min_region_cells += 1,
-        |it| it.settings.merge_region_cells += 1,
-        |it| it.settings.max_edge_length += 1.0,
         |it| it.settings.max_simplification_error += 0.1,
         |it| it.settings.detail_max_error += 0.1,
     ];

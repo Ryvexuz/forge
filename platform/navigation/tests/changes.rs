@@ -8,8 +8,8 @@ use std::sync::Arc;
 use common::*;
 use foundation::rng::Rng;
 use navigation::{
-    AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Filter, Geometry, Link, Method,
-    NavMesh, Status, Volume,
+    AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Filter, Geometry, Link, NavMesh,
+    Status, Volume,
 };
 
 /// 80 walkers that all go from one side of a floor of 60 by 40 m to the other, side by side.
@@ -180,10 +180,7 @@ fn a_way_that_a_change_does_not_touch_stays_as_it_is() {
 /// to be the same to the last bit as if it were built at once from what is there now.
 #[test]
 fn what_is_built_again_in_part_is_the_same_as_built_whole() {
-    let settings = BuildSettings {
-        method: Method::Own,
-        ..BuildSettings::default()
-    };
+    let settings = BuildSettings::default();
     let mut rng = Rng::from_seed(77);
     let mut between = move |low: f32, high: f32| rng.range_f32(low, high);
     let side = 24usize;

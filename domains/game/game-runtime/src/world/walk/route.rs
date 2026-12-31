@@ -562,7 +562,7 @@ impl Routes {
 
     /// Takes the ways that have been found, and looks for those that are asked for: beside the
     /// game with a crew, else at once. `surveyor` makes the one of a size of walker, with the
-    /// length of the voxels that its squares are looked at with.
+    /// width of the columns that its squares are looked at with.
     pub fn step(
         &mut self,
         crew: Option<&Crew>,

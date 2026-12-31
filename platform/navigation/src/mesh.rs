@@ -1192,13 +1192,13 @@ fn closest_first(
 fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
     let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
     if !within(settings.cell_size, 0.01, 10.0) || !within(settings.cell_height, 0.01, 10.0) {
-        return Err(Error::Invalid("voxel size"));
+        return Err(Error::Invalid("column size"));
     }
     if !(16..=512).contains(&settings.tile_cells) {
-        return Err(Error::Invalid("tile size: 16 to 512 voxels"));
+        return Err(Error::Invalid("tile size: 16 to 512 columns"));
     }
     if !within(shape.radius, 0.0, 64.0 * settings.cell_size) {
-        return Err(Error::Invalid("agent radius: at most 64 voxels"));
+        return Err(Error::Invalid("agent radius: at most 64 columns"));
     }
     if !within(
         shape.height,
@@ -1213,8 +1213,7 @@ fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
     if !within(shape.max_slope, 0.0, 89f32.to_radians()) {
         return Err(Error::Invalid("agent slope: 0 to 89 degrees"));
     }
-    if !within(settings.max_edge_length, 0.0, 10_000.0)
-        || !within(settings.max_simplification_error, 0.0, 100.0)
+    if !within(settings.max_simplification_error, 0.0, 100.0)
         || !within(settings.detail_sample_distance, 0.0, 1_000.0)
         || !within(settings.detail_max_error, 0.0, 1_000.0)
     {

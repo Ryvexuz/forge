@@ -37,39 +37,27 @@ impl Default for AgentShape {
     }
 }
 
-/// Whose way of finding the ground that can be walked on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Method {
-    Recast,
-    #[default]
-    Own,
-}
-
 /// How finely a surface is built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildSettings {
-    /// Width of the voxels, along x and z. The surface keeps an agent's radius to
-    /// walls; at a corner its straight edges can cut up to 1.5 voxels into it.
+    /// Width of the columns that the ground is cut into, along x and z. Gaps and ledges that are
+    /// narrower can be missed. How far something is away is measured exactly.
     pub cell_size: f32,
-    /// Height of the voxels. Steps are exact to one of these.
+    /// Slack in height, for where volumes begin and end and where tiles meet.
     pub cell_height: f32,
-    /// Voxels along each side of a tile. A change rebuilds whole tiles.
+    /// Columns along each side of a tile. A change rebuilds whole tiles.
     pub tile_cells: u16,
-    /// Patches of ground of fewer voxels than this are left out, unless they
+    /// Patches of ground of fewer columns than this are left out, unless they
     /// reach the edge of a tile.
     pub min_region_cells: u16,
-    /// Regions smaller than this many voxels are joined to a neighbour.
-    pub merge_region_cells: u16,
-    /// Longest edge along a wall, in metres.
-    pub max_edge_length: f32,
-    /// How far an edge may stray from the voxels, in voxels.
+    /// How far a straight edge may stray from the true outline, in widths of a column. Into what is
+    /// in the way it goes a fraction of that.
     pub max_simplification_error: f32,
     /// Spacing of the points that follow uneven ground, in metres. 0 leaves the
     /// polygons flat between their corners.
     pub detail_sample_distance: f32,
-    /// How far the surface may stray from the voxels, in metres.
+    /// How far the surface may be from the ground in height, in metres.
     pub detail_max_error: f32,
-    pub method: Method,
     /// Who builds tiles. The result does not depend on it.
     pub pool: Pool,
 }
@@ -81,12 +69,9 @@ impl Default for BuildSettings {
             cell_height: 0.05,
             tile_cells: 64,
             min_region_cells: 32,
-            merge_region_cells: 400,
-            max_edge_length: 12.0,
             max_simplification_error: 1.3,
             detail_sample_distance: 1.2,
             detail_max_error: 0.1,
-            method: Method::default(),
             pool: Pool::one(),
         }
     }

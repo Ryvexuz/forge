@@ -152,7 +152,7 @@ fn large_ground() {
     );
 }
 
-/// Squares of 128 m looked at for long ways, with voxels twice as long as those of the tiles.
+/// Squares of 128 m looked at for long ways, with columns twice as wide as those of the tiles.
 fn surveys(mesh: &NavMesh) {
     let surveyor = mesh.surveyor(|_| true, Filter::default());
     let cell = 2.0 * mesh.settings().cell_size;

@@ -288,8 +288,8 @@ fn a_walker_that_cannot_get_there_says_so_and_goes_on_when_it_can() {
     }
     let state = crowd.state(1).unwrap();
     assert_eq!(state.status, Status::Unreachable);
-    // The floor ends at x = 8. The surface stops the agent's radius and one
-    // voxel (the ledge) before that, and it is done 0.15 m before the end.
+    // The floor ends at x = 8. The surface stops the agent's radius before
+    // that, and it is done 0.15 m before the end.
     assert!(state.partial && state.position.x > 7.2, "{state:?}");
 
     surfaces[0]

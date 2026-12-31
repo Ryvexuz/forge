@@ -1,9 +1,8 @@
 //! Judges the walkable surfaces that this crate builds, from outside.
 //!
-//! `cargo run --release -p navigation --example yardstick -- [--own] [--time | --rough] [--levels DIR] [NAME…]`
+//! `cargo run --release -p navigation --example yardstick -- [--time | --rough] [--levels DIR] [NAME…]`
 //!
-//! With `--own` the surfaces are built our way, and not Recast's. It says how good they are, see
-//! `judge.rs`; with `--time` how long they take, and with `--rough` how good and how quick the rough
+//! It says how good they are, see `judge.rs`; with `--time` how long they take, and with `--rough` how good and how quick the rough
 //! map of each place is. `DIR` holds levels written by `game-runtime`'s example `walk_ground`. Names choose among the places.
 
 mod ground_file;
@@ -16,7 +15,7 @@ use std::time::Instant;
 
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
-use navigation::{Filter, Geometry, Method, NavMesh, Survey};
+use navigation::{Filter, Geometry, NavMesh, Survey};
 use threads::Pool;
 
 use judge::{Ground, Truth};
@@ -24,7 +23,6 @@ use scenes::Scene;
 
 fn main() {
     let (mut time, mut rough) = (false, false);
-    let mut method = Method::Recast;
     let mut levels = None;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
@@ -32,7 +30,6 @@ fn main() {
         match arg.as_str() {
             "--time" => time = true,
             "--rough" => rough = true,
-            "--own" => method = Method::Own,
             "--levels" => levels = args.next().map(PathBuf::from),
             _ => names.push(arg),
         }
@@ -49,9 +46,6 @@ fn main() {
         files.sort();
         files.retain(|file| wanted(&file.file_stem().unwrap().to_string_lossy()));
         scenes.extend(files.iter().map(|file| scenes::level(file)));
-    }
-    for scene in &mut scenes {
-        scene.settings.method = method;
     }
     if time {
         tell_times(&scenes);
@@ -202,9 +196,8 @@ fn tell_times(scenes: &[Scene]) {
         let mut rng = Rng::from_seed(11);
         let filter = Filter::default();
         let mut changes = Vec::new();
-        let chooser = chooser(scene);
         for _ in 0..60 {
-            let Some(at) = chooser.random_point(&mut rng, &filter) else {
+            let Some(at) = mesh.random_point(&mut rng, &filter) else {
                 break;
             };
             let mut thing = Geometry::default();
@@ -222,7 +215,7 @@ fn tell_times(scenes: &[Scene]) {
             }
         }
         let most = changes.iter().copied().fold(0.0, f64::max);
-        let ways = way_time(&chooser, &mesh, &mut rng);
+        let ways = way_time(&mesh, &mut rng);
         println!(
             "{:<18}| {tiles:5} | {one:14.1} {:7.3} | {four:9.1} | {:13.3} {most:6.3} | {ways:7.1} us | {:9.2} {:9.2} {peak:9.1} | {same}",
             scene.name,
@@ -234,23 +227,13 @@ fn tell_times(scenes: &[Scene]) {
     }
 }
 
-/// The surface whose places crates and ways are put at: Recast's, so that every surface gets the
-/// same ones and none the harder ones for having more of them.
-fn chooser(scene: &Scene) -> NavMesh {
-    let mut settings = scene.settings.clone();
-    settings.method = Method::Recast;
-    let mut chooser = scene.mesh_with(settings, Pool::new(4));
-    chooser.rebuild();
-    chooser
-}
-
 /// Microseconds for a way to somewhere within 30 m.
-fn way_time(chooser: &NavMesh, mesh: &NavMesh, rng: &mut Rng) -> f64 {
+fn way_time(mesh: &NavMesh, rng: &mut Rng) -> f64 {
     let filter = Filter::default();
     let pairs: Vec<_> = (0..1000)
         .filter_map(|_| {
-            let from = chooser.random_point(rng, &filter)?;
-            let to = chooser.random_reachable_point(from, 30.0, rng, &filter)?;
+            let from = mesh.random_point(rng, &filter)?;
+            let to = mesh.random_reachable_point(from, 30.0, rng, &filter)?;
             Some((from.position, to.position))
         })
         .collect();
