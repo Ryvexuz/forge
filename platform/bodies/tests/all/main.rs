@@ -5,12 +5,15 @@
 mod bench;
 #[path = "../common/mod.rs"]
 mod common;
+#[path = "../common/fuzz.rs"]
+mod fuzz_play;
 #[path = "../common/soak.rs"]
 mod soak;
 
 mod alone;
 mod calm;
 mod change;
+mod fuzz;
 mod ghosts;
 mod hanging;
 mod heaps;
