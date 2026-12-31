@@ -1580,9 +1580,9 @@
             "crate_path": "core/adaptive-geom::optimize",
             "id": "meshopt",
             "is_default": true,
-            "license": "MIT OR Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "meshopt 0.7.0",
+            "provider": "adaptive-geom",
             "summary": "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing"
           }
         ],
@@ -1623,7 +1623,7 @@
           "max_samples_per_pixel": 0,
           "max_timeout_ms": 30000
         },
-        "summary": "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and meshopt optimization/QEM/meshlets.",
+        "summary": "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and our own mesh optimization/QEM/meshlets.",
         "supported_features": [
           "bvh_point_projection",
           "bvh_raycast",
@@ -1649,9 +1649,9 @@
             "crate_path": "core/adaptive-geom::optimize",
             "id": "meshopt",
             "is_default": true,
-            "license": "MIT OR Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "meshopt 0.7.0",
+            "provider": "adaptive-geom",
             "summary": "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing"
           },
           "backend_id": "meshopt",
@@ -1669,7 +1669,7 @@
           "output_shape": {
             "details": [
               {
-                "description": "meshopt 0.7.0",
+                "description": "adaptive-geom",
                 "field_type": "string",
                 "name": "engine"
               }

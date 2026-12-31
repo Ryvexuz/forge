@@ -5,7 +5,7 @@ use adaptive_geom::optimize::{
 };
 
 #[test]
-fn meshopt_acmr_overdraw_and_pipeline_improve_locality() {
+fn a_good_order_needs_far_fewer_vertices() {
     let terrain = SourceMesh::terrain_grid(64, 64, 128.0, 16.0);
     // Scramble index order to represent unoptimized ingestion order.
     let mut scrambled = terrain.indices.clone();
@@ -42,7 +42,7 @@ fn meshopt_acmr_overdraw_and_pipeline_improve_locality() {
 }
 
 #[test]
-fn meshopt_qem_simplify_and_meshlets() {
+fn fewer_triangles_keep_what_is_locked_and_pieces_have_them_all() {
     let ico = SourceMesh::icosphere(4, 5.0);
     let target_tris = ico.indices.len() / 4;
     let simp = simplify_qem(&ico.positions, &ico.indices, target_tris, 0.1, false);
@@ -59,8 +59,6 @@ fn meshopt_qem_simplify_and_meshlets() {
         &locks,
         ico.indices.len() / 2,
         0.25,
-        false,
-        false,
     );
     let has_v0 = locked_simp.indices.iter().any(|t| t.contains(&0));
     let has_v1 = locked_simp.indices.iter().any(|t| t.contains(&1));
@@ -256,4 +254,140 @@ fn a_plate_stays_flat_next_to_what_is_round() {
             }
         }
     }
+}
+
+/// The triangles of all pieces, each beginning with its lowest vertex, in order.
+fn all_of(batch: &adaptive_geom::optimize::MeshletBatch) -> Vec<[u32; 3]> {
+    let mut all = Vec::new();
+    for d in &batch.descriptors {
+        let (v, t) = (d.vertex_offset as usize, d.triangle_offset as usize);
+        for own in &batch.triangle_indices[t..t + d.triangle_count as usize] {
+            all.push(own.map(|i| {
+                assert!(u32::from(i) < d.vertex_count);
+                batch.vertex_indices[v + usize::from(i)]
+            }));
+        }
+    }
+    same(all)
+}
+
+fn same(mut all: Vec<[u32; 3]>) -> Vec<[u32; 3]> {
+    for t in &mut all {
+        let least = (0..3).min_by_key(|k| t[*k]).unwrap();
+        t.rotate_left(least);
+    }
+    all.sort_unstable();
+    all
+}
+
+#[test]
+fn pieces_hold_what_they_say_and_only_backs_are_left_out() {
+    let ball = SourceMesh::icosphere(4, 5.0);
+    let land = SourceMesh::terrain_grid(200, 200, 128.0, 16.0);
+    // With vertices of its own for each triangle, and for every other one.
+    let mut apart = land.clone();
+    let mut half = land.clone();
+    for (mesh, step) in [(&mut apart, 1), (&mut half, 2)] {
+        for t in mesh.indices.iter_mut().step_by(step) {
+            for i in t {
+                mesh.positions.push(mesh.positions[*i as usize]);
+                *i = mesh.positions.len() as u32 - 1;
+            }
+        }
+    }
+    for mesh in [&ball, &land, &apart, &half] {
+        for (vertices, triangles, cone) in [(64, 124, 0.5), (128, 128, 0.0), (3, 1, 1.0)] {
+            let batch = build_meshlets(&mesh.positions, &mesh.indices, vertices, triangles, cone);
+            assert_eq!(all_of(&batch), same(mesh.indices.clone()));
+            let mut gone = 0;
+            for d in &batch.descriptors {
+                assert!(d.vertex_count as usize <= vertices);
+                assert!(d.triangle_count as usize <= triangles);
+                let at = |i: usize| {
+                    let i = batch.vertex_indices[d.vertex_offset as usize + i];
+                    mesh.positions[i as usize]
+                };
+                for i in 0..d.vertex_count as usize {
+                    assert!(long(less(at(i), d.center)) <= d.radius);
+                }
+                for eye in [[0.0, 40.0, 0.0], [9.0, 1.0, -3.0], [-80.0, -20.0, 30.0]] {
+                    let to = less(d.center, eye);
+                    if dot(to, d.cone_axis) < d.cone_cutoff * long(to) + d.radius {
+                        continue;
+                    }
+                    gone += 1;
+                    let own = &batch.triangle_indices[d.triangle_offset as usize..];
+                    for t in &own[..d.triangle_count as usize] {
+                        let [a, b, c] = t.map(|i| at(usize::from(i)));
+                        let way = cross(less(b, a), less(c, a));
+                        assert!(dot(way, less(eye, a)) <= 1e-3, "a front was left out");
+                    }
+                }
+            }
+            assert!(gone > 0, "nothing was left out from behind");
+        }
+    }
+}
+
+fn less(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn long(a: [f32; 3]) -> f32 {
+    dot(a, a).sqrt()
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+/// Triangles that share nothing, have no surface, are there twice or are nowhere at all.
+#[test]
+fn odd_triangles_do_no_harm() {
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut indices: Vec<[u32; 3]> = Vec::new();
+    for i in 0..300_u32 {
+        let x = i as f32 * 0.5;
+        positions.extend([[x, 0.0, 0.0], [x + 0.4, 0.0, 0.0], [x, 0.0, 0.4]]);
+        indices.push([3 * i, 3 * i + 1, 3 * i + 2]);
+    }
+    indices.push([0, 1, 2]);
+    indices.push([4, 4, 5]);
+    indices.push([7, 7, 7]);
+    positions.extend([[f32::NAN; 3], [f32::INFINITY, 0.0, 0.0]]);
+    indices.push([900, 901, 0]);
+    let batch = build_meshlets(&positions, &indices, 64, 124, 0.5);
+    assert_eq!(all_of(&batch), same(indices.clone()));
+    let ordered = optimize_mesh_vertex_cache(&indices, positions.len());
+    assert_eq!(same(ordered.clone()), same(indices.clone()));
+    let hidden = optimize_mesh_overdraw(&ordered, &positions, 1.05);
+    assert_eq!(same(hidden), same(indices.clone()));
+    assert!(build_meshlets(&positions, &[], 64, 124, 0.5).descriptors.is_empty());
+    assert!(optimize_mesh_vertex_cache(&[], 5).is_empty());
+    assert!(optimize_mesh_overdraw(&[], &positions, 1.05).is_empty());
+}
+
+#[test]
+fn where_a_surface_ends_it_stays_if_asked() {
+    let land = SourceMesh::terrain_grid(24, 24, 64.0, 0.0);
+    let end = |p: &[f32; 3]| p[0].abs().max(p[2].abs()) > 31.9;
+    let count = |indices: &[[u32; 3]]| {
+        let mut all: Vec<u32> = indices.as_flattened().to_vec();
+        all.sort_unstable();
+        all.dedup();
+        let ends = all.iter().filter(|i| end(&land.positions[**i as usize]));
+        ends.count()
+    };
+    let locked = simplify_qem(&land.positions, &land.indices, 10, 0.5, true);
+    assert_eq!(count(&locked.indices), 4 * 24);
+    let free = simplify_qem(&land.positions, &land.indices, 10, 0.5, false);
+    assert!(free.indices.len() <= 10 && !free.indices.is_empty());
 }

@@ -978,7 +978,7 @@ impl CapabilityRegistry {
         reg.register(CapabilityDescriptor {
             id: "geometry.mesh_ops".into(),
             domain: CapabilityDomain::Geometry,
-            summary: "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and meshopt optimization/QEM/meshlets.".into(),
+            summary: "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and our own mesh optimization/QEM/meshlets.".into(),
             supported_formats: vec_str(&["trimesh", "meshlet", "json"]),
             supported_features: vec_str(&[
                 "bvh_point_projection",
@@ -1013,8 +1013,8 @@ impl CapabilityRegistry {
                 ),
                 backend(
                     "meshopt",
-                    "meshopt 0.7.0",
-                    "MIT OR Apache-2.0",
+                    "adaptive-geom",
+                    "FirstParty",
                     "core/adaptive-geom::optimize",
                     BackendMaturity::Integrated,
                     "Vertex cache/overdraw/fetch optimization, QEM simplification, and meshlet packing",

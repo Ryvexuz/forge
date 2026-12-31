@@ -1511,11 +1511,9 @@ fn clusterize_mesh_internal(
     }
 
     if chunk_dims.is_none() {
-        let opt_indices =
-            crate::optimize::optimize_mesh_vertex_cache(&mesh.indices, mesh.positions.len());
         let batch = crate::optimize::build_meshlets(
             &mesh.positions,
-            &opt_indices,
+            &mesh.indices,
             MAX_CLUSTER_VERTS,
             MAX_CLUSTER_TRIS,
             if mesh.is_foliage { 0.0 } else { 0.25 },

@@ -327,7 +327,6 @@ impl ClusterDag {
                     global_min,
                     key_scale,
                     group_radius,
-                    is_foliage,
                 );
 
                 let orig_tris: usize = child_ids.iter().map(|&cid| clusters[cid].tris.len()).sum();
@@ -746,7 +745,6 @@ fn simplify_group_interior(
     global_min: [f32; 3],
     key_scale: f32,
     group_radius: f32,
-    is_foliage: bool,
 ) -> (SimplifiedGroupMesh, f32) {
     // Weld vertices across child clusters by quantized position key.
     let est_verts: usize = child_ids.iter().map(|&cid| exact_data[cid].positions.len()).sum();
@@ -847,27 +845,14 @@ fn simplify_group_interior(
         .map(|&[a, b, c]| [a as u32, b as u32, c as u32])
         .collect();
 
-    // Garland-Heckbert QEM simplification via meshopt with locked shared-boundary vertices.
-    let mut simp_out = crate::optimize::simplify_qem_with_locks(
+    // Vertices that other groups have too stay where they are.
+    let simp_out = crate::optimize::simplify_qem_with_locks(
         &positions,
         &tris_u32,
         &is_locked,
         target_tris,
         0.35,
-        false,
-        is_foliage,
     );
-    if simp_out.indices.is_empty() {
-        simp_out = crate::optimize::simplify_qem_with_locks(
-            &positions,
-            &tris_u32,
-            &is_locked,
-            target_tris,
-            1.0,
-            false,
-            false,
-        );
-    }
 
     let mut kept_tris: Vec<[usize; 3]> = if simp_out.indices.is_empty() {
         vec![tris[0]]

@@ -556,7 +556,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ### Code that follows others
 
-`core/adaptive-geom/src/simpler.rs`, our own simplification of models, is written in Rust and follows in some places the simplifier of [meshoptimizer](https://github.com/zeux/meshoptimizer), 1.3, MIT, Copyright (c) 2016-2026 Arseny Kapoulkine. The file says in which. `core/adaptive-geom/src/tree.rs`, which cuts models into pieces of several sizes, follows its `clusterizer.cpp` and `clusterlod.h`, MIT too, Copyright (c) 2016-2026 Arseny Kapoulkine.
+`core/adaptive-geom/src/simpler.rs`, our own simplification of models, is written in Rust and follows in some places the simplifier of [meshoptimizer](https://github.com/zeux/meshoptimizer), 1.3, MIT, Copyright (c) 2016-2026 Arseny Kapoulkine. The file says in which. `core/adaptive-geom/src/tree.rs` and `cut.rs` beside it, which cut models into pieces of several sizes, follow its `clusterizer.cpp` and `clusterlod.h`, `order.rs`, which puts triangles in order, its `vcacheoptimizer.cpp` with the numbers in there and `overdrawoptimizer.cpp`, and `optimize.rs` its `meshletutils.cpp` for the bounds of small pieces, all MIT too, Copyright (c) 2016-2026 Arseny Kapoulkine.
 
 The MIT licence of it:
 

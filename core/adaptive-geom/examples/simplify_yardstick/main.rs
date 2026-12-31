@@ -7,6 +7,10 @@
 //! `simplify_yardstick time [case…] [method=N…]`: what the renderer asks for when it loads the model. `FORGE_THREADS=1` for one thread.
 //! `simplify_yardstick memory [case…]`: the most that is held on top of the model, each in a program of its own.
 //!
+//! `simplify_yardstick rest [case…]`: the order of triangles, small pieces and fewer triangles without all that a model has.
+//!
+//! `simplify_yardstick walk [case…]`: how much changes at once while somebody walks towards the model.
+//!
 //! `simplify_yardstick check`: whether the yardstick itself is right, on surfaces for which the answer is known.
 //!
 //! All versions of a model with one share of its triangles are drawn at one size: that at which the renderer shows the
@@ -16,6 +20,8 @@ mod measure;
 mod methods;
 mod models;
 mod picture;
+mod rest;
+mod walk;
 
 use measure::{Off, Tree, off, places, tips};
 use methods::{Maker, Method, Version, lengths};
@@ -40,7 +46,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             out = Some(folder.to_owned());
         } else if let Some(method) = word.strip_prefix("method=") {
             only.push(method.parse()?);
-        } else if ALL.contains(&word.as_str()) || word.ends_with(".glb") {
+        } else if ALL.contains(&word.as_str()) || word.ends_with(".glb") || word.ends_with(".gltf")
+        {
             cases.push(word);
         } else {
             what = word;
@@ -81,6 +88,21 @@ fn main() -> Result<(), Box<dyn Error>> {
                     let held = String::from_utf8(own.stdout)?;
                     println!("| {case} | {} | {} |", method.name(), held.trim());
                 }
+            }
+        }
+        "rest" => {
+            println!("case|what|our ms|their ms|ours|theirs");
+            for case in &cases {
+                rest::compare(&load(case)?);
+            }
+        }
+        "walk" => {
+            println!(
+                "For each the greatest change below 64 pixels, from there on, and all of those."
+            );
+            println!("case|what|changes|triangles|colour|||outline|||structure||");
+            for case in &cases {
+                walk::compare_all(&load(case)?);
             }
         }
         "check" => check()?,

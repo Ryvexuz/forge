@@ -5,9 +5,11 @@
 
 pub mod cluster;
 pub mod coarser;
+mod cut;
 pub mod dag;
 pub mod mutable;
 pub mod optimize;
+mod order;
 pub mod pieces;
 pub mod quant;
 pub mod scene;

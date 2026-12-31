@@ -1050,7 +1050,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 island.off = thinning(island.reach, i);
             }
         }
-        self.lean();
+        // Where only places count nobody looks closely, and finding this out takes most of the time in a crown.
+        if L + D > 0 {
+            self.lean();
+        }
         for (i, island) in self.islands.iter().enumerate().filter(|(_, i)| !i.held) {
             self.queue
                 .push(key(island.off * island.much, (self.at.len() + i) as u32));
@@ -2143,19 +2146,19 @@ impl Whole<'_> {
     }
 
     /// One version of a piece of a model that is known to fit, without how far off it is.
-    pub(crate) fn piece(&self, known: Known, triangles: usize) -> Halved {
+    pub(crate) fn piece(&self, known: Known, until: Until) -> Halved {
         match (self.light, self.far) {
-            (0..=3, 0..=2) => self.halve::<3, 2>(known, triangles),
-            (0..=4, 0..=8) => self.halve::<4, 8>(known, triangles),
-            (_, 0..=2) => self.halve::<8, 2>(known, triangles),
-            _ => self.halve::<8, 20>(known, triangles),
+            (0, 0) => self.halve::<0, 0>(known, until),
+            (0..=3, 0..=2) => self.halve::<3, 2>(known, until),
+            (0..=4, 0..=8) => self.halve::<4, 8>(known, until),
+            (_, 0..=2) => self.halve::<8, 2>(known, until),
+            _ => self.halve::<8, 20>(known, until),
         }
     }
 
-    fn halve<const L: usize, const D: usize>(&self, known: Known, triangles: usize) -> Halved {
+    fn halve<const L: usize, const D: usize>(&self, known: Known, until: Until) -> Halved {
         let mut work = Work::<L, D>::new(self, known, FEW);
-        let error = f32::MAX;
-        work.run(Until { triangles, error });
+        work.run(until);
         Halved {
             made: work.version(false),
             shows: work.shows.cbrt() * work.scale,
@@ -2165,6 +2168,7 @@ impl Whole<'_> {
 
     fn versions(&self, until: &[Until]) -> Vec<Simpler> {
         match (self.light, self.far) {
+            (0, 0) => self.with::<0, 0>(until),
             (0..=3, 0..=2) => self.with::<3, 2>(until),
             (6, 2) => self.with::<6, 2>(until),
             (0..=4, 0..=4) => self.with::<4, 4>(until),

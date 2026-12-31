@@ -1,4 +1,4 @@
-//! `geometry.mesh_ops` providers (`parry3d`, `robust`, `meshopt`).
+//! `geometry.mesh_ops` providers (`parry3d`, `robust`, and our own `adaptive-geom` under the name `meshopt`).
 
 use adaptive_geom::optimize::{
     analyze_acmr, build_meshlets, optimize_mesh_pipeline, simplify_qem,
@@ -224,7 +224,7 @@ impl MeshoptProvider {
                     OutputFieldSpec::new("simplify_rel_err", "f64", "QEM relative error"),
                     OutputFieldSpec::new("meshlet_count", "f64", "Generated meshlet count"),
                 ],
-                vec![OutputFieldSpec::new("engine", "string", "meshopt 0.7.0")],
+                vec![OutputFieldSpec::new("engine", "string", "adaptive-geom")],
                 false,
             ),
             &["reject_unknown_keys"],
@@ -283,7 +283,7 @@ impl CapabilityProvider for MeshoptProvider {
         );
         out.metrics
             .insert("meshlet_count".into(), meshlets.descriptors.len() as f64);
-        out.details.insert("engine".into(), "meshopt 0.7.0".into());
+        out.details.insert("engine".into(), "adaptive-geom".into());
         Ok(out)
     }
 }

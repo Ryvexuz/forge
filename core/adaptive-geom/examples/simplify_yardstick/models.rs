@@ -27,7 +27,7 @@ pub fn unit(a: V3) -> V3 {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Vertex {
     pub at: V3,
     pub normal: V3,
@@ -91,6 +91,8 @@ pub const ALL: [&str; 10] = [
 ];
 
 pub fn load(name: &str) -> Result<Shape, String> {
+    let games =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../domains/game/game-runtime/examples");
     let (known, file, mesh) = match name {
         // A figure with joints and nine materials.
         "worker" => ("worker", "foundry/models/worker_3.glb", 0),
@@ -112,18 +114,22 @@ pub fn load(name: &str) -> Result<Shape, String> {
             let name = file.rsplit('/').next().unwrap_or(file);
             (name.trim_end_matches(".glb"), file, 0)
         }
+        // A part of a scene, with all of its meshes.
+        file if file.ends_with(".gltf") => {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            return read(name.trim_end_matches(".gltf"), &games.join(file), None);
+        }
         _ => return Err(format!("no case {name}, there are {ALL:?}")),
     };
-    let games =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../domains/game/game-runtime/examples");
-    let mut shape = read(known, &games.join(file), mesh)?;
+    let mut shape = read(known, &games.join(file), Some(mesh))?;
     if name == "broken" {
         damage(&mut shape);
     }
     Ok(shape)
 }
 
-fn read(name: &str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
+/// One mesh of a file, or all of them as they are, without where each is in its scene.
+fn read(name: &str, file: &PathBuf, mesh: Option<usize>) -> Result<Shape, String> {
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let beside = file.parent().unwrap_or(Path::new("")).to_owned();
     let open = |uri: &str| std::fs::read(beside.join(uri)).map_err(|e| format!("{uri}: {e}"));
@@ -135,7 +141,9 @@ fn read(name: &str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
         looks: Vec::new(),
         pose: Vec::new(),
     };
-    for primitive in &document.meshes[mesh].primitives {
+    let meshes =
+        (document.meshes.iter().enumerate()).filter(|(i, _)| mesh.is_none_or(|own| own == *i));
+    for primitive in meshes.flat_map(|(_, mesh)| &mesh.primitives) {
         let first = out.vertices.len() as u32;
         let part = out.looks.len() as u32;
         let material = primitive.material.map(|m| &document.materials[m]);
@@ -172,12 +180,15 @@ fn read(name: &str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
             .extend(primitive.indices.iter().map(|i| i + first));
         let texture = match picture.and_then(|t| document.textures.get(t.index).copied().flatten())
         {
-            Some(image) => Some(decode(
-                &document.images[image]
-                    .data
-                    .read()
-                    .map_err(|e| e.to_string())?,
-            )?),
+            Some(image) => {
+                let bytes = document.images[image].data.read();
+                match decode(&bytes.map_err(|e| e.to_string())?) {
+                    Ok(texture) => Some(texture),
+                    // Parts of scenes may have packed pictures, and are looked at without.
+                    Err(_) if mesh.is_none() => None,
+                    Err(error) => return Err(error),
+                }
+            }
             None => None,
         };
         out.looks.push(Look {
@@ -189,7 +200,7 @@ fn read(name: &str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
                 .map(|m| m.alpha_cutoff),
         });
     }
-    out.pose = pose(&document, mesh);
+    out.pose = mesh.map_or(Vec::new(), |mesh| pose(&document, mesh));
     settle(&mut out);
     Ok(out)
 }

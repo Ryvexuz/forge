@@ -232,6 +232,29 @@ impl<'a> Maker<'a> {
         }
     }
 
+    /// The vertices that its versions have.
+    pub fn vertices(&self, shape: &Shape) -> Vec<Vertex> {
+        match self {
+            Self::Trees(_, _, vertices) => vertices.clone(),
+            _ => shape.vertices.clone(),
+        }
+    }
+
+    /// The pieces that the renderer shows when nothing may stray further than this.
+    pub fn within(&self, error: f32) -> Vec<u32> {
+        let (parts, made, times) = match self {
+            Self::Pieces(parts, made) => (parts, made, 1.0),
+            Self::Trees(parts, made, _) => (parts, made, PIECES),
+            _ => return Vec::new(),
+        };
+        let all = parts.iter().zip(made);
+        all.flat_map(|(part, made)| {
+            let own = standing(made, error / times).into_iter();
+            own.map(|i| i + part.first)
+        })
+        .collect()
+    }
+
     /// The best that has no more triangles than that. Those that are asked how far they may stray give up where the
     /// renderer does, and then have more.
     pub fn version(&self, triangles: usize) -> Version {
@@ -420,10 +443,59 @@ pub fn lengths(shape: &Shape) -> Vec<f32> {
     areas.iter().map(length).collect()
 }
 
+/// The renderer keeps versions with no fewer triangles than this, and at most so many percent of the one before.
+const FEW: usize = 48;
+const WORTH: usize = 70;
 /// How far the versions that the renderer makes may stray.
 const STRAYS: [f32; 9] = [
     0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
 ];
+
+/// What the renderer takes ours for, times what they say, as in `gpu::scene::levels`.
+const SHOWS: f32 = 2.2;
+const PIECES: f32 = 1.1;
+
+/// The versions that the renderer keeps, with how far it takes them to stray, and the vertices of all of them.
+pub fn stages(shape: &Shape, ours: bool) -> (Vec<Vertex>, Vec<(f32, Vec<u32>)>) {
+    let mut vertices = shape.vertices.clone();
+    let made: Vec<Vec<u32>> = if ours {
+        let until = STRAYS.map(|error| Until {
+            triangles: 0,
+            error: error / SHOWS,
+        });
+        let own = shape.vertices.len() as u32;
+        let made = ours_all(shape, shape.pose.is_empty(), &until).into_iter();
+        made.map(|made| {
+            // Those of each version follow those of the one before.
+            let more = vertices.len() as u32 - own;
+            vertices.extend(made.vertices.iter().flat_map(|all| &all[own as usize..]));
+            let number = |i: u32| if i < own { i } else { i + more };
+            made.indices.into_iter().map(number).collect()
+        })
+        .collect()
+    } else {
+        let parts = parts(shape);
+        let of = |error| {
+            with(&parts, error, |i, error| {
+                parts[i].surface(&parts[i].indices).coarser(error)
+            })
+        };
+        threads::each(STRAYS.len(), |i| of(STRAYS[i]))
+    };
+    let mut kept: Vec<(f32, Vec<u32>)> = Vec::new();
+    for (error, own) in STRAYS.into_iter().zip(made) {
+        let least = kept
+            .last()
+            .map_or(shape.indices.len(), |(_, own)| own.len());
+        if own.len() < 3 * FEW {
+            break;
+        }
+        if own.len() * 100 <= least * WORTH {
+            kept.push((error, own));
+        }
+    }
+    (vertices, kept)
+}
 
 /// The nine versions that the renderer makes, each from the model itself. How many indices they have in all.
 pub fn nine(parts: &[Part]) -> usize {
