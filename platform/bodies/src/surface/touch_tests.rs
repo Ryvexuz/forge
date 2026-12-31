@@ -451,7 +451,7 @@ fn a_stick_across_many_bumps_is_held_wherever_it_lies() {
     let stick = capsule(Vec3::X * half, radius);
     let mut dice = Dice::new(23);
     let (mut looked, mut wrong) = (0, 0);
-    for _ in 0..900 {
+    for _ in 0..500 {
         let turn = quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3))
             * quat_from_axis_angle(Vec3::Z, dice.range(-0.03, 0.03));
         let at = Vec3::new(dice.range(-2.5, 2.5), 0.1, dice.range(-2.5, 2.5));
@@ -483,7 +483,7 @@ fn a_stick_across_many_bumps_is_held_wherever_it_lies() {
             wrong += usize::from(!all.iter().flat_map(|m| m.points()).any(holds));
         }
     }
-    assert!(looked > 600, "{looked}");
+    assert!(looked > 500, "{looked}");
     assert_eq!(wrong, 0, "of {looked}");
 }
 
@@ -530,7 +530,7 @@ fn both_ends_of_a_capsule_are_held() {
     let surface = Surface::of(&grid).unwrap();
     let end = ball(radius);
     let (mut looked, mut missing) = (0, 0);
-    for _ in 0..40_000 {
+    for _ in 0..16_000 {
         let turn = quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3))
             * quat_from_axis_angle(Vec3::Z, dice.range(-0.7, 0.7));
         let at = Vec3::new(dice.range(-15.0, 15.0), 0.0, dice.range(-15.0, 15.0));

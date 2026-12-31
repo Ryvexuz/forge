@@ -2,13 +2,14 @@
 
 use std::sync::Arc;
 
-use crate::common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
+use crate::common::{DT, Dice, add, at, ball, cube, dynamic, floor, steps, v, world};
 use bodies::body::BodyId;
 use bodies::math::{Mat3, Pose, Quat, Vec3, quat_from_axis_angle, unit};
 use bodies::round::Round;
 use bodies::shape::{Capsule, Mass, Shape};
 use bodies::surface::{Height, Mesh};
 use bodies::world::{NewBody, NewCollider, Weight, World};
+use threads::Pool;
 
 /// With its axis along z.
 fn lying(radius: f32, half: f32) -> Shape {
@@ -407,61 +408,83 @@ fn trough(world: &mut World, steep: f32) -> BodyId {
     add(world, &NewBody::default(), shape).0
 }
 
+/// When what falls into a trough askew comes to rest there, in seconds, and how much energy it got from
+/// nowhere on the way, in joules for each kilogram.
+fn rocks(steep: f32, shape: &Shape, half: f32, askew: [f32; 2], off: Vec3) -> (Option<f32>, f32) {
+    let mut world = world();
+    trough(&mut world, steep);
+    let [lean, aside] = askew;
+    let turn = quat_from_axis_angle(Vec3::Y, aside)
+        * quat_from_axis_angle(Vec3::Z, 90f32.to_radians() + lean);
+    let high = half * steep.tan() + 0.45;
+    let start = NewBody {
+        spin: v(0.8, 0.5, 0.6),
+        ..dynamic(Pose::new(v(0.05, high, 0.1) + off, turn))
+    };
+    let (body, _) = add(&mut world, &start, shape.clone());
+    let energy = |world: &World| {
+        let b = world.body(body).unwrap();
+        let inertia = b.inverse_inertia.inverse().unwrap();
+        let turns = b.spin.dot(inertia.mul_vec3(b.spin)) * b.inverse_mass;
+        0.5 * (b.velocity.length_sq() + turns) + 9.81 * b.centre.y
+    };
+    let (mut least, mut gained) = (f32::MAX, 0f32);
+    for i in 0..7200 {
+        steps(&mut world, 1);
+        // Until here it lands, and is pushed out of what it fell into. From some places that takes longer.
+        if i >= if off == Vec3::ZERO { 90 } else { 150 } {
+            let now = energy(&world);
+            gained = gained.max(now - least);
+            least = least.min(now);
+        }
+        if world.awake().next().is_none() {
+            return (Some(i as f32 * DT), gained);
+        }
+    }
+    (None, gained)
+}
+
 /// Lying across, each end touches one slope with one place, and it swings about the line through these.
 /// What falls in askew swings a metre to and fro along the trough, which takes most of a minute to die
-/// down.
+/// down, and nearly two from some places. In 5400 starts nothing got a bump at an edge between triangles;
+/// one capsule got 7 mJ/kg while it crept, and came to rest all the same.
 #[test]
 fn what_rocks_in_a_trough_of_triangles_comes_to_rest() {
-    let mut wrong = 0;
+    let stick = Shape::Capsule(Capsule {
+        a: v(0.0, -0.4, 0.0),
+        b: v(0.0, 0.4, 0.0),
+        radius: 0.2,
+    });
+    let shapes = [
+        ("barrel", upright(0.3, 0.3, 0.45), 0.45),
+        ("thin barrel", upright(0.15, 0.15, 0.6), 0.6),
+        ("capsule", stick, 0.4),
+    ];
+    let mut cases = Vec::new();
+    let mut dice = Dice(5);
     for steep in [25f32, 40.0, 55.0] {
-        for (name, shape, half) in [
-            ("barrel", upright(0.3, 0.3, 0.45), 0.45),
-            ("thin barrel", upright(0.15, 0.15, 0.6), 0.6),
-            (
-                "capsule",
-                Shape::Capsule(Capsule {
-                    a: v(0.0, -0.4, 0.0),
-                    b: v(0.0, 0.4, 0.0),
-                    radius: 0.2,
-                }),
-                0.4,
-            ),
-        ] {
-            for (lean, aside) in [(0.0f32, 0.0f32), (0.3, 0.2), (0.1, 0.7), (0.6, 0.1)] {
-                let mut world = world();
-                trough(&mut world, steep.to_radians());
-                let turn = quat_from_axis_angle(Vec3::Y, aside)
-                    * quat_from_axis_angle(Vec3::Z, 90f32.to_radians() + lean);
-                let high = half * steep.to_radians().tan() + 0.45;
-                let start = NewBody {
-                    spin: v(0.8, 0.5, 0.6),
-                    ..dynamic(Pose::new(v(0.05, high, 0.1), turn))
-                };
-                let (body, _) = add(&mut world, &start, shape.clone());
-                let energy = |world: &World| {
-                    let b = world.body(body).unwrap();
-                    let inertia = b.inverse_inertia.inverse().unwrap();
-                    let turns = b.spin.dot(inertia.mul_vec3(b.spin)) * b.inverse_mass;
-                    0.5 * (b.velocity.length_sq() + turns) + 9.81 * b.centre.y
-                };
-                let (mut least, mut gained, mut rests) = (f32::MAX, 0f32, None);
-                for i in 0..3600 {
-                    steps(&mut world, 1);
-                    // Until here it lands, and is pushed out of what it fell into.
-                    if i >= 90 {
-                        let now = energy(&world);
-                        gained = gained.max(now - least);
-                        least = least.min(now);
-                    }
-                    if world.awake().next().is_none() {
-                        rests = Some(i as f32 * DT);
-                        break;
-                    }
+        for (name, shape, half) in &shapes {
+            for askew in [[0.0f32, 0.0f32], [0.3, 0.2], [0.1, 0.7], [0.6, 0.1]] {
+                for start in 0..5 {
+                    let off = if start == 0 {
+                        Vec3::ZERO
+                    } else {
+                        dice.way() * 0.02
+                    };
+                    cases.push((steep, *name, shape, *half, askew, off));
                 }
-                println!("{steep} {name} {lean} {aside}: rests {rests:?}, gained {gained:.4} J/kg");
-                wrong += usize::from(rests.is_none() || gained > 0.002);
             }
         }
     }
-    assert_eq!(wrong, 0);
+    let all = Pool::new(4).each(cases.len(), |i| {
+        let (steep, _, shape, half, askew, off) = &cases[i];
+        rocks(steep.to_radians(), shape, *half, *askew, *off)
+    });
+    let wrong: Vec<_> = (cases.iter().zip(&all))
+        .filter(|(_, (rests, gained))| rests.is_none() || *gained > 0.002)
+        .map(|((steep, name, _, _, askew, off), end)| (steep, name, askew, off, end))
+        .collect();
+    let slowest = all.iter().filter_map(|a| a.0).fold(0f32, f32::max);
+    println!("{} of {}, slowest {slowest} s", wrong.len(), cases.len());
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
