@@ -70,13 +70,15 @@ impl Destruction {
             };
             let from = Self::motion(world, body, cluster)?;
             for group in entry.groups(&cluster.chunks) {
-                let middle = DVec3::from_array(entry.mass(&group).centroid);
-                let middle = to_world(&state.transform, middle);
+                let mass = entry.mass(&group);
+                let middle = to_world(&state.transform, DVec3::from_array(mass.centroid));
                 let velocity = if entry.anchored(&group) {
                     Vec3::ZERO
                 } else {
                     let start = from.at(middle);
-                    pushes.iter().fold(start, |v, push| push.throws(middle, v))
+                    pushes.iter().fold(start, |v, push| {
+                        push.throws(&mass, &state.transform, v)
+                    })
                 };
                 found.push((group[0], velocity, state, cluster));
             }

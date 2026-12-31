@@ -236,16 +236,42 @@ struct Push {
 }
 
 impl Push {
-    /// The velocity of what had `velocity` at `centre` before the push.
-    fn throws(&self, centre: Vec3, velocity: Vec3) -> Vec3 {
-        let out = sub(centre, self.at);
+    /// The velocity of what had `velocity` before the push, and is as heavy as `mass` says at `there`.
+    ///
+    /// A blast presses on faces, so a flat shard goes the way of its broad side more than away from the
+    /// middle. Thrown straight away from there the shards of a wall would press against each other along the
+    /// wall, and friction would hold them in it.
+    fn throws(&self, mass: &MassProps, there: &Transform, velocity: Vec3) -> Vec3 {
+        let out = sub(to_world(there, DVec3::from_array(mass.centroid)), self.at);
         let distance = length(out);
         if distance >= self.radius || distance <= 1e-6 {
             return velocity;
         }
+        let way = pressed(mass, there.rotation, scale(out, 1.0 / distance));
         let speed = self.speed * (1.0 - distance / self.radius);
-        add(velocity, scale(out, speed / distance))
+        add(velocity, scale(way, speed))
     }
+}
+
+/// Where pressure that comes along `out` moves a box that is as hard to turn as `mass` says: each side
+/// takes as much of it as it is large and looks towards it.
+fn pressed(mass: &MassProps, turn: Quat, out: Vec3) -> Vec3 {
+    let [x, y, z] = mass.principal_moments;
+    // Six times the square of each edge, but for the mass.
+    let edge = |other: f64, another: f64, own: f64| (other + another - own).max(0.0).sqrt();
+    let edges = [edge(y, z, x), edge(z, x, y), edge(x, y, z)];
+    let sides = [
+        edges[1] * edges[2],
+        edges[2] * edges[0],
+        edges[0] * edges[1],
+    ];
+    let mut way = Vec3::ZERO;
+    for (i, side) in sides.into_iter().enumerate() {
+        let axis = mass.principal_axes.map(|row| row[i] as f32);
+        let axis = turn.rotate_vec(Vec3::from_array(axis));
+        way += axis * (axis.dot(out) * side as f32);
+    }
+    way.try_normalize_scaled().unwrap_or(out)
 }
 
 /// A bond that broke this step.
@@ -1407,10 +1433,9 @@ impl Destruction {
             let frame = mass_frame(&mass);
             let centre = to_world(&from.transform, wide(frame.centre));
             spec.mass_frame = Some(frame);
-            let middle = to_world(&from.transform, DVec3::from_array(mass.centroid));
-            spec.velocity = pushes
-                .iter()
-                .fold(from.at(centre), |v, push| push.throws(middle, v));
+            let start = from.at(centre);
+            spec.velocity = (pushes.iter())
+                .fold(start, |v, push| push.throws(&mass, &from.transform, v));
             spec.angular_velocity = from.spin;
         }
         let body = self.next;
@@ -1472,8 +1497,7 @@ impl Destruction {
             let Some(state) = world.body(body) else {
                 continue;
             };
-            let centre = to_world(&state.transform, DVec3::from_array(cluster.mass.centroid));
-            let velocity = push.throws(centre, state.velocity);
+            let velocity = push.throws(&cluster.mass, &state.transform, state.velocity);
             if velocity != state.velocity {
                 world.set_velocity(body, velocity)?;
             }

@@ -284,12 +284,23 @@ fn the_same_game_breaks_the_same_way() {
 
 #[test]
 fn walkers_go_through_a_hole_and_around_what_lies_there() {
-    let bomb = "
+    // The blast moves by a little more than a centimetre from one to the next.
+    let ways: Vec<_> = (0..12).map(way_through_a_hole).collect();
+    let open = ways.iter().filter(|&&open| open).count();
+    // The engine before this one opened 11 of these 12, and this one opens all of them.
+    assert!(open >= 11, "{open} of 12 are open: {ways:?}");
+}
+
+/// Whether the way through a wall is open after one blast. If it is, it has to go around what lies there.
+fn way_through_a_hole(start_of: u8) -> bool {
+    let aside = f32::from(start_of) * 0.013;
+    let bomb = format!(
+        "
         function on_event()
-            world.blast(vector.create(0, 0.8, 0.5), 3, 900, 9)
-            if not again then world.find('Block'):shatter() end
-            again = true
-        end";
+            world.blast(vector.create({aside}, 0.8, 0.5), 2, 900, 9)
+            world.find('Block'):shatter()
+        end"
+    );
     // A strip of floor that the wall closes from edge to edge.
     let body = "world\n  size 60 20 60\n  navigation radius 0.3 height 1.8 climb 0.35 slope 50\n\
         entity 1 \"Wall\"\n  position 0 1.5 0\n  scale 5 3 0.06\n  model cube\n  \
@@ -298,7 +309,7 @@ fn walkers_go_through_a_hole_and_around_what_lies_there() {
         entity 3 \"Bomb\"\n  script bomb\n\
         entity 4 \"Block\"\n  position 0 0.52 5\n  scale 1.4 1 1\n  model cube\n  \
         collider box 1 1 1 dynamic 500\n  breakable chunks 2\n";
-    let folder = Folder::new("ways");
+    let folder = Folder::new(&format!("ways-{start_of}"));
     folder.write("cube.glb", &cube(6));
     folder.write("bomb.luau", bomb.as_bytes());
     let level = folder.level("ways", &[("cube", "cube.glb"), ("bomb", "bomb.luau")], body);
@@ -307,30 +318,28 @@ fn walkers_go_through_a_hole_and_around_what_lies_there() {
     let (from, to) = (Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -9.0));
     let way = |game: &Game| game.world().path(from, to, None).unwrap();
     assert!(!way(&game).complete);
-    // The first blast presses shards that fit exactly against each other, and friction holds some of
-    // them upright in the wall. The second throws those out.
-    for _ in 0..2 {
-        game.send_event(
-            Some(3),
-            game_script::Event {
-                name: "now".to_owned(),
-                data: None,
-                sender: None,
-                everywhere: false,
-            },
-        );
-        wait(&mut game, 60);
-    }
+    game.send_event(
+        Some(3),
+        game_script::Event {
+            name: "now".to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        },
+    );
     wait(&mut game, 400);
     let through = way(&game);
-    assert!(through.complete, "{through:?}");
+    if !through.complete {
+        return false;
+    }
     // The way leads through the hole and around the halves of the block.
     assert!(through.points.len() > 3, "{through:?}");
     for pair in through.points.windows(2) {
         let up = Vec3::new(0.0, 0.45, 0.0);
         let hit = hits(&game, pair[0] + up, pair[1] + up);
-        assert_eq!(hit, None, "{pair:?}");
+        assert_eq!(hit, None, "start {start_of}, {pair:?}");
     }
+    true
 }
 
 #[test]

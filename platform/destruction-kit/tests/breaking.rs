@@ -7,6 +7,7 @@ use destruction_kit::{
     Anchor, Axis, Breakable, Cause, Destruction, Fractured, Material, Mesh, Pattern, Settings,
 };
 use foundation::quat::Quat;
+use foundation::vec::Vec3;
 use game_physics::{
     BodySpec, BodyType, Config, ContactEvent, Id, Layer, LayerMatrix, Shape, World,
 };
@@ -1071,4 +1072,52 @@ fn what_rests_on_a_chip_does_not_count_as_blows() {
         "{standing} kg standing, {} loose bodies",
         loose.len()
     );
+}
+
+/// A blast presses on faces: the shards of a wall go the way the wall looks, also those that lie far to
+/// the side. Thrown straight away from the blast they pressed against each other along the wall and stuck.
+#[test]
+fn a_blast_drives_the_shards_of_a_wall_out_of_it_and_not_along_it() {
+    for start in 0..12 {
+        let shape = Fractured::new(
+            &Mesh::cuboid(v(4.0, 3.0, 0.2)),
+            &Settings {
+                levels: vec![Pattern::Voronoi {
+                    pieces: 40,
+                    seed: start,
+                }],
+                ..Settings::default()
+            },
+        )
+        .unwrap();
+        let wall = Breakable::new(shape, Material::default(), &Anchor::None);
+        let mut world = world(0.0, 1);
+        let mut breaking = Destruction::new(FIRST);
+        // The wall looks to a different side each time.
+        let turn = Quat::from_axis_angle(Vec3::Y, 0.4 * start as f32);
+        let out = turn.rotate_vec(Vec3::Z);
+        breaking
+            .add(&mut world, 1, Arc::new(wall), Vec3::ZERO, turn)
+            .unwrap();
+        let blast = out * -0.5;
+        breaking.blast(blast, 2.0, 1.0e6, 8.0);
+        breaking.update(&mut world, DT).unwrap();
+        // How far something goes along the wall for each metre out of it.
+        let slope = |way: Vec3| (way - out * way.dot(out)).length() / way.dot(out);
+        let (mut aside, mut thrown) = (0.0, 0.0);
+        for cluster in breaking.clusters(&world) {
+            let state = world.body(cluster.body).unwrap();
+            let middle = breaking.mass_of(cluster.body).unwrap().centroid;
+            let middle = Vec3::from_array(middle.map(|x| x as f32));
+            let from = state.transform.rotation.rotate_vec(middle) + state.transform.translation;
+            if state.velocity.length() > 0.5 && slope(from - blast) > 1.0 {
+                thrown += 1.0;
+                aside += slope(state.velocity) / slope(from - blast);
+            }
+        }
+        assert!(thrown > 8.0, "start {start}: {thrown}");
+        // One when they go straight away from the blast. These are half a metre wide and 0.2 m thick.
+        let aside = aside / thrown;
+        assert!(aside < 0.6, "start {start}: {aside}");
+    }
 }
