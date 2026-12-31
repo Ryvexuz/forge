@@ -6,6 +6,7 @@ use bodies::math::{Aabb, Mat3, Pose, Quat, boxed, unit};
 use bodies::round::Round;
 use bodies::shape::{Capsule, Mass, Shape as Solid, ShapeError, Sphere};
 use bodies::surface::Height;
+use bodies::tuning::MOST_GIVEN;
 use foundation::vec::Vec3;
 use std::sync::Arc;
 
@@ -110,8 +111,14 @@ pub(crate) fn pose(position: Vec3, turn: Quat) -> Pose {
     Pose::new(position, if is_one { turn } else { unit(turn) })
 }
 
+/// Whether the engine takes it for a place, a size or a speed.
 pub(crate) fn finite(v: Vec3) -> bool {
-    v.is_finite()
+    v.length_sq() <= MOST_GIVEN * MOST_GIVEN
+}
+
+/// The same for one number that is not below zero.
+pub(crate) fn some(value: f32) -> bool {
+    (0.0..=MOST_GIVEN).contains(&value)
 }
 
 pub(crate) fn positive(value: f32) -> Result<f32, Error> {

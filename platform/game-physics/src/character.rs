@@ -5,7 +5,7 @@
 //! them moved, so the plans can be made on several threads and the result is
 //! the same for any number. Pushes are then applied in id order.
 
-use crate::shape::{self, Built, Part, finite};
+use crate::shape::{self, Built, Part, finite, some};
 use crate::sweep::{Obstacle, Push, SKIN, Sweeper, closest, touches};
 use crate::types::{CharacterMotion, CharacterSpec, CharacterState, ContactEvent, Error, Id};
 use crate::water::Swim;
@@ -117,13 +117,13 @@ impl Character {
     }
 
     /// Resizes the capsule and returns how far up the entity has to move for
-    /// its feet to stay where they are.
-    pub(crate) fn scale(&mut self, scale: Vec3) -> f32 {
+    /// its feet to stay where they are. `None` and no change if that is too large.
+    pub(crate) fn scale(&mut self, scale: Vec3) -> Option<f32> {
         let foot = |spec: &CharacterSpec| spec.offset.y - spec.height / 2.0;
         let before = foot(&self.spec);
         let base = &self.base;
         let radius = base.radius * scale.x.abs().max(scale.z.abs());
-        self.spec = CharacterSpec {
+        let spec = CharacterSpec {
             radius,
             height: (base.height * scale.y.abs()).max(2.0 * radius),
             offset: Vec3::new(
@@ -133,7 +133,11 @@ impl Character {
             ),
             ..*base
         };
-        before - foot(&self.spec)
+        if !some(spec.height) || !finite(spec.offset) {
+            return None;
+        }
+        self.spec = spec;
+        Some(before - foot(&self.spec))
     }
 
     /// Its shape, and where that is in the entity.
@@ -192,9 +196,8 @@ impl World {
             return Err(Error::Exists(id));
         }
         let ok = spec.radius > 0.0
-            && spec.radius.is_finite()
             && spec.height >= 2.0 * spec.radius
-            && spec.height.is_finite()
+            && some(spec.height)
             && spec.step_height >= 0.0
             && spec.snap_distance >= 0.0
             && spec.mass > 0.0
@@ -233,7 +236,7 @@ impl World {
     /// Leaves the ground at `speed` metres per second, if standing on it at the
     /// next step.
     pub fn jump(&mut self, id: Id, speed: f32) -> Result<(), Error> {
-        if !(speed.is_finite() && speed > 0.0) {
+        if !some(speed) || speed == 0.0 {
             return Err(Error::Invalid("jump speed"));
         }
         let character = self.characters.get_mut(&id).ok_or(Error::Unknown(id))?;
@@ -270,7 +273,7 @@ impl World {
         let ok = finite(motion.position)
             && finite(motion.walk)
             && finite(motion.own)
-            && speeds.into_iter().all(f32::is_finite);
+            && speeds.into_iter().all(|speed| some(speed.abs()));
         if !ok {
             return Err(Error::Invalid("motion"));
         }

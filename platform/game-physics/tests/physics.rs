@@ -885,6 +885,102 @@ fn bad_input_is_refused() {
     assert!(!w.contains(2));
 }
 
+/// A floor, a ball, a lift that rises, a car and somebody who walks.
+fn little() -> World {
+    let mut w = world();
+    floor(&mut w, 1);
+    w.add(2, &dynamic(ball(0.3), 2.0, v(3.0, 1.0, 0.0)))
+        .unwrap();
+    let mut lift = fixed(cube(v(1.0, 0.2, 1.0)), v(-3.0, 1.0, 0.0));
+    lift.body = BodyType::Kinematic;
+    lift.velocity = v(0.0, 0.1, 0.0);
+    w.add(3, &lift).unwrap();
+    walker(&mut w, 50.0);
+    w.walk(5, v(0.0, 0.0, 1.0)).unwrap();
+    car(&mut w);
+    run(&mut w, 0.5);
+    w
+}
+
+#[test]
+fn numbers_that_are_too_large_are_refused_and_change_nothing() {
+    let (far, turn) = (v(0.0, 3e7, 0.0), Quat::IDENTITY);
+    type Call<'a> = &'a dyn Fn(&mut World) -> Result<(), Error>;
+    let all: [(&str, Call); 20] = [
+        ("place", &|w| w.set_transform(2, far, turn)),
+        ("jump there", &|w| w.teleport(2, far, turn)),
+        ("place of a lift", &|w| w.set_transform(3, far, turn)),
+        ("place of a walker", &|w| w.teleport(5, far, turn)),
+        ("speed", &|w| w.set_velocity(2, far)),
+        ("speed of a lift", &|w| w.set_velocity(3, far)),
+        ("speed of a walker", &|w| w.set_velocity(5, far)),
+        ("spin", &|w| w.set_angular_velocity(2, far)),
+        ("spin of a lift", &|w| w.set_angular_velocity(3, far)),
+        ("walk", &|w| w.walk(5, v(3e7, 0.0, 0.0))),
+        ("jump", &|w| w.jump(5, 3e7)),
+        ("push", &|w| w.apply_impulse(2, v(1e26, 0.0, 0.0))),
+        ("force", &|w| w.add_force(2, v(1e26, 0.0, 0.0), None)),
+        ("scale", &|w| w.set_scale(2, Vec3::ONE * 3e7)),
+        ("scale of a lift", &|w| w.set_scale(3, Vec3::ONE * 3e7)),
+        ("scale of a walker", &|w| w.set_scale(5, Vec3::ONE * 3e7)),
+        ("a little less", &|w| w.set_scale(5, Vec3::ONE * 9e6)),
+        ("short step", &|w| w.step(1e-7)),
+        ("long step", &|w| w.step(1e4)),
+        ("heavy", &|w| {
+            w.add(9, &dynamic(ball(1.0), 1e16, Vec3::ZERO))
+        }),
+    ];
+    let mut usual = little();
+    run(&mut usual, 1.0);
+    for (what, call) in all {
+        let mut w = little();
+        assert!(call(&mut w).is_err(), "{what} is taken");
+        run(&mut w, 1.0);
+        assert_eq!(
+            w.state_hash(),
+            usual.state_hash(),
+            "{what} changes something"
+        );
+    }
+}
+
+#[test]
+fn the_world_goes_on_when_something_leaves_it_for_good() {
+    // Each is 9,900 km away and goes on at 100 km/s, in every direction.
+    for way in [
+        v(1.0, 0.0, 0.0),
+        v(0.0, 1.0, 0.0),
+        v(0.0, -1.0, 0.0),
+        v(-0.6, 0.0, 0.8),
+    ] {
+        let mut w = little();
+        let (there, fast) = (way * 9.9e6, way * 1e5);
+        for id in [2, 3, 5, 10] {
+            w.teleport(id, there + v(id as f32 * 1000.0, 0.0, 0.0), Quat::IDENTITY)
+                .unwrap();
+            w.set_velocity(id, fast).unwrap();
+        }
+        w.add(4, &dynamic(ball(0.3), 2.0, v(0.0, 1.0, 5.0)))
+            .unwrap();
+        for step in 0..600 {
+            w.set_velocity(5, fast).unwrap();
+            if let Err(error) = w.step(1.0 / 60.0) {
+                panic!("step {step}, {way:?}: {error}");
+            }
+        }
+        // Whoever stayed is as well as ever.
+        close(at(&w, 4).y, 0.3, 0.01);
+        for id in [2, 3, 5, 10] {
+            assert!(at(&w, id).is_finite(), "{id}: {:?}", at(&w, id));
+        }
+        // And everybody can come back.
+        w.teleport(5, v(6.0, 0.95, 0.0), Quat::IDENTITY).unwrap();
+        w.set_velocity(5, Vec3::ZERO).unwrap();
+        run(&mut w, 1.0);
+        close(at(&w, 5).y, 0.95, 0.05);
+    }
+}
+
 /// Boxes, balls, ropes, a vehicle and a character all interacting.
 fn busy(threads: usize) -> u64 {
     let mut w = World::new(Config {

@@ -20,6 +20,7 @@ use bodies::collider::{Filter, Material};
 use bodies::events::{Blow, Event, Pair};
 use bodies::math::{Mat3, Pose, outside, quat_from_axis_angle, unit};
 use bodies::shape::{Mass, Shape as Solid};
+use bodies::tuning::{MOST_GIVEN, STEPS};
 use bodies::world::{NewBody, NewCollider, Weight};
 use foundation::quat::Quat;
 use foundation::transform::Transform;
@@ -89,10 +90,19 @@ impl Entity {
         })
     }
 
-    pub(crate) fn go(&mut self, to: Pose) {
+    /// At the edge of the world it stays: the engine takes no place beyond, and one lost lift would
+    /// stop everybody.
+    pub(crate) fn go(&mut self, mut to: Pose) {
+        let far = to.at.length();
+        if far > EDGE {
+            to.at *= EDGE / far;
+        }
         self.next = Some(to).filter(|to| *to != self.place);
     }
 }
+
+/// So many metres from the middle whoever moves by itself stops, with room for its parts.
+const EDGE: f32 = 0.99 * MOST_GIVEN;
 
 /// Two entities that touch.
 #[derive(Clone, Copy, Debug)]
@@ -793,7 +803,8 @@ impl World {
             None => {
                 let character = self.characters.get_mut(&id);
                 let character = character.ok_or(Error::Invalid("scale of a body of parts"))?;
-                place.at.y += character.scale(scale);
+                let up = character.scale(scale);
+                place.at.y += up.ok_or(Error::Invalid("scale"))?;
                 character.geometry()
             }
         };
@@ -854,7 +865,7 @@ impl World {
 
     /// Advances by `dt` seconds. Use the same `dt` every step.
     pub fn step(&mut self, dt: f32) -> Result<(), Error> {
-        if !(dt.is_finite() && dt > 0.0) {
+        if !(STEPS[0]..=STEPS[1]).contains(&dt) {
             return Err(Error::Invalid("time step"));
         }
         let gone = std::mem::take(&mut self.gone);
