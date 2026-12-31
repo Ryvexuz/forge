@@ -62,9 +62,8 @@ struct Maker<'a> {
     /// Whether vertices may move.
     moving: bool,
     new: Vertices,
-    /// For each vertex, the new ones too, the first that is in the same place, and which one that is for each place.
+    /// For each vertex, the new ones too, the first that is in the same place.
     places: Vec<u32>,
-    known: FxHashMap<[u32; 3], u32>,
     /// How long one unit of the pictures is on the surface, and how many numbers more a vertex has.
     slid: f32,
     more: usize,
@@ -206,6 +205,60 @@ struct Cutter {
     reach: f32,
 }
 
+/// The triangles without a piece next to the one that grows: their middles, what their new corners cost, and their numbers.
+#[derive(Default)]
+struct Edge {
+    middles: [Vec<f32>; 3],
+    costs: Vec<f32>,
+    all: Vec<u32>,
+    scores: Vec<f32>,
+}
+
+impl Edge {
+    fn clear(&mut self) {
+        self.middles.iter_mut().for_each(Vec::clear);
+        self.costs.clear();
+        self.all.clear();
+    }
+
+    fn push(&mut self, t: u32, middle: V3) {
+        for (to, v) in self.middles.iter_mut().zip(middle) {
+            to.push(v);
+        }
+        self.costs.push(0.0);
+        self.all.push(t);
+    }
+
+    fn remove(&mut self, i: usize) {
+        for of in &mut self.middles {
+            of.swap_remove(i);
+        }
+        self.costs.swap_remove(i);
+        self.all.swap_remove(i);
+    }
+
+    /// Where the one is that costs least, counting how far it is from the middle too. Of the same the lowest number.
+    fn best(&mut self, middle: V3, reach: f32) -> Option<usize> {
+        let count = self.all.len();
+        self.scores.resize(count, 0.0);
+        let [x, y, z] = &self.middles;
+        let (x, y, z) = (&x[..count], &y[..count], &z[..count]);
+        let (costs, scores) = (&self.costs[..count], &mut self.scores[..count]);
+        for i in 0..count {
+            let d = [x[i] - middle[0], y[i] - middle[1], z[i] - middle[2]];
+            scores[i] = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt() / reach + costs[i];
+        }
+        let mut best = (f32::INFINITY, None);
+        for (i, score) in scores.iter().enumerate() {
+            let same = |at: usize| *score == best.0 && self.all[i] < self.all[at];
+            if *score < best.0 || best.1.is_some_and(same) {
+                best = (*score, Some(i));
+            }
+        }
+        best.1
+    }
+}
+
 impl Cutter {
     /// Numbers a piece for each triangle.
     fn cut(&mut self) -> usize {
@@ -217,7 +270,9 @@ impl Cutter {
         }
         let mut free = Left::new(count);
         let (mut next, mut pieces, mut last) = (0, 0, 0);
-        let mut edge: Vec<u32> = Vec::new();
+        let mut edge = Edge::default();
+        // Where each triangle is in there, and the last piece that it was beside.
+        let mut seat = vec![0_u32; count];
         let mut seen = vec![NONE; count];
         while next < count {
             // Go on beside the piece before, where least is left.
@@ -225,8 +280,7 @@ impl Cutter {
                 let own = self.corners[*t as usize];
                 own.iter().map(|p| self.free[*p as usize]).sum()
             };
-            let beside = edge.iter().filter(|t| self.piece[**t as usize] == NONE);
-            let mut take = beside.min_by_key(|t| (left(t), **t)).copied();
+            let mut take = edge.all.iter().min_by_key(|t| (left(t), **t)).copied();
             edge.clear();
             let (mut size, mut sum, mut wide) = (0_usize, [0.0_f32; 3], 0.0_f32);
             while size < PIECE_TRIANGLES {
@@ -250,46 +304,57 @@ impl Cutter {
                 let Some(t) = take else {
                     break;
                 };
-                self.piece[t as usize] = pieces;
-                last = rank[t as usize];
+                let own = t as usize;
+                self.piece[own] = pieces;
+                last = rank[own];
                 free.take(last);
+                if seen[own] == pieces {
+                    let at = seat[own] as usize;
+                    edge.remove(at);
+                    if let Some(other) = edge.all.get(at) {
+                        seat[*other as usize] = at as u32;
+                    }
+                }
                 if size > 0 {
-                    wide = wide.max(gap(self.middles[t as usize], middle));
+                    wide = wide.max(gap(self.middles[own], middle));
                 }
                 size += 1;
                 for k in 0..3 {
-                    sum[k] += self.middles[t as usize][k];
+                    sum[k] += self.middles[own][k];
                 }
-                for p in self.corners[t as usize] {
+                let before = edge.all.len();
+                for p in self.corners[own] {
                     let p = p as usize;
                     self.free[p] -= 1;
-                    if self.touched[p] != pieces {
-                        self.touched[p] = pieces;
-                        for t in &self.around[self.start[p] as usize..self.start[p + 1] as usize] {
-                            if self.piece[*t as usize] == NONE && seen[*t as usize] != pieces {
-                                seen[*t as usize] = pieces;
-                                edge.push(*t);
-                            }
+                    if self.touched[p] == pieces {
+                        continue;
+                    }
+                    self.touched[p] = pieces;
+                    for t in &self.around[self.start[p] as usize..self.start[p + 1] as usize] {
+                        let other = *t as usize;
+                        if self.piece[other] != NONE {
+                            continue;
+                        }
+                        if seen[other] != pieces {
+                            seen[other] = pieces;
+                            seat[other] = edge.all.len() as u32;
+                            edge.push(*t, self.middles[other]);
+                        } else if (seat[other] as usize) < before {
+                            // This corner is no longer new to it.
+                            edge.costs[seat[other] as usize] -= CORNER;
                         }
                     }
                 }
-                edge.retain(|t| self.piece[*t as usize] == NONE);
-                let middle = sum.map(|v| v / size as f32);
-                let score = |t: u32| {
+                for i in before..edge.all.len() {
+                    // One that no other triangle needs costs nothing.
                     let new = |p: &&u32| {
                         self.touched[**p as usize] != pieces && self.free[**p as usize] > 1
                     };
-                    let new = self.corners[t as usize].iter().filter(new).count();
-                    gap(self.middles[t as usize], middle) / self.reach + CORNER * new as f32
-                };
-                let mut best = (f32::INFINITY, NONE);
-                for t in &edge {
-                    let score = score(*t);
-                    if score < best.0 || score == best.0 && *t < best.1 {
-                        best = (score, *t);
-                    }
+                    let new = self.corners[edge.all[i] as usize].iter().filter(new);
+                    edge.costs[i] = CORNER * new.count() as f32;
                 }
-                take = (best.1 != NONE).then_some(best.1);
+                let middle = sum.map(|v| v / size as f32);
+                take = edge.best(middle, self.reach).map(|i| edge.all[i]);
             }
             if size == 0 {
                 break;
@@ -306,6 +371,45 @@ struct Halved {
     /// How much of it can be seen, as [`crate::simpler::Halved::shows`].
     shows: f32,
     new: Vertices,
+    /// As [`Maker::places`], of the new ones.
+    places: Vec<u32>,
+}
+
+/// What becomes of a group.
+struct Coarser {
+    next: Bound,
+    clusters: Vec<Cluster>,
+    new: Vertices,
+    places: Vec<u32>,
+}
+
+/// In so many parts large lists are worked on at once.
+const PARTS: usize = 8;
+
+/// For each point the first that is the same.
+fn first_there(points: &[V3]) -> Vec<u32> {
+    let mut out: Vec<u32> = (0..points.len() as u32).collect();
+    let parts = if points.len() < AT_ONCE { 1 } else { PARTS };
+    let again = threads::each(parts, |own| {
+        let mut known: FxHashMap<[u32; 3], u32> =
+            FxHashMap::with_capacity_and_hasher(points.len() / parts, Default::default());
+        let mut again = Vec::new();
+        for (i, p) in (0..).zip(points) {
+            let p @ [x, y, z] = bits(*p);
+            let mixed = (x ^ y.rotate_left(11) ^ z.rotate_left(22)).wrapping_mul(0x9e37_79b9);
+            if (mixed >> 24) as usize % parts == own {
+                let first = *known.entry(p).or_insert(i);
+                if first != i {
+                    again.push((i, first));
+                }
+            }
+        }
+        again
+    });
+    for (i, first) in again.into_iter().flatten() {
+        out[i as usize] = first;
+    }
+    out
 }
 
 fn bits(p: V3) -> [u32; 3] {
@@ -331,11 +435,8 @@ impl Maker<'_> {
     }
 
     /// Adds vertices to those that there are.
-    fn add(&mut self, new: Vertices) {
-        for p in &new.positions {
-            let own = self.places.len() as u32;
-            self.places.push(*self.known.entry(bits(*p)).or_insert(own));
-        }
+    fn add(&mut self, new: Vertices, places: &[u32]) {
+        self.places.extend(places);
         let all = &mut self.new;
         all.was.extend(new.was);
         all.positions.extend(new.positions);
@@ -356,19 +457,25 @@ impl Maker<'_> {
         (normals[i], uvs[i], &more[i * self.more..][..self.more])
     }
 
-    /// Cuts triangles into pieces. Without `own` they are those of the surface itself.
-    fn cut(&self, indices: &[u32], new: &[V3], own: Option<Bound>) -> Vec<Cluster> {
+    /// Cuts triangles into pieces. Without `own` they are those of the surface itself. `new` are the last vertices, and
+    /// `places` theirs.
+    fn cut(&self, indices: &[u32], new: &[V3], places: &[u32], own: Option<Bound>) -> Vec<Cluster> {
         let at = |i: u32| self.where_with(new, i);
         let triangles = indices.as_chunks::<3>().0;
         let mut out: Vec<Vec<u32>> = Vec::new();
         if triangles.len() <= PIECE_TRIANGLES {
             out.push(indices.to_vec());
         } else {
-            let mut known: FxHashMap<[u32; 3], u32> =
+            let mut known: FxHashMap<u32, u32> =
                 FxHashMap::with_capacity_and_hasher(triangles.len(), Default::default());
             let mut number = |i: u32| {
-                let next = known.len() as u32;
-                *known.entry(bits(at(i))).or_insert(next)
+                let (i, before, next) = (i as usize, self.places.len(), known.len() as u32);
+                let place = if i < before {
+                    self.places[i]
+                } else {
+                    places[i - before]
+                };
+                *known.entry(place).or_insert(next)
             };
             let corners: Vec<[u32; 3]> = triangles.iter().map(|t| t.map(&mut number)).collect();
             let count = known.len();
@@ -424,7 +531,7 @@ impl Maker<'_> {
     fn first(&self) -> Vec<Cluster> {
         let all = self.of.indices.as_chunks::<3>().0;
         if all.len() <= AT_ONCE {
-            return self.cut(all.as_flattened(), &[], None);
+            return self.cut(all.as_flattened(), &[], &[], None);
         }
         let middle = |t: &[u32; 3]| {
             let [a, b, c] = t.map(|i| self.at(i));
@@ -434,7 +541,7 @@ impl Maker<'_> {
         let parts: Vec<&[u32]> = order.chunks(AT_ONCE).collect();
         let cut = threads::each(parts.len(), |i| {
             let own: Vec<u32> = parts[i].iter().flat_map(|t| all[*t as usize]).collect();
-            self.cut(&own, &[], None)
+            self.cut(&own, &[], &[], None)
         });
         cut.into_iter().flatten().collect()
     }
@@ -445,37 +552,53 @@ impl Maker<'_> {
         if clusters.len() <= TOGETHER {
             return (vec![clusters], shared);
         }
-        // Which clusters each place is in, for those that are in several.
-        let mut last = vec![NONE; self.places.len()];
-        let mut both: Vec<(u32, u32)> = Vec::new();
-        for (c, cluster) in (0..).zip(&clusters) {
-            for i in &cluster.indices {
-                let p = self.places[*i as usize];
-                let last = &mut last[p as usize];
-                if *last != c {
-                    if *last != NONE {
-                        both.push((p, *last));
-                        both.push((p, c));
+        // Which clusters each place is in, for those that are in several, and how many of those each has in common with each
+        // other one. Every part looks at some of the places.
+        let parts = if clusters.len() < 1000 { 1 } else { PARTS };
+        let wide = self.places.len().div_ceil(parts);
+        let found = threads::each(parts, |part| {
+            let begin = part * wide;
+            let mut last = vec![NONE; wide];
+            let mut both: Vec<(u32, u32)> = Vec::new();
+            for (c, cluster) in (0..).zip(&clusters) {
+                for i in &cluster.indices {
+                    let p = self.places[*i as usize];
+                    let Some(last) = last.get_mut((p as usize).wrapping_sub(begin)) else {
+                        continue;
+                    };
+                    if *last != c {
+                        if *last != NONE {
+                            both.push((p, *last));
+                            both.push((p, c));
+                        }
+                        *last = c;
                     }
-                    *last = c;
                 }
             }
-        }
-        both.sort_unstable();
-        both.dedup();
-        // How many places each has in common with each other one.
-        let mut pairs: Vec<(u32, u32)> = Vec::new();
-        for of in both.chunk_by(|a, b| a.0 == b.0) {
-            for (_, a) in of {
-                pairs.extend(of.iter().filter(|(_, b)| a != b).map(|(_, b)| (*a, *b)));
+            both.sort_unstable();
+            both.dedup();
+            let mut pairs: Vec<(u32, u32)> = Vec::new();
+            for of in both.chunk_by(|a, b| a.0 == b.0) {
+                for (_, a) in of {
+                    pairs.extend(of.iter().filter(|(_, b)| a != b).map(|(_, b)| (*a, *b)));
+                }
             }
+            pairs.sort_unstable();
+            let same = pairs.chunk_by(|a, b| a == b);
+            let counted: Vec<_> = same.map(|same| (same[0], same.len() as u32)).collect();
+            (both, counted)
+        });
+        let mut pairs: Vec<((u32, u32), u32)> = Vec::new();
+        for (_, counted) in &found {
+            pairs.extend(counted);
         }
         pairs.sort_unstable();
         let mut beside: Vec<(u32, u32)> = Vec::new();
         let mut start = vec![0_u32; clusters.len() + 1];
-        for same in pairs.chunk_by(|a, b| a == b) {
-            beside.push((same[0].1, same.len() as u32));
-            start[same[0].0 as usize + 1] += 1;
+        for same in pairs.chunk_by(|a, b| a.0 == b.0) {
+            let (one, other) = same[0].0;
+            beside.push((other, same.iter().map(|(_, count)| count).sum()));
+            start[one as usize + 1] += 1;
         }
         for i in 0..clusters.len() {
             start[i + 1] += start[i];
@@ -554,7 +677,10 @@ impl Maker<'_> {
                 }
             }
         }
-        for of in both.chunk_by(|a, b| a.0 == b.0) {
+        let all = found
+            .iter()
+            .flat_map(|(both, _)| both.chunk_by(|a, b| a.0 == b.0));
+        for of in all {
             let first = group[of[0].1 as usize];
             shared[of[0].0 as usize] = of.iter().any(|(_, c)| group[*c as usize] != first);
         }
@@ -613,7 +739,7 @@ impl Maker<'_> {
         };
         let made = made.piece(indices.len() / 6);
         let before: f32 = group.iter().map(|c| self.area(&c.indices, &[])).sum();
-        let (shows, made) = (made.shows, made.made);
+        let (shows, beside, made) = (made.shows, made.beside, made.made);
         let number = |i: &u32| {
             let i = *i as usize;
             all.get(i)
@@ -655,7 +781,12 @@ impl Maker<'_> {
             }
         };
         let slid = || new.slid.chunks_exact(far);
+        let place = |i: &u32| {
+            let at = number(i);
+            self.places.get(at as usize).copied().unwrap_or(at)
+        };
         Some(Halved {
+            places: beside.iter().map(place).collect(),
             indices: out,
             shows,
             new: Vertices {
@@ -669,7 +800,7 @@ impl Maker<'_> {
     }
 
     /// What becomes of a group: how far that strays, and the pieces that it is cut into.
-    fn coarser(&self, group: &[Cluster], shared: &[bool]) -> (Bound, Vec<Cluster>, Vertices) {
+    fn coarser(&self, group: &[Cluster], shared: &[bool]) -> Coarser {
         let spheres: Vec<_> = group.iter().map(|c| (c.own.center, c.own.radius)).collect();
         let (center, radius) = around(&spheres);
         let halved = self.halve(group, shared);
@@ -682,17 +813,28 @@ impl Maker<'_> {
             indices,
             shows,
             new,
+            places,
         }) = halved
         else {
-            return (next, Vec::new(), Vertices::default());
+            return Coarser {
+                next,
+                clusters: Vec::new(),
+                new: Vertices::default(),
+                places: Vec::new(),
+            };
         };
-        let mut clusters = self.cut(&indices, &new.positions, Some(next));
+        let mut clusters = self.cut(&indices, &new.positions, &places, Some(next));
         let before = group.iter().map(|c| c.own.error).fold(0.0, f32::max);
         next.error = shows.max(before);
         for cluster in &mut clusters {
             cluster.own = next;
         }
-        (next, clusters, new)
+        Coarser {
+            next,
+            clusters,
+            new,
+            places,
+        }
     }
 }
 
@@ -720,35 +862,36 @@ impl Surface<'_> {
         if self.indices.len() < 3 || extent <= 0.0 || !extent.is_finite() {
             return Ok(Tree::default());
         }
-        let mut known: FxHashMap<[u32; 3], u32> =
-            FxHashMap::with_capacity_and_hasher(count, Default::default());
-        let place = |(i, p): (u32, &V3)| *known.entry(bits(*p)).or_insert(i);
         let mut maker = Maker {
             of: self,
             moving,
             new: Vertices::default(),
-            places: (0..).zip(self.positions).map(place).collect(),
-            known,
+            places: first_there(self.positions),
             slid: self.length_of_uv(),
             more,
         };
         let mut out = Pieces::default();
+        // Each round has half as many as the one before.
+        out.indices.reserve(2 * self.indices.len());
         let mut clusters = maker.first();
         while !clusters.is_empty() {
             let (groups, shared) = maker.groups(clusters);
             let coarser = threads::each(groups.len(), |i| maker.coarser(&groups[i], &shared));
             clusters = Vec::new();
             let own = maker.places.len() as u32;
-            for (group, (next, mut made, new)) in groups.iter().zip(coarser) {
+            for (group, coarser) in groups.iter().zip(coarser) {
+                let Coarser {
+                    next,
+                    clusters: mut made,
+                    new,
+                    mut places,
+                } = coarser;
                 let before = maker.places.len() as u32 - own;
-                for cluster in &mut made {
-                    for i in &mut cluster.indices {
-                        if *i >= own {
-                            *i += before;
-                        }
-                    }
+                let all = made.iter_mut().flat_map(|c| &mut c.indices);
+                for i in all.chain(&mut places).filter(|i| **i >= own) {
+                    *i += before;
                 }
-                maker.add(new);
+                maker.add(new, &places);
                 for cluster in group {
                     out.all.push(Piece {
                         center: cluster.center,

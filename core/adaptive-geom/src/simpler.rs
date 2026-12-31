@@ -488,6 +488,8 @@ struct Work<'a, const L: usize, const D: usize> {
     usual: f32,
     around: Around,
     stuck: Vec<u32>,
+    /// See [`Halved::beside`], of the last version.
+    beside: Vec<u32>,
 }
 
 /// What it costs to take one of many leaves away and let another grow. A little more or less, so that they do not vanish
@@ -580,6 +582,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             usual: 1.0,
             around: Around::default(),
             stuck: Vec::new(),
+            beside: Vec::new(),
         };
         // Vertices and their places, numbered as the triangles come to them.
         let mut known = vec![NONE; of.positions.len()];
@@ -757,6 +760,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// All edges from a place where something ends: both ends, the third corner of the triangle and the bits of its weight.
     fn border(&self, a: u32, around: &Around, found: &mut Vec<[u32; 4]>) {
+        let plain = |n: &Near| !n.open() && !self.several(n.place);
+        if !self.several(a) && around.near.iter().all(plain) {
+            return;
+        }
         let mut corner = self.from[a as usize];
         while corner != NONE {
             let t = corner / 3 * 3;
@@ -836,26 +843,38 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 root[x.max(y) as usize] = x.min(y);
             }
         }
-        let mut number = vec![NONE; self.at.len()];
+        // The root is the first place of each part, so those before any place know theirs already.
         let mut boxes: Vec<(V3, V3, V3)> = Vec::new();
-        for (t, corners) in triangles.iter().enumerate().filter(|(_, t)| t[0] != NONE) {
-            let at = find(&mut root, self.place[corners[0] as usize]) as usize;
-            if number[at] == NONE {
-                number[at] = self.islands.len() as u32;
+        self.island = vec![NONE; self.at.len()];
+        for a in 0..self.at.len() {
+            if self.from[a] == NONE {
+                continue;
+            }
+            let first = find(&mut root, a as u32) as usize;
+            if first == a {
+                self.island[a] = self.islands.len() as u32;
                 self.islands.push(Island::default());
                 boxes.push(([f32::MAX; 3], [f32::MIN; 3], [0.0; 3]));
             }
-            let own = number[at] as usize;
+            let own = self.island[first];
+            self.island[a] = own;
+            self.islands[own as usize].held |= self.held[a];
+            let (lo, hi, _) = &mut boxes[own as usize];
+            for k in 0..3 {
+                lo[k] = lo[k].min(self.at[a][k]);
+                hi[k] = hi[k].max(self.at[a][k]);
+            }
+        }
+        for (t, corners) in triangles.iter().enumerate().filter(|(_, t)| t[0] != NONE) {
             let places = corners.map(|v| self.place[v as usize] as usize);
             let p = places.map(|i| self.at[i]);
             let across = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
+            let own = self.island[places[0]] as usize;
             let island = &mut self.islands[own];
-            island.held |= places.iter().any(|i| self.held[*i]);
             island.triangles.push(t as u32);
             island.left += 1;
-            let double = dot3(across, across).sqrt();
-            island.area += 0.5 * double;
-            let (lo, hi, faces) = &mut boxes[own];
+            island.area += 0.5 * dot3(across, across).sqrt();
+            let faces = &mut boxes[own].2;
             // Backs count as fronts.
             let side = if dot3(*faces, across) < 0.0 {
                 -0.5
@@ -864,10 +883,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             };
             for k in 0..3 {
                 faces[k] += side * across[k];
-                for p in p {
-                    lo[k] = lo[k].min(p[k]);
-                    hi[k] = hi[k].max(p[k]);
-                }
             }
         }
         let all: f64 = self.planes.iter().map(|p| f64::from(p.area)).sum();
@@ -909,10 +924,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 island.leaf = true;
                 island.off = thinning(island.reach, i);
             }
-        }
-        for a in 0..self.at.len() {
-            let root = find(&mut root, a as u32);
-            self.island.push(number[root as usize]);
         }
         self.lean();
         for (i, island) in self.islands.iter().enumerate().filter(|(_, i)| !i.held) {
@@ -1634,6 +1645,8 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let of = self.of;
             let small = 1.0 / self.scale;
             let mut new = vec![NONE; self.vertex.len()];
+            let mut firsts = vec![NONE; self.at.len()];
+            self.beside.clear();
             for v in &mut indices {
                 let i = *v as usize;
                 if new[i] == NONE {
@@ -1641,7 +1654,8 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                     let place = self.place[i] as usize;
                     // What has stayed as it was is still the same to the last bit.
                     let stays = self.at[place] == self.was[place];
-                    let there = of.positions[self.vertex[self.first[place] as usize] as usize];
+                    let still = self.vertex[self.first[place] as usize];
+                    let there = of.positions[still as usize];
                     let lit = &self.lit[i][..of.light];
                     let slid = self.slid[i][..of.far].iter().map(|v| v * self.scale);
                     let same = there == of.positions[was]
@@ -1652,6 +1666,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                     } else {
                         new[i] = (of.positions.len() + moved.was.len()) as u32;
                         let p = self.at[place];
+                        if firsts[place] == NONE {
+                            firsts[place] = if stays { still } else { new[i] };
+                        }
+                        self.beside.push(firsts[place]);
                         moved.was.push(was as u32);
                         moved.positions.push(if stays {
                             there
@@ -1854,6 +1872,8 @@ pub(crate) struct Halved {
     pub made: Simpler,
     /// How much of that can be seen, as a length: how far off it is, or less where that is narrow.
     pub shows: f32,
+    /// For each vertex that has moved, one in the same place: the first of those, or one that has not moved.
+    pub beside: Vec<u32>,
 }
 
 /// Triangles between 0 and 1 by the cells that they touch, to find the nearest.
@@ -2072,8 +2092,9 @@ impl Whole<'_> {
         let error = f32::MAX;
         work.run(Until { triangles, error });
         Halved {
-            shows: work.shows.cbrt() * work.scale,
             made: work.version(false),
+            shows: work.shows.cbrt() * work.scale,
+            beside: work.beside,
         }
     }
 
