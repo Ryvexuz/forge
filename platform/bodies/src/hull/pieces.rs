@@ -29,19 +29,30 @@ impl Hull {
     pub fn pieces(points: &[Vec3], most: usize) -> Result<Pieces, ShapeError> {
         let most = most.clamp(16, MOST_HULL);
         let whole = Solid::of(points)?;
+        if whole.edges.len() <= most {
+            let hull = Self::with_at_most(points, most)?;
+            let mass = Mass {
+                mass: hull.volume,
+                centre: hull.centre,
+                inertia: hull.inertia,
+            };
+            return Ok(Pieces {
+                hulls: vec![hull],
+                mass,
+            });
+        }
         let faces = whole
             .faces
             .iter()
             .map(|f| f.iter().map(|&i| whole.corners[i]));
         let (mass, centre, inertia) = weigh(whole.corners[0], faces)?;
-        let (mut hulls, mut waiting) = (Vec::new(), Vec::new());
+        let (mut hulls, mut waiting) = (Vec::new(), vec![(whole, None)]);
         // What is small enough is made at once, so that a cut that leaves something too thin is not taken.
         let sort = |solid: Solid| {
             let fits = solid.edges.len() <= most;
-            let hull = fits.then(|| Self::with_at_most(&solid.corners, most));
+            let hull = fits.then(|| solid.hull());
             hull.transpose().map(|hull| (solid, hull))
         };
-        waiting.push(sort(whole)?);
         while let Some((solid, hull)) = waiting.pop() {
             if let Some(hull) = hull {
                 hulls.push(hull);
@@ -94,6 +105,12 @@ impl Solid {
             faces,
             edges,
         })
+    }
+
+    fn hull(&self) -> Result<Hull, ShapeError> {
+        let small = |around: &Vec<usize>| around.iter().map(|&i| i as u8).collect();
+        let faces: Vec<_> = self.faces.iter().map(small).collect();
+        Hull::from_faces(self.corners.clone(), &faces)
     }
 
     /// Which way planes through `centre` look that it can be cut with, best first: where the half with more

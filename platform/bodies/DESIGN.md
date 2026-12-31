@@ -219,12 +219,12 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of
-half a metre):
+half a metre; the first two rows on a processor that was slowed down by other work, for all alike):
 
 | | ours | Box3D | Parry |
 |---|---|---|---|
-| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 8.9, 12.3, 5.3, 1.6 | 11.1, 14.3, 6.5, 1.9 | |
-| The same over a mesh (ms) | 11.5, 14.8, 8.8, 3.1 | 14.9, 16.5, 7.9, 3.4 | |
+| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 12.7, 16.4, 8.0, 2.0 | 14.2, 17.1, 8.8, 2.4 | |
+| The same over a mesh (ms) | 15.2, 18.3, 11.1, 3.0 | 16.9, 19.6, 10.6, 4.6 | |
 | One contact with heights, again: box, cylinder, capsule, ball (µs) | 4.6, 6.4, 2.0, 0.67 | | 9.6, 27.3, 7.0, 2.3 |
 | One contact with a mesh, again (µs) | 5.9, 7.5, 2.7, 1.3 | | 9.3, 28.8, 7.0, 2.0 |
 | Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
@@ -306,8 +306,11 @@ hull stands in for a barrel or cone, with a corner line where it is lowest: one 
 the slopes under it look.
 
 A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
-that fill it, by planes through its middle, for one body: its outside stays exact, and it costs a step
-more than one hull. Give the mass of the whole to one collider and `Weight::Density(0.0)` to the others.
+that fill it, by planes through its middle, for one body: its outside stays exact. A heap of such
+stones costs far more than one of single hulls: nearly every piece has several of the other stone near
+it. 100 stones of 1,000 corners in 64 pieces each take 14 ms a step, and 0.14 ms as one hull each, which
+then lie up to 25 mm in each other. Give the mass of the whole to one collider and
+`Weight::Density(0.0)` to the others.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 
