@@ -160,6 +160,8 @@ struct OnePlane {
     normal: Vec3,
     front: Vec3,
     triangle: u32,
+    /// See [`Found::shared`].
+    shared: bool,
     /// The gap of its deepest point, and where that is.
     least: f32,
     at: Vec3,
@@ -398,11 +400,15 @@ pub(super) fn capsule_on<G: Ground>(
     let (verdict, _) = seams.judge(t, touch.part, touch.normal);
     match settle(verdict, &spots[first..]) {
         Verdict::Keep => return Some(touch),
-        Verdict::Front => {}
-        Verdict::Leave | Verdict::Drop => return None,
+        Verdict::Front => {
+            spots.truncate(first);
+            return triangle::capsule_on_front(t, ends, radius, spots);
+        }
+        Verdict::Leave | Verdict::Drop => {}
     }
+    // Whoever has the edge does not know of an end that is over this triangle.
     spots.truncate(first);
-    triangle::capsule_on_front(t, ends, radius, spots)
+    triangle::capsule_ends(t, ends, radius, spots)
 }
 
 /// The same for a hull.
@@ -550,19 +556,24 @@ fn in_reach<W: Wide>(
 }
 
 /// All triangles around a corner, and both at an edge, say the same if something touches it from the
-/// front of all. One of them is enough.
+/// front of all. One of them is enough. What only one of them says stays: ends of a capsule come after
+/// the place that all have.
 fn drop_doubles(spots: &[Spot], touches: &mut Vec<Found>) {
     let mut kept = 0;
     for i in 0..touches.len() {
-        let one = touches[i];
+        let mut one = touches[i];
         let of = |f: &Found| &spots[f.first..][..f.count];
-        let double = one.shared
-            && touches[..kept].iter().any(|other| {
-                let near = |a: &Spot, b: &Spot| (a.at - b.at).length_sq() < SAME * SAME;
-                other.shared
-                    && other.normal.dot(one.normal) > ONE_PLANE
-                    && (of(&one).iter()).all(|a| of(other).iter().any(|b| near(a, b)))
-            });
+        let near = |a: &Spot, b: &Spot| (a.at - b.at).length_sq() < SAME * SAME;
+        let has = |f: &Found, a: &Spot| of(f).iter().any(|b| near(a, b));
+        let mut double = false;
+        for other in touches[..kept].iter().filter(|_| one.shared) {
+            if other.shared && other.normal.dot(one.normal) > ONE_PLANE {
+                double |= of(&one).iter().all(|a| has(other, a));
+                if !double && has(other, &of(&one)[0]) {
+                    (one.first, one.count) = (one.first + 1, one.count - 1);
+                }
+            }
+        }
         if !double {
             touches[kept] = one;
             kept += 1;
@@ -653,8 +664,11 @@ fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, c
         let own = &spots[found.first..][..found.count];
         let deepest = own.iter().reduce(|a, b| if b.gap < a.gap { b } else { a });
         let (least, at) = deepest.map_or((f32::MAX, Vec3::ZERO), |s| (s.gap, s.at));
-        let same =
-            |p: &OnePlane| p.normal.dot(found.normal) > cos && p.front.dot(found.front) > cos;
+        // What touches at the same edge or corner lies in one plane however the triangles lean.
+        let same = |p: &OnePlane| {
+            p.normal.dot(found.normal) > cos
+                && (p.front.dot(found.front) > cos || p.shared && found.shared)
+        };
         found.plane = planes.iter().position(same).unwrap_or(planes.len());
         if let Some(plane) = planes.get_mut(found.plane) {
             if least < plane.least {
@@ -665,6 +679,7 @@ fn sort_out(touches: &mut [Found], spots: &[Spot], planes: &mut Vec<OnePlane>, c
                 normal: found.normal,
                 front: found.front,
                 triangle: found.triangle,
+                shared: found.shared,
                 least,
                 at,
                 keep: true,

@@ -437,3 +437,53 @@ fn small_things_feel_the_same_on_heights_and_on_a_mesh() {
     assert!(different < 40, "{different} of {touching}");
     assert!(touching > 5000, "{touching}");
 }
+
+/// A long thing that lies on the ground is held at each end that is close to it, also if something between
+/// them is closer: held in one place only it would tip into the ground.
+#[test]
+fn both_ends_of_a_capsule_are_held() {
+    let (half, radius) = (0.2, 0.05);
+    let body = capsule(Vec3::X * half, radius);
+    let mut dice = Dice::new(5);
+    let height = |x: usize, z: usize| {
+        let (x, z) = (x as f32, z as f32);
+        0.5 * (1.2566 * x).sin() * (0.6283 * z).sin()
+    };
+    let heights: Vec<f32> = (0..41 * 41).map(|i| height(i % 41, i / 41)).collect();
+    let grid = Shape::Height(Arc::new(
+        Height::new(&heights, 41, Vec3::new(40.0, 1.0, 40.0)).unwrap(),
+    ));
+    let surface = Surface::of(&grid).unwrap();
+    let end = ball(radius);
+    let (mut looked, mut missing) = (0, 0);
+    for _ in 0..40_000 {
+        let turn = quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3))
+            * quat_from_axis_angle(Vec3::Z, dice.range(-0.7, 0.7));
+        let at = Vec3::new(dice.range(-15.0, 15.0), 0.0, dice.range(-15.0, 15.0));
+        // Down to where it touches.
+        let mut pose = Pose::new(at + Vec3::Y * 1.5, turn);
+        for _ in 0..60 {
+            let near = gap(&surface, &body, &pose);
+            pose.at.y -= if near > 1.0 { 0.05 } else { near + 0.002 };
+        }
+        let deep = gap(&surface, &body, &pose);
+        if !(-0.01..0.01).contains(&deep) {
+            continue;
+        }
+        let all = touch(&surface, &body, &pose);
+        for side in [-half, half] {
+            let middle = pose.point(Vec3::X * side);
+            let own = gap(&surface, &end, &Pose::new(middle, Quat::IDENTITY));
+            if own > 0.01 {
+                continue;
+            }
+            looked += 1;
+            let near =
+                |p: &LocalPoint| p.at.distance(middle) < radius + 0.02 && p.gap < own + 0.003;
+            missing += usize::from(!all.iter().flat_map(|m| m.points()).any(near));
+        }
+    }
+    // It was one in 500. What is left ends a few centimetres past an edge that it is held up to, and
+    // that end is still some millimetres above the ground.
+    assert!(missing * 5000 < looked, "{missing} of {looked}");
+}
