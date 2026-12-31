@@ -895,3 +895,40 @@ fn what_hangs_together_is_right_after_every_change() {
         }
     }
 }
+
+/// A long wall whose sides lie on the lines between columns, or a hair beside them, is closed
+/// from end to end wherever it stands.
+#[test]
+fn a_wall_on_the_line_between_columns_has_no_hole() {
+    let ground = Arc::new(floor_only(40.0, 40.0));
+    let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    mesh.set_source(1, ground).unwrap();
+    for step in 0..60u16 {
+        // Every line, and every third time a little beside it.
+        let at = 8.0 + f32::from(step) * 0.2 + f32::from(step % 3) * 1.0e-5;
+        for along_x in [true, false] {
+            let turned = |x: f32, y: f32, z: f32| if along_x { v(x, y, z) } else { v(z, y, x) };
+            // Two faces with nothing between them, as a model may have them.
+            let mut wall = Geometry::default();
+            for z in [at, at + 1.0] {
+                let corners = [
+                    turned(-1.0, 0.0, z),
+                    turned(34.0, 0.0, z),
+                    turned(34.0, 3.0, z),
+                    turned(-1.0, 3.0, z),
+                ];
+                face(&mut wall, corners);
+            }
+            mesh.set_source(2, Arc::new(wall)).unwrap();
+            mesh.rebuild();
+            let ends = [turned(5.0, 0.0, at - 2.0), turned(5.0, 0.0, at + 3.0)];
+            let way = path(&mesh, ends[0], ends[1]);
+            // Around the only end that there is a way around.
+            assert!(
+                way.complete && way.length() > 58.0,
+                "{at}: {}",
+                way.length()
+            );
+        }
+    }
+}

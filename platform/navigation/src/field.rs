@@ -664,20 +664,20 @@ impl Cutter {
                     continue;
                 }
                 let at = |z: f32| [p[0] + way[0] * (z - p[2]), p[1] + way[1] * (z - p[2])];
-                let from = if p[2] < near && q[2] > near {
-                    at(near)
-                } else if p[2] < near {
-                    [q[0], q[1]]
+                // An edge along the end of the row may lie just outside of it by rounding, and is
+                // in it nevertheless, from one end to the other.
+                let begin = if q[2] > near {
+                    near
+                } else {
+                    near - 2.0 * SPARE
+                };
+                let stop = if p[2] < far { far } else { far + 2.0 * SPARE };
+                let from = if p[2] < begin {
+                    at(begin)
                 } else {
                     [p[0], p[1]]
                 };
-                let to = if q[2] > far && p[2] < far {
-                    at(far)
-                } else if q[2] > far {
-                    [p[0], p[1]]
-                } else {
-                    [q[0], q[1]]
-                };
+                let to = if q[2] > stop { at(stop) } else { [q[0], q[1]] };
                 lines[count] = (from, to);
                 count += 1;
                 widen(&mut reach, from[0]);
