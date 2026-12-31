@@ -8,10 +8,10 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, solve_angular_block,
-    solve_muscle_3d, write_back,
+    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, solve_muscle_3d,
+    write_back,
 };
-use crate::math::{Mat3, Quat, Vec3, atan2, solve2, solve3, unwind};
+use crate::math::{Mat3, Quat, Vec3, atan2, sin_cos, solve2, solve3, unwind};
 use crate::step::{Soft, Step};
 
 /// How one axis of a [`Free`] 6-DOF joint may move.
@@ -27,6 +27,14 @@ pub enum AxisMotion {
 }
 
 impl AxisMotion {
+    /// How far it is from `at` to the lower and to the upper limit.
+    fn room(&self, at: f32) -> [f32; 2] {
+        match *self {
+            AxisMotion::Limited { lower, upper } => [at - lower, upper - at],
+            _ => [f32::INFINITY; 2],
+        }
+    }
+
     fn check(&self, angular: bool) -> Result<(), JointError> {
         if let AxisMotion::Limited { lower, upper } = *self {
             if !lower.is_finite() || !upper.is_finite() || lower > upper {
@@ -63,7 +71,10 @@ pub struct Free {
     pub(crate) muscle_impulse: Vec3,
 
     axes: [Vec3; 3],
-    last_axes: [Vec3; 3],
+    /// The sine and the cosine of half the angle at each lower and each upper limit.
+    ends: [[(f32, f32); 2]; 3],
+    /// What it pushed and twisted with in the last substep.
+    given: [Vec3; 2],
     inv_i_sum: Mat3,
     lin_spring: [Soft; 3],
     ang_spring: [Soft; 3],
@@ -93,7 +104,8 @@ impl Free {
             ang_drive_impulse: [0.0; 3],
             muscle_impulse: Vec3::ZERO,
             axes: [Vec3::X, Vec3::Y, Vec3::Z],
-            last_axes: [Vec3::X, Vec3::Y, Vec3::Z],
+            ends: [[(0.0, 1.0); 2]; 3],
+            given: [Vec3::ZERO; 2],
             inv_i_sum: Mat3::ZERO,
             lin_spring: [Soft::default(); 3],
             ang_spring: [Soft::default(); 3],
@@ -142,7 +154,6 @@ impl Free {
         self.weigh(common);
         let rot = common.q_a.to_mat3();
         self.axes = [rot.cols[0], rot.cols[1], rot.cols[2]];
-        self.last_axes = self.axes;
 
         let has_spring = self
             .linear_drive
@@ -160,7 +171,8 @@ impl Free {
         let any_locked = locked_mask.iter().any(|&l| l);
         let times = if has_spring && any_locked {
             let d = (common.r_b - common.r_a) + common.delta_centre;
-            free_spring_mass_ratios(common, common.r_a + d, &self.axes, locked_mask)
+            let ways = ways_to_turn(common.q_a.conjugate() * common.q_b, &self.axes);
+            free_spring_mass_ratios(common, common.r_a + d, [&self.axes, &ways], locked_mask)
         } else {
             [1.0; 6]
         };
@@ -189,7 +201,10 @@ impl Free {
             if self.linear_drive[i].is_none() {
                 self.lin_drive_impulse[i] = 0.0;
             }
-            if !matches!(self.angular[i], AxisMotion::Limited { .. }) {
+            if let AxisMotion::Limited { lower, upper } = self.angular[i] {
+                let cap = 0.99 * PI;
+                self.ends[i] = [lower, upper].map(|end| sin_cos(0.5 * end.clamp(-cap, cap)));
+            } else {
                 self.ang_lower_impulse[i] = 0.0;
                 self.ang_upper_impulse[i] = 0.0;
             }
@@ -209,6 +224,31 @@ impl Free {
         }
     }
 
+    /// All that it pushes and twists with at the moment, with `between` from [`between`].
+    fn sum(&self, axes: &[Vec3; 3], between: Quat) -> [Vec3; 2] {
+        let mut push = Vec3::ZERO;
+        for (i, &axis) in axes.iter().enumerate() {
+            let lin =
+                self.lin_lock_impulse[i] + self.lin_drive_impulse[i] + self.lin_lower_impulse[i]
+                    - self.lin_upper_impulse[i];
+            push += axis * lin;
+        }
+        let mut twist = self.muscle_impulse;
+        if self.angular.iter().all(|m| matches!(m, AxisMotion::Locked)) {
+            twist += self.ang_lock_impulse;
+        } else {
+            let turning = Turning::new(between, axes);
+            let ways = ways_to_turn(between, axes);
+            let lock = self.ang_lock_impulse.to_array();
+            for i in 0..3 {
+                let [lower, upper] = self.ends[i].map(|end| turning.to(i, end).1);
+                twist += ways[i] * self.ang_drive_impulse[i] + turning.rows[i] * lock[i];
+                twist += lower * self.ang_lower_impulse[i] - upper * self.ang_upper_impulse[i];
+            }
+        }
+        [push, twist]
+    }
+
     pub(crate) fn warm(&self, common: &Common, a: &mut State, b: &mut State) {
         let (r_a, r_b) = common.anchors(a, b);
         let d = common.separation(a, b, r_a, r_b);
@@ -220,27 +260,7 @@ impl Free {
             turn_a.rotate_vec(self.axes[2]),
         ];
 
-        let mut p = Vec3::ZERO;
-        let mut t_ang = self.muscle_impulse;
-        let all_ang_locked = self.angular.iter().all(|m| matches!(m, AxisMotion::Locked));
-        if all_ang_locked {
-            t_ang += self.ang_lock_impulse;
-        } else {
-            let lock = self.ang_lock_impulse.to_array();
-            for i in 0..3 {
-                let total = lock[i] + self.ang_drive_impulse[i] + self.ang_lower_impulse[i]
-                    - self.ang_upper_impulse[i];
-                t_ang += axes[i] * total;
-            }
-        }
-
-        for i in 0..3 {
-            let lin =
-                self.lin_lock_impulse[i] + self.lin_drive_impulse[i] + self.lin_lower_impulse[i]
-                    - self.lin_upper_impulse[i];
-            p += axes[i] * lin;
-        }
-
+        let [p, t_ang] = self.sum(&axes, between(common, a, b));
         let v_a = a.velocity - common.inv_m_a * p;
         let w_a = a.spin - common.inv_i_a * (r_ad.cross(p) + t_ang);
         let v_b = b.velocity + common.inv_m_b * p;
@@ -263,14 +283,9 @@ impl Free {
         let mut v_b = b.velocity;
         let mut w_b = b.spin;
 
-        let (quat_a, mut quat_b) = common.rotations(a, b);
-        if quat_a.dot(quat_b) < 0.0 {
-            quat_b = -quat_b;
-        }
-        let rel_q = quat_a.conjugate() * quat_b;
-        let rot_a = quat_a.to_mat3();
-        let axes = [rot_a.cols[0], rot_a.cols[1], rot_a.cols[2]];
-        self.last_axes = axes;
+        let quat_a = common.rotations(a, b).0;
+        let rel_q = between(common, a, b);
+        let axes = quat_a.to_mat3().cols;
 
         // --- Angular rows ---
         if !common.fixed_rotation {
@@ -285,7 +300,7 @@ impl Free {
                     (Vec3::ZERO, 1.0, 0.0)
                 };
                 let cdot = w_b - w_a;
-                let sol = solve_angular_block(&self.inv_i_sum, cdot + bias);
+                let sol = solve3(&self.inv_i_sum, cdot + bias);
                 let delta = sol * (-mass_scale) - self.ang_lock_impulse * impulse_scale;
                 self.ang_lock_impulse += delta;
                 w_a -= common.inv_i_a * delta;
@@ -306,6 +321,8 @@ impl Free {
                     w_b = w[1];
                 }
 
+                let ways = ways_to_turn(rel_q, &axes);
+                let turning = Turning::new(rel_q, &axes);
                 // Signed angle about each local axis of frame A using deterministic atan2.
                 let angles = [
                     2.0 * atan2(rel_q.x, rel_q.w),
@@ -319,19 +336,19 @@ impl Free {
                     if matches!(self.angular[i], AxisMotion::Locked) {
                         continue;
                     }
-                    let axis = axes[i];
+                    let axis = ways[i];
                     let g_a = common.inv_i_a * axis;
                     let g_b = common.inv_i_b * axis;
                     let k = axis.dot(g_a + g_b);
-                    if k <= 0.0 {
-                        continue;
-                    }
-                    let eff = 1.0 / k;
-
-                    if let Some(drive) = self.angular_drive[i] {
+                    if k > common.least_turn
+                        && let Some(drive) = self.angular_drive[i]
+                    {
+                        let eff = 1.0 / k;
                         let cdot = (w_b - w_a).dot(axis);
                         let delta = match drive {
                             Drive::Motor { speed, max_force } => {
+                                let room = self.angular[i].room(angles[i]);
+                                let speed = common.wanted(step, push, speed, room);
                                 let old = self.ang_drive_impulse[i];
                                 let max_imp = max_force * step.h;
                                 let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);
@@ -361,47 +378,25 @@ impl Free {
                         w_b += g_b * delta;
                     }
 
-                    if let AxisMotion::Limited { lower, upper } = self.angular[i] {
-                        let cap = 0.99 * PI;
-                        let low = lower.clamp(-cap, cap);
-                        let high = upper.clamp(-cap, cap);
-
-                        // Lower limit.
-                        {
-                            let c = angles[i] - low;
-                            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                                (c * step.per_h, 1.0, 0.0)
-                            } else if push {
-                                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                            } else {
-                                (0.0, 1.0, 0.0)
+                    if matches!(self.angular[i], AxisMotion::Limited { .. }) {
+                        // Away from the lower one is up, and from the upper one down.
+                        for (end, up) in [(0, 1.0), (1, -1.0)] {
+                            let (room, way) = turning.to(i, self.ends[i][end]);
+                            let way = way * up;
+                            let (g_a, g_b) = (common.inv_i_a * way, common.inv_i_b * way);
+                            let k = way.dot(g_a + g_b);
+                            if k <= common.least_turn {
+                                continue;
+                            }
+                            let given = match end {
+                                0 => &mut self.ang_lower_impulse[i],
+                                _ => &mut self.ang_upper_impulse[i],
                             };
-                            let cdot = (w_b - w_a).dot(axis);
-                            let old = self.ang_lower_impulse[i];
-                            let delta =
-                                (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
-                            self.ang_lower_impulse[i] = old + delta;
+                            let speed = (w_b - w_a).dot(way);
+                            let delta = common.stop(step, push, 1.0 / k, room * up, speed, *given);
+                            *given += delta;
                             w_a -= g_a * delta;
                             w_b += g_b * delta;
-                        }
-
-                        // Upper limit.
-                        {
-                            let c = high - angles[i];
-                            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                                (c * step.per_h, 1.0, 0.0)
-                            } else if push {
-                                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                            } else {
-                                (0.0, 1.0, 0.0)
-                            };
-                            let cdot = -(w_b - w_a).dot(axis);
-                            let old = self.ang_upper_impulse[i];
-                            let delta =
-                                (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
-                            self.ang_upper_impulse[i] = old + delta;
-                            w_a += g_a * delta;
-                            w_b -= g_b * delta;
                         }
                     }
                 }
@@ -419,14 +414,14 @@ impl Free {
                 }
                 if count == 1 {
                     let i = locked[0];
-                    let axis = axes[i];
+                    let axis = turning.rows[i];
                     let g_a = common.inv_i_a * axis;
                     let g_b = common.inv_i_b * axis;
                     let k = axis.dot(g_a + g_b);
-                    if k > 0.0 {
+                    if k > common.least_turn {
                         let (bias, mass_scale, impulse_scale) = if push {
                             (
-                                common.soft.bias * angles[i],
+                                common.soft.bias * turning.off[i],
                                 common.soft.mass,
                                 common.soft.impulse,
                             )
@@ -441,7 +436,7 @@ impl Free {
                     }
                 } else if count == 2 {
                     let (i0, i1) = (locked[0], locked[1]);
-                    let (a0, a1) = (axes[i0], axes[i1]);
+                    let (a0, a1) = (turning.rows[i0], turning.rows[i1]);
                     let k0 = self.inv_i_sum * a0;
                     let k1 = self.inv_i_sum * a1;
                     let k00 = a0.dot(k0);
@@ -449,7 +444,10 @@ impl Free {
                     let k11 = a1.dot(k1);
                     let (bias, mass_scale, impulse_scale) = if push {
                         (
-                            [common.soft.bias * angles[i0], common.soft.bias * angles[i1]],
+                            [
+                                common.soft.bias * turning.off[i0],
+                                common.soft.bias * turning.off[i1],
+                            ],
                             common.soft.mass,
                             common.soft.impulse,
                         )
@@ -489,10 +487,10 @@ impl Free {
             let s_b = r_b.cross(axis);
             let m_axis = axis.dot((common.inv_m_a + common.inv_m_b) * axis);
             let k = m_axis + s_a.dot(common.inv_i_a * s_a) + s_b.dot(common.inv_i_b * s_b);
-            if k <= 0.0 {
+            if k <= common.least_move {
                 continue;
             }
-            let eff = 1.0 / k;
+            let eff = 1.0 / (k + common.gives);
             let disp = d.dot(axis);
 
             if let Some(drive) = self.linear_drive[i] {
@@ -500,6 +498,8 @@ impl Free {
                 let cdot = v_rel.dot(axis);
                 let delta = match drive {
                     Drive::Motor { speed, max_force } => {
+                        let room = self.linear[i].room(disp);
+                        let speed = common.wanted(step, push, speed, room);
                         let old = self.lin_drive_impulse[i];
                         let max_imp = max_force * step.h;
                         let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);
@@ -538,23 +538,11 @@ impl Free {
                 // Lower limit: disp >= lower.
                 let c_low = disp - lower;
                 if c_low < spec {
-                    let (bias, mass_scale, impulse_scale) = if c_low > 0.0 {
-                        (c_low * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (
-                            common.soft.bias * c_low,
-                            common.soft.mass,
-                            common.soft.impulse,
-                        )
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
                     let cdot = v_rel.dot(axis);
                     let old = self.lin_lower_impulse[i];
-                    let next =
-                        (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-                    let delta = next - old;
+                    let delta = common.stop(step, push, eff, c_low, cdot + common.gives * old, old);
+                    let next = old + delta;
                     self.lin_lower_impulse[i] = next;
                     let p = axis * delta;
                     v_a -= common.inv_m_a * p;
@@ -568,23 +556,12 @@ impl Free {
                 // Upper limit: disp <= upper.
                 let c_hi = upper - disp;
                 if c_hi < spec {
-                    let (bias, mass_scale, impulse_scale) = if c_hi > 0.0 {
-                        (c_hi * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (
-                            common.soft.bias * c_hi,
-                            common.soft.mass,
-                            common.soft.impulse,
-                        )
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
                     let cdot = -v_rel.dot(axis);
                     let old = self.lin_upper_impulse[i];
-                    let next =
-                        (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-                    let neg_delta = old - next;
+                    let delta = common.stop(step, push, eff, c_hi, cdot + common.gives * old, old);
+                    let next = old + delta;
+                    let neg_delta = -delta;
                     self.lin_upper_impulse[i] = next;
                     let p = axis * neg_delta;
                     v_a -= common.inv_m_a * p;
@@ -623,7 +600,8 @@ impl Free {
                 ax[idx] = axis;
                 s_a[idx] = r_ad.cross(axis);
                 s_b[idx] = r_b.cross(axis);
-                rhs[idx] = v_rel.dot(axis) + bias_rate * d.dot(axis);
+                let gives = common.gives * self.lin_lock_impulse[locked[idx]];
+                rhs[idx] = v_rel.dot(axis) + bias_rate * d.dot(axis) + gives;
             }
 
             let m_sum = common.inv_m_a + common.inv_m_b;
@@ -636,11 +614,12 @@ impl Free {
                     kd[i][j] = val;
                     kd[j][i] = val;
                 }
+                kd[i][i] += common.gives;
             }
 
             let sol = match count {
                 1 => [
-                    if kd[0][0] > 0.0 {
+                    if kd[0][0] > common.least_move {
                         rhs[0] / kd[0][0]
                     } else {
                         0.0
@@ -679,32 +658,78 @@ impl Free {
             w_b += common.inv_i_b * l_b;
         }
 
+        if !push {
+            self.given = self.sum(&axes, rel_q);
+        }
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);
     }
 
     pub(crate) fn load(&self, inv_h: f32) -> (Vec3, Vec3) {
-        let mut p = Vec3::ZERO;
-        for i in 0..3 {
-            let lin =
-                self.lin_lock_impulse[i] + self.lin_drive_impulse[i] + self.lin_lower_impulse[i]
-                    - self.lin_upper_impulse[i];
-            p += self.last_axes[i] * lin;
-        }
-
-        let mut t = self.muscle_impulse;
-        if self.angular.iter().all(|m| matches!(m, AxisMotion::Locked)) {
-            t += self.ang_lock_impulse;
-        } else {
-            let lock = self.ang_lock_impulse.to_array();
-            for i in 0..3 {
-                let ang = lock[i] + self.ang_drive_impulse[i] + self.ang_lower_impulse[i]
-                    - self.ang_upper_impulse[i];
-                t += self.last_axes[i] * ang;
-            }
-        }
-        (p * inv_h, t * inv_h)
+        let [push, twist] = self.given;
+        (push * inv_h, twist * inv_h)
     }
+}
+
+/// How the second frame is turned against the first, the short way.
+fn between(common: &Common, a: &State, b: &State) -> Quat {
+    let (a, b) = common.rotations(a, b);
+    let b = if a.dot(b) < 0.0 { -b } else { b };
+    a.conjugate() * b
+}
+
+/// How far the two are turned against each other, for axes that are locked or limited.
+///
+/// The angle about an axis goes mad where they are bent sideways by half a turn. Twice the sine of half of it, times
+/// how little they are bent, is zero in the same places, as good as the angle near those, and changes smoothly
+/// everywhere.
+struct Turning {
+    between: Quat,
+    /// This far they are turned about each axis.
+    off: [f32; 3],
+    /// That changes as fast as they turn against each other about these…
+    rows: [Vec3; 3],
+    /// …and twice the cosine of half the angle as fast as about this, the other way.
+    bent: Vec3,
+}
+
+impl Turning {
+    fn new(between: Quat, &[ax, ay, az]: &[Vec3; 3]) -> Self {
+        let Quat { x, y, z, w } = between;
+        Self {
+            between,
+            off: [2.0 * x, 2.0 * y, 2.0 * z],
+            rows: [
+                ax * w + ay * z - az * y,
+                ay * w + az * x - ax * z,
+                az * w + ax * y - ay * x,
+            ],
+            bent: ax * x + ay * y + az * z,
+        }
+    }
+
+    /// How far axis `i` is turned beyond an angle of which half has this sine and cosine, and about what to turn
+    /// to change that.
+    fn to(&self, i: usize, (sin, cos): (f32, f32)) -> (f32, Vec3) {
+        let far = self.off[i] * cos - 2.0 * self.between.w * sin;
+        (far, self.rows[i] * cos + self.bent * sin)
+    }
+}
+
+/// About what the two have to turn against each other to change each of the angles that are measured about `axes`,
+/// and how fast these change: the one about X, `2 atan2(x, w)`, also changes when something that is bent sideways
+/// turns about the others. Turning them about the axes themselves instead gave them energy from nowhere.
+fn ways_to_turn(between: Quat, axes: &[Vec3; 3]) -> [Vec3; 3] {
+    /// Bent so far, nearly by half a turn, an angle about the axis means nothing any more.
+    const BENT: f32 = 0.01;
+    let Quat { x, y, z, w } = between;
+    let [ex, ey, ez] = [x, y, z].map(|v| 1.0 / (w * w + v * v).max(BENT));
+    let [ax, ay, az] = *axes;
+    [
+        ax + (ay * (x * y + w * z) + az * (x * z - w * y)) * ex,
+        ay + (az * (y * z + w * x) + ax * (x * y - w * z)) * ey,
+        az + (ax * (x * z + w * y) + ay * (y * z - w * x)) * ez,
+    ]
 }
 
 /// How many times heavier each of the 6 axes is when the locked axes hold everything else fixed,
@@ -713,7 +738,7 @@ impl Free {
 fn free_spring_mass_ratios(
     common: &Common,
     r_ad: Vec3,
-    axes: &[Vec3; 3],
+    [axes, ways]: [&[Vec3; 3]; 2],
     locked: [bool; 6],
 ) -> [f32; 6] {
     let m_sum = common.inv_m_a + common.inv_m_b;
@@ -721,8 +746,8 @@ fn free_spring_mass_ratios(
     let s_b = axes.map(|u| common.r_b.cross(u));
     let ia_sa = s_a.map(|s| common.inv_i_a * s);
     let ib_sb = s_b.map(|s| common.inv_i_b * s);
-    let ia_ax = axes.map(|u| common.inv_i_a * u);
-    let ib_ax = axes.map(|u| common.inv_i_b * u);
+    let ia_ax = ways.map(|u| common.inv_i_a * u);
+    let ib_ax = ways.map(|u| common.inv_i_b * u);
 
     let mut k = [[0.0f32; 6]; 6];
     for i in 0..3 {
@@ -731,7 +756,7 @@ fn free_spring_mass_ratios(
             k[i][j] = ll;
             k[j][i] = ll;
 
-            let aa = axes[i].dot(ia_ax[j] + ib_ax[j]);
+            let aa = ways[i].dot(ia_ax[j] + ib_ax[j]);
             k[3 + i][3 + j] = aa;
             k[3 + j][3 + i] = aa;
         }

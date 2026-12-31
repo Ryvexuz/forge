@@ -30,6 +30,10 @@ const ABOUT_ONE_PLANE: f32 = 0.996;
 /// Overlap from which on the triangle that has the better normal may no longer see the shape.
 const DEEP: f32 = 2.0 * SLOP;
 
+thread_local! {
+    static MEMORY: RefCell<Memory> = RefCell::default();
+}
+
 /// Finds where `convex`, which stands at `pose` in the space of `surface`, touches it. `out` gets at
 /// most [`MOST_MANIFOLDS`], in the space of the surface, with normals out of it.
 ///
@@ -42,9 +46,6 @@ pub fn collide(
     seen: &mut SurfaceContact,
     out: &mut Vec<LocalManifold>,
 ) {
-    thread_local! {
-        static MEMORY: RefCell<Memory> = RefCell::default();
-    }
     out.clear();
     seen.materials.clear();
     MEMORY.with_borrow_mut(|memory| {
@@ -63,6 +64,33 @@ pub fn collide(
             touches(surface, convex, pose, seen, memory);
             join(memory, pose, surface, seen, out);
         }
+    });
+}
+
+/// Leaves the best [`MOST_MANIFOLDS`] of what several calls of [`collide`] found, chosen as in one.
+pub fn keep_the_best_of(found: &mut Vec<LocalManifold>) {
+    if found.len() <= MOST_MANIFOLDS {
+        return;
+    }
+    MEMORY.with_borrow_mut(|Memory { planes, .. }| {
+        planes.clear();
+        planes.extend(found.iter().map(|one| {
+            let deepest = one.points().iter().min_by(|a, b| a.gap.total_cmp(&b.gap));
+            OnePlane {
+                normal: one.normal,
+                front: one.normal,
+                triangle: one.triangle,
+                shared: false,
+                // As far from the triangle, not from where things rest above it.
+                least: deepest.map_or(f32::MAX, |p| p.gap + SURFACE_REST),
+                at: deepest.map_or(Vec3::ZERO, |p| p.at),
+                keep: true,
+                away: 0.0,
+            }
+        }));
+        keep_the_best(planes, &Pose::IDENTITY);
+        let mut kept = planes.iter().map(|plane| plane.keep);
+        found.retain(|_| kept.next() == Some(true));
     });
 }
 

@@ -14,7 +14,7 @@
 
 #[allow(unused_imports)] // Named in a comment.
 use super::plain::Plain;
-use super::sym::SMALLEST;
+use super::sym::Sym;
 use super::{
     ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
     fetch,
@@ -25,7 +25,7 @@ use crate::NONE;
 use crate::body::{State, flag};
 use crate::contact::Contact;
 use crate::manifold::{Manifold, Point, Pushes};
-use crate::math::Vec3;
+use crate::math::{PLAIN, Vec3};
 use crate::shared::Shared;
 use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
@@ -88,6 +88,31 @@ impl Eight6 {
     fn set<W: Wide>(&mut self, v: Sym8<W>) {
         for (to, from) in self.0.iter_mut().zip([v.xx, v.xy, v.xz, v.yy, v.yz, v.zz]) {
             to.set(from);
+        }
+    }
+
+    /// In the lanes that are not `done`, what [`Sym::inverse_of_what_moves`] says of `m`.
+    #[cold]
+    #[inline(never)]
+    fn take_what_moves(&mut self, done: u32, m: &Self, near: &[f32; LANES]) {
+        for i in (0..LANES).filter(|i| done >> i & 1 == 0) {
+            let [xx, xy, xz, yy, yz, zz] = std::array::from_fn(|j| m.0[j].0[i]);
+            let m = Sym {
+                xx,
+                xy,
+                xz,
+                yy,
+                yz,
+                zz,
+            };
+            let new = m.inverse_of_what_moves(near[i]);
+            for (to, v) in self
+                .0
+                .iter_mut()
+                .zip([new.xx, new.xy, new.xz, new.yy, new.yz, new.zz])
+            {
+                to.0[i] = v;
+            }
         }
     }
 }
@@ -156,7 +181,7 @@ impl<W: Wide> Sym8<W> {
         }
     }
 
-    /// Zero where there is none.
+    /// See [`Sym::inverse`].
     #[inline(always)]
     fn inverse(&self) -> Self {
         let near = near_one(self.xx.add(self.yy).add(self.zz));
@@ -173,15 +198,27 @@ impl<W: Wide> Sym8<W> {
         let xy = less(m.xz, m.yz, m.xy, m.zz);
         let xz = less(m.xy, m.yz, m.xz, m.yy);
         let det = Wide3::new(m.xx, m.xy, m.xz).dot(Wide3::new(xx, xy, xz));
-        let s = near.mul(one_over(det, W::all(SMALLEST).less(det.abs())));
-        Self {
+        let ok = W::all(PLAIN).less(det);
+        let s = near.mul(one_over(det, ok));
+        let mut inverse = Self {
             xx: s.mul(xx),
             xy: s.mul(xy),
             xz: s.mul(xz),
             yy: s.mul(less(m.xx, m.zz, m.xz, m.xz)),
             yz: s.mul(less(m.xy, m.xz, m.xx, m.yz)),
             zz: s.mul(less(m.xx, m.yy, m.xy, m.xy)),
+        };
+        // Lanes without a contact have nothing at all.
+        let done = ok.or(self.xx.add(self.yy).add(self.zz).at_most(W::zero()));
+        if done.bits() != 0xFF {
+            let mut six = Eight6::default();
+            six.set(inverse);
+            let mut of = Eight6::default();
+            of.set(m);
+            six.take_what_moves(done.bits(), &of, &near.to_array());
+            inverse = six.get();
         }
+        inverse
     }
 }
 
@@ -1749,7 +1786,7 @@ fn weigh<W: Wide>(touch: &mut Touch, frame: &Frame<W>, both: &Both<W>, is: W) ->
         touch.slips[3][i].set(both.dot(normal));
     }
     let det = xx.mul(yy).sub(xy.mul(xy));
-    let s = one_over(det, is.and(W::all(SMALLEST).less(det.abs())));
+    let s = one_over(det, is.and(W::zero().less(det)));
     touch.friction_mass[0].set(s.mul(yy));
     touch.friction_mass[1].set(s.mul(xy).neg());
     touch.friction_mass[2].set(s.mul(xx));

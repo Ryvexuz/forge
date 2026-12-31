@@ -150,7 +150,11 @@ impl Distance {
         };
         let k = m_axis + cr_a.dot(common.inv_i_a * cr_a) + cr_b.dot(common.inv_i_b * cr_b);
         self.axial_k = k;
-        self.axial_mass = if k > 0.0 { 1.0 / k } else { 0.0 };
+        self.axial_mass = if k > common.least_move {
+            1.0 / (k + common.gives)
+        } else {
+            0.0
+        };
     }
 
     pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
@@ -281,7 +285,8 @@ impl Distance {
             } else {
                 (0.0, 1.0, 0.0)
             };
-            let delta = -mass_scale * axial_mass * (cdot + bias) - impulse_scale * self.impulse;
+            let delta = -mass_scale * axial_mass * (cdot + bias + common.gives * self.impulse)
+                - impulse_scale * self.impulse;
             self.impulse += delta;
             delta
         } else {
@@ -298,19 +303,35 @@ impl Distance {
                 sum += delta;
             }
 
+            if rows & ROW_MOTOR != 0
+                && let Some((speed, max_force)) = self.motor
+            {
+                let far = f32::INFINITY;
+                let low = if rows & ROW_LIMIT_LOW != 0 {
+                    length - self.min_len
+                } else {
+                    far
+                };
+                let high = if rows & ROW_LIMIT_HIGH != 0 {
+                    self.max_len - length
+                } else {
+                    far
+                };
+                let speed = common.wanted(step, push, speed, [low, high]);
+                let old = self.motor_impulse;
+                let max_imp = max_force * step.h;
+                let next = (old + axial_mass * (speed - cdot)).clamp(-max_imp, max_imp);
+                let delta = next - old;
+                self.motor_impulse = next;
+                cdot += k * delta;
+                sum += delta;
+            }
+
             if rows & ROW_LIMIT_LOW != 0 {
                 let c = length - self.min_len;
-                let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                    (c * step.per_h, 1.0, 0.0)
-                } else if push {
-                    (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                } else {
-                    (0.0, 1.0, 0.0)
-                };
                 let old = self.lower_impulse;
-                let next =
-                    (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old).max(0.0);
-                let delta = next - old;
+                let delta = common.stop(step, push, axial_mass, c, cdot + common.gives * old, old);
+                let next = old + delta;
                 self.lower_impulse = next;
                 cdot += k * delta;
                 sum += delta;
@@ -318,31 +339,11 @@ impl Distance {
 
             if rows & ROW_LIMIT_HIGH != 0 {
                 let c = self.max_len - length;
-                let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                    (c * step.per_h, 1.0, 0.0)
-                } else if push {
-                    (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                } else {
-                    (0.0, 1.0, 0.0)
-                };
                 let old = self.upper_impulse;
-                let next =
-                    (old - mass_scale * axial_mass * (-cdot + bias) - impulse_scale * old).max(0.0);
-                let delta = next - old;
+                let delta = common.stop(step, push, axial_mass, c, -cdot + common.gives * old, old);
+                let next = old + delta;
                 self.upper_impulse = next;
-                cdot -= k * delta;
                 sum -= delta;
-            }
-
-            if rows & ROW_MOTOR != 0
-                && let Some((speed, max_force)) = self.motor
-            {
-                let old = self.motor_impulse;
-                let max_imp = max_force * step.h;
-                let next = (old + axial_mass * (speed - cdot)).clamp(-max_imp, max_imp);
-                let delta = next - old;
-                self.motor_impulse = next;
-                sum += delta;
             }
             sum
         };

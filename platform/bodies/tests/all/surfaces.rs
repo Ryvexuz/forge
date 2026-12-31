@@ -9,9 +9,10 @@ use bodies::collider::Material;
 use bodies::events::Event;
 use bodies::hull::Hull;
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
+use bodies::round::Round;
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::{Height, Mesh};
-use bodies::tuning::SURFACE_REST;
+use bodies::tuning::{MOST_MANIFOLDS, SURFACE_REST};
 use bodies::world::{NewBody, NewCollider, World};
 use threads::Pool;
 
@@ -684,4 +685,45 @@ fn far_from_the_middle_of_the_world_things_slide_the_same() {
             );
         }
     }
+}
+
+/// Barrels and cones dropped on ground as rough as a heap of stones touch it in many places. No more are kept
+/// than the solver takes, and those hold them.
+#[test]
+fn what_is_round_lies_on_rough_ground() {
+    const CELLS: u32 = 24;
+    const ROW: u32 = CELLS + 1;
+    let mut most = 0;
+    for start in 0..12 {
+        let mut dice = Dice(start);
+        let corner = |i: u32| {
+            let [x, z] = [i % ROW, i / ROW].map(|i| (i as f32 - 12.0) * 0.12);
+            v(x, 0.125 + 0.125 * dice.side(), z)
+        };
+        let corners: Vec<_> = (0..ROW * ROW).map(corner).collect();
+        let cell = |i: u32| {
+            let a = i / CELLS * ROW + i % CELLS;
+            [[a, a + ROW, a + 1], [a + 1, a + ROW, a + ROW + 1]]
+        };
+        let triangles: Vec<_> = (0..CELLS * CELLS).flat_map(cell).collect();
+        let mut world = world();
+        stand(&mut world, mesh(&corners, &triangles), at(0.0, 0.0, 0.0));
+        let round = match start % 2 {
+            0 => Round::cylinder(0.5, 0.5, Pose::IDENTITY),
+            _ => Round::cone(0.5, 0.5, Pose::IDENTITY),
+        };
+        let shape = Shape::Round(Arc::new(round.expect("a round thing")));
+        let turn = quat_from_axis_angle(Vec3::X, 3.0 * dice.side());
+        let pose = Pose::new(v(0.4 * dice.side(), 0.9, 0.4 * dice.side()), turn);
+        let (body, _) = add(&mut world, &dynamic(pose), shape);
+        for _ in 0..90 {
+            steps(&mut world, 1);
+            for contact in world.contacts_of(body) {
+                most = most.max(contact.manifolds().len());
+            }
+        }
+        let height = height(&world, body);
+        assert!(height > 0.3, "start {start}: it lies at {height} m");
+    }
+    assert_eq!(most, MOST_MANIFOLDS, "as many as there may be");
 }

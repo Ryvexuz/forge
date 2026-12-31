@@ -4,11 +4,8 @@
 
 use crate::body::State;
 use crate::joint::swing_twist::{SOCKET_BEARING_RADIUS, solve_sym3_scalar};
-use crate::joint::{
-    Common, JointError, Muscle, add_mat3, solve_angular_block, solve_muscle_3d,
-    solve_point_constraint, write_back,
-};
-use crate::math::{Mat3, Quat, Vec3};
+use crate::joint::{Common, JointError, Muscle, add_mat3, hold_ends, solve_muscle_3d, write_back};
+use crate::math::{Mat3, Quat, Vec3, solve3};
 use crate::solver::free_to_turn;
 use crate::step::Step;
 
@@ -187,7 +184,7 @@ impl Ball {
                 let inv_i_sum = add_mat3(&inv_i_a, &inv_i_b);
                 let target_w = quat_a.rotate_vec(self.motor_velocity);
                 let cdot = (w_b - w_a) - target_w;
-                let lambda = -solve_angular_block(&inv_i_sum, cdot);
+                let lambda = -solve3(&inv_i_sum, cdot);
                 let old = self.motor_impulse;
                 let mut next = old + lambda;
                 let max_imp = self.max_motor_torque * step.h;
@@ -240,17 +237,14 @@ impl Ball {
                 (Vec3::ZERO, 1.0, 0.0)
             };
 
-            let sol = solve_point_constraint(
-                common.inv_m_a,
-                common.inv_m_b,
-                &inv_i_a,
-                &inv_i_b,
-                r_a,
-                r_b,
+            let impulse = hold_ends(
+                common,
+                [&inv_i_a, &inv_i_b],
+                [r_a, r_b],
                 cdot + bias,
+                [mass_scale, impulse_scale],
+                &mut self.linear_impulse,
             );
-            let impulse = sol * (-mass_scale) - self.linear_impulse * impulse_scale;
-            self.linear_impulse += impulse;
 
             v_a -= common.inv_m_a * impulse;
             w_a -= inv_i_a * r_a.cross(impulse);

@@ -17,6 +17,7 @@ mod wide;
 
 use std::cell::RefCell;
 use std::ops::Range;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::Instant;
 
 use crate::NONE;
@@ -63,7 +64,7 @@ const BOUNCE_ROUNDS: usize = 2;
 /// squared. Then the joints near it are gone through more often, so that what hangs on them feels it
 /// before anything moves. That is a blow, or a limb that carries more than eight times its own weight: a thin arm under a
 /// heavy trunk would creep away otherwise.
-const HARD_HIT_SQ: f32 = 0.35 * 0.35;
+pub(crate) const HARD_HIT_SQ: f32 = 0.35 * 0.35;
 /// How often.
 const HIT_PUSH_ROUNDS: usize = 3;
 
@@ -127,6 +128,8 @@ pub struct Scratch {
     joint_groups: joints::Store,
     /// Places of the awake that have joints.
     jointed: Vec<u32>,
+    /// A bit for each of the awake, see [`Struck::begin`].
+    strained: Vec<AtomicU32>,
     struck: Struck,
     overflow: Plain,
     blocks: Vec<Block>,
@@ -326,6 +329,7 @@ struct Run<'a> {
     before: Shared<'a, Before>,
     places: Shared<'a, u32>,
     briefs: Shared<'a, u32>,
+    strained: Shared<'a, AtomicU32>,
     colours: Shared<'a, wide::Colour>,
     /// What the colours hold, once it is arranged.
     works: Shared<'a, wide::Work<'a>>,
@@ -385,16 +389,23 @@ impl Run<'_> {
                 (Of::WideJoints, _) => {
                     let work = self.joint_works[block.colour as usize];
                     match stage {
-                        Stage::Prepare => joints::prepare(
-                            work,
-                            range,
-                            self.joints.all(),
-                            self.bodies.all(),
-                            &self.world,
-                            self.places.all(),
-                            self.states.all(),
-                            self.step,
-                        ),
+                        Stage::Prepare => {
+                            for joint in joints::ids(&work, range.clone()) {
+                                let joint = self.joints.get(joint as usize);
+                                let [a, b] = joint.bodies.map(|body| self.body(body));
+                                self.strain(joint, a, b);
+                            }
+                            joints::prepare(
+                                work,
+                                range,
+                                self.joints.all(),
+                                self.bodies.all(),
+                                &self.world,
+                                self.places.all(),
+                                self.states.all(),
+                                self.step,
+                            );
+                        }
                         Stage::Warm => joints::warm(work, range, self.states, self.before),
                         Stage::Push | Stage::Hold => {
                             if stage == Stage::Hold {
@@ -523,6 +534,37 @@ impl Run<'_> {
         }
     }
 
+    /// What a joint holds.
+    ///
+    /// # Safety
+    /// Nobody changes the body meanwhile.
+    unsafe fn body(&self, index: u32) -> &Body {
+        if index == NONE {
+            return &self.world;
+        }
+        // SAFETY: the caller promises it.
+        unsafe { self.bodies.get(index as usize) }
+    }
+
+    /// Marks the bodies of a joint that carries too much for them.
+    ///
+    /// # Safety
+    /// Nobody changes the joint or the bodies meanwhile.
+    unsafe fn strain(&self, joint: &Joint, a: &Body, b: &Body) {
+        if !joint.strains(a, b, self.step) {
+            return;
+        }
+        for (index, body) in joint.bodies.into_iter().zip([a, b]) {
+            if body.kind == crate::body::Kind::Dynamic {
+                // SAFETY: places are only changed when a step begins and ends.
+                let place = unsafe { *self.places.get(index as usize) };
+                // SAFETY: there is a bit for each of the awake.
+                let bits = unsafe { self.strained.get(place as usize / 32) };
+                bits.fetch_or(1 << (place % 32), Relaxed);
+            }
+        }
+    }
+
     /// # Safety
     /// Nobody else has the joint or its bodies, unless these cannot be pushed.
     unsafe fn joint(&self, stage: Stage, index: u32) {
@@ -530,14 +572,9 @@ impl Run<'_> {
         unsafe {
             let joint = self.joints.get_mut(index as usize);
             if stage == Stage::Prepare {
-                let [a, b] = joint.bodies.map(|body| {
-                    if body == NONE {
-                        &self.world
-                    } else {
-                        self.bodies.get(body as usize)
-                    }
-                });
+                let [a, b] = joint.bodies.map(|body| self.body(body));
                 joint.prepare(a, b, self.step);
+                self.strain(joint, a, b);
                 return;
             }
             let places = joint.bodies.map(|body| {
@@ -634,6 +671,7 @@ pub fn solve(solving: Solving) {
         colours,
         joint_groups,
         jointed,
+        strained,
         struck,
         overflow,
         blocks,
@@ -651,6 +689,7 @@ pub fn solve(solving: Solving) {
     resize(drives, count);
     resize(tumbles, count);
     resize(before, count);
+    strained.resize_with(count.div_ceil(32), AtomicU32::default);
     places.resize(places.len().max(bodies.len()), NONE);
     for (place, &index) in (count..).zip(resting) {
         let (mut state, mut weight, _) = moves::begin(&bodies[index as usize], step);
@@ -716,6 +755,7 @@ pub fn solve(solving: Solving) {
         before: Shared::new(before),
         places: Shared::new(places),
         briefs: Shared::new(briefs),
+        strained: Shared::new(strained),
         colours: Shared::new(colours),
         works: Shared::new(&mut works),
         joint_works: &joint_works,
@@ -801,6 +841,9 @@ fn go(
         let with_joints = all.filter(|(_, state)| state.flags & flag::JOINTED != 0);
         jointed.extend(with_joints.map(|(place, _)| place as u32));
     }
+
+    // SAFETY: as above.
+    unsafe { struck.begin(run) };
 
     for substep in 0..step.substeps {
         if substep == 0 {

@@ -235,9 +235,17 @@ them, and what players could walk through after one blast may need a second one.
 - Inertia is scaled to numbers near one before it is inverted (`math::near_one`): a turn weighs with the
   fifth power of the size, 1e-11 for a grain and 1e13 for a ship, and a determinant of three of them
   leaves what `f32` can hold.
-- A joint closes at 15 m/s at most, and more slowly if that turns one of the two by more than a tenth of a
-  radian in a substep: what it pushes over a long way is not all taken back, and what is left is energy from
-  nowhere. So what hangs on something that is put elsewhere is put there with it (`world/jumps.rs`).
+- A joint whose ends somebody put apart closes at 15 m/s at most, and more slowly if that turns one of the two
+  by more than a tenth of a radian in a substep: what it pushes over a long way is not all taken back, and what is
+  left is energy from nowhere. So what hangs on something that is put elsewhere is put there with it
+  (`world/jumps.rs`). A joint that comes open under a load is not slowed down (`Joint::torn`): it was, and chains
+  of light and heavy links came apart by up to 97 m for it.
+- With axes locked, there are directions in which nobody can move an end, or nearly nobody. Those are left out and
+  the others solved (`math::solve_what_moves`), in the plain and in the wide code by the same function. Left in,
+  they were divided by rounding errors, and things flew off at 390 m/s. An end of something locked also gives way a
+  little (`Common::gives`), so that no short lever has to be infinitely strong.
+- A slider and a rigid joint stop at once what their pull turns (the reaction of the twist is part of the matrix).
+  One after the other, they threw a light body between heavy ones about: 399 m/s for sliders.
 - What sleeps keeps what `World::press` gave it last (`pressed`), and has it if something wakes it within a
   step. Else a parked car that is hit fell for a step without its springs, sank by a centimetre and came
   down hard on its tyres, and a crate that floats dropped.
@@ -258,9 +266,16 @@ them, and what players could walk through after one blast may need a second one.
 - **Blows on what has joints.** Where contacts push a body with joints hard in a substep, its joints and
   those at most three joints away are gone through three times more (`solver/struck.rs`). That is also so for a
   limb at rest that carries more than eight times its weight. Without it a thin arm under a heavy trunk
-  creeps away. These joints are copied into eights of their own, colour by colour, so that nobody else
+  creeps away. A joint that begins the step with more than that counts as well (`Joint::strains`): a light
+  link between heavy ones hears of both too late otherwise. These joints are copied into eights of their own, colour by colour, so that nobody else
   pays: all joints that share an eight or a colour with one that was hit once went along, which was a
   third of the time of a heap of ragdolls.
+
+Four bodies in a chain, masses from 1/31 to 31 kg at random, 1000 starts, three seconds (Box3D | ours): faster than
+falling allows, balls 36 | 28, hinges 27 | 7, rigid 20 | 0, sliders 45 | 1; more energy than at first 20 | 12, 37 | 23,
+17 | 2, 6 | 0; widest gap 10.2 | 2.4 m, 14.1 | 5.7 m, 12.6 | 1.7 m, 33.5 | 18.2 m. Twice as many bodies with loops, and
+100 to 1 instead of 31, look alike. Such a light link whirls like a skipping rope. Box3D holds every spin to 47 rad/s,
+which hides that; here only such links are held to it (`LINK_TURN`), and wheels and tops spin as they like.
 
 ## Small things
 

@@ -6,8 +6,7 @@ use core::f32::consts::PI;
 
 use crate::body::{Body, State};
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, quat_axis_x, solve_point_constraint,
-    twist_angle_x, write_back,
+    Common, Drive, JointError, Muscle, add_mat3, hold_ends, quat_axis_x, twist_angle_x, write_back,
 };
 use crate::math::{Mat3, Quat, Vec3, solve2, unwind};
 use crate::step::{Soft, Step};
@@ -143,7 +142,7 @@ impl Hinge {
         self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
         let turned = [&common.inv_i_a, &common.inv_i_b].map(|inverse| *inverse * self.axis);
         [self.g_a, self.g_b] = turned;
-        (self.axial_k, self.axial_mass) = axial(self.axis, turned);
+        (self.axial_k, self.axial_mass) = axial(self.axis, turned, common.least_turn);
     }
 
     pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
@@ -306,7 +305,18 @@ impl Hinge {
                     }
                 } else if rows & ROW_MOTOR != 0 {
                     if let Some(Drive::Motor { speed, max_force }) = self.drive {
-                        let cdot = axial_cdot - speed;
+                        let far = f32::INFINITY;
+                        let low = if rows & ROW_LIMIT_LOW != 0 {
+                            angle - self.lower_clamped
+                        } else {
+                            far
+                        };
+                        let high = if rows & ROW_LIMIT_HIGH != 0 {
+                            self.upper_clamped - angle
+                        } else {
+                            far
+                        };
+                        let cdot = axial_cdot - common.wanted(step, push, speed, [low, high]);
                         let old = self.drive_impulse;
                         let max_imp = max_force * step.h;
                         let next = (old - axial_mass * cdot).clamp(-max_imp, max_imp);
@@ -339,17 +349,8 @@ impl Hinge {
 
                 if rows & ROW_LIMIT_LOW != 0 {
                     let c = angle - self.lower_clamped;
-                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                        (c * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let old = self.lower_impulse;
-                    let delta = (-mass_scale * axial_mass * (axial_cdot + bias)
-                        - impulse_scale * old)
-                        .max(-old);
+                    let delta = common.stop(step, push, axial_mass, c, axial_cdot, old);
                     self.lower_impulse = old + delta;
                     axial_cdot += k * delta;
                     axial_impulse += delta;
@@ -357,17 +358,8 @@ impl Hinge {
 
                 if rows & ROW_LIMIT_HIGH != 0 {
                     let c = self.upper_clamped - angle;
-                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                        (c * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let old = self.upper_impulse;
-                    let delta = (-mass_scale * axial_mass * (-axial_cdot + bias)
-                        - impulse_scale * old)
-                        .max(-old);
+                    let delta = common.stop(step, push, axial_mass, c, -axial_cdot, old);
                     self.upper_impulse = old + delta;
                     axial_impulse -= delta;
                 }
@@ -447,17 +439,14 @@ impl Hinge {
                 (Vec3::ZERO, 1.0, 0.0)
             };
 
-            let sol = solve_point_constraint(
-                common.inv_m_a,
-                common.inv_m_b,
-                &common.inv_i_a,
-                &common.inv_i_b,
-                r_a,
-                r_b,
+            let impulse = hold_ends(
+                common,
+                [&common.inv_i_a, &common.inv_i_b],
+                [r_a, r_b],
                 cdot + bias,
+                [mass_scale, impulse_scale],
+                &mut self.linear_impulse,
             );
-            let impulse = sol * (-mass_scale) - self.linear_impulse * impulse_scale;
-            self.linear_impulse += impulse;
 
             v_a -= common.inv_m_a * impulse;
             w_a -= common.inv_i_a * r_a.cross(impulse);
@@ -482,9 +471,9 @@ impl Hinge {
 /// How easily two turn against each other about `axis`, with what a turn about it does to each, and how
 /// hard it is.
 #[inline]
-pub(crate) fn axial(axis: Vec3, turned: [Vec3; 2]) -> (f32, f32) {
+pub(crate) fn axial(axis: Vec3, turned: [Vec3; 2], least: f32) -> (f32, f32) {
     let k = axis.dot(turned[0] + turned[1]);
-    (k, if k > 0.0 { 1.0 / k } else { 0.0 })
+    (k, if k > least { 1.0 / k } else { 0.0 })
 }
 
 /// Jacobian directions for `[rel_q.y, rel_q.z] = 0` (collinearity of local `+X` axes).
