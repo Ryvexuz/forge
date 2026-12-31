@@ -5,6 +5,8 @@
 //! moved, branches are held against each other, and only where one of the two has something in it that
 //! moved. The next trees are built out of the old ones while those are searched.
 
+use std::ops::Range;
+
 use crate::body::Kind;
 use crate::eights::Eights;
 use crate::known::{Known, key};
@@ -19,17 +21,19 @@ struct Start {
     nodes: [u32; 2],
 }
 
-/// Some of the starts, for one thread, and what it finds.
+/// Some of the work, for one thread, and what it finds.
 #[derive(Debug, Clone, Default)]
 struct Share {
-    from: usize,
-    to: usize,
+    start: Option<Start>,
+    /// Or all nodes of one tree in there against the one next to each.
+    tree: usize,
+    nodes: Range<usize>,
     found: Vec<u64>,
 }
 
-/// So many starts within one tree go to a thread at once: most are leaves next to each other…
-const GRAIN: usize = 64;
-/// …while the roots of two trees are divided until there are about so many, and each of those can be a
+/// So many nodes of one tree go to a thread at once…
+const GRAIN: usize = 128;
+/// …while the roots of two trees are divided until there are about so many starts, and each of those can be a
 /// lot of work.
 const DIVIDED: usize = 48;
 
@@ -191,6 +195,11 @@ impl Broad {
         self.known.add(key(a, b));
     }
 
+    /// Makes room for so many to be tied in all.
+    pub fn make_room(&mut self, all: usize) {
+        self.known.make_room(all.saturating_sub(self.known.len()));
+    }
+
     pub fn untie(&mut self, [a, b]: [u32; 2]) {
         self.known.remove(key(a, b));
     }
@@ -217,17 +226,24 @@ impl Broad {
         let Self {
             trees,
             eights,
-            starts,
             shares,
             keys,
             pairs,
             known,
+            ..
         } = self;
         team.change(shares, 1, |share| {
             share.found.clear();
-            for start in &starts[share.from..share.to] {
+            if let Some(start) = share.start {
                 let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
                 hold(a, b, start.nodes, &mut share.found);
+            }
+            let nodes = trees[share.tree].nodes();
+            for pair in share.nodes.clone().step_by(2) {
+                if nodes[pair].moved() || nodes[pair + 1].moved() {
+                    let pair = [pair as u32, pair as u32 + 1];
+                    hold(nodes, nodes, pair, &mut share.found);
+                }
             }
             sift(&mut share.found, known, &keep);
         });
@@ -276,28 +292,27 @@ impl Broad {
         for trees in [[PUSHED, STANDS], [PUSHED, ITSELF], [ITSELF, STANDS]] {
             self.divide(trees);
         }
-        let large = self.starts.len();
-        for tree in [PUSHED, ITSELF] {
-            let nodes = self.trees[tree].nodes();
-            for pair in (2..nodes.len()).step_by(2) {
-                if nodes[pair].moved() || nodes[pair + 1].moved() {
-                    self.starts.push(Start {
-                        trees: [tree as u8; 2],
-                        nodes: [pair as u32, pair as u32 + 1],
-                    });
-                }
-            }
-        }
-        let count = large + (self.starts.len() - large).div_ceil(GRAIN);
+        let within = [PUSHED, ITSELF].into_iter().flat_map(|tree| {
+            let count = self.trees[tree].nodes().len();
+            let ranges = (2..count).step_by(GRAIN);
+            ranges.map(move |from| (tree, from..count.min(from + GRAIN)))
+        });
+        let starts = self
+            .starts
+            .iter()
+            .map(|&start| (Some(start), (PUSHED, 0..0)));
+        let mut work = starts.chain(within.map(|nodes| (None, nodes)));
         // Shares that are not needed stay, empty, with the memory they have.
-        if self.shares.len() < count {
-            self.shares.resize_with(count, Share::default);
+        for share in &mut self.shares {
+            (share.start, (share.tree, share.nodes)) =
+                work.next().unwrap_or((None, (PUSHED, 0..0)));
         }
-        for (i, share) in self.shares.iter_mut().enumerate() {
-            let from =
-                |i: usize| (i.min(large) + i.saturating_sub(large) * GRAIN).min(self.starts.len());
-            (share.from, share.to) = (from(i), from(i + 1));
-        }
+        self.shares.extend(work.map(|(start, (tree, nodes))| Share {
+            start,
+            tree,
+            nodes,
+            found: Vec::new(),
+        }));
     }
 
     /// Goes down from the roots of two trees until there is work for everybody.

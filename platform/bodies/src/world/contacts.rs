@@ -109,6 +109,7 @@ impl World {
             wanted(a, b, colliders, bodies) && !apart(owners[0], owners[1], bodies, joints, passing)
         });
         let pairs = pairs.len();
+        self.make_room(pairs);
         for i in 0..pairs {
             // All they are made of lies scattered.
             if let Some(&(a, b)) = self.broad.found().get(i + 8) {
@@ -136,12 +137,7 @@ impl World {
                     index
                 }
                 None => {
-                    self.make_room();
                     self.contacts.push(contact);
-                    // Room for all to end, so that no later step has to ask for memory.
-                    let all = self.contacts.capacity();
-                    self.free_contacts.reserve(all);
-                    self.spare.reserve(all.saturating_sub(self.spare.len()));
                     self.contacts.len() as u32 - 1
                 }
             };
@@ -171,13 +167,20 @@ impl World {
         }
     }
 
-    /// Contacts are large, and copying them to a larger place takes longer than all else in a step. So when
-    /// the first bodies meet there is room for as many as there will be if all of them lie in a heap.
-    fn make_room(&mut self) {
+    /// Makes room for so many new pairs. Contacts are large, and copying them to a larger place takes longer
+    /// than all else in a step. So when the first bodies meet there is room for as many as there will be
+    /// if all of them lie in a heap.
+    fn make_room(&mut self, pairs: usize) {
         let count = self.contacts.len();
-        if count == self.contacts.capacity() {
-            let more = (ROOM * self.awake.len()).max(2 * count).max(64) - count;
-            self.contacts.reserve_exact(more);
+        let need = count + pairs.saturating_sub(self.free_contacts.len());
+        if need > self.contacts.capacity() {
+            let all = (ROOM * self.awake.len()).max(need + need / 2).max(64);
+            self.contacts.reserve_exact(all - count);
+            self.broad.make_room(all);
+            // And for all to end, so that no later step has to ask for memory.
+            self.free_contacts
+                .reserve(all.saturating_sub(self.free_contacts.len()));
+            self.spare.reserve(all.saturating_sub(self.spare.len()));
         }
     }
 
@@ -310,16 +313,9 @@ impl World {
         }
     }
 
-    /// Goes through what was `seen` of the contacts in `which`, in the order of their numbers.
-    /// `news` is only a list to use again.
-    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen], news: &mut Vec<(u32, u8)>) {
+    /// Goes through the contacts of which something changed, in the order of their numbers.
+    pub(super) fn settle(&mut self, news: &[(u32, u8)]) {
         self.begun.clear();
-        news.clear();
-        news.reserve(which.len());
-        let all = which.iter().zip(seen);
-        news.extend(
-            all.filter_map(|(&index, one)| (one.changed != 0).then_some((index, one.changed))),
-        );
         for (i, &(index, changed)) in news.iter().enumerate() {
             // They lie all over the memory, so they are asked for some time before their turn.
             if let Some(&(index, _)) = news.get(i + 12) {

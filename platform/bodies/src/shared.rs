@@ -145,7 +145,7 @@ pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
     soon: impl Fn(&T) + Sync,
     work: impl Fn(&mut T) -> R + Sync,
 ) {
-    out.clear();
+    // Every place gets another value below.
     out.resize(which.len(), R::default());
     assert!(which.is_sorted_by(|a, b| a < b), "a number comes twice");
     assert!(which.last().is_none_or(|&i| (i as usize) < all.len()));

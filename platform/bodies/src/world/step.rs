@@ -30,6 +30,7 @@ const SPLIT: usize = 1000;
 pub(super) struct Scratch {
     contacts: Vec<u32>,
     changed: Vec<Seen>,
+    /// The contacts of which something changed, and what.
     news: Vec<(u32, u8)>,
     bodies: Vec<Finished>,
     left: Vec<u32>,
@@ -149,7 +150,7 @@ impl World {
         self.times.pairs = clock.lap();
         self.collide(dt, team, &mut scratch);
         self.times.collide = clock.lap();
-        self.settle(&scratch.contacts, &scratch.changed, &mut scratch.news);
+        self.settle(&scratch.news);
         self.looked();
         self.sort_awake();
         self.find_resting(&mut scratch.resting);
@@ -234,10 +235,15 @@ impl World {
     fn hide_seams(&mut self, team: &mut Team, scratch: &mut Scratch) {
         let on = &mut scratch.left;
         on.clear();
-        for (&index, changed) in scratch.contacts.iter().zip(&mut scratch.changed) {
-            let changed = &mut changed.changed;
-            if *changed & HOLDS != 0 {
-                *changed &= !HOLDS;
+        scratch.news.clear();
+        for (&index, &Seen { changed, .. }) in scratch.contacts.iter().zip(&scratch.changed) {
+            if changed == 0 {
+                continue;
+            }
+            if changed != HOLDS {
+                scratch.news.push((index, changed));
+            }
+            if changed & HOLDS != 0 {
                 let [a, b] = self.contacts[index as usize].bodies;
                 let pushed = self.bodies[a as usize].kind == Kind::Dynamic;
                 on.push(if pushed { a } else { b });

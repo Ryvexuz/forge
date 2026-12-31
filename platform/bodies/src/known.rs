@@ -54,17 +54,23 @@ impl Known {
 
     pub fn add(&mut self, key: u64) {
         debug_assert_ne!(key, 0);
-        if 2 * (self.count + 1) > self.places.len() {
-            let more = (2 * self.places.len()).max(FEWEST);
+        self.make_room(1);
+        let at = self.find(key);
+        self.count += usize::from(self.places[at] == 0);
+        self.places[at] = key;
+    }
+
+    /// Makes room for so many more at once.
+    pub fn make_room(&mut self, more: usize) {
+        let need = 2 * (self.count + more);
+        if need > self.places.len() {
+            let more = need.next_power_of_two().max(FEWEST);
             let old = std::mem::replace(&mut self.places, vec![0; more]);
             for key in old.into_iter().filter(|&key| key != 0) {
                 let at = self.find(key);
                 self.places[at] = key;
             }
         }
-        let at = self.find(key);
-        self.count += usize::from(self.places[at] == 0);
-        self.places[at] = key;
     }
 
     pub fn remove(&mut self, key: u64) {
