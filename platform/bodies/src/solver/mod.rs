@@ -47,6 +47,15 @@ const STOPPED_FROM: f32 = -SURFACE_REST - SLOP;
 const LEAST_WEIGHT: f32 = 1e-10;
 /// How often bounces are gone through, so that they reach through stacks.
 const BOUNCE_ROUNDS: usize = 2;
+/// Solver-local bit on [`State::flags`]: a jointed body took a hard contact impulse in this
+/// substep (or is linked to one), so its joints get extra push/hold passes.
+const HIT: u32 = 1 << 29;
+/// Squared contact velocity jump (m/s)^2 above which a jointed body triggers extra joint passes.
+/// Well above resting gravity per substep (0.04 m/s), so calm ragdolls pay nothing.
+const HARD_HIT_SQ: f32 = 0.35 * 0.35;
+/// Extra joint push passes after contacts for impacted jointed chains (propagates across a 2-link
+/// arm/leg and 10:1 torso-to-arm mass ratio).
+const HIT_PUSH_ROUNDS: usize = 3;
 
 /// All that a step needs.
 pub struct Solving<'a> {
@@ -221,12 +230,14 @@ enum Stage {
     Prepare,
     Warm,
     Push,
+    PushHit,
     Hold,
+    HoldHit,
     Bounce,
     Store,
 }
 
-const STAGES: [Stage; 13] = [
+const STAGES: [Stage; 15] = [
     Stage::Begin,
     Stage::Drive,
     Stage::DriveOn,
@@ -237,7 +248,9 @@ const STAGES: [Stage; 13] = [
     Stage::Prepare,
     Stage::Warm,
     Stage::Push,
+    Stage::PushHit,
     Stage::Hold,
+    Stage::HoldHit,
     Stage::Bounce,
     Stage::Store,
 ];
@@ -380,6 +393,14 @@ impl Run<'_> {
                             self.step.per_h,
                             true,
                         ),
+                        Stage::PushHit => joints::solve_hit(
+                            work,
+                            range,
+                            self.states,
+                            self.before,
+                            self.step.per_h,
+                            true,
+                        ),
                         Stage::Hold => {
                             joints::weigh(work, range.clone(), self.states, self.weights);
                             joints::solve(
@@ -391,6 +412,14 @@ impl Run<'_> {
                                 false,
                             );
                         }
+                        Stage::HoldHit => joints::solve_hit(
+                            work,
+                            range,
+                            self.states,
+                            self.before,
+                            self.step.per_h,
+                            false,
+                        ),
                         Stage::Store => joints::store(work, range, self.joints),
                         _ => {}
                     }
@@ -515,10 +544,14 @@ impl Run<'_> {
             });
             let still = self.states.len() - 1;
             let old = places.map(|p| *self.states.get((p as usize).min(still)));
+            let hit_only = matches!(stage, Stage::PushHit | Stage::HoldHit);
+            if hit_only && ((old[0].flags | old[1].flags) & HIT) == 0 {
+                return;
+            }
             let [mut a, mut b] = old;
             match stage {
                 Stage::Warm => joint.warm(&mut a, &mut b),
-                Stage::Push => joint.solve(&mut a, &mut b, self.step, true),
+                Stage::Push | Stage::PushHit => joint.solve(&mut a, &mut b, self.step, true),
                 Stage::Hold => {
                     if (a.flags | b.flags) & flag::AFRESH != 0 {
                         let places = places.map(|place| place as usize);
@@ -527,6 +560,7 @@ impl Run<'_> {
                     }
                     joint.solve(&mut a, &mut b, self.step, false);
                 }
+                Stage::HoldHit => joint.solve(&mut a, &mut b, self.step, false),
                 _ => return,
             }
             for ((place, new), old) in places.into_iter().zip([a, b]).zip(old) {
@@ -534,6 +568,9 @@ impl Run<'_> {
                     let state = self.states.get_mut(place as usize);
                     state.velocity = new.velocity;
                     state.spin = new.spin;
+                    if hit_only {
+                        state.flags |= HIT;
+                    }
                     // A joint has a warm start of its own, so this is not from contacts.
                     let before = self.before.get_mut(place as usize);
                     before.velocity += new.velocity - old.velocity;
@@ -780,6 +817,8 @@ fn go(
     // SAFETY: as above. It is only used between the stages.
     let states = || unsafe { run.states.part(0, run.states.len()) };
 
+    let has_joints = !last.joints.is_empty() || colours().any(|(joints, _)| !joints.is_empty());
+
     for substep in 0..step.substeps {
         if substep == 0 {
             stage(Stage::Drive, &plan.bodies);
@@ -795,10 +834,35 @@ fn go(
         joints(Stage::Push);
         overflow.push(states(), step);
         colours().for_each(|(_, all)| stage(Stage::Push, all));
-        // Once more before anything moves: a floor that stops a foot at once would otherwise pull it
-        // out of the leg for a whole substep.
-        joints(Stage::Push);
-        colours().for_each(|(joints, _)| stage(Stage::Push, joints));
+        // Extra joint passes only for jointed bodies that took a hard contact impact in this
+        // substep (zero cost when calm or in free fall). Each pass propagates `HIT` to neighbours
+        // so the impulse reaches across a limb and heavy torso before bodies move.
+        let mut any_hit = false;
+        if has_joints {
+            // SAFETY: this thread is the only one running between stages.
+            let (awake_states, awake_before) = unsafe {
+                (
+                    run.states.part(0, run.awake.len()),
+                    run.before.part(0, run.awake.len()),
+                )
+            };
+            for (s, b) in awake_states.iter_mut().zip(awake_before) {
+                if s.flags & flag::JOINTED != 0 {
+                    if (s.velocity - b.velocity).length_sq() > HARD_HIT_SQ {
+                        s.flags |= HIT;
+                        any_hit = true;
+                    } else {
+                        s.flags &= !HIT;
+                    }
+                }
+            }
+            if any_hit {
+                for _ in 0..HIT_PUSH_ROUNDS {
+                    joints(Stage::PushHit);
+                    colours().for_each(|(joints, _)| stage(Stage::PushHit, joints));
+                }
+            }
+        }
         clock.lap(&mut times.push);
         stage(Stage::Advance, &plan.bodies);
         clock.lap(&mut times.advance);
@@ -806,6 +870,10 @@ fn go(
         // SAFETY: as above.
         overflow.hold(states(), unsafe { run.weights.all() }, step);
         colours().for_each(|(_, all)| stage(Stage::Hold, all));
+        if any_hit {
+            joints(Stage::HoldHit);
+            colours().for_each(|(joints, _)| stage(Stage::HoldHit, joints));
+        }
         clock.lap(&mut times.hold);
     }
     if bounces {

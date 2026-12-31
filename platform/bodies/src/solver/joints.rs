@@ -6,7 +6,7 @@
 
 use std::ops::Range;
 
-use super::{Before, Weight};
+use super::{Before, HIT, Weight};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::graph::{Graph, OVERFLOW};
@@ -772,6 +772,247 @@ pub(super) unsafe fn solve(
         }
         if !swings.is_empty() {
             solve_swings(
+                work.swing_twists,
+                work.swing_twist_meta,
+                swings,
+                states,
+                before,
+                per_h,
+                push,
+            );
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn hit_mask(states: Shared<'_, State>, meta: &Meta) -> u8 {
+    let mut mask = 0u8;
+    for lane in 0..8 {
+        // SAFETY: caller guarantees no concurrent writes to these bodies' flags during this check.
+        let (a, b) = unsafe {
+            (
+                states.get(meta.places[0][lane] as usize).flags,
+                states.get(meta.places[1][lane] as usize).flags,
+            )
+        };
+        if (a | b) & HIT != 0 {
+            mask |= 1 << lane;
+        }
+    }
+    mask
+}
+
+#[inline(always)]
+unsafe fn scatter_vw_before_hit<W: Wide>(
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    places: &[u32; 8],
+    pushed: u8,
+    v: Wide3<W>,
+    w: Wide3<W>,
+) {
+    if pushed == 0 {
+        return;
+    }
+    let vx = v.x.to_array();
+    let vy = v.y.to_array();
+    let vz = v.z.to_array();
+    let wx = w.x.to_array();
+    let wy = w.y.to_array();
+    let wz = w.z.to_array();
+    for i in 0..8 {
+        if pushed & (1 << i) != 0 {
+            let p = places[i] as usize;
+            // SAFETY: `pushed` bit `i` is only set for dynamic bodies in this colour; the
+            // constraint graph guarantees no two joints or contacts in a colour push the same
+            // dynamic body.
+            unsafe {
+                let state = states.get_mut(p);
+                let old_v = state.velocity;
+                let old_w = state.spin;
+                let new_v = Vec3::new(vx[i], vy[i], vz[i]);
+                let new_w = Vec3::new(wx[i], wy[i], wz[i]);
+                state.velocity = new_v;
+                state.spin = new_w;
+                state.flags |= HIT;
+                let b = before.get_mut(p);
+                b.velocity += new_v - old_v;
+                b.spin += new_w - old_w;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_balls_hit_k<W: Wide>(
+    balls: Shared<'_, BallWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    push: bool,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
+        unsafe {
+            let m = *meta.get(i);
+            let mask = hit_mask(states, &m);
+            if mask == 0 {
+                continue;
+            }
+            let b = balls.get_mut(i);
+            let saved = (mask != 0xFF).then(|| b.save_state());
+            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
+            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
+            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
+            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
+            let (v_a, w_a, v_b, w_b) = b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, push);
+            if let Some(saved) = &saved {
+                b.restore_unmasked(saved, mask);
+            }
+            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
+            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_hinges_hit_k<W: Wide>(
+    hinges: Shared<'_, HingeWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
+        unsafe {
+            let m = *meta.get(i);
+            let mask = hit_mask(states, &m);
+            if mask == 0 {
+                continue;
+            }
+            let h = hinges.get_mut(i);
+            let saved = (mask != 0xFF).then(|| h.save_state());
+            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
+            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
+            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
+            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
+            let (v_a, w_a, v_b, w_b) =
+                h.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
+            if let Some(saved) = &saved {
+                h.restore_unmasked(saved, mask);
+            }
+            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
+            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn solve_swings_hit_k<W: Wide>(
+    swings: Shared<'_, SwingTwistWide8>,
+    meta: Shared<'_, Meta>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    for i in range {
+        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
+        unsafe {
+            let m = *meta.get(i);
+            let mask = hit_mask(states, &m);
+            if mask == 0 {
+                continue;
+            }
+            let s = swings.get_mut(i);
+            let saved = (mask != 0xFF).then(|| s.save_state());
+            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
+            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
+            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
+            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
+            let (v_a, w_a, v_b, w_b) =
+                s.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
+            if let Some(saved) = &saved {
+                s.restore_unmasked(saved, mask);
+            }
+            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
+            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
+        }
+    }
+}
+
+on_widest! {
+    unsafe fn solve_balls_hit(
+        balls: Shared<'_, BallWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+        push: bool,
+    ) = solve_balls_hit_k;
+}
+
+on_widest! {
+    unsafe fn solve_hinges_hit(
+        hinges: Shared<'_, HingeWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+        per_h: f32,
+        push: bool,
+    ) = solve_hinges_hit_k;
+}
+
+on_widest! {
+    unsafe fn solve_swings_hit(
+        swings: Shared<'_, SwingTwistWide8>,
+        meta: Shared<'_, Meta>,
+        range: Range<usize>,
+        states: Shared<'_, State>,
+        before: Shared<'_, Before>,
+        per_h: f32,
+        push: bool,
+    ) = solve_swings_hit_k;
+}
+
+/// Solves only lanes in `range` whose bodies were marked [`HIT`] by a hard contact impact, and
+/// propagates [`HIT`] across solved joints so the next pass reaches further up the chain.
+///
+/// # Safety
+/// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
+pub(super) unsafe fn solve_hit(
+    work: Work<'_>,
+    range: Range<usize>,
+    states: Shared<'_, State>,
+    before: Shared<'_, Before>,
+    per_h: f32,
+    push: bool,
+) {
+    let (balls, hinges, swings) = split_range(&work, range);
+    // SAFETY: caller guarantees disjoint access to each sub-range and its dynamic bodies.
+    unsafe {
+        if !balls.is_empty() {
+            solve_balls_hit(work.balls, work.ball_meta, balls, states, before, push);
+        }
+        if !hinges.is_empty() {
+            solve_hinges_hit(
+                work.hinges,
+                work.hinge_meta,
+                hinges,
+                states,
+                before,
+                per_h,
+                push,
+            );
+        }
+        if !swings.is_empty() {
+            solve_swings_hit(
                 work.swing_twists,
                 work.swing_twist_meta,
                 swings,

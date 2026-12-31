@@ -10,6 +10,7 @@ use bodies::collider::Material;
 use bodies::hull::Hull;
 use bodies::math::{Pose, Quat, Vec3, outside, quat_from_axis_angle};
 use bodies::shape::{Capsule, Shape};
+use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, Weight, World};
 use common::*;
 
@@ -454,4 +455,125 @@ fn capsules_lie_still_on_boxes() {
     }
     // In Box3D they creep by up to 0.001 mm; pushed ones roll equally far in both.
     assert!(fastest < 5e-4 && creep < 5e-5, "{fastest} m/s, {creep} m");
+}
+
+/// A flat landing at 20 to 150 m/s (box or slab, all corners at once, no spin or sideways speed
+/// before) must stay symmetric instead of turning 2-3 % of its impact speed into skid and spin.
+#[test]
+fn flat_high_speed_landings_do_not_skid_or_spin() {
+    let dt = 1.0 / 60.0;
+    let run = |half: Vec3, speed: f32, bounce: f32, yaw_deg: f32, mesh_floor: bool, seam: bool| {
+        let mut world = World::new(Config {
+            sleep: false,
+            sweep: true,
+            ..Config::default()
+        })
+        .expect("a world");
+        let mat = of(0.5, bounce);
+        if mesh_floor {
+            let mut verts = Vec::new();
+            let mut tris = Vec::new();
+            for iz in 0..=4 {
+                for ix in 0..=4 {
+                    verts.push(v(-10.0 + 5.0 * ix as f32, 0.0, -10.0 + 5.0 * iz as f32));
+                }
+            }
+            for iz in 0..4u32 {
+                for ix in 0..4u32 {
+                    let i = iz * 5 + ix;
+                    let j = i + 5;
+                    tris.push([i, j, i + 1]);
+                    tris.push([i + 1, j, j + 1]);
+                }
+            }
+            let floor = world.add_body(&NewBody::default()).expect("floor");
+            let shape = Shape::Mesh {
+                mesh: Arc::new(Mesh::new(&verts, &tris).expect("flat mesh")),
+                scale: Vec3::ONE,
+            };
+            world
+                .add_collider(
+                    floor,
+                    &NewCollider {
+                        material: mat,
+                        ..NewCollider::new(shape)
+                    },
+                )
+                .expect("mesh collider");
+        } else if seam {
+            for cx in [-10.0f32, 10.0] {
+                let below = NewBody {
+                    pose: at(cx, -0.5, 0.0),
+                    ..NewBody::default()
+                };
+                put(&mut world, &below, cube(v(10.0, 0.5, 50.0)), mat, 1.0);
+            }
+        } else {
+            ground(&mut world, mat);
+        }
+
+        let y0 = half.y + speed * dt * 0.5;
+        let turn = quat_from_axis_angle(Vec3::Y, yaw_deg.to_radians());
+        let body = NewBody {
+            velocity: v(0.0, -speed, 0.0),
+            ..dynamic(Pose::new(v(0.0, y0, 0.0), turn))
+        };
+        let id = put(&mut world, &body, cube(half), mat, 10.0);
+
+        let (mut max_skid, mut max_spin, mut max_tilt, mut max_up) =
+            (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+        for _ in 0..30 {
+            world.step(dt).expect("step");
+            let b = world.body(id).expect("body");
+            max_skid = max_skid.max(b.velocity.x.hypot(b.velocity.z));
+            max_spin = max_spin.max(b.spin.length());
+            max_up = max_up.max(b.velocity.y);
+            let up = b.pose.way(Vec3::Y);
+            max_tilt = max_tilt.max(up.x.hypot(up.z).min(1.0).asin().to_degrees());
+        }
+        (max_skid, max_spin, max_tilt, max_up)
+    };
+
+    let shapes = [
+        ("cube", Vec3::splat(0.5)),
+        ("slab", v(0.5, 0.1, 0.5)),
+        ("rect", v(1.0, 0.1, 0.4)),
+    ];
+    for (name, half) in shapes {
+        for speed in [20.0f32, 50.0, 100.0, 150.0] {
+            let (skid, spin, tilt, _) = run(half, speed, 0.0, 0.0, false, false);
+            assert!(
+                skid < 1e-4 * speed && spin < 1e-3 && tilt < 0.05,
+                "{name} v={speed}: skid={skid} spin={spin} tilt={tilt}"
+            );
+        }
+    }
+    for (name, half) in [("cube", Vec3::splat(0.5)), ("slab", v(0.5, 0.1, 0.5))] {
+        for speed in [20.0f32, 100.0, 150.0] {
+            let (skid, spin, tilt, up) = run(half, speed, 0.5, 0.0, false, false);
+            assert!(
+                skid < 1e-4 * speed && spin < 1e-3 && tilt < 0.05 && up > 0.4 * speed,
+                "{name} bounce=0.5 v={speed}: skid={skid} spin={spin} tilt={tilt} up={up}"
+            );
+        }
+    }
+    for speed in [20.0f32, 100.0, 150.0] {
+        let (skid, spin, tilt, _) = run(v(0.5, 0.1, 0.5), speed, 0.0, 0.0, true, false);
+        assert!(
+            skid < 1e-4 * speed && spin < 1e-3 && tilt < 0.05,
+            "slab/mesh v={speed}: skid={skid} spin={spin} tilt={tilt}"
+        );
+    }
+    for yaw in [37.0f32, 45.0] {
+        let (skid, spin, tilt, _) = run(v(0.5, 0.1, 0.5), 150.0, 0.0, yaw, false, false);
+        assert!(
+            skid < 1e-4 * 150.0 && spin < 1e-3 && tilt < 0.05,
+            "slab yaw={yaw} v=150: skid={skid} spin={spin} tilt={tilt}"
+        );
+    }
+    let (skid, _, tilt, _) = run(v(0.5, 0.1, 0.5), 150.0, 0.0, 0.0, false, true);
+    assert!(
+        skid < 0.005 * 150.0 && tilt < 1.5,
+        "slab/2box-seam v=150: skid={skid} tilt={tilt}"
+    );
 }

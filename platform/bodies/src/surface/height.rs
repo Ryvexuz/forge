@@ -200,9 +200,10 @@ impl Height {
     /// Where a point lies along x and z.
     #[inline(always)]
     fn place(&self, column: usize, row: usize) -> [f32; 2] {
+        // There are fewer than 2³¹, and only such numbers become an `f32` without a jump.
         [
-            self.start[0] + self.cell[0] * column as f32,
-            self.start[1] + self.cell[1] * row as f32,
+            self.start[0] + self.cell[0] * column as i32 as f32,
+            self.start[1] + self.cell[1] * row as i32 as f32,
         ]
     }
 
@@ -429,9 +430,12 @@ impl Height {
     pub(super) fn each_triangle(&self, area: &Aabb, mut each: impl FnMut(u32, [Vec3; 3])) {
         self.each_cell(area, |x, z, there, heights| {
             let first = 2 * (z * self.columns + x) as u32;
-            let two = self.two(x, z, heights);
-            for (i, corners) in two.into_iter().enumerate().filter(|(i, _)| there[*i]) {
-                each(first + i as u32, corners);
+            let [one, two] = self.two(x, z, heights);
+            if there[0] {
+                each(first, one);
+            }
+            if there[1] {
+                each(first + 1, two);
             }
         });
     }
@@ -493,16 +497,18 @@ impl Height {
                 let (front, back) = (&points[z % 2], &points[(z + 1) % 2]);
                 for (x, (ab, cd)) in run.zip(front.windows(2).zip(back.windows(2))) {
                     let heights @ [a, b, c, d] = [ab[0], ab[1], cd[0], cd[1]];
-                    let within = |h: f32| h <= high && h >= low;
-                    // Most often one of the two points that both triangles have says it for both.
-                    let shared = within(b) || within(c);
-                    let meets = |one: f32| {
-                        let all = [one, b, c];
-                        let apart =
-                            || all.iter().all(|&h| h > high) || all.iter().all(|&h| h < low);
-                        !(one + b + c).is_nan() && (shared || !apart())
+                    // Most often a point that both triangles have is in the box, and none is missing.
+                    let two = if b <= high && b >= low && !(a + c + d).is_nan() {
+                        [true; 2]
+                    } else {
+                        let meets = |one: f32| {
+                            let all = [one, b, c];
+                            let apart =
+                                all.iter().all(|&h| h > high) || all.iter().all(|&h| h < low);
+                            !(one + b + c).is_nan() && !apart
+                        };
+                        [meets(a), meets(d)]
                     };
-                    let two = [meets(a), meets(d)];
                     if (two[0] || two[1]) && !self.is_open(z * self.columns + x) {
                         each(x, z, two, heights);
                     }

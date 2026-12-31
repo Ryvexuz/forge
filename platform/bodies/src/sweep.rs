@@ -7,13 +7,15 @@ use foundation::vec::DVec3;
 
 use threads::Pool;
 
+use crate::NONE;
 use crate::axle::Axle;
-use crate::body::{Body, flag};
+use crate::body::{Body, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
 use crate::contact::Contact;
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::hidden::{Around, Floors};
+use crate::joint::Joint;
 use crate::manifold::Cache;
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle, unit};
 use crate::shape::Shape;
@@ -547,6 +549,16 @@ struct Share {
 pub struct Scratch {
     shares: Vec<Share>,
     stops: Vec<Stop>,
+    /// Jointed neighbours rewound together with a stopped limb.
+    rewound: Vec<u32>,
+    queue: Vec<u32>,
+}
+
+impl Scratch {
+    /// Dynamic bodies rewound alongside a stopped jointed limb in the last [`stop_fast`] call.
+    pub fn rewound(&self) -> &[u32] {
+        &self.rewound
+    }
 }
 
 /// So many bodies go to a thread at once.
@@ -586,6 +598,7 @@ pub struct Stopping<'a> {
     pub colliders: &'a [Collider],
     /// What the bodies lay on when the step began.
     pub contacts: &'a [Contact],
+    pub joints: &'a [Joint],
     pub broad: &'a Broad,
 }
 
@@ -611,6 +624,7 @@ pub fn stop_fast<'s>(
         fast,
         colliders,
         contacts,
+        joints,
         broad,
     } = stopping;
     let count = fast.len().div_ceil(GRAIN);
@@ -637,16 +651,67 @@ pub fn stop_fast<'s>(
         }
     });
     scratch.stops.clear();
+    scratch.rewound.clear();
     for share in shares {
         scratch.stops.extend_from_slice(&share.stops);
     }
-    for stop in &scratch.stops {
-        put_back(&mut bodies[stop.body as usize], stop.part, step);
+    let has_jointed = scratch
+        .stops
+        .iter()
+        .any(|stop| !bodies[stop.body as usize].joints.is_empty());
+    if !has_jointed {
+        for stop in &scratch.stops {
+            put_back(&mut bodies[stop.body as usize], stop.part, step, true);
+        }
+    } else {
+        for i in 0..scratch.stops.len() {
+            let stop = scratch.stops[i];
+            if bodies[stop.body as usize].joints.is_empty() {
+                put_back(&mut bodies[stop.body as usize], stop.part, step, true);
+                continue;
+            }
+            if bodies[stop.body as usize].flags & flag::STOPPED != 0 {
+                continue;
+            }
+            // Rewind the whole connected dynamic joint group to the earliest stop in it so a
+            // stopped limb is never put back to an earlier instant than its parent.
+            scratch.queue.clear();
+            scratch.queue.push(stop.body);
+            let mut head = 0;
+            while head < scratch.queue.len() {
+                let cur = scratch.queue[head];
+                head += 1;
+                for &j_idx in &bodies[cur as usize].joints {
+                    let pair = joints[j_idx as usize].bodies;
+                    let other = if pair[0] == cur { pair[1] } else { pair[0] };
+                    if other != NONE
+                        && bodies[other as usize].kind == Kind::Dynamic
+                        && bodies[other as usize].is_awake()
+                        && !scratch.queue.contains(&other)
+                    {
+                        scratch.queue.push(other);
+                    }
+                }
+            }
+            let mut min_part = stop.part;
+            for other in &scratch.stops {
+                if scratch.queue.contains(&other.body) {
+                    min_part = min_part.min(other.part);
+                }
+            }
+            for &b in &scratch.queue {
+                let stopped = scratch.stops.iter().any(|s| s.body == b);
+                put_back(&mut bodies[b as usize], min_part, step, stopped);
+                if !stopped {
+                    scratch.rewound.push(b);
+                }
+            }
+        }
     }
     &scratch.stops
 }
 
-fn put_back(body: &mut Body, part: f32, step: &Step) {
+fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
     let way = Way::of(body);
     let then = body.pose.turn;
     body.pose = way.at(part);
@@ -656,7 +721,9 @@ fn put_back(body: &mut Body, part: f32, step: &Step) {
     body.spin = free(spin, (body.flags & flag::LOCKED) >> 3);
     body.centre = way.whole.centre(part);
     body.whole_turns = 0;
-    body.flags |= flag::STOPPED;
+    if stopped {
+        body.flags |= flag::STOPPED;
+    }
     let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
@@ -1272,6 +1339,7 @@ pub(crate) mod tests {
                 fast,
                 colliders: &self.colliders,
                 contacts: &[],
+                joints: &[],
                 broad: &self.broad,
             };
             stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()

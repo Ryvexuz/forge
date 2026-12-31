@@ -325,6 +325,7 @@ impl World {
             fast: &scratch.fast,
             colliders,
             contacts: &self.contacts,
+            joints,
             broad: &self.broad,
         };
         let keep = |bodies: &[Body], a: u32, b: u32| {
@@ -332,12 +333,18 @@ impl World {
             !held_apart(a, b, bodies, joints)
         };
         let stops = stop_fast(stopping, keep, &mut scratch.sweep);
+        let any = !stops.is_empty();
         for stop in stops {
             let body = &mut self.bodies[stop.body as usize];
             body.roam = room(body, colliders);
             scratch.bodies[body.awake as usize].left = body.roam < 0.0;
         }
-        !stops.is_empty()
+        for &index in scratch.sweep.rewound() {
+            let body = &mut self.bodies[index as usize];
+            body.roam = room(body, colliders);
+            scratch.bodies[body.awake as usize].left = body.roam < 0.0;
+        }
+        any
     }
 
     /// New boxes for all that left theirs.

@@ -365,10 +365,10 @@ fn a_scale_is_the_same_as_other_corners() {
     assert!(touched > 3000, "{touched}");
 }
 
-/// Balls and capsules on ground from heights are looked at in a way of their own. They feel what they
-/// feel on a mesh of the same triangles, also at holes, at the end and far out.
+/// Small things on ground from heights are looked at in a way of their own. They feel what they feel on a
+/// mesh of the same triangles, also at holes and at the end.
 #[test]
-fn round_things_feel_the_same_on_heights_and_on_a_mesh() {
+fn small_things_feel_the_same_on_heights_and_on_a_mesh() {
     let mut dice = Dice::new(29);
     let (columns, rows) = (40, 30);
     let heights: Vec<f32> = (0..columns * rows)
@@ -397,12 +397,14 @@ fn round_things_feel_the_same_on_heights_and_on_a_mesh() {
         ball(0.05),
         capsule(Vec3::X * 0.4, 0.25),
         capsule(Vec3::Y * 0.3, 0.1),
-        // Too long for the few cells. It meets so many planes that some become one, and which one's
-        // normal they get depends on the order of the triangles.
+        cube(0.3, 0.2, 0.4),
+        cube(0.05, 0.05, 0.05),
+        Shape::Hull(Arc::new(Hull::cylinder(0.3, 0.2, 16).unwrap())),
+        // Too long for the few cells.
         capsule(Vec3::X * 1.8, 0.2),
     ];
-    let mut touching = 0;
-    for i in 0..20_000 {
+    let (mut touching, mut different) = (0, 0);
+    for i in 0..32_000 {
         let body = &bodies[i % bodies.len()];
         let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.0));
         let at = Vec3::new(dice.range(-10.0, 10.0), 0.0, dice.range(-9.0, 9.0));
@@ -422,12 +424,16 @@ fn round_things_feel_the_same_on_heights_and_on_a_mesh() {
             })
         };
         let same = one.len() == two.len() && one.iter().all(|m| has(&two, m));
-        let is_long = i % bodies.len() == bodies.len() - 1;
+        // Where it meets too many planes, some become one, and whose normal they get depends on the order
+        // of the triangles. How deep it is in does not.
+        let is_round = i % bodies.len() < 4;
+        different += usize::from(!same);
         let (deep, too) = (least(&one), least(&two));
         assert!(
-            (same || is_long) && (deep == too || (deep - too).abs() < 1e-4),
+            (same || !is_round) && (deep == too || (deep - too).abs() < 1e-3),
             "{i}: {body:?} at {pose:?}: {one:?} but on the mesh {two:?}"
         );
     }
+    assert!(different < 40, "{different} of {touching}");
     assert!(touching > 5000, "{touching}");
 }

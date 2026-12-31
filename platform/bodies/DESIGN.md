@@ -99,10 +99,29 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is
   going. As long as the shape stays inside, nothing is looked up again. The box in which triangles are
   looked up has to be larger still by `SPECULATIVE`, or a body sinks in before anyone tells.
+- On ground from heights small things take a way of their own (`surface/patch.rs`), with no list: up to
+  five by five cells below them and one more all around are worked out anew in each step, eight at once,
+  and with that also which way each triangle looks and what is beside it. `seams.rs` is the same for both.
+  A test compares it with a mesh of the same triangles. Whatever is over more cells takes the way of
+  meshes.
 - `hidden.rs` does between bodies what the seams do inside a mesh, for tiles laid side by side. It only
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
   stopped where it meets the ground, or it would come out on the wrong side of a thin triangle.
+
+How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
+30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of
+half a metre):
+
+| | ours | Box3D | Parry |
+|---|---|---|---|
+| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 8.9, 12.3, 5.3, 1.6 | 11.1, 14.3, 6.5, 1.9 | |
+| The same over a mesh (ms) | 11.5, 14.8, 8.8, 3.1 | 14.9, 16.5, 7.9, 3.4 | |
+| One contact with heights, again: box, cylinder, capsule, ball (µs) | 4.6, 6.4, 2.0, 0.67 | | 9.6, 27.3, 7.0, 2.3 |
+| One contact with a mesh, again (µs) | 5.9, 7.5, 2.7, 1.3 | | 9.3, 28.8, 7.0, 2.0 |
+| Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
+| Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
+| Ray onto heights, onto a mesh (ns) | 156, 315 | 112, 424 | 123, 611 |
 
 ## Parts and what they offer each other
 

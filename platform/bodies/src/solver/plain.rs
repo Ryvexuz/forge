@@ -238,7 +238,8 @@ impl Plain {
             let mut both = Both::read(pair, states);
             let soft = pair.soft;
             for t in &mut self.touches[pair.first..pair.first + pair.count] {
-                for p in &mut t.points[..t.count] {
+                let mut limits = [[0.0f32; POINTS]; 2];
+                for (i, p) in t.points[..t.count].iter().enumerate() {
                     let gap = both.gap(pair, t.normal, p);
                     let (bias, mass, lets_go) = if gap > 0.0 {
                         (gap * step.per_h, 1.0, 0.0)
@@ -246,12 +247,10 @@ impl Plain {
                         let bias = (soft.mass * soft.bias * gap).max(-step.part_speed);
                         (bias, soft.mass, soft.impulse)
                     };
-                    let speed = both.speed(p.a, p.b).dot(t.normal);
-                    let more = -p.mass * (mass * speed + bias) - lets_go * p.push;
-                    let push = (p.push + more).max(0.0);
-                    both.push(pair, p.a, p.b, t.normal * (push - p.push));
-                    p.push = push;
+                    limits[0][i] = p.push - (p.mass * bias + lets_go * p.push);
+                    limits[1][i] = p.mass * mass;
                 }
+                push_points_plain(pair, &mut both, t, &limits);
             }
             both.write(pair, states);
         }
@@ -293,16 +292,18 @@ impl Plain {
                 }
             }
             for t in &mut self.touches[pair.first..pair.first + pair.count] {
+                let mut limits = [[0.0f32; POINTS]; 2];
+                for (i, p) in t.points[..t.count].iter().enumerate() {
+                    let bias = (both.gap(pair, t.normal, p) * step.per_h).max(0.0);
+                    limits[0][i] = p.push - p.mass * bias;
+                    limits[1][i] = p.mass;
+                }
+                push_points_plain(pair, &mut both, t, &limits);
                 let (mut pushed, mut levers) = (0.0, 0.0);
                 for p in &mut t.points[..t.count] {
-                    let bias = (both.gap(pair, t.normal, p) * step.per_h).max(0.0);
-                    let speed = both.speed(p.a, p.b).dot(t.normal);
-                    let push = (p.push - p.mass * (speed + bias)).max(0.0);
-                    both.push(pair, p.a, p.b, t.normal * (push - p.push));
-                    p.push = push;
-                    p.total += push;
-                    pushed += push;
-                    levers += p.lever * push;
+                    p.total += p.push;
+                    pushed += p.push;
+                    levers += p.lever * p.push;
                 }
                 if pair.rolling > 0.0 {
                     let speed = both.b.spin - both.a.spin;
@@ -346,27 +347,7 @@ impl Plain {
         for pair in self.pairs.iter().filter(|p| p.bounce > 0.0) {
             let mut both = Both::read(pair, states);
             for t in &mut self.touches[pair.first..pair.first + pair.count] {
-                for p in &mut t.points[..t.count] {
-                    let stopping = p.total - p.bounced;
-                    let flies = p.speed < -BOUNCE_SPEED && stopping > 0.0;
-                    let bias = if flies {
-                        pair.bounce * p.speed
-                    } else {
-                        (both.gap(pair, t.normal, p) * step.per_h).max(0.0)
-                    };
-                    let speed = both.speed(p.a, p.b).dot(t.normal);
-                    let mut more = (p.push - p.mass * (speed + bias)).max(0.0) - p.push;
-                    // Of that, what still stops it.
-                    let stops = (-p.mass * speed).max(0.0).min(more.max(0.0));
-                    if flies {
-                        let most = pair.bounce * (stopping + stops) - p.bounced;
-                        more = more.min(stops + most.max(0.0));
-                    }
-                    p.push += more;
-                    p.bounced += more - stops;
-                    p.total += more;
-                    both.push(pair, p.a, p.b, t.normal * more);
-                }
+                bounce_points_plain(pair, &mut both, t, step);
             }
             both.write(pair, states);
         }
@@ -391,6 +372,236 @@ impl Plain {
             }
         }
     }
+}
+
+/// Off-diagonal coupling `K[i, j]` for `i > j`, matching `wide::pairs`.
+fn pair_couplings(pair: &Pair, t: &Touch) -> [f32; POINTS * (POINTS - 1) / 2] {
+    let mut pairs = [0.0f32; POINTS * (POINTS - 1) / 2];
+    let n = t.count;
+    if n <= 1 {
+        return pairs;
+    }
+    let mass = pair.masses[0] + pair.masses[1];
+    let mut arm_a = [Vec3::ZERO; POINTS];
+    let mut arm_b = [Vec3::ZERO; POINTS];
+    let mut turn_a = [Vec3::ZERO; POINTS];
+    let mut turn_b = [Vec3::ZERO; POINTS];
+    for i in 0..n {
+        arm_a[i] = t.points[i].a.cross(t.normal);
+        arm_b[i] = t.points[i].b.cross(t.normal);
+        turn_a[i] = pair.inertias[0].times(arm_a[i]);
+        turn_b[i] = pair.inertias[1].times(arm_b[i]);
+        for q in 0..i {
+            pairs[i * (i - 1) / 2 + q] = mass + arm_a[i].dot(turn_a[q]) + arm_b[i].dot(turn_b[q]);
+        }
+    }
+    pairs
+}
+
+/// Permutation-invariant sum of off-diagonal couplings `sum_{i != j} K[j, i]`, matching `wide::row_off`.
+fn row_off_plain(pairs: &[f32; POINTS * (POINTS - 1) / 2], n: usize, j: usize) -> f32 {
+    let mut terms = [0.0f32; POINTS];
+    let mut m = 0;
+    for i in 0..n {
+        if i == j {
+            continue;
+        }
+        let (hi, lo) = if j > i { (j, i) } else { (i, j) };
+        terms[m] = pairs[hi * (hi - 1) / 2 + lo];
+        m += 1;
+    }
+    match n {
+        1 => 0.0,
+        2 => terms[0],
+        3 => terms[0] + terms[1],
+        _ => {
+            let (t0, t1, t2) = (terms[0], terms[1], terms[2]);
+            let (s0, s1) = (t0.min(t1), t0.max(t1));
+            let (s1, s2) = (s1.min(t2), s1.max(t2));
+            let (s0, s1) = (s0.min(s1), s0.max(s1));
+            (s0 + s2) + s1
+        }
+    }
+}
+
+/// Matches `wide::common_step`.
+fn common_step_plain(
+    c: &[f32; POINTS],
+    cur: &[f32; POINTS],
+    active: &[bool; POINTS],
+    n: usize,
+) -> f32 {
+    let (mut c_min, mut c_max, mut min_cur) = (f32::MAX, -f32::MAX, f32::MAX);
+    for j in 0..n {
+        if active[j] {
+            c_min = c_min.min(c[j]);
+            c_max = c_max.max(c[j]);
+            min_cur = min_cur.min(cur[j]);
+        }
+    }
+    if c_min < f32::MAX {
+        (c_min.max(0.0) + c_max.min(0.0)).max(-min_cur)
+    } else {
+        0.0
+    }
+}
+
+/// Applies point impulses with tree-summed torques so four symmetric corners cancel to exact zero.
+fn apply_point_pushes(pair: &Pair, both: &mut Both, t: &Touch, more: &[f32; POINTS]) {
+    let n = t.count;
+    let mut force = Vec3::ZERO;
+    let mut torque_a = [Vec3::ZERO; POINTS];
+    let mut torque_b = [Vec3::ZERO; POINTS];
+    for i in 0..n {
+        let p = t.normal * more[i];
+        force += p;
+        torque_a[i] = t.points[i].a.cross(p);
+        torque_b[i] = t.points[i].b.cross(p);
+    }
+    let (ta, tb) = match n {
+        1 => (torque_a[0], torque_b[0]),
+        2 => (torque_a[0] + torque_a[1], torque_b[0] + torque_b[1]),
+        3 => (
+            torque_a[0] + torque_a[1] + torque_a[2],
+            torque_b[0] + torque_b[1] + torque_b[2],
+        ),
+        _ => (
+            (torque_a[0] + torque_a[1]) + (torque_a[2] + torque_a[3]),
+            (torque_b[0] + torque_b[1]) + (torque_b[2] + torque_b[3]),
+        ),
+    };
+    both.a.velocity -= force * pair.masses[0];
+    both.b.velocity += force * pair.masses[1];
+    both.a.spin -= pair.inertias[0].times(ta);
+    both.b.spin += pair.inertias[1].times(tb);
+}
+
+/// Matches `wide::push_points`.
+fn push_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, limits: &[[f32; POINTS]; 2]) {
+    let n = t.count;
+    let mut speeds = [0.0f32; POINTS];
+    let mut olds = [0.0f32; POINTS];
+    for i in 0..n {
+        let p = &t.points[i];
+        speeds[i] = both.speed(p.a, p.b).dot(t.normal);
+        olds[i] = p.push;
+    }
+
+    if n == 1 {
+        let new = (limits[0][0] - limits[1][0] * speeds[0]).max(0.0);
+        let more = [new - olds[0], 0.0, 0.0, 0.0];
+        t.points[0].push = new;
+        apply_point_pushes(pair, both, t, &more);
+        return;
+    }
+
+    let pairs = pair_couplings(pair, t);
+    let mut active = [false; POINTS];
+    let mut off = [0.0f32; POINTS];
+    let mut c_each = [0.0f32; POINTS];
+    for j in 0..n {
+        active[j] = limits[1][j] > 0.0;
+        off[j] = row_off_plain(&pairs, n, j);
+        let denom = (1.0 + limits[1][j] * off[j]).max(0.5);
+        let d = (limits[0][j] - limits[1][j] * speeds[j]).max(0.0) - olds[j];
+        c_each[j] = d / denom;
+    }
+    let common = common_step_plain(&c_each, &olds, &active, n);
+
+    let (mut delta, mut more) = ([0.0f32; POINTS], [0.0f32; POINTS]);
+    for j in 0..n {
+        let base = olds[j] + if active[j] { common } else { 0.0 };
+        let mut speed = speeds[j] + common * off[j];
+        for (i, &di) in delta.iter().enumerate().take(j) {
+            speed += pairs[j * (j - 1) / 2 + i] * di;
+        }
+        let new = (limits[0][j] - limits[1][j] * speed).max(0.0);
+        delta[j] = new - base;
+        more[j] = new - olds[j];
+        t.points[j].push = new;
+    }
+    apply_point_pushes(pair, both, t, &more);
+}
+
+/// Matches `wide::bounce_points`.
+fn bounce_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, step: &Step) {
+    let n = t.count;
+    let mut speeds = [0.0f32; POINTS];
+    let mut olds = [0.0f32; POINTS];
+    let mut stoppings = [0.0f32; POINTS];
+    let mut backs = [0.0f32; POINTS];
+    let mut biases = [0.0f32; POINTS];
+    let mut masses = [0.0f32; POINTS];
+    let mut flies = [false; POINTS];
+    for j in 0..n {
+        let p = &t.points[j];
+        olds[j] = p.push;
+        backs[j] = p.bounced;
+        stoppings[j] = p.total - p.bounced;
+        flies[j] = p.speed < -BOUNCE_SPEED && stoppings[j] > 0.0;
+        biases[j] = if flies[j] {
+            pair.bounce * p.speed
+        } else {
+            (both.gap(pair, t.normal, p) * step.per_h).max(0.0)
+        };
+        masses[j] = p.mass;
+        speeds[j] = both.speed(p.a, p.b).dot(t.normal);
+    }
+
+    if n == 1 {
+        let mut more = (olds[0] - masses[0] * (speeds[0] + biases[0])).max(0.0) - olds[0];
+        let stops = (-masses[0] * speeds[0]).max(0.0).min(more.max(0.0));
+        if flies[0] {
+            let most = (pair.bounce * (stoppings[0] + stops) - backs[0]).max(0.0);
+            more = more.min(stops + most);
+        }
+        t.points[0].push += more;
+        t.points[0].bounced += more - stops;
+        t.points[0].total += more;
+        apply_point_pushes(pair, both, t, &[more, 0.0, 0.0, 0.0]);
+        return;
+    }
+
+    let pairs = pair_couplings(pair, t);
+    let mut active = [false; POINTS];
+    let mut off = [0.0f32; POINTS];
+    let mut c_each = [0.0f32; POINTS];
+    for j in 0..n {
+        active[j] = masses[j] > 0.0;
+        off[j] = row_off_plain(&pairs, n, j);
+        let denom = (1.0 + masses[j] * off[j]).max(0.5);
+        let unc = (olds[j] - masses[j] * (speeds[j] + biases[j])).max(0.0) - olds[j];
+        let stops = (-masses[j] * speeds[j]).max(0.0).min(unc.max(0.0));
+        let target = if flies[j] {
+            let most = (pair.bounce * (stoppings[j] + stops) - backs[j]).max(0.0);
+            unc.min(stops + most)
+        } else {
+            unc
+        };
+        c_each[j] = target / denom;
+    }
+    let common = common_step_plain(&c_each, &olds, &active, n);
+
+    let (mut gave, mut delta) = ([0.0f32; POINTS], [0.0f32; POINTS]);
+    for j in 0..n {
+        let g0 = if active[j] { common } else { 0.0 };
+        let mut speed = speeds[j] + common * off[j];
+        for (i, &di) in delta.iter().enumerate().take(j) {
+            speed += pairs[j * (j - 1) / 2 + i] * di;
+        }
+        let mut more = (olds[j] - masses[j] * (speed + biases[j])).max(0.0) - olds[j];
+        let stops = (-masses[j] * speed).max(0.0).min(more.max(0.0));
+        if flies[j] {
+            let most = (pair.bounce * (stoppings[j] + stops) - backs[j]).max(0.0);
+            more = more.min(stops + most);
+        }
+        delta[j] = more - g0;
+        gave[j] = more;
+        t.points[j].push += more;
+        t.points[j].bounced += more - stops;
+        t.points[j].total += more;
+    }
+    apply_point_pushes(pair, both, t, &gave);
 }
 
 /// `v`, but no longer than `most`.
