@@ -285,15 +285,22 @@ fn a_cape_falls_and_gets_up_with_its_owner() {
             leaps.push(start.join().unwrap());
         }
     });
-    // How fast it is at most hangs on where it is when they fall: over 16 starts 0.33 to 0.52 m in a step
-    // with Rapier and 0.32 to 0.45 with our engine, below 0.37 in 8 and in 9 of them. When they get up
-    // it was 0.21 to 0.43 and 0.35 to 0.45: whoever lies on their side swings it all the way round. One that is put
-    // somewhere is much faster.
+    // How fast it is at most hangs on where it is when they fall. Over 40 starts, in metres in a step:
+    //
+    // |                      | Rapier     | ours       | either with 32 finer steps |
+    // | falls: middle, most  | 0.40, 0.61 | 0.38, 0.59 | 0.41, 0.59 and 0.39, 0.55  |
+    // | gets up: middle, most| 0.39, 0.43 | 0.41, 0.45 | 0.39, 0.46 and 0.38, 0.48  |
+    // | lies to the side in  | 7 of 40    | 39         | 27 and 29                  |
+    //
+    // Whoever lies on it sideways swings it all the way round. One that is put somewhere is much faster.
     println!("{leaps:.3?}");
     let calm = leaps.iter().filter(|(down, _)| *down < 0.37).count();
     assert!(calm >= 3, "{leaps:?}");
+    let mut ups: Vec<f32> = leaps.iter().map(|(_, up)| *up).collect();
+    ups.sort_by(f32::total_cmp);
+    assert!(ups[4] < 0.42, "{leaps:?}");
     assert!(
-        leaps.iter().all(|(down, up)| *down < 0.52 && *up < 0.45),
+        leaps.iter().all(|(down, up)| *down < 0.52 && *up < 0.5),
         "{leaps:?}"
     );
 }
@@ -330,9 +337,21 @@ fn cape_falls(late: usize) -> (f32, f32) {
     tell(&mut game, "Hero", "up");
     let up = calm(&mut game, 240);
     assert!(!game.world().is_limp(1));
-    // It takes a while to hang still after that: with Rapier it did at once in 7 of 16.
+    // Then it hangs as on somebody who never fell. The legs go on running and swing it, through to the back in 3 to
+    // 5 of 100 steps with both engines, fallen or not, so that one moment says nothing. The mean of
+    // 240 steps does: over 16 starts 0.33 to 0.37 m behind with Rapier, 0.32 to 0.38 with ours, and
+    // 0.28 to 0.38 with either for who never fell.
     wait(&mut game, 240);
-    let end = cape(&game)[4];
-    assert!(low < 0.6 && end.y < 0.8 && end.z > 0.1, "{low} {end:?}");
+    let mut end = Vec3::ZERO;
+    for _ in 0..240 {
+        step(&mut game);
+        let now = cape(&game)[4];
+        assert!(now.y < 0.8, "{now:?}");
+        end += now * (1.0 / 240.0);
+    }
+    assert!(
+        low < 0.6 && end.y < 0.6 && (0.25..0.45).contains(&end.z),
+        "{low} {end:?}"
+    );
     (down, up)
 }
