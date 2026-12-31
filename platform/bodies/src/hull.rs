@@ -3,7 +3,6 @@
 
 mod build;
 mod large;
-mod pieces;
 #[cfg(test)]
 mod tests;
 
@@ -11,7 +10,6 @@ use foundation::vec::DVec3;
 
 pub use large::Large;
 pub(crate) use large::MOST_SIDES;
-pub use pieces::Pieces;
 
 use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos};
 use crate::shape::ShapeError;
