@@ -433,12 +433,16 @@ pub fn capsule(t: &Triangle, ends: [Vec3; 2], radius: f32, out: &mut Vec<Spot>) 
     let line = Line::new(t, ends);
     let most = radius + SPECULATIVE;
     let [one, two] = line.heights;
-    if one + two < 0.0 || line.is_away(t, most) {
+    if (one + two < 0.0 && !t.in_front) || line.is_away(t, most) {
         return None;
     }
     let begin = out.len();
     let least = |out: &[Spot]| out[begin..].iter().fold(f32::MAX, |m, s| m.min(s.gap));
     let front = capsule_on_front(t, ends, radius, out);
+    if one + two < 0.0 {
+        // What is nearest would push it on to the other side.
+        return front;
+    }
     // Nothing of the line is nearer to the triangle than its lower end is to the plane.
     let lowest = one.min(two);
     if front.is_some() && lowest > NOTHING && least(out) < lowest - radius + 0.1 * SLOP {
