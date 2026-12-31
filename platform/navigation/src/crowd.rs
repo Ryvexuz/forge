@@ -1228,10 +1228,11 @@ impl Crowd {
                 break;
             }
         }
-        // Where walls or a third body still leave two closing in too fast, they go more slowly, by
-        // just enough. Who only stopped would hold up everybody behind, and so for ever where
-        // they stand packed. A part of a step that no wall stops is not stopped by one either.
-        for _ in 0..16 {
+        // Where walls or a third body still leave two closing in too fast, each gives up what it
+        // does of that and slides on, and where a wall is in the way of that too they go more
+        // slowly, by just enough. Who only stopped would hold up everybody behind, and so for ever
+        // where they stand packed. A part of a step that no wall stops is not stopped by one either.
+        for round in 0..24 {
             let mut changed = false;
             for pair in &mut pairs {
                 if turns.settled(pair) {
@@ -1256,8 +1257,18 @@ impl Crowd {
                     continue;
                 }
                 let left = ((allowed - (closing - both)) / both).clamp(0.0, 1.0);
-                for (at, _) in parts.into_iter().filter(|part| part.1 > 0.0) {
-                    self.agents[at].wanted *= left;
+                for (at, part) in parts.into_iter().filter(|part| part.1 > 0.0) {
+                    let agent = &mut self.agents[at];
+                    let slower = agent.wanted * left;
+                    let towards = if at == i { normal } else { -normal };
+                    agent.wanted -= towards * (part * (1.0 - left));
+                    let slides = agent.wanted;
+                    if round < 16 {
+                        keep_off_walls(agent, dt);
+                    }
+                    if round >= 16 || agent.wanted != slides {
+                        agent.wanted = slower;
+                    }
                     turns.turned(at);
                 }
                 changed = true;
