@@ -68,6 +68,8 @@ struct Build<'a> {
     flat: f64,
     /// Points nearer than this to the hull count as inside.
     near: f64,
+    /// How many points were added. It has no more corners than that.
+    corners: usize,
     /// It may not have more corners, faces or edges than this.
     most: usize,
 }
@@ -164,6 +166,7 @@ impl<'a> Build<'a> {
             inside: [a, b, c, d].iter().fold(DVec3::ZERO, |m, &i| m + points[i]) * 0.25,
             flat,
             near: 2.0 * flat,
+            corners: 4,
             most,
         };
         let four = [[a, b, c], [d, b, a], [d, c, b], [d, a, c]].map(|t| build.triangle(t));
@@ -272,36 +275,40 @@ impl<'a> Build<'a> {
 
     /// Adds points until none is outside or no more fit.
     fn grow(&mut self) {
-        // A point that gets stuck is taken back by going on from a copy without it. Of a large hull one
-        // is made only now and then, and the way from there gone again: each time it has grown to twice the
-        // size, or more often once there was trouble.
-        let large = self.most > MOST_HULL;
-        let (mut before, mut left, mut trouble) = (self.clone(), 0, false);
+        // A point that gets stuck is taken back: from a copy the same way is gone once more, up to that point.
+        // To make one for each point would take longer than all the rest.
+        let (mut before, mut gone, mut copy_at) = (self.clone(), 0, 64);
         loop {
-            let Some((face, place)) = self.next() else {
+            if self.faces.len() >= copy_at {
+                (before, gone, copy_at) = (self.clone(), 0, 2 * self.faces.len());
+            }
+            let Some((face, point)) = self.take() else {
                 return;
             };
-            let point = self.faces[face].outside.swap_remove(place);
-            if left == 0 {
-                before = self.clone();
-                left = match (large, trouble) {
-                    (false, _) => 1,
-                    (true, false) => self.faces.len().max(64),
-                    (true, true) => 64,
-                };
+            let added = self.add(point, face);
+            if added.is_ok() && self.fits() {
+                gone += 1;
+                continue;
             }
-            left -= 1;
-            if self.add(point, face).is_err() {
-                *self = before.clone();
-                for face in &mut self.faces {
-                    face.outside.retain(|&p| p != point);
+            *self = before;
+            for _ in 0..gone {
+                if let Some((face, point)) = self.take() {
+                    // It went well the first time.
+                    let _ = self.add(point, face);
                 }
-                (left, trouble) = (0, true);
-            } else if !self.fits() {
-                *self = before;
+            }
+            if added.is_ok() {
                 return;
             }
+            self.take();
+            (before, gone) = (self.clone(), 0);
         }
+    }
+
+    /// Takes the point to add next from its face.
+    fn take(&mut self) -> Option<(usize, usize)> {
+        let (face, place) = self.next()?;
+        Some((face, self.faces[face].outside.swap_remove(place)))
     }
 
     /// The face with the point to add next, and its place there: the one farthest outside of all. If all get
@@ -328,7 +335,8 @@ impl<'a> Build<'a> {
     }
 
     fn fits(&self) -> bool {
-        if self.most == usize::MAX {
+        // A closed surface has less than three edges for each corner, and fewer faces than edges.
+        if 3 * self.corners <= self.most {
             return true;
         }
         let faces = self.faces.iter().filter(|f| f.is_there());
@@ -343,6 +351,7 @@ impl<'a> Build<'a> {
         if self.free.is_empty() && self.faces.len() >= self.sweep_at {
             self.sweep();
         }
+        self.corners += 1;
         // Everything that the point sees goes, and new faces join it to the rim of the hole.
         let (mut rim, mut lost) = (Vec::new(), Vec::new());
         let first = self.faces[seen_from].edge;
