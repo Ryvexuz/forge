@@ -23,7 +23,7 @@ use std::ops::Range;
 
 use crate::NONE;
 use crate::body::{State, flag};
-use crate::contact::Contact;
+use crate::contact::{Contact, flag as contact_flag};
 use crate::manifold::{Manifold, Point, Pushes};
 use crate::math::{PLAIN, Vec3};
 use crate::shared::Shared;
@@ -1570,9 +1570,11 @@ unsafe fn prepare_wide<W: Wide>(
             head.renewed = false;
             head.surfaces = false;
             head.small = 0;
+            let mut ahead = 0u8;
             for (lane, &c) in order.iter().enumerate().filter(|(_, c)| **c != NONE) {
                 let contact = contacts.get(c as usize);
                 head.surfaces |= contact.surface.is_some();
+                ahead |= u8::from(contact.flags & contact_flag::AHEAD != 0) << lane;
                 friction[lane] = contact.friction;
                 rolling[lane] = contact.rolling;
                 bounce[lane] = contact.bounce;
@@ -1607,7 +1609,7 @@ unsafe fn prepare_wide<W: Wide>(
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let mut turning = Turning::default();
             let swings = if head.round {
-                Some(axles(&mut turning, head, bodies, &both, step))
+                Some(axles(&mut turning, head, ahead, bodies, &both, step))
             } else {
                 None
             };
@@ -2060,11 +2062,13 @@ fn turned_by<W: Wide>(by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
 /// Arms from halfway push a body in the right direction on average. With those from the beginning a
 /// top sinks, as its weight always pulls it over to where it leaned before. But both bodies of a
 /// contact must see it in the same place, or together they would turn faster by themselves, so this
-/// is only for what touches something that is not pushed.
+/// is only for what touches something that is not pushed. Points that are those of later already, in the
+/// lanes `ahead`, stay as they are: moved on twice they push a cone that rolls on its side ever faster.
 #[inline(always)]
 fn axles<W: Wide>(
     turning: &mut Turning,
     head: &Head,
+    ahead: u8,
     bodies: &Bodies,
     both: &Both<W>,
     step: &Step,
@@ -2084,7 +2088,8 @@ fn axles<W: Wide>(
             if flags & flag::ROUND != 0 {
                 are[side][lane] = u32::MAX;
             }
-            if head.pushed[1 - side] >> lane & 1 == 0 && flags & flag::JOINTED == 0 {
+            let stays = head.pushed[1 - side] | ahead;
+            if stays >> lane & 1 == 0 && flags & flag::JOINTED == 0 {
                 alone[side][lane] = u32::MAX;
             }
             let core = bodies.tumbles[place].core;

@@ -13,7 +13,7 @@ use super::{
 use crate::NONE;
 use crate::axle::across;
 use crate::body::{State, flag};
-use crate::contact::Contact;
+use crate::contact::{Contact, flag as contact_flag};
 use crate::manifold::Pushes;
 use crate::math::{Vec3, square};
 use crate::step::{Soft, Step};
@@ -75,6 +75,8 @@ struct Pair {
     inertias: [Sym; 2],
     soft: Soft,
     rolling_mass: Sym,
+    /// See [`contact_flag::AHEAD`].
+    ahead: bool,
     friction: f32,
     bounce: f32,
     rolling: f32,
@@ -233,6 +235,7 @@ impl Plain {
                     step.contact
                 },
                 rolling_mass: Sym::default(),
+                ahead: contact.flags & contact_flag::AHEAD != 0,
                 friction: contact.friction,
                 bounce: contact.bounce,
                 rolling: contact.rolling,
@@ -682,7 +685,7 @@ fn shorter(v: Vec3, most: f32) -> Vec3 {
 fn halfway(pair: &Pair, both: &Both, normal: Vec3, arms: [Vec3; 2]) -> Vec3 {
     let mut far = Vec3::ZERO;
     for (i, state) in [&both.a, &both.b].into_iter().enumerate() {
-        if pair.masses[1 - i] != 0.0 || state.flags & flag::JOINTED != 0 {
+        if pair.ahead || pair.masses[1 - i] != 0.0 || state.flags & flag::JOINTED != 0 {
             continue;
         }
         let (by, arm) = (

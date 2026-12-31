@@ -197,6 +197,45 @@ fn balls_and_capsules_with_a_low_weight_swing_like_a_pendulum() {
     }
 }
 
+/// Nobody pushes it. Pushed where it would touch only later, and that twice over, a cone of one metre went from
+/// 0.2 to 0.9 metres per second in ten seconds.
+#[test]
+fn a_cone_that_rolls_on_its_side_gets_no_faster() {
+    let lean = 0.4f32.atan();
+    let turn = quat_from_axis_angle(Vec3::Z, 90f32.to_radians() + lean);
+    for size in [0.1, 0.3, 1.0] {
+        for (start, speed) in [0.3, 1.0, 2.0].into_iter().enumerate() {
+            let mut world = world();
+            floor(&mut world);
+            let middle = turn.rotate_vec(v(0.0, -0.5 * size, 0.0));
+            let spin = v(speed / size.sqrt(), 0.0, 0.0);
+            let thrown = NewBody {
+                spin,
+                velocity: spin.cross(middle),
+                ..dynamic(Pose::new(middle, turn))
+            };
+            let (body, _) = add(&mut world, &thrown, upright(0.4 * size, 0.0, 0.5 * size));
+            let energy = |world: &World| {
+                let body = world.body(body).unwrap();
+                let spin = body.pose.way_in(body.spin);
+                let turning = spin.dot(body.local_inertia.mul_vec3(spin)) * body.inverse_mass;
+                0.5 * (body.velocity.length_sq() + turning)
+            };
+            steps(&mut world, 60);
+            let before = energy(&world);
+            steps(&mut world, 540);
+            let after = energy(&world);
+            let name = format!("{size} m, start {start}");
+            println!("{name}: {before} {after}");
+            assert!(after <= 1.02 * before, "{name}: from {before} to {after}");
+            assert!(
+                after > 0.3 * before,
+                "{name} stopped: from {before} to {after}"
+            );
+        }
+    }
+}
+
 /// A cone on its side rolls around its tip.
 #[test]
 fn a_cone_rolls_in_a_circle() {

@@ -9,14 +9,16 @@ use crate::axle::Axle;
 use crate::body::{Body, Kind, flag as body_flag};
 use crate::collide::{convex, rolling};
 use crate::collider::Collider;
-use crate::contact::{Contact, flag};
+use crate::contact::{Contact, SurfaceContact, flag};
 use crate::hull::LEAST_THICKNESS;
-use crate::manifold::{LocalManifold, Manifold, Point};
+use crate::manifold::{Cache, LocalManifold, LocalPoint, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3, quat_between, turned};
 use crate::shape::Shape;
 use crate::surface::{self, Surface};
 use crate::sweep::middle_of;
-use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
+use crate::tuning::{
+    POINTS, RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST,
+};
 
 /// What rolls and runs past others faster than this, in metres per second, are looked at anew
 /// in each step. Slower ones are about to fall asleep.
@@ -27,6 +29,11 @@ const AHEAD: f32 = 2.0;
 /// Pressed harder than this, about seven times what a thing weighs, it is stuck and does not roll. Deep
 /// in each other the way out of two rims turns much with little, and looked at anew they would shake.
 const STUCK: f32 = 0.1;
+/// What turns farther in a step, in radians, touches with other corners at its end. It is the turn from which on
+/// points are not kept either, see [`RECYCLE_TURN`].
+const TIPS: f32 = 0.175;
+/// Which triangles touch changes all the time, so an old manifold is known by where it points.
+const SAME_WAY: f32 = 0.995;
 
 /// Finds the points of `contact` for where its bodies are now, or keeps those it has if the two
 /// hardly moved against each other. `colliders` and `bodies` are those that it names, in its order.
@@ -63,7 +70,8 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     let old = old & !flag::ROCKS | if rocks { flag::ROCKS } else { 0 };
     // Where a limb goes is up to its joints as well.
     let free = || bodies.iter().all(|b| b.joints.is_empty());
-    let rocks = rocks && free();
+    let tips = tips(bodies, dt);
+    let rocks = rocks && free() && !tips;
     let pressed = if rocks {
         pressed(contact, bodies, dt)
     } else {
@@ -81,13 +89,14 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
         return;
     }
 
-    contact.flags = old;
+    contact.flags = old & !flag::AHEAD;
     contact.then = b_in_a;
     contact.turns = poses.map(|p| p.turn);
     contact.flags |= flag::KNOWN;
     let shapes = colliders.map(|c| &c.shape);
     let surface = Surface::of(shapes[0]);
     let (soon, b_in_a) = if rocks && contact.is_solid() {
+        contact.flags |= flag::AHEAD;
         let soon = Soon::after(AHEAD * dt / (1.0 + 20.0 * pressed), bodies);
         let b_in_a = soon.poses[0].seen(&soon.poses[1]);
         (soon, b_in_a)
@@ -98,6 +107,9 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
         Some(surface) => on_surface(contact, &surface, shapes[1], &b_in_a, &soon),
         None => between(contact, shapes, &b_in_a, &soon),
     };
+    if contact.is_solid() && tips {
+        add_what_comes(contact, shapes, bodies, dt);
+    }
     // A sensor tells of what is in it, not of what is about to be.
     let touching = if contact.flags & flag::SENSOR != 0 {
         least <= 0.0
@@ -127,8 +139,114 @@ fn between(contact: &mut Contact, shapes: [&Shape; 2], b_in_a: &Pose, soon: &Soo
     (found.count, least_gap(&found))
 }
 
+/// Whether one of them is small, not round, and tips over by so much in a step that it ends on other corners than
+/// it began.
+fn tips(bodies: [&Body; 2], dt: f32) -> bool {
+    let kind = body_flag::SMALL | body_flag::HAS_AXLE;
+    let far = TIPS / dt;
+    let tips = |b: &Body| b.flags & kind == body_flag::SMALL && b.spin.length_sq() > far * far;
+    bodies.into_iter().any(tips)
+}
+
+/// Adds the places that will touch when the step is over. A grain of a few millimetres rolls over several corners
+/// within one, and would sink in until the next step tells of the next one, again and again.
+fn add_what_comes(contact: &mut Contact, shapes: [&Shape; 2], bodies: [&Body; 2], dt: f32) {
+    thread_local! {
+        static LATER: RefCell<(SurfaceContact, Vec<LocalManifold>)> = RefCell::default();
+    }
+    let soon = Soon::after(dt, bodies);
+    let b_in_a = soon.poses[0].seen(&soon.poses[1]);
+    LATER.with_borrow_mut(|(seen, found)| {
+        found.clear();
+        if let Some(surface) = Surface::of(shapes[0]) {
+            seen.clear();
+            on_triangles(
+                &surface,
+                shapes[1],
+                &contact.then,
+                &b_in_a,
+                &soon,
+                seen,
+                found,
+            );
+        } else {
+            let mut one = LocalManifold::default();
+            convex(shapes[0], shapes[1], &b_in_a, &mut Cache::Nothing, &mut one);
+            found.push(one);
+        }
+        for later in found.iter() {
+            let normal = soon.poses[0].way(later.normal);
+            let alike = |m: &&mut Manifold| m.count > 0 && m.normal.dot(normal) > SAME_WAY;
+            if let Some(now) = contact.manifolds_mut().iter_mut().find(alike) {
+                for point in later.points() {
+                    add_later(now, point, &soon, bodies);
+                }
+            }
+        }
+    });
+}
+
+/// Adds a point of later to those of now, or puts it in the place of the highest. Its place on each body is taken
+/// back to where that is now.
+fn add_later(now: &mut Manifold, point: &LocalPoint, soon: &Soon, bodies: [&Body; 2]) {
+    let count = now.count as usize;
+    if now.features[..count].contains(&point.feature) {
+        return;
+    }
+    let at = soon.poses[0].way(point.at) + (soon.poses[0].at - soon.centres[0]);
+    let half = now.normal * (0.5 * point.gap);
+    let back = |i: usize, arm: Vec3| soon.turns[i].transpose().mul_vec3(arm);
+    let first = back(0, at - half);
+    let apart = soon.centres[1] - soon.centres[0];
+    let second = back(1, at + half - apart) + (bodies[1].centre - bodies[0].centre);
+    let gap = (second - first).dot(now.normal);
+    // The arm counts for the one that turns.
+    let whirls = |b: &Body| b.spin.length_sq() * b.outer;
+    let a = if whirls(bodies[1]) > whirls(bodies[0]) {
+        second - now.normal * (0.5 * gap)
+    } else {
+        first + now.normal * (0.5 * gap)
+    };
+    let place = if count < POINTS {
+        now.count += 1;
+        count
+    } else {
+        let higher = |m: usize, i: usize| {
+            if now.points[i].gap > now.points[m].gap {
+                i
+            } else {
+                m
+            }
+        };
+        (1..count).fold(0, higher)
+    };
+    now.points[place] = Point { a, gap };
+    (now.bases[place], now.features[place]) = (gap, point.feature);
+    (now.pushes.last[place], now.pushes.total[place]) = (0.0, 0.0);
+}
+
 fn least_gap(found: &LocalManifold) -> f32 {
     found.points().iter().fold(f32::MAX, |m, p| m.min(p.gap))
+}
+
+/// Where a shape touches a surface once it is where `b_in_a` puts it. In this step it was where `then` does.
+fn on_triangles(
+    surface: &Surface,
+    shape: &Shape,
+    then: &Pose,
+    b_in_a: &Pose,
+    soon: &Soon,
+    seen: &mut SurfaceContact,
+    found: &mut Vec<LocalManifold>,
+) {
+    let middle = middle_of(shape);
+    seen.back = then.point(middle) - b_in_a.point(middle);
+    match shape {
+        Shape::Round(round) => {
+            rolling::on_surface(surface, round, b_in_a, soon.poses[0].turn, seen, found);
+        }
+        _ => surface::collide(surface, shape, b_in_a, seen, found),
+    }
 }
 
 /// The same for a surface and a convex shape. How many manifolds there are is counted here.
@@ -139,22 +257,12 @@ fn on_surface(
     b_in_a: &Pose,
     soon: &Soon,
 ) -> (usize, f32) {
-    // Which triangles touch changes all the time, so an old manifold is known by where it points.
-    const SAME_WAY: f32 = 0.995;
     thread_local! {
         static LISTS: RefCell<(Vec<LocalManifold>, Vec<Manifold>)> = RefCell::default();
     }
     let seen = contact.surface.get_or_insert_default();
-    let middle = middle_of(shape);
-    seen.back = contact.then.point(middle) - b_in_a.point(middle);
     LISTS.with_borrow_mut(|(found, old)| {
-        match shape {
-            Shape::Round(round) => {
-                let turn = soon.poses[0].turn;
-                rolling::on_surface(surface, round, b_in_a, turn, seen, found);
-            }
-            _ => surface::collide(surface, shape, b_in_a, seen, found),
-        }
+        on_triangles(surface, shape, &contact.then, b_in_a, soon, seen, found);
         old.clear();
         old.extend_from_slice(&seen.manifolds);
         seen.manifolds.clear();
@@ -328,7 +436,13 @@ impl Soon {
     /// one only turns, and the second goes on as seen from there.
     fn after(seconds: f32, bodies: [&Body; 2]) -> Self {
         const FARTHEST: f32 = 2.0 * SPECULATIVE;
-        let seconds = seconds.min(FARTHEST / speed(bodies).max(1e-6));
+        // Something small would be through the ground by then.
+        let size = |b: &Body| match b.kind {
+            Kind::Static => f32::MAX,
+            _ => b.outer,
+        };
+        let most = FARTHEST.min(size(bodies[0])).min(size(bodies[1]));
+        let seconds = seconds.min(most / speed(bodies).max(1e-6));
         let apart = (bodies[1].velocity - bodies[0].velocity) * seconds;
         let centres = [bodies[0].centre, bodies[1].centre + apart];
         let turns = bodies.map(|b| turned(Quat::IDENTITY, b.spin * seconds));
