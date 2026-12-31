@@ -11,7 +11,7 @@ use foundation::vec::Vec3;
 use crate::field::{Field, SIDES};
 use crate::net::{AROUND, Hit, NONE, Net, turn};
 use crate::outline::{Corner, Fixed, Frame, Outlines, UNIT};
-use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
+use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TOGETHER, TileData};
 
 /// How the heights have to follow the ground.
 #[derive(Clone, Copy)]
@@ -75,7 +75,7 @@ pub(crate) fn surface(
     let mut data = TileData::default();
     let places = outlines.places(field, frame);
     let mut ground = Ground::new(field, frame, relief, scale);
-    let mut triangles = Vec::new();
+    let (mut triangles, mut all) = (Vec::new(), Vec::new());
     let (mut from, mut base) = (0, 0);
     for (index, shape) in shapes.iter().enumerate() {
         if index == 0 || shapes[index - 1].region != shape.region {
@@ -115,15 +115,38 @@ pub(crate) fn surface(
         triangles.clear();
         ground.follow(&mut net, &outline, &mut triangles);
         data.details.push(Detail {
-            first: data.detail_triangles.len() as u32,
+            first: all.len() as u32,
             count: triangles.len() as u32,
         });
+        if triangles.len() > TOGETHER {
+            by_place(&mut triangles);
+        }
         let places = triangles.iter();
-        data.detail_triangles
-            .extend(places.map(|triangle| triangle.map(|(at, y)| place(at, y))));
+        all.extend(places.map(|triangle| triangle.map(|(at, y)| place(at, y))));
     }
+    data.follow(&all)?;
     join(&mut data, &shapes, &corners, frame, relief);
     Ok(data)
+}
+
+/// Puts triangles that are close to each other one after the other: halves them along the longer
+/// side of where they lie, over and over.
+fn by_place(triangles: &mut [Triangle]) {
+    if triangles.len() <= TOGETHER / 2 {
+        return;
+    }
+    let middle =
+        |triangle: &Triangle, axis: usize| -> i32 { triangle.iter().map(|(at, _)| at[axis]).sum() };
+    let wide = |axis: usize| {
+        let all = triangles.iter().map(|triangle| middle(triangle, axis));
+        all.clone().max().unwrap_or(0) - all.min().unwrap_or(0)
+    };
+    let axis = usize::from(wide(1) > wide(0));
+    // Those that are level stay in their order.
+    triangles.sort_by_key(|triangle| middle(triangle, axis));
+    let (low, high) = triangles.split_at_mut(triangles.len() / 2);
+    by_place(low);
+    by_place(high);
 }
 
 /// Cuts one region into convex polygons. If lines cross, says so and adds the points that
@@ -331,6 +354,7 @@ fn join(
 }
 
 type Point = ([i32; 2], f32);
+type Triangle = [Point; 3];
 
 /// A place where the height of the ground is known.
 #[derive(Clone, Copy)]

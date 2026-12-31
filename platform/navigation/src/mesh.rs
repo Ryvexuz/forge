@@ -12,7 +12,7 @@ use crate::changes::{Changes, News};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
 use crate::survey::Surveyor;
-use crate::tile::{BORDER, ByPoly, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
+use crate::tile::{BORDER, ByPoly, Doors, NO_NEIGHBOR, PolyRef, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
     Volume, usable_point,
@@ -868,52 +868,48 @@ impl NavMesh {
             let Some(&slot) = self.coords.get(&coord) else {
                 continue;
             };
-            let (start, portals) = self.portals_of(slot);
+            let doors = self.doors_of(slot);
             if let Some(tile) = self.slots[slot as usize].tile.as_mut() {
-                tile.portal_start = start;
-                tile.portals = portals;
+                tile.doors = doors;
             }
         }
     }
 
-    fn portals_of(&self, slot: u32) -> (Vec<u32>, Vec<Portal>) {
+    fn doors_of(&self, slot: u32) -> Doors {
+        let mut doors = Doors::default();
         let Some(tile) = self.slots[slot as usize].tile.as_ref() else {
-            return (vec![0], Vec::new());
+            return doors;
         };
-        let mut start = Vec::with_capacity(tile.data.polys.len() + 1);
-        let mut portals = Vec::new();
         for (index, poly) in tile.data.polys.iter().enumerate() {
-            start.push(portals.len() as u32);
+            doors.next();
             for (edge, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
                 if behind == NO_NEIGHBOR {
                     continue;
                 }
-                let (a, b) = tile.edge(index, edge);
                 if behind & BORDER == 0 {
-                    portals.push(Portal {
-                        to: self.reference(slot, usize::from(behind)),
-                        edge: edge as u8,
-                        area: tile.data.polys[usize::from(behind)].area,
-                        right: a,
-                        left: b,
-                    });
+                    let to = self.reference(slot, usize::from(behind));
+                    let area = tile.data.polys[usize::from(behind)].area;
+                    let ends = [poly.corners[edge], poly.corners[(edge + 1) % poly.count()]];
+                    doors.whole(to, edge, area, ends);
                 } else {
-                    self.border_portals(tile, usize::from(behind & 3), edge, (a, b), &mut portals);
+                    let ends = tile.edge(index, edge);
+                    self.border_doors(tile, usize::from(behind & 3), edge, ends, &mut doors);
                 }
             }
         }
-        start.push(portals.len() as u32);
-        (start, portals)
+        doors.next();
+        doors.shrink();
+        doors
     }
 
     /// The ways from one border edge into the tile behind it.
-    fn border_portals(
+    fn border_doors(
         &self,
         tile: &Tile,
         side: usize,
         edge: usize,
         (a, b): (Vec3, Vec3),
-        portals: &mut Vec<Portal>,
+        doors: &mut Doors,
     ) {
         let (dx, dz) = SIDES[side];
         let Some(&slot) = self.coords.get(&(tile.coord.0 + dx, tile.coord.1 + dz)) else {
@@ -956,13 +952,8 @@ impl NavMesh {
                 } else {
                     (high, low)
                 };
-                portals.push(Portal {
-                    to: self.reference(slot, index),
-                    edge: edge as u8,
-                    area: poly.area,
-                    right: at_point(a, b, first),
-                    left: at_point(a, b, second),
-                });
+                let ends = [at_point(a, b, first), at_point(a, b, second)];
+                doors.part(self.reference(slot, index), edge, poly.area, ends);
             }
         }
     }

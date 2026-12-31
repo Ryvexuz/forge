@@ -298,6 +298,10 @@ impl NavMesh {
         if self.poly(start.poly).is_none() {
             return;
         }
+        // As much as most ways need, so that a new search does not grow bit by bit.
+        search.nodes.reserve(64);
+        search.index.reserve(64);
+        search.open.reserve(64);
         let remaining = start.position.distance(goal.position);
         search.nodes.push(Node {
             poly: start.poly,
@@ -484,7 +488,7 @@ impl NavMesh {
     /// The portal from one polygon of a corridor to the next.
     pub(crate) fn portal_between(&self, from: PolyRef, to: PolyRef) -> Option<Portal> {
         let (tile, poly) = self.poly(from)?;
-        tile.portals(poly).iter().copied().find(|p| p.to == to)
+        tile.portals(poly).find(|p| p.to == to)
     }
 
     /// The shortest line from `start` to `end` through the corridor. With
@@ -501,8 +505,9 @@ impl NavMesh {
             link: None,
         };
         let mut points = vec![plain(start)];
-        let mut portals = Vec::new();
-        let mut polys: Vec<PolyRef> = corridor.first().map(|step| step.poly).into_iter().collect();
+        let mut portals = Vec::with_capacity(corridor.len());
+        let mut polys = Vec::with_capacity(corridor.len());
+        polys.extend(corridor.first().map(|step| step.poly));
         let mut from = start;
         for pair in corridor.windows(2) {
             match pair[1].hop {
@@ -569,18 +574,25 @@ impl NavMesh {
         let Some((tile, number)) = self.poly(poly) else {
             return;
         };
-        let detail = tile.data.details[number];
         let start = flat(from);
         let way = flat(to) - start;
         const SLACK: f32 = 1.0e-3;
-        for &[a, b, c] in
-            &tile.data.detail_triangles[detail.first as usize..][..detail.count as usize]
-        {
-            for (p, q) in [(a, b), (b, c), (c, a)] {
+        // Which side of the way the corners of a box are on.
+        let beside = |[low, high]: [Vec2; 2]| {
+            let (middle, half) = ((low + high) * 0.5 - start, (high - low) * 0.5);
+            cross(way, middle).abs() <= half.x * way.y.abs() + half.y * way.x.abs() + SLACK
+        };
+        for corners in tile.ground_in(number, beside) {
+            // Most triangles are on one side of the way as a whole.
+            let sides = corners.map(|at| cross(way, flat(at) - start));
+            if sides.iter().all(|&side| side > SLACK) || sides.iter().all(|&side| side < -SLACK) {
+                continue;
+            }
+            for (i, k) in [(0, 1), (1, 2), (2, 0)] {
+                let (p, q) = (corners[i], corners[k]);
                 let edge = flat(q) - flat(p);
                 let offset = flat(p) - start;
-                // Most edges are on one side of the way as a whole.
-                let (one, two) = (cross(way, offset), cross(way, offset + edge));
+                let (one, two) = (sides[i], sides[k]);
                 if (one > SLACK && two > SLACK) || (one < -SLACK && two < -SLACK) {
                     continue;
                 }
@@ -839,7 +851,7 @@ impl NavMesh {
             let Some((tile, number)) = self.poly(poly) else {
                 continue;
             };
-            let walked = tile.portals(number).iter().map(|p| p.to);
+            let walked = tile.portals(number).map(|p| p.to);
             let linked = self
                 .poly_links
                 .get(&poly)

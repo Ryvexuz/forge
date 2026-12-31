@@ -12,7 +12,7 @@ use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
 use crate::types::{AREA_COUNT, AgentShape, BuildSettings, Error, Link, Method, usable_point};
 
 const MAGIC: &[u8; 4] = b"FGNV";
-const VERSION: u32 = 2;
+const VERSION: u32 = 3;
 const HEADER: usize = 16;
 const DIGEST: usize = 32;
 
@@ -228,7 +228,7 @@ pub(crate) fn write_tile(out: &mut Writer, data: &TileData) {
     out.u32(data.detail_triangles.len() as u32);
     for triangle in &data.detail_triangles {
         for &corner in triangle {
-            out.point(corner);
+            out.u16(corner);
         }
     }
 }
@@ -279,13 +279,22 @@ pub(crate) fn read_tile(input: &mut Reader<'_>) -> Result<TileData, Error> {
         triangles += u64::from(count);
         data.polys.push(poly);
     }
-    let stored = input.count(36)?;
+    if data.vertices.len() > usize::from(u16::MAX) {
+        return Err(Error::Load("too many points in one tile"));
+    }
+    let stored = input.count(6)?;
     if stored as u64 != triangles {
         return Err(Error::Load("the triangles do not add up"));
     }
     for _ in 0..stored {
-        data.detail_triangles
-            .push([input.point()?, input.point()?, input.point()?]);
+        let corners = [input.u16()?, input.u16()?, input.u16()?];
+        if corners
+            .iter()
+            .any(|&at| usize::from(at) >= data.vertices.len())
+        {
+            return Err(Error::Load("a triangle is not usable"));
+        }
+        data.detail_triangles.push(corners);
     }
     Ok(data)
 }

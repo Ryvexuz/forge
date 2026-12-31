@@ -243,7 +243,7 @@ pub(crate) fn build_tile(
         settings.detail_max_error,
     )
     .map_err(|error| error.to_string())?;
-    Ok(convert(&polygons, &detail, grid, (origin_x, origin_z)))
+    convert(&polygons, &detail, grid, (origin_x, origin_z))
 }
 
 /// The surface of a tile whose low corner is at `origin`, by our own stages.
@@ -389,7 +389,7 @@ fn convert(
     detail: &DetailNavmesh,
     grid: &Grid,
     origin: (f32, f32),
-) -> TileData {
+) -> Result<TileData, String> {
     // A voxel's floor is the ground it was filled by, half a voxel up; the
     // detail triangles are one voxel higher still.
     let half = 0.5 * grid.cell_height;
@@ -409,6 +409,7 @@ fn convert(
         vertices,
         ..TileData::default()
     };
+    let mut triangles = Vec::new();
     for index in 0..mesh.polygon_count() {
         let from = &mesh.polygons[index * stride..][..stride];
         let behind = &mesh.polygon_neighbors[index * stride..][..stride];
@@ -448,11 +449,11 @@ fn convert(
         let sub = &detail.meshes[index];
         let points =
             &detail.vertices[sub.base_vertex_index as usize..][..sub.vertex_count as usize];
-        let first = data.detail_triangles.len() as u32;
+        let first = triangles.len() as u32;
         for triangle in
             &detail.triangles[sub.base_triangle_index as usize..][..sub.triangle_count as usize]
         {
-            data.detail_triangles.push(triangle.map(|corner| {
+            triangles.push(triangle.map(|corner| {
                 let at = points[usize::from(corner)];
                 Vec3::new(at.x, at.y - half - grid.cell_height, at.z)
             }));
@@ -462,5 +463,6 @@ fn convert(
             count: sub.triangle_count,
         });
     }
-    data
+    data.follow(&triangles)?;
+    Ok(data)
 }
