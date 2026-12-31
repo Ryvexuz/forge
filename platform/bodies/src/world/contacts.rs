@@ -6,6 +6,7 @@ use crate::contact::flag;
 use crate::events::{Blow, Pair};
 use crate::manifold::{Cache, Manifold};
 use crate::math::Quat;
+use crate::team::Team;
 
 /// The box that a collider needs in the tree: whoever comes that near gets a contact.
 pub(super) fn near(shape: &Shape, pose: &Pose) -> Aabb {
@@ -99,10 +100,10 @@ impl World {
     }
 
     /// Makes contacts for the pairs that are new. Looks at boxes only.
-    pub(super) fn find_pairs(&mut self) {
+    pub(super) fn find_pairs(&mut self, team: &mut Team) {
         let (colliders, bodies) = (&self.colliders, &self.bodies);
         let joints = &self.joints;
-        let pairs = self.broad.pairs(&self.config.pool, |a, b| {
+        let pairs = self.broad.pairs(team, |a, b| {
             let owners = [a, b].map(|c| colliders[c as usize].body);
             wanted(a, b, colliders, bodies) && !held_apart(owners[0], owners[1], bodies, joints)
         });

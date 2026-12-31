@@ -5,8 +5,6 @@
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
-use threads::Pool;
-
 use crate::NONE;
 use crate::axle::Axle;
 use crate::body::{Body, Kind, flag};
@@ -23,6 +21,7 @@ use crate::simd::{Wide, on_widest};
 use crate::solver::{free, free_to_turn, short_way, swing};
 use crate::step::Step;
 use crate::surface::Surface;
+use crate::team::Team;
 use crate::tuning::{SLOP, SWEEP_TURN};
 
 /// How something moves during a step: its centre straight on and evenly, and turning about it.
@@ -614,8 +613,8 @@ impl Sweep {
 }
 
 /// What [`stop_fast`] works on.
-pub struct Stopping<'a> {
-    pub pool: &'a Pool,
+pub struct Stopping<'a, 't> {
+    pub team: &'a mut Team<'t>,
     pub step: &'a Step,
     pub bodies: &'a mut [Body],
     /// Indices of those with [`flag::FAST`].
@@ -645,7 +644,7 @@ pub fn stop_fast<'s>(
     scratch: &'s mut Scratch,
 ) -> &'s [Stop] {
     let Stopping {
-        pool,
+        team,
         step,
         bodies,
         fast,
@@ -665,7 +664,7 @@ pub fn stop_fast<'s>(
         share.stops.clear();
     }
     let seen: &[Body] = bodies;
-    pool.change(shares, 1, |share| {
+    team.change(shares, 1, |share| {
         for &body in &fast[share.from..share.to] {
             let around = Around {
                 bodies: seen,
@@ -1271,7 +1270,9 @@ pub(crate) mod tests {
     use crate::distance::{cores, distance};
     use crate::hull::Hull;
     use crate::surface::{Height, Mesh};
+    use crate::team::with;
     use crate::tree::tests::Dice;
+    use threads::Pool;
 
     #[test]
     fn straight_and_simple() {
@@ -1527,17 +1528,19 @@ pub(crate) mod tests {
 
         fn stop(&mut self, pool: &Pool, fast: &[u32]) -> Vec<Stop> {
             let step = Step::new(1.0 / 60.0, 4, Vec3::Y * -10.0);
-            let stopping = Stopping {
-                pool,
-                step: &step,
-                bodies: &mut self.bodies,
-                fast,
-                colliders: &self.colliders,
-                contacts: &[],
-                joints: &[],
-                broad: &self.broad,
-            };
-            stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
+            with(pool, |team| {
+                let stopping = Stopping {
+                    team,
+                    step: &step,
+                    bodies: &mut self.bodies,
+                    fast,
+                    colliders: &self.colliders,
+                    contacts: &[],
+                    joints: &[],
+                    broad: &self.broad,
+                };
+                stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
+            })
         }
     }
 

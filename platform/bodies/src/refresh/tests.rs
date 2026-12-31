@@ -14,6 +14,7 @@ use crate::math::{Aabb, boxed, outside, unit};
 use crate::shape::{Capsule, Sphere};
 use crate::solver::{Scratch, Solving, solve};
 use crate::step::Step;
+use crate::team::with;
 
 struct Small {
     bodies: Vec<Body>,
@@ -162,16 +163,18 @@ impl Small {
             }
         }
         let step = Step::new(1.0 / 60.0, 4, Vec3::new(0.0, -10.0, 0.0));
-        solve(Solving {
-            joints: &mut [],
-            step: &step,
-            pool: &self.pool,
-            bodies: &mut self.bodies,
-            awake: &awake,
-            resting: &[],
-            contacts: &mut self.contacts,
-            graph: &self.graph,
-            scratch: &mut self.scratch,
+        with(&self.pool, |team| {
+            solve(Solving {
+                joints: &mut [],
+                step: &step,
+                team,
+                bodies: &mut self.bodies,
+                awake: &awake,
+                resting: &[],
+                contacts: &mut self.contacts,
+                graph: &self.graph,
+                scratch: &mut self.scratch,
+            })
         });
     }
 

@@ -1145,16 +1145,18 @@ mod tests {
         let mut scratch = Scratch::default();
         run_with(with, || {
             for _ in 0..8 {
-                solve(Solving {
-                    step: &step,
-                    pool: &pool,
-                    bodies: &mut bodies,
-                    awake: &awake,
-                    resting: &[],
-                    contacts: &mut [],
-                    joints: &mut joints,
-                    graph: &graph,
-                    scratch: &mut scratch,
+                crate::team::with(&pool, |team| {
+                    solve(Solving {
+                        step: &step,
+                        team,
+                        bodies: &mut bodies,
+                        awake: &awake,
+                        resting: &[],
+                        contacts: &mut [],
+                        joints: &mut joints,
+                        graph: &graph,
+                        scratch: &mut scratch,
+                    })
                 });
             }
         });

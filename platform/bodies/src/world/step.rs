@@ -13,10 +13,12 @@ use crate::shared::{each_of, fetch};
 use crate::solver::{self, Solving};
 use crate::step::Step;
 use crate::sweep::{self, Stopping, stop_fast};
+use crate::team::{self, Marks, Team};
 
-/// Contacts and bodies that go to a thread at once.
-const CONTACTS: usize = 32;
+/// Bodies that go to a thread at once.
 const BODIES: usize = 64;
+/// With fewer bodies and contacts, those of the last step, one thread is done before others are awake.
+const MUCH: usize = 256;
 /// In what a contact says about itself: it holds a body on something that cannot be pushed.
 const HOLDS: u8 = 1 << 7;
 /// Bodies of islands that are looked through in one step for whether they fell apart. One island is
@@ -37,6 +39,7 @@ pub(super) struct Scratch {
     alone: Vec<u32>,
     resting: Vec<u32>,
     solver: solver::Scratch,
+    marks: Marks,
     fast: Vec<u32>,
     sweep: sweep::Scratch,
 }
@@ -116,13 +119,10 @@ impl World {
     pub fn step(&mut self, dt: f32) -> Result<(), Error> {
         need(dt.is_finite() && dt > 0.0, "time step")?;
         let pool = self.config.pool.clone();
-        if pool.size() > 1 {
-            // All of it on one of its threads, so that the others need not be called from outside
-            // for each part.
-            pool.run(|| self.advance(dt));
-        } else {
-            self.advance(dt);
-        }
+        let mut marks = std::mem::take(&mut self.scratch.marks);
+        let much = self.awake.len() + self.scratch.contacts.len() >= MUCH;
+        team::together(&pool, much, &mut marks, |team| self.advance(dt, team));
+        self.scratch.marks = marks;
         Ok(())
     }
 
@@ -131,7 +131,7 @@ impl World {
         &self.times
     }
 
-    fn advance(&mut self, dt: f32) {
+    fn advance(&mut self, dt: f32, team: &mut Team) {
         let step = Step::new(dt, self.config.substeps, self.config.gravity);
         self.dt = dt;
         let mut scratch = std::mem::take(&mut self.scratch);
@@ -140,9 +140,9 @@ impl World {
         self.events.append(&mut self.waiting);
 
         self.set_off(dt);
-        self.find_pairs();
+        self.find_pairs(team);
         self.times.pairs = clock.lap();
-        self.collide(dt, &mut scratch);
+        self.collide(dt, team, &mut scratch);
         self.times.collide = clock.lap();
         self.settle(&scratch.contacts, &scratch.changed);
         self.looked();
@@ -154,7 +154,7 @@ impl World {
         scratch.solver.tell(self.contacts.len(), briefs);
         solver::solve(Solving {
             step: &step,
-            pool: &self.config.pool,
+            team,
             bodies: &mut self.bodies,
             awake: &self.awake,
             resting: &scratch.resting,
@@ -167,15 +167,15 @@ impl World {
         self.tell_blows();
         self.break_joints(&step);
         self.times.solve = clock.lap();
-        self.finish(dt, &mut scratch);
+        self.finish(dt, team, &mut scratch);
         self.times.finish = clock.lap();
         // Bullets are stopped by what moves as well, so all others have to be where they end first.
-        self.stop_fast(&step, false, &mut scratch);
+        self.stop_fast(&step, false, team, &mut scratch);
         self.times.sweep = clock.lap();
-        self.move_boxes(&mut scratch);
+        self.move_boxes(team, &mut scratch);
         self.times.boxes = clock.lap();
-        if self.stop_fast(&step, true, &mut scratch) {
-            self.move_boxes(&mut scratch);
+        if self.stop_fast(&step, true, team, &mut scratch) {
+            self.move_boxes(team, &mut scratch);
         }
         self.times.sweep += clock.lap();
         self.fall_asleep(&mut scratch);
@@ -184,46 +184,49 @@ impl World {
     }
 
     /// Finds the points of all awake contacts.
-    fn collide(&mut self, dt: f32, scratch: &mut Scratch) {
+    fn collide(&mut self, dt: f32, team: &mut Team, scratch: &mut Scratch) {
         scratch.contacts.clear();
         scratch.contacts.extend(self.awake_contacts.iter());
         let (colliders, bodies) = (&self.colliders, &self.bodies);
         let substeps = self.config.substeps;
-        each_of(
-            &self.config.pool,
-            &mut self.contacts,
-            &scratch.contacts,
-            &mut scratch.changed,
-            CONTACTS,
-            |one| {
-                for body in one.bodies {
-                    fetch(&bodies[body as usize], 0..1);
-                }
-            },
-            |one| {
-                let pair = one.colliders.map(|c| &colliders[c as usize]);
-                let owners = one.bodies.map(|b| &bodies[b as usize]);
-                let mut changed = roused(one, owners, substeps);
-                refresh(one, pair, owners, dt);
-                if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
-                    changed |= NEWS;
-                }
-                let holds = contact::TOUCHING | contact::FIXED;
-                if one.flags & (holds | contact::SENSOR) == holds {
-                    changed |= HOLDS;
-                }
-                Seen {
-                    brief: solver::brief(one),
-                    changed,
-                }
-            },
-        );
-        self.hide_seams(scratch);
+        // Nobody looks at the trees before the step is nearly over.
+        self.broad.renew(|build| {
+            each_of(
+                team,
+                &mut self.contacts,
+                &scratch.contacts,
+                &mut scratch.changed,
+                Some(build),
+                |one| {
+                    for body in one.bodies {
+                        fetch(&bodies[body as usize], 0..1);
+                    }
+                },
+                |one| {
+                    let pair = one.colliders.map(|c| &colliders[c as usize]);
+                    let owners = one.bodies.map(|b| &bodies[b as usize]);
+                    let mut changed = roused(one, owners, substeps);
+                    refresh(one, pair, owners, dt);
+                    if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
+                        changed |= NEWS;
+                    }
+                    let holds = contact::TOUCHING | contact::FIXED;
+                    if one.flags & (holds | contact::SENSOR) == holds {
+                        changed |= HOLDS;
+                    }
+                    Seen {
+                        brief: solver::brief(one),
+                        changed,
+                    }
+                },
+            )
+        });
+        self.hide_seams(team, scratch);
     }
 
     /// Finds the bodies that lie on several others that cannot be pushed, and takes away what only
     /// seems to stick out between those.
-    fn hide_seams(&mut self, scratch: &mut Scratch) {
+    fn hide_seams(&mut self, team: &mut Team, scratch: &mut Scratch) {
         let on = &mut scratch.left;
         on.clear();
         for (&index, changed) in scratch.contacts.iter().zip(&mut scratch.changed) {
@@ -250,7 +253,7 @@ impl World {
             colliders: &self.colliders,
         };
         let contacts = &self.contacts;
-        self.config.pool.change(on, BODIES, |one| {
+        team.change(on, BODIES, |one| {
             if !hidden::any(&around.bodies[*one as usize], around, contacts) {
                 *one = NONE;
             }
@@ -261,15 +264,15 @@ impl World {
     }
 
     /// Looks at each body once after it moved: does it rest, is it fast, did it leave its boxes?
-    fn finish(&mut self, dt: f32, scratch: &mut Scratch) {
+    fn finish(&mut self, dt: f32, team: &mut Team, scratch: &mut Scratch) {
         let colliders = &self.colliders;
         let (may_sleep, sweep) = (self.config.sleep, self.config.sweep);
         each_of(
-            &self.config.pool,
+            team,
             &mut self.bodies,
             &self.awake,
             &mut scratch.bodies,
-            BODIES,
+            None,
             |_| {},
             |body| {
                 (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
@@ -314,7 +317,13 @@ impl World {
     }
 
     /// Puts back what would have gone through something: bullets, or all others. Says whether it did.
-    fn stop_fast(&mut self, step: &Step, bullets: bool, scratch: &mut Scratch) -> bool {
+    fn stop_fast(
+        &mut self,
+        step: &Step,
+        bullets: bool,
+        team: &mut Team,
+        scratch: &mut Scratch,
+    ) -> bool {
         scratch.fast.clear();
         scratch.fast.extend(self.awake.iter().filter(|&&index| {
             let flags = self.bodies[index as usize].flags;
@@ -325,7 +334,7 @@ impl World {
         }
         let (colliders, joints) = (&self.colliders, &self.joints);
         let stopping = Stopping {
-            pool: &self.config.pool,
+            team,
             step,
             bodies: &mut self.bodies,
             fast: &scratch.fast,
@@ -354,7 +363,7 @@ impl World {
     }
 
     /// New boxes for all that left theirs.
-    fn move_boxes(&mut self, scratch: &mut Scratch) {
+    fn move_boxes(&mut self, team: &mut Team, scratch: &mut Scratch) {
         scratch.left.clear();
         for (&body, finished) in self.awake.iter().zip(&mut scratch.bodies) {
             if std::mem::take(&mut finished.left) {
@@ -366,11 +375,11 @@ impl World {
         scratch.left.sort_unstable();
         let bodies = &self.bodies;
         each_of(
-            &self.config.pool,
+            team,
             &mut self.colliders,
             &scratch.left,
             &mut scratch.done,
-            BODIES,
+            None,
             |collider| fetch(&bodies[collider.body as usize], 0..1),
             |collider| {
                 let pose = &bodies[collider.body as usize].pose;

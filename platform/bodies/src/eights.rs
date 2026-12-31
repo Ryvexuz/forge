@@ -8,11 +8,10 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use threads::Pool;
-
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
 use crate::simd::{Wide, fetch, on_widest};
+use crate::team::Team;
 use crate::tree::{Line, Stack, Tree, within};
 
 /// Up to eight boxes in another one, rounded outwards to steps of a byte.
@@ -261,14 +260,14 @@ impl Eights {
     }
 
     /// Makes it if enough lines were asked for, and again if much has changed since.
-    pub fn think(&mut self, tree: &Tree, pool: &Pool) {
+    pub fn think(&mut self, tree: &Tree, team: &mut Team) {
         let pays = !self.is_there() && *self.asked.get_mut() as usize * PAYS > tree.len();
         if pays && !tree.is_empty() || self.changes > tree.len() {
-            self.make(tree, pool);
+            self.make(tree, team);
         }
     }
 
-    fn make(&mut self, tree: &Tree, pool: &Pool) {
+    fn make(&mut self, tree: &Tree, team: &mut Team) {
         self.nodes.clear();
         self.free.clear();
         self.spots.clear();
@@ -293,7 +292,7 @@ impl Eights {
                 ..Share::default()
             })
             .collect();
-        pool.change(&mut shares, 1, |share| {
+        team.change(&mut shares, 1, |share| {
             let mut left = Vec::from_iter(share.task);
             while let Some(task) = left.pop() {
                 share.open(tree, task, |task| left.push(task));
@@ -595,8 +594,10 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::team::with;
     use crate::tree::Sides;
     use crate::tree::tests::Dice;
+    use threads::Pool;
 
     /// What holds for every node, and that each leaf is there once and inside of all above it.
     fn check(eights: &Eights, there: &[(u32, Aabb)]) {
@@ -662,11 +663,11 @@ mod tests {
                         eights.remove(there.swap_remove(i).0);
                     }
                 }
-                eights.think(&tree, &pool);
+                with(&pool, |team| eights.think(&tree, team));
                 if round == 20 {
                     assert!(!eights.is_there(), "nobody asked");
                     eights.missed(1000);
-                    eights.think(&tree, &pool);
+                    with(&pool, |team| eights.think(&tree, team));
                     assert!(eights.is_there());
                 }
                 if !eights.is_there() {

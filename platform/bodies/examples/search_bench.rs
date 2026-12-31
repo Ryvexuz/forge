@@ -25,6 +25,7 @@ use bodies::query::{Ray, Space};
 use bodies::shape::{Capsule, Shape, Sphere};
 use bodies::surface::Mesh;
 use bodies::sweep::{Sweep, time_of_impact};
+use bodies::team::{Marks, together};
 use bodies::tuning::{BOX_MARGIN, BOX_MARGIN_PART};
 use threads::Pool;
 
@@ -509,12 +510,21 @@ fn pool(threads: usize) -> Pool {
     }
 }
 
+/// Finds the new pairs, wanted or not, and says how many they are.
+fn find(broad: &mut Broad, pool: &Pool, wanted: bool) -> usize {
+    let count = together(pool, true, &mut Marks::default(), |team| {
+        broad.pairs(team, |_, _| wanted).len()
+    });
+    broad.renew(|_| ());
+    count
+}
+
 fn pairs(input: &Input) {
     for threads in [1, 6] {
         let pool = pool(threads);
         let mut space = fill(input);
         let begun = Instant::now();
-        let first = space.broad.pairs(&pool, |_, _| true).len();
+        let first = find(&mut space.broad, &pool, true);
         let first_ms = begun.elapsed().as_secs_f64() * 1e3;
         let mut speeds: Vec<Vec3> = input.falling.iter().map(|f| f.velocity).collect();
         let (mut found, mut left) = (0, 0);
@@ -532,7 +542,7 @@ fn pairs(input: &Input) {
             let begun = Instant::now();
             (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
             let set = begun.elapsed();
-            found += space.broad.pairs(&pool, |_, _| true).len();
+            found += find(&mut space.broad, &pool, true);
             let all = begun.elapsed();
             parts[0].push(set.as_secs_f64());
             parts[1].push((all - set).as_secs_f64());
@@ -550,7 +560,7 @@ fn pairs(input: &Input) {
 
 fn rays(input: &Input) {
     let mut space = fill(input);
-    space.broad.pairs(&Pool::one(), |_, _| false);
+    find(&mut space.broad, &Pool::one(), false);
     // As in a game that asks for so many in each step: from the second step on it is known.
     for &(from, way) in &input.rays {
         black_box(space.space().ray(from, way, 1.0, |_, _| true));
@@ -558,11 +568,11 @@ fn rays(input: &Input) {
     for threads in [1, 6] {
         let (pool, mut broad) = (pool(threads), space.broad.clone());
         let start = Instant::now();
-        broad.pairs(&pool, |_, _| false);
+        find(&mut broad, &pool, false);
         let ms = start.elapsed().as_secs_f64() * 1e3;
         println!("getting ready for rays, {threads} threads: {ms:.3} ms");
     }
-    space.broad.pairs(&Pool::one(), |_, _| false);
+    find(&mut space.broad, &Pool::one(), false);
     let space = space.space();
     let mut hits = 0;
     let mut far = 0.0;
@@ -726,7 +736,7 @@ fn replay(scene: &str, poses: &str) -> Any<()> {
             let kind = if moves { Kind::Dynamic } else { Kind::Static };
             space.add(kind, &shapes[shape], pose(at));
         }
-        space.broad.pairs(&pool, |_, _| true);
+        find(&mut space.broad, &pool, true);
         let mut times = Vec::new();
         let (mut left, mut found) = (0, 0);
         let mut boxes = Vec::new();
@@ -738,7 +748,7 @@ fn replay(scene: &str, poses: &str) -> Any<()> {
             left += boxes.len();
             let begun = Instant::now();
             (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
-            found += space.broad.pairs(&pool, |_, _| true).len();
+            found += find(&mut space.broad, &pool, true);
             times.push(begun.elapsed().as_secs_f64());
         }
         let steps = times.len();

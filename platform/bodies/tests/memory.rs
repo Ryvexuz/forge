@@ -133,14 +133,8 @@ fn a_step_like_the_last_asks_for_no_memory() {
         }
         steps(&mut world, 100);
         let asked = asked_by(&mut world, 128);
-        // Calling a helper of the solver takes three small pieces, and all of them share one. The
-        // queue of a pool asks for 63 places at a time. Nothing depends on how much there is to do.
-        let helpers = threads - 1;
-        let calls = if helpers > 0 {
-            128 * (3 * helpers + 1) + 8
-        } else {
-            0
-        };
+        // A pool that is called from outside asks for 63 places in its queue at a time.
+        let calls = if threads > 1 { 8 } else { 0 };
         assert!(
             asked <= calls,
             "{asked} times on {threads} threads, on hills: {on_hills}"

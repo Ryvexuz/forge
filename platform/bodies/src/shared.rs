@@ -7,7 +7,7 @@
 use std::cell::UnsafeCell;
 use std::marker::PhantomData;
 
-use threads::Pool;
+use crate::team::Team;
 
 /// A slice borrowed for as long as threads share it.
 pub struct Shared<'a, T> {
@@ -124,17 +124,19 @@ pub(crate) fn fetch<T>(thing: &T, lines: std::ops::Range<usize>) {
     let _ = thing;
 }
 
-/// Does `work` with those of `all` that `which` names, side by side, at least `grain` of them on a
-/// thread. What it says about each goes to `out`, in the order of `which`, whose numbers must rise.
+/// So many go to a thread at once, or more.
+const GRAIN: usize = 32;
+
+/// Does `work` with those of `all` that `which` names, side by side, and `beside` meanwhile. What it says about each goes to `out`, in the order of `which`, whose numbers must rise.
 ///
 /// They lie scattered in memory, so each is asked for some time before its turn. A little later `soon`
 /// gets it, to ask for whatever else `work` will look at.
 pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
-    pool: &Pool,
+    team: &mut Team,
     all: &mut [T],
     which: &[u32],
     out: &mut Vec<R>,
-    grain: usize,
+    beside: Option<&mut (dyn FnMut() + Send)>,
     soon: impl Fn(&T) + Sync,
     work: impl Fn(&mut T) -> R + Sync,
 ) {
@@ -144,13 +146,11 @@ pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
     assert!(which.last().is_none_or(|&i| (i as usize) < all.len()));
     let lines = size_of::<T>().div_ceil(64);
     let (all, results) = (Shared::new(all), Shared::new(out));
-    let parts = which.len().div_ceil(grain);
-    let work = |part: usize| {
-        let start = part * grain;
-        let end = which.len().min(start + grain);
-        for at in start..end {
+    team.ranges(which.len(), GRAIN, beside, |range| {
+        let end = range.end;
+        for at in range {
             // SAFETY: the numbers rise and the last is in range, as asserted above, so each is there
-            // and comes once; each place belongs to one part, and parts to one thread. This one looks
+            // and comes once; each place belongs to one range, and ranges to one thread. This one looks
             // at what is still to come only between two pieces of work.
             unsafe {
                 if at + 8 < end {
@@ -162,19 +162,14 @@ pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
                 *results.get_mut(at) = work(all.get_mut(which[at] as usize));
             }
         }
-    };
-    if parts <= 1 {
-        return (0..parts).for_each(work);
-    }
-    assert!(
-        pool.parallel_for(parts, work).is_ok(),
-        "one of them panicked"
-    );
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::team::with;
+    use threads::Pool;
 
     #[test]
     fn those_that_are_named_are_changed_and_no_others() {
@@ -182,18 +177,20 @@ mod tests {
             let mut all: Vec<u32> = (0..1000).collect();
             let which: Vec<u32> = (0..1000).filter(|i| i % 3 == 1).collect();
             let mut out = vec![7; 9];
-            each_of(
-                &pool,
-                &mut all,
-                &which,
-                &mut out,
-                10,
-                |_| {},
-                |one| {
-                    *one += 5000;
-                    *one
-                },
-            );
+            with(&pool, |team| {
+                each_of(
+                    team,
+                    &mut all,
+                    &which,
+                    &mut out,
+                    None,
+                    |_| {},
+                    |one| {
+                        *one += 5000;
+                        *one
+                    },
+                )
+            });
             assert!(out.iter().zip(&which).all(|(&o, &w)| o == w + 5000));
             let changed = all.iter().filter(|&&one| one >= 5000).count();
             assert_eq!(changed, which.len());
@@ -205,11 +202,11 @@ mod tests {
     fn nobody_is_given_to_two_threads() {
         let mut out = Vec::<u8>::new();
         each_of(
-            &Pool::one(),
+            &mut Team::alone(),
             &mut [1, 2],
             &[1, 1],
             &mut out,
-            1,
+            None,
             |_| {},
             |_| 0,
         );

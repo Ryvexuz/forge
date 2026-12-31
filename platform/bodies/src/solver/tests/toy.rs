@@ -1,10 +1,13 @@
 //! A small world for the tests of the solver, with contacts worked out in the plainest way there is.
 
+use threads::Pool;
+
 use super::super::*;
 use crate::body::Kind;
 use crate::contact;
 use crate::manifold::{Cache, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3, outside};
+use crate::team::with;
 use crate::tuning::{RECYCLE_DISTANCE, SPECULATIVE};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -140,22 +143,24 @@ impl Toy {
             }
         }
         let step = Step::new(1.0 / self.per_second, 4, self.gravity);
-        let solving = Solving {
-            step: &step,
-            pool: &self.pool,
-            bodies: &mut self.bodies,
-            awake: &self.awake,
-            resting: &[],
-            contacts: &mut self.contacts,
-            joints: &mut self.joints,
-            graph: &self.graph,
-            scratch: &mut self.scratch,
-        };
-        if self.plain {
-            solve_plainly(solving);
-        } else {
-            solve(solving);
-        }
+        with(&self.pool, |team| {
+            let solving = Solving {
+                step: &step,
+                team,
+                bodies: &mut self.bodies,
+                awake: &self.awake,
+                resting: &[],
+                contacts: &mut self.contacts,
+                joints: &mut self.joints,
+                graph: &self.graph,
+                scratch: &mut self.scratch,
+            };
+            if self.plain {
+                solve_plainly(solving);
+            } else {
+                solve(solving);
+            }
+        });
     }
 
     fn touch(&mut self) {

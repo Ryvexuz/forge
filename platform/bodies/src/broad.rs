@@ -5,13 +5,12 @@
 //! moved, branches are held against each other, and only where one of the two has something in it that
 //! moved. The next trees are built out of the old ones while those are searched.
 
-use threads::Pool;
-
 use crate::body::Kind;
 use crate::eights::Eights;
 use crate::known::{Known, key};
 use crate::math::Aabb;
-use crate::tree::{Line, Node, Stack, Tree};
+use crate::team::Team;
+use crate::tree::{Line, Next, Node, Stack, Tree};
 
 /// Places where two branches are to be held against each other: which trees, and which nodes.
 #[derive(Debug, Clone, Copy)]
@@ -33,8 +32,6 @@ const GRAIN: usize = 64;
 /// …while the roots of two trees are divided until there are about so many, and each of those can be a
 /// lot of work.
 const DIVIDED: usize = 48;
-/// With fewer starts than this, waking other threads takes longer than all there is to do.
-const ALONE: usize = 1000;
 
 const STANDS: usize = 0;
 const ITSELF: usize = 1;
@@ -205,13 +202,13 @@ impl Broad {
     /// last time, that are not tied, and that `keep` wants: the lower number first, in ascending order, each
     /// once. `keep` is asked from several threads. Two that stand are no pair.
     ///
-    /// Makes the trees good again as well.
-    pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
+    /// Then all that moved is forgotten in the tree of what stands. The others need [`Broad::renew`].
+    pub fn pairs(
+        &mut self,
+        team: &mut Team,
+        keep: impl Fn(u32, u32) -> bool + Sync,
+    ) -> &[(u32, u32)] {
         self.begin();
-        // New things that stand are few starts and much work.
-        let alone = self.starts.len() < ALONE && !self.trees[STANDS].has_moved();
-        let (one, all_threads) = (Pool::one(), pool);
-        let pool = if alone { &one } else { pool };
         let Self {
             trees,
             eights,
@@ -221,28 +218,14 @@ impl Broad {
             pairs,
             known,
         } = self;
-        let [stands, itself, pushed] = trees;
-        let ((itself_now, itself_next), (pushed_now, pushed_next)) =
-            (itself.renew(false), pushed.renew(false));
-        let now = [stands.nodes(), itself_now, pushed_now];
-        let renewed = [itself_next.is_some(), pushed_next.is_some()];
-        let build = || {
-            for next in [pushed_next, itself_next].into_iter().flatten() {
-                next.build(pool);
+        team.change(shares, 1, |share| {
+            share.found.clear();
+            for start in &starts[share.from..share.to] {
+                let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
+                hold(a, b, start.nodes, &mut share.found);
             }
-        };
-        let shares = &mut shares[..];
-        let search = || {
-            pool.change(shares, 1, |share| {
-                share.found.clear();
-                for start in &starts[share.from..share.to] {
-                    let [a, b] = start.trees.map(|tree| now[usize::from(tree)]);
-                    hold(a, b, start.nodes, &mut share.found);
-                }
-                sift(&mut share.found, known, &keep);
-            });
-        };
-        pool.join(build, search);
+            sift(&mut share.found, known, &keep);
+        });
         keys.clear();
         for share in &*shares {
             keys.extend_from_slice(&share.found);
@@ -251,14 +234,30 @@ impl Broad {
         pairs.clear();
         pairs.extend(keys.iter().map(|&key| both(key)));
 
-        stands.forget_moves();
-        for (tree, renewed) in [itself, pushed].into_iter().zip(renewed) {
+        trees[STANDS].forget_moves();
+        eights.think(&trees[STANDS], team);
+        pairs
+    }
+
+    /// Makes the trees of what moves good again and forgets what moved. That takes a while on one thread,
+    /// so `during` gets it to do beside something else. Whatever it does not do is done after it.
+    pub fn renew<T>(&mut self, during: impl FnOnce(&mut (dyn FnMut() + Send)) -> T) -> T {
+        let [_, itself, pushed] = &mut self.trees;
+        let mut next = [pushed.renew(false), itself.renew(false)];
+        let renewed = next.each_ref().map(Option::is_some);
+        let mut build = || {
+            for next in &mut next {
+                next.take().into_iter().for_each(Next::build);
+            }
+        };
+        let result = during(&mut build);
+        build();
+        for (tree, renewed) in [pushed, itself].into_iter().zip(renewed) {
             if renewed {
                 tree.take_over();
             }
         }
-        eights.think(&trees[STANDS], all_threads);
-        pairs
+        result
     }
 
     /// What [`Broad::pairs`] found last.
@@ -412,13 +411,25 @@ fn below(leaf: &Node, nodes: &[Node], pair: u32, mut each: impl FnMut(&Node)) {
 mod tests {
     use super::*;
     use crate::math::Vec3;
+    use crate::team::with;
     use crate::tree::tests::Dice;
     use std::collections::BTreeSet;
+    use threads::Pool;
 
     struct Thing {
         kind: Kind,
         leaf: u32,
         area: Aabb,
+    }
+
+    fn pairs(
+        broad: &mut Broad,
+        pool: &Pool,
+        keep: impl Fn(u32, u32) -> bool + Sync + Send,
+    ) -> Vec<(u32, u32)> {
+        let pairs = with(pool, |team| broad.pairs(team, keep).to_vec());
+        broad.renew(|_| ());
+        pairs
     }
 
     const KINDS: [Kind; 3] = [Kind::Static, Kind::Kinematic, Kind::Dynamic];
@@ -447,7 +458,7 @@ mod tests {
                 }));
             }
             for (broad, pool) in broads.iter_mut().zip(&pools) {
-                assert_eq!(broad.pairs(pool, |_, _| true), expected);
+                assert_eq!(pairs(broad, pool, |_, _| true), expected);
             }
             for thing in things.iter_mut().filter(|t| t.kind != Kind::Static) {
                 thing.area = dice.area(25.0);
@@ -515,7 +526,7 @@ mod tests {
             };
             known.retain(|&(a, b)| overlap(a, b));
             let new: Vec<_> = (broads.iter_mut().zip(&pools))
-                .map(|(broad, pool)| broad.pairs(pool, |a, b| !known.contains(&(a, b))).to_vec())
+                .map(|(broad, pool)| pairs(broad, pool, |a, b| !known.contains(&(a, b))))
                 .collect();
             assert!(new[0] == new[1] && new[1] == new[2]);
             assert!(new[0].is_sorted_by(|a, b| a < b), "sorted, and none twice");
@@ -545,11 +556,11 @@ mod tests {
         broad.insert(Kind::Static, area, 7);
         let leaf = broad.insert(Kind::Dynamic, area, 3);
         let pool = Pool::one();
-        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
-        assert!(broad.pairs(&pool, |_, _| true).is_empty());
+        assert_eq!(pairs(&mut broad, &pool, |_, _| true), [(3, 7)]);
+        assert!(pairs(&mut broad, &pool, |_, _| true).is_empty());
         broad.again(leaf);
-        assert!(broad.pairs(&pool, |_, _| false).is_empty());
+        assert!(pairs(&mut broad, &pool, |_, _| false).is_empty());
         broad.again(leaf);
-        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
+        assert_eq!(pairs(&mut broad, &pool, |_, _| true), [(3, 7)]);
     }
 }

@@ -10,15 +10,12 @@ mod many;
 mod moves;
 mod plain;
 mod sym;
-mod team;
 #[cfg(test)]
 mod tests;
 mod wide;
 
 use std::ops::Range;
 use std::time::Instant;
-
-use threads::Pool;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
@@ -28,13 +25,13 @@ use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
 use crate::shared::{Shared, fetch};
 use crate::step::Step;
+use crate::team::Team;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
 pub(crate) use moves::{free, free_to_turn, short_way, swing};
 use plain::Plain;
 use sym::Sym;
-use team::{Lead, Mark};
 pub use wide::brief;
 
 /// A body that was stopped on its way in stands this far off what stopped it, so that it is held but
@@ -65,9 +62,9 @@ const HARD_HIT_SQ: f32 = 0.35 * 0.35;
 const HIT_PUSH_ROUNDS: usize = 3;
 
 /// All that a step needs.
-pub struct Solving<'a> {
+pub struct Solving<'a, 't> {
     pub step: &'a Step,
-    pub pool: &'a Pool,
+    pub team: &'a mut Team<'t>,
     pub bodies: &'a mut [Body],
     /// Indices of bodies; [`Body::awake`] is the place in here.
     pub awake: &'a [u32],
@@ -122,7 +119,6 @@ pub struct Scratch {
     joint_groups: joints::Store,
     overflow: Plain,
     blocks: Vec<Block>,
-    marks: Vec<Mark>,
     times: Times,
 }
 
@@ -243,24 +239,6 @@ enum Stage {
     Bounce,
     Store,
 }
-
-const STAGES: [Stage; 15] = [
-    Stage::Begin,
-    Stage::Drive,
-    Stage::DriveOn,
-    Stage::Advance,
-    Stage::End,
-    Stage::Brief,
-    Stage::Arrange,
-    Stage::Prepare,
-    Stage::Warm,
-    Stage::Push,
-    Stage::PushHit,
-    Stage::Hold,
-    Stage::HoldHit,
-    Stage::Bounce,
-    Stage::Store,
-];
 
 /// Some things that lie next to each other and are done in one go.
 #[derive(Debug, Clone, Copy)]
@@ -632,11 +610,11 @@ struct Plan {
 /// `last_centre` and `last_turn`, and what was pushed in the contacts and joints. Forces and torques
 /// are used up. Boxes, sweeping and sleep are left to the world.
 ///
-/// The result does not depend on how many threads the pool has.
+/// The result does not depend on how many threads there are.
 pub fn solve(solving: Solving) {
     let Solving {
         step,
-        pool,
+        team,
         bodies,
         awake,
         resting,
@@ -661,7 +639,6 @@ pub fn solve(solving: Solving) {
         joint_groups,
         overflow,
         blocks,
-        marks,
         times,
     } = scratch;
     *times = Times::default();
@@ -688,17 +665,7 @@ pub fn solve(solving: Solving) {
     colours.resize_with(OVERFLOW, wide::Colour::default);
     joint_groups.sync(graph, joints, bodies);
 
-    let work: usize = count
-        + (graph.colours().iter())
-            .map(|c| c.contacts.len() + 4 * c.surfaces.len() + 4 * c.joints.len())
-            .sum::<usize>();
-    // Waking others takes longer than doing so little.
-    let helpers = if work < LEAST_SHARED {
-        0
-    } else {
-        (pool.size() - 1).min(MOST_HELPERS)
-    };
-    let most = BLOCKS_EACH * (helpers + 1);
+    let most = BLOCKS_EACH * team.size();
     blocks.clear();
     let mut plan = Plan {
         bodies: cut(blocks, Of::Bodies, 0, count, 32, most),
@@ -731,7 +698,6 @@ pub fn solve(solving: Solving) {
         }
     }
     plan.all = start..blocks.len();
-    marks.resize_with(marks.len().max(blocks.len()), Mark::default);
 
     let mut works = [wide::Work::default(); OVERFLOW];
     let joint_works = joint_groups.works();
@@ -755,27 +721,20 @@ pub fn solve(solving: Solving) {
         blocks,
         world: world_body(),
     };
-    let work = |kind: u8, block: usize| run.block(STAGES[kind as usize], block);
-    team::together(pool, helpers, marks, &work, |lead| {
-        go(lead, &run, &plan, overflow, clock, times);
-    });
+    go(team, &run, &plan, overflow, clock, times);
     for &index in resting {
         places[index as usize] = NONE;
     }
     briefs.clear();
 }
 
-/// Fewer bodies, contacts and joints than this are solved by the thread that asks.
-const LEAST_SHARED: usize = 256;
-/// More threads than this only wait for each other.
-const MOST_HELPERS: usize = 31;
 /// Blocks for each thread, so that who is done early finds something to take over.
 const BLOCKS_EACH: usize = 4;
 
 /// The stages of a step in their order. The overflow is solved by this thread between them, before
 /// the colours, so that everything else has the last word.
 fn go(
-    lead: &mut Lead,
+    team: &mut Team,
     run: &Run,
     plan: &Plan,
     overflow: &mut Plain,
@@ -783,7 +742,9 @@ fn go(
     times: &mut Times,
 ) {
     let step = run.step;
-    let mut stage = |stage: Stage, blocks: &Range<usize>| lead.stage(stage as u8, blocks.clone());
+    let mut stage = |stage: Stage, blocks: &Range<usize>| {
+        team.stage(blocks.clone(), &|block| run.block(stage, block));
+    };
     let last = &run.graph.colours()[OVERFLOW];
     let joints = |stage: Stage| {
         for &joint in &last.joints {

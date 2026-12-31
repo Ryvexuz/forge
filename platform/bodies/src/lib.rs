@@ -36,6 +36,7 @@ pub mod solver;
 pub mod step;
 pub mod surface;
 pub mod sweep;
+pub mod team;
 pub mod tree;
 pub mod tuning;
 pub mod world;
