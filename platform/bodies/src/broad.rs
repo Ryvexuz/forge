@@ -5,12 +5,12 @@
 //! moved, branches are held against each other, and only where one of the two has something in it that
 //! moved. The next trees are built out of the old ones while those are searched.
 
-use threads::Pool;
-
 use crate::body::Kind;
 use crate::eights::Eights;
+use crate::known::{Known, key};
 use crate::math::Aabb;
-use crate::tree::{Line, Node, Stack, Tree};
+use crate::team::Team;
+use crate::tree::{Line, Next, Node, Stack, Tree};
 
 /// Places where two branches are to be held against each other: which trees, and which nodes.
 #[derive(Debug, Clone, Copy)]
@@ -32,8 +32,6 @@ const GRAIN: usize = 64;
 /// …while the roots of two trees are divided until there are about so many, and each of those can be a
 /// lot of work.
 const DIVIDED: usize = 48;
-/// With fewer starts than this, waking other threads takes longer than all there is to do.
-const ALONE: usize = 1000;
 
 const STANDS: usize = 0;
 const ITSELF: usize = 1;
@@ -57,6 +55,7 @@ pub struct Broad {
     shares: Vec<Share>,
     keys: Vec<u64>,
     pairs: Vec<(u32, u32)>,
+    known: Known,
 }
 
 fn leaf(tree: usize, leaf: u32) -> u32 {
@@ -113,17 +112,19 @@ impl Broad {
         }
     }
 
-    /// [`Broad::set`] for many of one kind, which is quicker than one by one.
-    pub fn set_all(&mut self, kind: Kind, all: impl ExactSizeIterator<Item = (u32, Aabb)>) {
-        let own = place(kind);
-        if own == STANDS {
-            return all.for_each(|(leaf, area)| self.set(leaf, area));
+    /// [`Broad::set`] for many, which is quicker than one by one.
+    pub fn set_all(&mut self, all: &[(u32, Aabb)]) {
+        let of = |leaf: u32| split(leaf).0;
+        // Most often all are of one tree.
+        for tree in [PUSHED, ITSELF, STANDS] {
+            let count = all.iter().filter(|&&(leaf, _)| of(leaf) == tree).count();
+            let own = (all.iter()).filter(|&&(leaf, _)| of(leaf) == tree);
+            if tree == STANDS {
+                own.for_each(|&(leaf, area)| self.set(leaf, area));
+            } else {
+                self.trees[tree].enlarge_all(count, own.map(|&(leaf, area)| (split(leaf).1, area)));
+            }
         }
-        self.trees[own].enlarge_all(all.map(|(leaf, area)| {
-            let (tree, leaf) = split(leaf);
-            debug_assert_eq!(tree, own, "all of them are of one kind");
-            (leaf, area)
-        }));
     }
 
     /// Finds the pairs of this collider again the next time, although it did not move: after its filter
@@ -182,18 +183,34 @@ impl Broad {
         None
     }
 
+    /// From now on [`Broad::pairs`] leaves out these two, until [`Broad::untie`].
+    pub fn tie(&mut self, [a, b]: [u32; 2]) {
+        self.known.add(key(a, b));
+    }
+
+    pub fn untie(&mut self, [a, b]: [u32; 2]) {
+        self.known.remove(key(a, b));
+    }
+
+    pub fn tied(&self, [a, b]: [u32; 2]) -> bool {
+        self.known.has(key(a, b))
+    }
+
+    pub fn count_tied(&self) -> usize {
+        self.known.len()
+    }
+
     /// Every pair of colliders whose boxes overlap, of which at least one moved or was added since the
-    /// last time, and that `keep` wants: the lower number first, in ascending order, each once. `keep`
-    /// is asked from several threads, and says no to pairs that are known already. Two that stand are no
-    /// pair.
+    /// last time, that are not tied, and that `keep` wants: the lower number first, in ascending order, each
+    /// once. `keep` is asked from several threads. Two that stand are no pair.
     ///
-    /// Makes the trees good again as well.
-    pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
+    /// Then all that moved is forgotten in the tree of what stands. The others need [`Broad::renew`].
+    pub fn pairs(
+        &mut self,
+        team: &mut Team,
+        keep: impl Fn(u32, u32) -> bool + Sync,
+    ) -> &[(u32, u32)] {
         self.begin();
-        // New things that stand are few starts and much work.
-        let alone = self.starts.len() < ALONE && !self.trees[STANDS].has_moved();
-        let (one, all_threads) = (Pool::one(), pool);
-        let pool = if alone { &one } else { pool };
         let Self {
             trees,
             eights,
@@ -201,45 +218,53 @@ impl Broad {
             shares,
             keys,
             pairs,
+            known,
         } = self;
-        let [stands, itself, pushed] = trees;
-        let ((itself_now, itself_next), (pushed_now, pushed_next)) =
-            (itself.renew(false), pushed.renew(false));
-        let now = [stands.nodes(), itself_now, pushed_now];
-        let renewed = [itself_next.is_some(), pushed_next.is_some()];
-        let build = || {
-            for next in [pushed_next, itself_next].into_iter().flatten() {
-                next.build(pool);
+        team.change(shares, 1, |share| {
+            share.found.clear();
+            for start in &starts[share.from..share.to] {
+                let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
+                hold(a, b, start.nodes, &mut share.found);
             }
-        };
-        let shares = &mut shares[..];
-        let search = || {
-            pool.change(shares, 1, |share| {
-                share.found.clear();
-                for start in &starts[share.from..share.to] {
-                    let [a, b] = start.trees.map(|tree| now[usize::from(tree)]);
-                    hold(a, b, start.nodes, &keep, &mut share.found);
-                }
-            });
-        };
-        pool.join(build, search);
+            sift(&mut share.found, known, &keep);
+        });
         keys.clear();
         for share in &*shares {
             keys.extend_from_slice(&share.found);
         }
         keys.sort_unstable();
         pairs.clear();
-        let both = |key: &u64| ((key >> 32) as u32, *key as u32);
-        pairs.extend(keys.iter().map(both));
+        pairs.extend(keys.iter().map(|&key| both(key)));
 
-        stands.forget_moves();
-        for (tree, renewed) in [itself, pushed].into_iter().zip(renewed) {
+        trees[STANDS].forget_moves();
+        eights.think(&trees[STANDS], team);
+        pairs
+    }
+
+    /// Makes the trees of what moves good again and forgets what moved. That takes a while on one thread,
+    /// so `during` gets it to do beside something else. Whatever it does not do is done after it.
+    pub fn renew<T>(&mut self, during: impl FnOnce(&mut (dyn FnMut() + Send)) -> T) -> T {
+        let [_, itself, pushed] = &mut self.trees;
+        let mut next = [pushed.renew(false), itself.renew(false)];
+        let renewed = next.each_ref().map(Option::is_some);
+        let mut build = || {
+            for next in &mut next {
+                next.take().into_iter().for_each(Next::build);
+            }
+        };
+        let result = during(&mut build);
+        build();
+        for (tree, renewed) in [pushed, itself].into_iter().zip(renewed) {
             if renewed {
                 tree.take_over();
             }
         }
-        eights.think(&trees[STANDS], all_threads);
-        pairs
+        result
+    }
+
+    /// What [`Broad::pairs`] found last.
+    pub fn found(&self) -> &[(u32, u32)] {
+        &self.pairs
     }
 
     /// Finds out where to begin and who does what.
@@ -279,7 +304,6 @@ impl Broad {
             return;
         }
         let first = self.starts.len();
-        let mut next = first;
         let add = |starts: &mut Vec<Start>, x: u32, y: u32| {
             if meet(&a[x as usize], &b[y as usize]) {
                 starts.push(Start {
@@ -289,15 +313,19 @@ impl Broad {
             }
         };
         add(&mut self.starts, 0, 0);
-        while next < self.starts.len() && self.starts.len() - first < DIVIDED {
-            let [x, y] = self.starts[next].nodes;
+        // How many were looked at since the last one that had parts.
+        let mut whole = 0;
+        while (whole + 1..DIVIDED).contains(&(self.starts.len() - first)) {
+            // The one that waits longest is the largest.
+            let start = self.starts.remove(first);
+            let [x, y] = start.nodes;
             let (one, two) = (&a[x as usize], &b[y as usize]);
             if one.is_leaf() || two.is_leaf() {
-                next += 1;
+                self.starts.push(start);
+                whole += 1;
                 continue;
             }
-            // Its four parts instead of it.
-            self.starts.swap_remove(next);
+            whole = 0;
             for i in 0..2 {
                 for j in 0..2 {
                     add(&mut self.starts, one.index() + i, two.index() + j);
@@ -305,6 +333,29 @@ impl Broad {
             }
         }
     }
+}
+
+fn both(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, key as u32)
+}
+
+/// Leaves those that are not known and that `keep` wants.
+fn sift(found: &mut Vec<u64>, known: &Known, keep: impl Fn(u32, u32) -> bool) {
+    /// Far enough ahead for the memory to answer.
+    const AHEAD: usize = 12;
+    let mut kept = 0;
+    for i in 0..found.len() {
+        if let Some(&later) = found.get(i + AHEAD) {
+            known.soon(later);
+        }
+        let key = found[i];
+        let (a, b) = both(key);
+        if !known.has(key) && keep(a, b) {
+            found[kept] = key;
+            kept += 1;
+        }
+    }
+    found.truncate(kept);
 }
 
 /// Whether a pair may be found in there.
@@ -315,23 +366,12 @@ fn meet(a: &Node, b: &Node) -> bool {
 
 /// Finds all pairs of a leaf below one node and a leaf below the other. As every pair of leaves has one
 /// node above both where they part, none is found twice.
-fn hold(
-    a: &[Node],
-    b: &[Node],
-    [x, y]: [u32; 2],
-    keep: &(impl Fn(u32, u32) -> bool + Sync),
-    found: &mut Vec<u64>,
-) {
+fn hold(a: &[Node], b: &[Node], [x, y]: [u32; 2], found: &mut Vec<u64>) {
     let (one, two) = (&a[x as usize], &b[y as usize]);
     if !meet(one, two) {
         return;
     }
-    let mut leaves = |one: &Node, two: &Node| {
-        let (low, high) = (one.item().min(two.item()), one.item().max(two.item()));
-        if keep(low, high) {
-            found.push(u64::from(low) << 32 | u64::from(high));
-        }
-    };
+    let mut leaves = |one: &Node, two: &Node| found.push(key(one.item(), two.item()));
     let mut left = Stack::new([0; 2]);
     let mut visit = |one: &Node, two: &Node, left: &mut Stack<[u32; 2]>| {
         if !meet(one, two) {
@@ -376,13 +416,25 @@ fn below(leaf: &Node, nodes: &[Node], pair: u32, mut each: impl FnMut(&Node)) {
 mod tests {
     use super::*;
     use crate::math::Vec3;
+    use crate::team::with;
     use crate::tree::tests::Dice;
     use std::collections::BTreeSet;
+    use threads::Pool;
 
     struct Thing {
         kind: Kind,
         leaf: u32,
         area: Aabb,
+    }
+
+    fn pairs(
+        broad: &mut Broad,
+        pool: &Pool,
+        keep: impl Fn(u32, u32) -> bool + Sync + Send,
+    ) -> Vec<(u32, u32)> {
+        let pairs = with(pool, |team| broad.pairs(team, keep).to_vec());
+        broad.renew(|_| ());
+        pairs
     }
 
     const KINDS: [Kind; 3] = [Kind::Static, Kind::Kinematic, Kind::Dynamic];
@@ -411,7 +463,7 @@ mod tests {
                 }));
             }
             for (broad, pool) in broads.iter_mut().zip(&pools) {
-                assert_eq!(broad.pairs(pool, |_, _| true), expected);
+                assert_eq!(pairs(broad, pool, |_, _| true), expected);
             }
             for thing in things.iter_mut().filter(|t| t.kind != Kind::Static) {
                 thing.area = dice.area(25.0);
@@ -470,7 +522,7 @@ mod tests {
                 }
             }
             for broad in &mut broads {
-                broad.set_all(Kind::Dynamic, moved.iter().copied());
+                broad.set_all(&moved);
             }
 
             let overlap = |a: u32, b: u32| {
@@ -479,7 +531,7 @@ mod tests {
             };
             known.retain(|&(a, b)| overlap(a, b));
             let new: Vec<_> = (broads.iter_mut().zip(&pools))
-                .map(|(broad, pool)| broad.pairs(pool, |a, b| !known.contains(&(a, b))).to_vec())
+                .map(|(broad, pool)| pairs(broad, pool, |a, b| !known.contains(&(a, b))))
                 .collect();
             assert!(new[0] == new[1] && new[1] == new[2]);
             assert!(new[0].is_sorted_by(|a, b| a < b), "sorted, and none twice");
@@ -509,11 +561,11 @@ mod tests {
         broad.insert(Kind::Static, area, 7);
         let leaf = broad.insert(Kind::Dynamic, area, 3);
         let pool = Pool::one();
-        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
-        assert!(broad.pairs(&pool, |_, _| true).is_empty());
+        assert_eq!(pairs(&mut broad, &pool, |_, _| true), [(3, 7)]);
+        assert!(pairs(&mut broad, &pool, |_, _| true).is_empty());
         broad.again(leaf);
-        assert!(broad.pairs(&pool, |_, _| false).is_empty());
+        assert!(pairs(&mut broad, &pool, |_, _| false).is_empty());
         broad.again(leaf);
-        assert_eq!(broad.pairs(&pool, |_, _| true), &[(3, 7)]);
+        assert_eq!(pairs(&mut broad, &pool, |_, _| true), [(3, 7)]);
     }
 }

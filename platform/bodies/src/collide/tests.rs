@@ -725,3 +725,92 @@ fn every_processor_finds_the_same_points() {
         }
     }
 }
+
+/// The same on triangles: many small ones, and at the end of the ground.
+#[test]
+fn what_tips_over_an_edge_on_triangles_is_noticed() {
+    use crate::contact::SurfaceContact;
+    use crate::surface::{Mesh, Surface, collide};
+    let mut dice = Dice::new(22);
+    let shapes: Vec<Shape> = (odd_hulls().into_iter())
+        .chain([cube(0.5, 0.3, 0.8)])
+        .collect();
+    let (mut worst, mut deep) = ([0f32; 2], 0);
+    for (which, cell) in [0.2f32, 1.5].into_iter().enumerate() {
+        let n = 8u32;
+        let height = |i: u32, j: u32| 0.25 * cell * ((i * 7 + j * 5) % 4) as f32;
+        let places: Vec<Vec3> = (0..=n * (n + 2))
+            .map(|k| (k / (n + 1), k % (n + 1)))
+            .map(|(i, j)| {
+                Vec3::new(
+                    (i as f32 - 4.0) * cell,
+                    height(i, j),
+                    (j as f32 - 4.0) * cell,
+                )
+            })
+            .collect();
+        let mut triangles = Vec::new();
+        for i in 0..n {
+            for j in 0..n {
+                let k = i * (n + 1) + j;
+                triangles.extend([[k, k + 1, k + n + 1], [k + 1, k + n + 2, k + n + 1]]);
+            }
+        }
+        let shape = Shape::Mesh {
+            mesh: std::sync::Arc::new(Mesh::new(&places, &triangles).unwrap()),
+            scale: Vec3::ONE,
+        };
+        let surface = Surface::of(&shape).unwrap();
+        for hull in &shapes {
+            for _ in 0..60 {
+                let look = |pose: &Pose, seen: &mut SurfaceContact| {
+                    let mut out = Vec::new();
+                    collide(&surface, hull, pose, seen, &mut out);
+                    let gaps = out
+                        .iter()
+                        .flat_map(|m| m.points().iter().map(|p| p.gap).collect::<Vec<_>>());
+                    let least = gaps.fold(SPECULATIVE, f32::min);
+                    (
+                        least,
+                        out.first().and_then(|m| m.points().first().map(|p| p.at)),
+                    )
+                };
+                let mut pose = Pose::new(Vec3::ZERO, dice.turn());
+                let side = dice.way() * (4.0 * cell);
+                let (mut near, mut far) = (-1.0, 4.0);
+                for _ in 0..16 {
+                    let middle = 0.5 * (near + far);
+                    pose.at = Vec3::new(side.x, middle, side.z);
+                    if look(&pose, &mut SurfaceContact::default()).0 < -0.002 {
+                        near = middle;
+                    } else {
+                        far = middle;
+                    }
+                }
+                pose.at.y = near;
+                let mut seen = SurfaceContact::default();
+                let Some(pivot) = look(&pose, &mut seen).1 else {
+                    continue;
+                };
+                let spin = dice.way() * 0.02;
+                for _ in 0..40 {
+                    let turn = crate::math::turned(Quat::IDENTITY, spin);
+                    pose.at = pivot + turn.rotate_vec(pose.at - pivot);
+                    pose.turn = crate::math::unit(turn * pose.turn);
+                    let known = look(&pose, &mut seen).0;
+                    let anew = look(&pose, &mut SurfaceContact::default()).0;
+                    if anew < -SLOP {
+                        deep += 1;
+                        worst[which] = worst[which].max(known - anew);
+                    }
+                }
+            }
+        }
+    }
+    println!("{deep} deep, missed at most {worst:?} m");
+    // 0.077 if only the points on the triangle count.
+    assert!(
+        deep > 5000 && worst[0].max(worst[1]) < 0.045,
+        "{deep} {worst:?}"
+    );
+}

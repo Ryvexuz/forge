@@ -1,9 +1,8 @@
 //! Bodies come, go, touch, sleep and wake.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::{BodyId, Kind, flag};
 use bodies::collider::Filter;
 use bodies::events::Event;
@@ -11,7 +10,6 @@ use bodies::hull::Hull;
 use bodies::math::{Pose, Vec3, quat_from_axis_angle};
 use bodies::shape::Shape;
 use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
-use common::*;
 
 fn asleep(world: &World, body: BodyId) -> bool {
     !world.body(body).expect("it is there").is_awake()

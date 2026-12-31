@@ -7,6 +7,7 @@ mod bench;
 use super::{Config, World};
 use crate::simd::{With, has_avx2, run_with};
 use bench::scene::{SCENES, Scene};
+use threads::Pool;
 
 fn after(scene: &Scene, with: With, steps: usize) -> World {
     run_with(with, || {
@@ -24,7 +25,12 @@ fn a_scene_is_the_same_with_any_instructions() {
     if !has_avx2() {
         println!("this processor has no AVX2, so there is less to compare");
     }
-    for name in SCENES.into_iter().filter(|&name| name != "vehicle") {
+    let names: Vec<_> = SCENES
+        .into_iter()
+        .filter(|&name| name != "vehicle")
+        .collect();
+    Pool::new(6).each(names.len(), |i| {
+        let name = names[i];
         let scene = Scene::build(name).expect("a scene");
         let widest = after(&scene, With::Widest, 60);
         for with in [With::Less, With::None] {
@@ -38,5 +44,5 @@ fn a_scene_is_the_same_with_any_instructions() {
                 assert_eq!(of(one), of(two), "{name} with {with:?}");
             }
         }
-    }
+    });
 }

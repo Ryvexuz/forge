@@ -5,8 +5,6 @@
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
-use threads::Pool;
-
 use crate::NONE;
 use crate::axle::Axle;
 use crate::body::{Body, Kind, flag};
@@ -23,6 +21,7 @@ use crate::simd::{Wide, on_widest};
 use crate::solver::{free, free_to_turn, short_way, swing};
 use crate::step::Step;
 use crate::surface::Surface;
+use crate::team::Team;
 use crate::tuning::{SLOP, SWEEP_TURN};
 
 /// How something moves during a step: its centre straight on and evenly, and turning about it.
@@ -99,7 +98,7 @@ impl Way {
         let round = match body.axle {
             Axle::None => false,
             Axle::Sides(_) => far,
-            Axle::Ball | Axle::Round(_) => true,
+            Axle::Ball | Axle::Round(_) | Axle::Balls(_) => true,
         };
         if round && let Some(axle) = body.axle.way() {
             let swings = swing(first.rotate_vec(axle), turn);
@@ -614,8 +613,8 @@ impl Sweep {
 }
 
 /// What [`stop_fast`] works on.
-pub struct Stopping<'a> {
-    pub pool: &'a Pool,
+pub struct Stopping<'a, 't> {
+    pub team: &'a mut Team<'t>,
     pub step: &'a Step,
     pub bodies: &'a mut [Body],
     /// Indices of those with [`flag::FAST`].
@@ -645,7 +644,7 @@ pub fn stop_fast<'s>(
     scratch: &'s mut Scratch,
 ) -> &'s [Stop] {
     let Stopping {
-        pool,
+        team,
         step,
         bodies,
         fast,
@@ -665,7 +664,7 @@ pub fn stop_fast<'s>(
         share.stops.clear();
     }
     let seen: &[Body] = bodies;
-    pool.change(shares, 1, |share| {
+    team.change(shares, 1, |share| {
         for &body in &fast[share.from..share.to] {
             let around = Around {
                 bodies: seen,
@@ -1137,8 +1136,9 @@ impl<'a> Mover<'a> {
                 let ends = [own.point(self.middle.into()), own.point(corner)];
                 behind(other, ends.map(|p| there.point_in(p)))
             };
-            let limit = (POKES - f64::from(self.cloud.radius)).max(0.0);
-            let limit = deep(0.0).map_or(limit, |deep| deep.0.max(limit));
+            let least = (POKES - f64::from(self.cloud.radius)).max(0.0);
+            // What is deep in already must not get deeper. Few are, so it is only asked when it matters.
+            let mut limit = None;
             let most = f64::from(first.map_or(most, |hit| hit.part));
             // What goes in through one triangle may be behind the next by the end, so with those somebody
             // looks on the way too. What only slides and sinks a little into the ground is for contacts,
@@ -1148,18 +1148,23 @@ impl<'a> Mover<'a> {
             let begins = self.path.at(0.0).point(corner);
             let too_deep = (1..=looks).find_map(|i| {
                 let part = most * f64::from(i) / f64::from(looks);
-                let (deep, normal) = deep(part).filter(|deep| deep.0 > limit)?;
+                let (now, normal) = deep(part).filter(|deep| deep.0 > least)?;
+                let limit =
+                    *limit.get_or_insert_with(|| deep(0.0).map_or(least, |deep| deep.0.max(least)));
+                if now <= limit {
+                    return None;
+                }
                 let (end, up) = (self.path.at(part).point(corner), there.way(normal));
-                let face = end + up * deep;
+                let face = end + up * now;
                 let counts = if sheet {
                     let way = end - begins;
                     (spins && i == looks) || -way.dot(up) > GRAZES * way.length()
                 } else {
-                    spins || deep > deepest(other, &there, face, up) + limit
+                    spins || now > deepest(other, &there, face, up) + limit
                 };
-                counts.then_some((part, face, up, normal))
+                counts.then_some((part, face, up, normal, limit))
             });
-            let Some((then, face, up, mut normal)) = too_deep else {
+            let Some((then, face, up, mut normal, limit)) = too_deep else {
                 continue;
             };
             // It may have gone in through the triangle next to this one, so the face counts as if it
@@ -1216,6 +1221,8 @@ impl<'a> Mover<'a> {
         }
         let there = place.at(0.0);
         let begins = self.path.at(0.0);
+        // When the step began. Contacts know nothing of a corner that came near in an earlier part.
+        let began = Path::from(&self.way.part(0)).at(0.0);
         // What stays in front of a plane before the other does not go in.
         let (face, up) = if other.count() == 3 {
             let [a, b, c] = [0, 1, 2].map(|i| there.point(other.point(i)));
@@ -1235,7 +1242,7 @@ impl<'a> Mover<'a> {
         for i in 0..self.cloud.count() {
             let corner = self.cloud.point(i as u8);
             let in_front = |p: Place| (p.point(corner) - face).dot(up) - radii;
-            if in_front(begins) <= 1.5 * slop
+            if in_front(began) <= 1.5 * slop
                 || self.ends().all(|end| in_front(end) > -self.little())
             {
                 continue;
@@ -1245,7 +1252,7 @@ impl<'a> Mover<'a> {
             let most = first.map_or(most, |hit| hit.part);
             let hit = meet(other, place, &ball, &self.path, most.into(), gap);
             let stops = |hit: &Impact| {
-                hit.part > 0.0
+                (hit.part > 0.0 || self.part > 0)
                     && !self.goes_on(hit, other, &there)
                     && !self.is_hidden(hit, other, &there)
             };
@@ -1263,7 +1270,9 @@ pub(crate) mod tests {
     use crate::distance::{cores, distance};
     use crate::hull::Hull;
     use crate::surface::{Height, Mesh};
+    use crate::team::with;
     use crate::tree::tests::Dice;
+    use threads::Pool;
 
     #[test]
     fn straight_and_simple() {
@@ -1519,17 +1528,19 @@ pub(crate) mod tests {
 
         fn stop(&mut self, pool: &Pool, fast: &[u32]) -> Vec<Stop> {
             let step = Step::new(1.0 / 60.0, 4, Vec3::Y * -10.0);
-            let stopping = Stopping {
-                pool,
-                step: &step,
-                bodies: &mut self.bodies,
-                fast,
-                colliders: &self.colliders,
-                contacts: &[],
-                joints: &[],
-                broad: &self.broad,
-            };
-            stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
+            with(pool, |team| {
+                let stopping = Stopping {
+                    team,
+                    step: &step,
+                    bodies: &mut self.bodies,
+                    fast,
+                    colliders: &self.colliders,
+                    contacts: &[],
+                    joints: &[],
+                    broad: &self.broad,
+                };
+                stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
+            })
         }
     }
 

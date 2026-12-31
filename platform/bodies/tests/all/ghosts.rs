@@ -4,11 +4,10 @@
 //! After `shared/ghost_collisions.c` and `benchmark/ghost_scan.c` (MIT, © Erin Catto). Its bodies there
 //! can do without contacts before they touch, which it uses for the chamfers; ours always have them.
 
-mod common;
-
 use std::f32::consts::PI;
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::BodyId;
 use bodies::collider::Material;
 use bodies::hull::Hull;
@@ -16,7 +15,6 @@ use bodies::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle};
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::{Height, Mesh};
 use bodies::world::{NewBody, NewCollider, World};
-use common::*;
 use threads::Pool;
 
 const CELL: f32 = 0.25;

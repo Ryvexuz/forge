@@ -1,10 +1,9 @@
 //! Meshes and ground in the whole engine: that they carry, and that nobody trips over an edge that is
 //! not there.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Material;
 use bodies::events::Event;
@@ -13,7 +12,6 @@ use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::{Height, Mesh};
 use bodies::world::{NewBody, NewCollider, World};
-use common::*;
 use threads::Pool;
 
 const SLIDES: Material = Material {

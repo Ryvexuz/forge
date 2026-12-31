@@ -1,10 +1,9 @@
 //! What spins fast: it rolls as fast as it falls, goes through nothing, and gets no energy from
 //! nowhere.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::{BodyId, flag};
 use bodies::collider::Material;
 use bodies::hull::Hull;
@@ -14,7 +13,6 @@ use bodies::round::Round;
 use bodies::shape::Shape;
 use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, World};
-use common::*;
 
 /// From along y to along z.
 fn on_its_side() -> Pose {

@@ -10,6 +10,9 @@ pub const SPECULATIVE: f32 = 4.0 * SLOP;
 pub const SURFACE_REST: f32 = SLOP;
 /// A contact is not worked out anew while its bodies moved less than this against each other…
 pub const RECYCLE_DISTANCE: f32 = 10.0 * SLOP;
+/// …or than this if both are slow, as only the points that it has are followed. What creeps on for
+/// centimetres would lie down without knowing how deep it is in something, and never get out.
+pub const RECYCLE_SLOW: f32 = 2.0 * SLOP;
 /// …and turned less than 10°: the square of the cosine of half of it.
 pub const RECYCLE_TURN: f32 = 0.992_403_9;
 /// Most that boxes in the tree are larger than what is in them.
@@ -46,6 +49,10 @@ pub const SWEEP_TURN: f32 = 0.25 * std::f32::consts::PI;
 pub const MOST_SPEED: f32 = 400.0;
 /// Slower impacts than this do not bounce.
 pub const BOUNCE_SPEED: f32 = 1.0;
+/// Slow is what moves less than so many times the speed below which it sleeps. With less, pushing apart
+/// what was found to be deep would make it fast again, it would sink back unseen, and so on: of
+/// 192 heaps eight took more than ten seconds to rest, instead of one.
+pub const SLOW: f32 = 8.0;
 /// What rests while others of its heap move gets up once a contact pushes it this much differently from
 /// when it lay down: as a part of what would give it the speed below which it sleeps.
 pub const REST_LOAD: f32 = 0.5;

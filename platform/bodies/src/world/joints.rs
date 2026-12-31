@@ -267,9 +267,13 @@ fn joint_collides(joint: &Joint) -> bool {
     joint.collide || joint.bodies.contains(&NONE)
 }
 
-/// Whether a joint keeps two bodies from colliding.
-pub(super) fn held_apart(a: u32, b: u32, bodies: &[Body], joints: &[Joint]) -> bool {
-    let [one, two] = [a, b].map(|body| &bodies[body as usize].joints);
+/// Whether two bodies do not collide because of a joint, or because they pass through each other.
+pub(super) fn apart(a: u32, b: u32, bodies: &[Body], joints: &[Joint], passing: &Passing) -> bool {
+    let [one, two] = [a, b].map(|body| &bodies[body as usize]);
+    if one.flags & two.flags & flag::PASSES != 0 && passing.has(a, b) {
+        return true;
+    }
+    let (one, two) = (&one.joints, &two.joints);
     let fewer = if one.len() < two.len() { one } else { two };
     fewer.iter().any(|&joint| {
         let joint = &joints[joint as usize];

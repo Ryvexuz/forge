@@ -25,6 +25,7 @@ use bodies::query::{Ray, Space};
 use bodies::shape::{Capsule, Shape, Sphere};
 use bodies::surface::Mesh;
 use bodies::sweep::{Sweep, time_of_impact};
+use bodies::team::{Marks, together};
 use bodies::tuning::{BOX_MARGIN, BOX_MARGIN_PART};
 use threads::Pool;
 
@@ -509,17 +510,28 @@ fn pool(threads: usize) -> Pool {
     }
 }
 
+/// Finds the new pairs, wanted or not, and says how many they are and how many seconds the trees took
+/// after that. In a step of the world one thread builds them while the others look at contacts.
+fn find(broad: &mut Broad, pool: &Pool, wanted: bool) -> (usize, f64) {
+    let count = together(pool, true, &mut Marks::default(), |team| {
+        broad.pairs(team, |_, _| wanted).len()
+    });
+    let begun = Instant::now();
+    broad.renew(|_| ());
+    (count, begun.elapsed().as_secs_f64())
+}
+
 fn pairs(input: &Input) {
     for threads in [1, 6] {
         let pool = pool(threads);
         let mut space = fill(input);
         let begun = Instant::now();
-        let first = space.broad.pairs(&pool, |_, _| true).len();
+        let (first, _) = find(&mut space.broad, &pool, true);
         let first_ms = begun.elapsed().as_secs_f64() * 1e3;
         let mut speeds: Vec<Vec3> = input.falling.iter().map(|f| f.velocity).collect();
         let (mut found, mut left) = (0, 0);
         let mut boxes = Vec::new();
-        let mut parts = [const { Vec::new() }; 3];
+        let mut parts = [const { Vec::new() }; 4];
         for _ in 0..STEPS {
             boxes.clear();
             for (body, speed) in space.bodies[STANDING..].iter_mut().zip(&mut speeds) {
@@ -530,18 +542,20 @@ fn pairs(input: &Input) {
             }
             left += boxes.len();
             let begun = Instant::now();
-            (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
+            (space.broad).set_all(&boxes);
             let set = begun.elapsed();
-            found += space.broad.pairs(&pool, |_, _| true).len();
+            let (new, trees) = find(&mut space.broad, &pool, true);
             let all = begun.elapsed();
+            found += new;
             parts[0].push(set.as_secs_f64());
-            parts[1].push((all - set).as_secs_f64());
-            parts[2].push(all.as_secs_f64());
+            parts[1].push((all - set).as_secs_f64() - trees);
+            parts[2].push(trees);
+            parts[3].push(all.as_secs_f64());
         }
-        let [set, pairs, all] = parts.map(|times| best_and_middle(times, 1e-3));
+        let [set, pairs, trees, all] = parts.map(|times| best_and_middle(times, 1e-3));
         println!(
             "pairs, {threads} threads: first {first_ms:.2} ms ({first} pairs); a step {all} ms \
-             (boxes {set}, pairs {pairs}); {} left their box and {} pairs in a step",
+             (boxes {set}, pairs {pairs}, trees {trees}); {} left their box and {} pairs in a step",
             left / STEPS,
             found / STEPS
         );
@@ -550,7 +564,7 @@ fn pairs(input: &Input) {
 
 fn rays(input: &Input) {
     let mut space = fill(input);
-    space.broad.pairs(&Pool::one(), |_, _| false);
+    find(&mut space.broad, &Pool::one(), false);
     // As in a game that asks for so many in each step: from the second step on it is known.
     for &(from, way) in &input.rays {
         black_box(space.space().ray(from, way, 1.0, |_, _| true));
@@ -558,11 +572,11 @@ fn rays(input: &Input) {
     for threads in [1, 6] {
         let (pool, mut broad) = (pool(threads), space.broad.clone());
         let start = Instant::now();
-        broad.pairs(&pool, |_, _| false);
+        find(&mut broad, &pool, false);
         let ms = start.elapsed().as_secs_f64() * 1e3;
         println!("getting ready for rays, {threads} threads: {ms:.3} ms");
     }
-    space.broad.pairs(&Pool::one(), |_, _| false);
+    find(&mut space.broad, &Pool::one(), false);
     let space = space.space();
     let mut hits = 0;
     let mut far = 0.0;
@@ -726,7 +740,7 @@ fn replay(scene: &str, poses: &str) -> Any<()> {
             let kind = if moves { Kind::Dynamic } else { Kind::Static };
             space.add(kind, &shapes[shape], pose(at));
         }
-        space.broad.pairs(&pool, |_, _| true);
+        find(&mut space.broad, &pool, true);
         let mut times = Vec::new();
         let (mut left, mut found) = (0, 0);
         let mut boxes = Vec::new();
@@ -737,8 +751,8 @@ fn replay(scene: &str, poses: &str) -> Any<()> {
             }
             left += boxes.len();
             let begun = Instant::now();
-            (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
-            found += space.broad.pairs(&pool, |_, _| true).len();
+            (space.broad).set_all(&boxes);
+            found += find(&mut space.broad, &pool, true).0;
             times.push(begun.elapsed().as_secs_f64());
         }
         let steps = times.len();

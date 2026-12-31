@@ -15,7 +15,10 @@
 #[allow(unused_imports)] // Named in a comment.
 use super::plain::Plain;
 use super::sym::SMALLEST;
-use super::{ALIKE, Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
+use super::{
+    ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
+    fetch,
+};
 use std::ops::Range;
 
 use crate::NONE;
@@ -204,6 +207,9 @@ pub struct Touch {
     twists: [Eight; 3],
     /// See [`Pushes::met`].
     met: Eight,
+    /// How far what the points want may differ for them to share a push, see [`ALIKE`]. Zero between loose
+    /// bodies that did not meet hard, so that they share none.
+    alike: Eight,
     /// The most points that a lane has.
     count: u32,
 }
@@ -240,14 +246,16 @@ pub struct Fly {
 
 /// A manifold of something round, or of something that turns far in a substep.
 ///
-/// The arm of a point does not turn with a round body about its axle, only the part of it that goes
-/// along the axle swings with that.
+/// The arm of a point does not turn with a round body about its axle, it only swings with the axle: see
+/// [`swung`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Turning {
     /// Of both bodies, when the step began; zero for a ball.
     axles: [Eight3; 2],
     /// Which bodies are round, as bits.
     are: [Eight; 2],
+    /// How much of an arm along the normal does not swing with the axle, see [`super::many::Tumble::core`].
+    cores: [Eight; 2],
     /// Where the middle was when the step began. [`Touch::middle`] has it where it is halfway.
     middle: Eight3,
     // The rest is there once the arms are worked out anew: how everything was when the step began.
@@ -574,13 +582,6 @@ struct Both<W> {
 }
 
 impl<W: Wide> Both<W> {
-    /// How far what the points of a contact want may differ for them to share a push, see [`ALIKE`].
-    #[inline(always)]
-    fn alike(&self) -> W {
-        let fixed = self.a.mass.min(self.b.mass).at_most(W::zero());
-        fixed.pick(W::all(f32::MAX), W::all(ALIKE))
-    }
-
     /// # Safety
     /// Nobody changes the bodies of `head` meanwhile.
     #[inline(always)]
@@ -776,9 +777,9 @@ fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N
     any.and(alike).and(step.max(min_cur.neg()))
 }
 
-/// Pushes at the first `N` points: first extracts the exact shared symmetric push across all active
-/// points so flat high-speed landings reach exact zero residual with bit-identical corners, then
-/// solves any asymmetric residual with a single Gauss-Seidel sweep.
+/// Pushes at the first `N` points, one after the other. Where [`Touch::alike`] allows it they first share
+/// what all of them want, so that corners which are alike get the same to the last bit and what lands flat
+/// stays flat.
 /// The new push of each is `most - part * speed`, not below zero; `limits` are these two for each.
 /// The result is the push and the turns that the bodies get from all of them, and the new pushes.
 ///
@@ -809,30 +810,31 @@ fn push_points<W: Wide, const N: usize>(
     let one = W::all(1.0);
     let half = W::all(0.5);
     let k: [W; PAIRS] = std::array::from_fn(|i| pairs[i].get());
-    let mut active = [zero; N];
-    let mut off = [zero; N];
-    let mut c_each = [zero; N];
-    for j in 0..N {
-        active[j] = zero.less(limits[1][j]);
-        off[j] = row_off::<W, N>(&k, j);
-        let denom = one.add(limits[1][j].mul(off[j])).max(half);
-        let d = limits[0][j]
-            .sub(limits[1][j].mul(speeds[j]))
-            .max(zero)
-            .sub(olds[j]);
-        c_each[j] = d.div(denom);
+    let mut bases = olds;
+    if zero.less(alike).bits() != 0 {
+        let (mut active, mut off, mut wants) = ([zero; N], [zero; N], [zero; N]);
+        for j in 0..N {
+            active[j] = zero.less(limits[1][j]);
+            off[j] = row_off::<W, N>(&k, j);
+            let denom = one.add(limits[1][j].mul(off[j])).max(half);
+            let new = limits[0][j].sub(limits[1][j].mul(speeds[j])).max(zero);
+            wants[j] = new.sub(olds[j]).div(denom);
+        }
+        let common = common_step(&wants, &olds, &active, alike);
+        for j in 0..N {
+            bases[j] = olds[j].add(active[j].and(common));
+            speeds[j] = speeds[j].add(common.mul(off[j]));
+        }
     }
-    let common = common_step(&c_each, &olds, &active, alike);
 
     let (mut news, mut delta, mut more) = ([zero; N], [zero; N], [zero; N]);
     for j in 0..N {
-        let base = olds[j].add(active[j].and(common));
-        let mut speed = speeds[j].add(common.mul(off[j]));
+        let mut speed = speeds[j];
         for i in 0..j {
             speed = speed.add(k[j * (j - 1) / 2 + i].mul(delta[i]));
         }
         let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
-        delta[j] = new.sub(base);
+        delta[j] = new.sub(bases[j]);
         more[j] = new.sub(olds[j]);
         news[j] = new;
         spots[j].push.set(new);
@@ -871,14 +873,21 @@ impl<W: Wide> Shift<W> {
         let mut between = touch.between.get();
         let (mut na, mut nb) = (a.turn_back(normal) - normal, b.turn_back(normal) - normal);
         let mut middle = frame.middle[0];
+        let mut upright = W::zero();
         if let Some(turning) = turning {
-            (na, nb) = (turning.swinging(0, na), turning.swinging(1, nb));
+            (na, nb) = (
+                turning.swinging(0, normal, na, a),
+                turning.swinging(1, normal, nb, b),
+            );
             middle = turning.middle.get();
             between = turning.between.get();
+            let [first, second] = turning.cores.map(|v| v.get::<W>());
+            upright = na.dot(normal).mul(first).sub(nb.dot(normal).mul(second));
         }
         let slope = nb - na;
         let all = normal
             .dot(b.moved - a.moved)
+            .add(upright)
             .add(nb.dot(between))
             .add(slope.dot(middle));
         Self {
@@ -1009,7 +1018,6 @@ unsafe fn push_wide<W: Wide>(
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let [rate, mass, lets_go]: [W; 3] =
                 std::array::from_fn(|i| fixed.pick(soft[0][i], soft[1][i]));
-            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1027,6 +1035,7 @@ unsafe fn push_wide<W: Wide>(
                     limits[0][i] = old.sub(heavy.mul(bias).add(less.mul(old)));
                     limits[1][i] = heavy.mul(part);
                 }
+                let alike = touch.alike.get();
                 let given = match spots.len() {
                     4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike).0,
                     3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike).0,
@@ -1099,7 +1108,6 @@ unsafe fn hold_wide<W: Wide>(
             }
             let head = work.heads.get(i);
             let rubs: W = head.friction.get();
-            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1125,6 +1133,7 @@ unsafe fn hold_wide<W: Wide>(
                 }
                 let mut apart = frame.apart(&both);
                 let tilt = frame.tilt(&apart);
+                let alike = touch.alike.get();
                 let (mut given, pushed, levers) = match spots.len() {
                     4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike),
                     3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike),
@@ -1476,6 +1485,7 @@ unsafe fn prepare_wide<W: Wide>(
             );
             head.friction = Eight(friction);
             let both = Both::<W>::read(head, states, bodies.weights);
+            let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let mut turning = Turning::default();
             let swings = if head.round {
                 Some(axles(&mut turning, head, bodies, &both, step))
@@ -1500,7 +1510,7 @@ unsafe fn prepare_wide<W: Wide>(
                 let (normal, between) = (Wide3::new(nx, ny, nz), Wide3::new(bx, by, bz));
                 let pushed: [*const [f32; LANES]; LANES] =
                     manifolds.map(|m| std::ptr::from_ref(&m.pushes).cast());
-                let [fx, fy, fz, twist, rx, ry, rz, _] = W::read_columns(pushed);
+                let [fx, fy, fz, twist, rx, ry, rz, met_before] = W::read_columns(pushed);
                 let [push0, push1, push2, push3, ..] =
                     W::read_columns(pushed.map(|m| m.wrapping_add(1)));
                 let pushes = [push0, push1, push2, push3];
@@ -1545,8 +1555,9 @@ unsafe fn prepare_wide<W: Wide>(
                     turning.between.set(between);
                     *work.turnings.get_mut(head.first[0] as usize + t) = turning;
                     let arms = [middle, middle + between];
-                    for (arm, (axle, swing)) in arms.into_iter().zip(swings) {
-                        middle = middle + *swing * axle.dot(arm);
+                    for (i, (axle, swing)) in swings.iter().enumerate() {
+                        let arm = arms[i] - normal * turning.cores[i].get();
+                        middle = middle + swung(*axle, *swing, arm);
                     }
                 }
                 touch.normal.set(normal);
@@ -1583,6 +1594,9 @@ unsafe fn prepare_wide<W: Wide>(
                     speeds[p].set(speed);
                 }
                 touch.met.set(met);
+                let hard = W::all(HARD_LANDING).less(met.max(met_before));
+                let alike = hard.and(W::all(ALIKE));
+                touch.alike.set(fixed.pick(W::all(f32::MAX), alike));
 
                 if head.rolls {
                     let roll = work.rolls.get_mut(head.first[2] as usize + t);
@@ -1763,7 +1777,7 @@ unsafe fn renew<W: Wide>(
 
             let (middle, between): (Wide3<W>, Wide3<W>) = (start.middle.get(), start.between.get());
             let moves = moved[0].moved - moved[1].moved;
-            let now = start.went(middle, between, moves, moved, with_a);
+            let now = start.went(middle, between, moves, moved, with_a, frame.normal);
             touch
                 .middle
                 .set(Wide3::pick(either, now, touch.middle.get()));
@@ -1780,7 +1794,7 @@ unsafe fn renew<W: Wide>(
                 let new = shift.all.add(shift.x.mul(x)).add(shift.y.mul(y));
                 spot.gap.set(gap.get::<W>().add(new));
                 let arm = middle + frame.along[0] * x + frame.along[1] * y;
-                let from = start.went(arm, between, moves, moved, with_a) - now;
+                let from = start.went(arm, between, moves, moved, with_a, frame.normal) - now;
                 let is = W::zero().less(spot.mass.get());
                 let x = is.and(from.dot(frame.along[0]));
                 let y = is.and(from.dot(frame.along[1]));
@@ -1818,27 +1832,53 @@ impl Turning {
         moves: Wide3<W>,
         moved: &[Moved8<W>; 2],
         with_first: W,
+        normal: Wide3<W>,
     ) -> Wide3<W> {
-        let a = arm + self.change(0, arm, &moved[0]);
-        let b = arm + self.change(1, arm + between, &moved[1]) - moves;
+        let a = arm + self.change(0, arm, &moved[0], normal);
+        let b = arm + self.change(1, arm + between, &moved[1], normal) - moves;
         Wide3::pick(with_first, a, b)
     }
 
     /// How an arm of a body that turned has changed.
     #[inline(always)]
-    fn change<W: Wide>(&self, side: usize, arm: Wide3<W>, moved: &Moved8<W>) -> Wide3<W> {
+    fn change<W: Wide>(
+        &self,
+        side: usize,
+        arm: Wide3<W>,
+        moved: &Moved8<W>,
+        normal: Wide3<W>,
+    ) -> Wide3<W> {
         let axle: Wide3<W> = self.axles[side].get();
-        let swung = (moved.turn(axle) - axle) * axle.dot(arm);
+        let swings = arm - normal * self.cores[side].get();
+        let swung = swung(axle, moved.turn(axle) - axle, swings);
         Wide3::pick(self.are[side].get(), swung, moved.turn(arm) - arm)
     }
 
-    /// The other way round: with `v` how a direction has changed as the body sees it, an arm times this
-    /// is how far the arm has changed along that direction.
+    /// The other way round: how the direction `n` has changed as the body sees it, which is `v` for what is
+    /// not round. An arm times this is how far the arm has changed along `n`.
     #[inline(always)]
-    fn swinging<W: Wide>(&self, side: usize, v: Wide3<W>) -> Wide3<W> {
+    fn swinging<W: Wide>(
+        &self,
+        side: usize,
+        n: Wide3<W>,
+        v: Wide3<W>,
+        moved: &Moved8<W>,
+    ) -> Wide3<W> {
         let axle: Wide3<W> = self.axles[side].get();
-        Wide3::pick(self.are[side].get(), axle * axle.dot(v), v)
+        let now = moved.turn(axle);
+        Wide3::pick(self.are[side].get(), swung(now, axle - now, n), v)
     }
+}
+
+/// See [`super::plain::swung`].
+#[inline(always)]
+fn swung<W: Wide>(axle: Wide3<W>, by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
+    let (along, more) = (axle.dot(arm), W::all(0.5).mul(by.dot(arm)));
+    let sq = by.dot(by);
+    let bent = along
+        .add(more)
+        .mul(sq.div(W::all(4.0).sub(sq).max(W::all(LEAST_TURNED))));
+    by * along.sub(more) - axle * more.add(more) - (axle + axle + by) * bent
 }
 
 /// Fills in the axles of `turning`. Gives the axles and how far their ends will have swung
@@ -1860,6 +1900,7 @@ fn axles<W: Wide>(
     let mut are = [[0u32; LANES]; 2];
     let mut alone = [[0u32; LANES]; 2];
     let mut ways = [[[0.0; LANES]; 3]; 2];
+    let mut cores = [[0.0; LANES]; 2];
     for side in 0..2 {
         for lane in 0..LANES {
             let place = head.states[side][lane] as usize;
@@ -1870,12 +1911,15 @@ fn axles<W: Wide>(
             if head.pushed[1 - side] >> lane & 1 == 0 {
                 alone[side][lane] = u32::MAX;
             }
+            let core = bodies.tumbles[place].core;
+            cores[side][lane] = if side == 0 { core } else { -core };
             let axle = bodies.tumbles[place].axle.to_array();
             for (to, v) in ways[side].iter_mut().zip(axle) {
                 to[lane] = v;
             }
         }
     }
+    turning.cores = cores.map(Eight);
     let mut out = [(Wide3::zero(), Wide3::zero()); 2];
     for (side, spin) in [both.a.spin, both.b.spin].into_iter().enumerate() {
         let [x, y, z] = ways[side].map(W::from_array);

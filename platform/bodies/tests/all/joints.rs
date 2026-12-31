@@ -1,10 +1,6 @@
 //! Standalone tests for all joint kinds using a minimal substep loop (gravity, warm, push, move,
 //! relax) matching DESIGN.md step 3.
 
-#[path = "common/bench.rs"]
-#[allow(dead_code)]
-mod bench;
-
 use core::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bodies::NONE;
@@ -2928,10 +2924,10 @@ fn hundred_ragdolls_thrown_on_the_floor_all_sleep_within_five_seconds() {
 
     // 1. All 100 ragdolls in the benchmark scene sleep within 5.0 s (default 0.05 m/s, 0.5 s).
     {
-        let mut scene = bench::scene::Scene::build("ragdolls").expect("ragdolls scene");
+        let mut scene = crate::bench::scene::Scene::build("ragdolls").expect("ragdolls scene");
         // `bench::build` doubles `sleep_speed` to match Rapier, so pass 0.025 -> 0.05 m/s.
         scene.sleep = Some([0.025, 0.5]);
-        let (mut world, ids) = bench::build(
+        let (mut world, ids) = crate::bench::build(
             &scene,
             Config {
                 pool: threads::Pool::one(),

@@ -10,7 +10,6 @@ mod many;
 mod moves;
 mod plain;
 mod sym;
-mod team;
 #[cfg(test)]
 mod tests;
 mod wide;
@@ -18,23 +17,21 @@ mod wide;
 use std::ops::Range;
 use std::time::Instant;
 
-use threads::Pool;
-
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::contact::{Contact, flag as contact_flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
-use crate::shared::Shared;
+use crate::shared::{Shared, fetch};
 use crate::step::Step;
+use crate::team::Team;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
 pub(crate) use moves::{free, free_to_turn, short_way, swing};
 use plain::Plain;
 use sym::Sym;
-use team::{Lead, Mark};
 pub use wide::brief;
 
 /// A body that was stopped on its way in stands this far off what stopped it, so that it is held but
@@ -45,26 +42,34 @@ const STOPPED_FROM: f32 = -SURFACE_REST - SLOP;
 /// How much a point that is far away still counts for the middle of friction. Not zero, so that there
 /// always is one.
 const LEAST_WEIGHT: f32 = 1e-10;
+/// Four less the square of how far the tip of an axle has gone is taken as this at least. Zero would be an
+/// axle that points the other way now, to which there is no shortest turn.
+const LEAST_TURNED: f32 = 0.01;
 /// The points of a contact first get what they share: one after the other they would give a box that lands
 /// flat a spin. Between two loose bodies they only do if what they want differs by less than this part of
 /// it. Where it differs more that pushes less in each pass, and heaps would be squeezed more.
 const ALIKE: f32 = 0.1;
+/// Loose bodies only share a push if they met faster than this, in metres per second, in this step or in the last
+/// one, whose rest is still to be taken away. What meets slower gets no spin that anybody sees, and
+/// asking all of them costs a tenth of the time that a calm pyramid takes.
+const HARD_LANDING: f32 = 1.0;
 /// How often bounces are gone through, so that they reach through stacks.
 const BOUNCE_ROUNDS: usize = 2;
-/// Solver-local bit on [`State::flags`]: a jointed body took a hard contact impulse in this
-/// substep (or is linked to one), so its joints get extra push/hold passes.
+/// Bit of [`State::flags`] in here: contacts push this body with joints hard in this substep, or one that a
+/// joint ties to it. Then its joints are gone through more often, so that what hangs on them
+/// feels it before anything moves.
 const HIT: u32 = 1 << 29;
-/// Squared contact velocity jump (m/s)^2 above which a jointed body triggers extra joint passes.
-/// Well above resting gravity per substep (0.04 m/s), so calm ragdolls pay nothing.
+/// The square of how much faster contacts must make a body for that in a substep, in metres per second. That
+/// is a blow, or a limb that carries more than eight times its own weight: a thin arm under a
+/// heavy trunk would creep away otherwise.
 const HARD_HIT_SQ: f32 = 0.35 * 0.35;
-/// Extra joint push passes after contacts for impacted jointed chains (propagates across a 2-link
-/// arm/leg and 10:1 torso-to-arm mass ratio).
+/// How often: a blow goes over one joint in each, and an arm or a leg has two.
 const HIT_PUSH_ROUNDS: usize = 3;
 
 /// All that a step needs.
-pub struct Solving<'a> {
+pub struct Solving<'a, 't> {
     pub step: &'a Step,
-    pub pool: &'a Pool,
+    pub team: &'a mut Team<'t>,
     pub bodies: &'a mut [Body],
     /// Indices of bodies; [`Body::awake`] is the place in here.
     pub awake: &'a [u32],
@@ -117,9 +122,10 @@ pub struct Scratch {
     briefs: Vec<u32>,
     colours: Vec<wide::Colour>,
     joint_groups: joints::Store,
+    /// Places of the awake that have joints.
+    jointed: Vec<u32>,
     overflow: Plain,
     blocks: Vec<Block>,
-    marks: Vec<Mark>,
     times: Times,
 }
 
@@ -240,24 +246,6 @@ enum Stage {
     Bounce,
     Store,
 }
-
-const STAGES: [Stage; 15] = [
-    Stage::Begin,
-    Stage::Drive,
-    Stage::DriveOn,
-    Stage::Advance,
-    Stage::End,
-    Stage::Brief,
-    Stage::Arrange,
-    Stage::Prepare,
-    Stage::Warm,
-    Stage::Push,
-    Stage::PushHit,
-    Stage::Hold,
-    Stage::HoldHit,
-    Stage::Bounce,
-    Stage::Store,
-];
 
 /// Some things that lie next to each other and are done in one go.
 #[derive(Debug, Clone, Copy)]
@@ -389,41 +377,17 @@ impl Run<'_> {
                             self.step,
                         ),
                         Stage::Warm => joints::warm(work, range, self.states, self.before),
-                        Stage::Push => joints::solve(
-                            work,
-                            range,
-                            self.states,
-                            self.before,
-                            self.step.per_h,
-                            true,
-                        ),
-                        Stage::PushHit => joints::solve_hit(
-                            work,
-                            range,
-                            self.states,
-                            self.before,
-                            self.step.per_h,
-                            true,
-                        ),
-                        Stage::Hold => {
-                            joints::weigh(work, range.clone(), self.states, self.weights);
-                            joints::solve(
-                                work,
-                                range,
-                                self.states,
-                                self.before,
-                                self.step.per_h,
-                                false,
-                            );
+                        Stage::Push | Stage::PushHit | Stage::Hold | Stage::HoldHit => {
+                            if stage == Stage::Hold {
+                                joints::weigh(work, range.clone(), self.states, self.weights);
+                            }
+                            let pass = joints::Pass {
+                                per_h: self.step.per_h,
+                                push: matches!(stage, Stage::Push | Stage::PushHit),
+                                hit: matches!(stage, Stage::PushHit | Stage::HoldHit),
+                            };
+                            joints::solve(work, range, self.states, self.before, pass);
                         }
-                        Stage::HoldHit => joints::solve_hit(
-                            work,
-                            range,
-                            self.states,
-                            self.before,
-                            self.step.per_h,
-                            false,
-                        ),
                         Stage::Store => joints::store(work, range, self.joints),
                         _ => {}
                     }
@@ -605,22 +569,6 @@ impl Run<'_> {
 /// What a body is long.
 const BODY_LINES: usize = size_of::<Body>().div_ceil(64);
 
-/// Asks for some lines, of 64 bytes, of what is needed soon.
-#[inline(always)]
-fn fetch<T>(thing: &T, lines: Range<usize>) {
-    #[cfg(target_arch = "x86_64")]
-    {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        let start: *const i8 = std::ptr::from_ref(thing).cast();
-        for line in lines {
-            // SAFETY: SSE belongs to x86-64, and asking for memory in advance does nothing else.
-            unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(64 * line)) };
-        }
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = thing;
-}
-
 /// Makes a list as long as `len`, whatever is in it.
 fn resize<T: Clone + Default>(list: &mut Vec<T>, len: usize) {
     list.resize(len, T::default());
@@ -645,11 +593,11 @@ struct Plan {
 /// `last_centre` and `last_turn`, and what was pushed in the contacts and joints. Forces and torques
 /// are used up. Boxes, sweeping and sleep are left to the world.
 ///
-/// The result does not depend on how many threads the pool has.
+/// The result does not depend on how many threads there are.
 pub fn solve(solving: Solving) {
     let Solving {
         step,
-        pool,
+        team,
         bodies,
         awake,
         resting,
@@ -672,9 +620,9 @@ pub fn solve(solving: Solving) {
         briefs,
         colours,
         joint_groups,
+        jointed,
         overflow,
         blocks,
-        marks,
         times,
     } = scratch;
     *times = Times::default();
@@ -701,17 +649,7 @@ pub fn solve(solving: Solving) {
     colours.resize_with(OVERFLOW, wide::Colour::default);
     joint_groups.sync(graph, joints, bodies);
 
-    let work: usize = count
-        + (graph.colours().iter())
-            .map(|c| c.contacts.len() + 4 * c.surfaces.len() + 4 * c.joints.len())
-            .sum::<usize>();
-    // Waking others takes longer than doing so little.
-    let helpers = if work < LEAST_SHARED {
-        0
-    } else {
-        (pool.size() - 1).min(MOST_HELPERS)
-    };
-    let most = BLOCKS_EACH * (helpers + 1);
+    let most = BLOCKS_EACH * team.size();
     blocks.clear();
     let mut plan = Plan {
         bodies: cut(blocks, Of::Bodies, 0, count, 32, most),
@@ -744,7 +682,6 @@ pub fn solve(solving: Solving) {
         }
     }
     plan.all = start..blocks.len();
-    marks.resize_with(marks.len().max(blocks.len()), Mark::default);
 
     let mut works = [wide::Work::default(); OVERFLOW];
     let joint_works = joint_groups.works();
@@ -768,35 +705,48 @@ pub fn solve(solving: Solving) {
         blocks,
         world: world_body(),
     };
-    let work = |kind: u8, block: usize| run.block(STAGES[kind as usize], block);
-    team::together(pool, helpers, marks, &work, |lead| {
-        go(lead, &run, &plan, overflow, clock, times);
-    });
+    go(team, &run, &plan, overflow, jointed, clock, times);
     for &index in resting {
         places[index as usize] = NONE;
     }
     briefs.clear();
 }
 
-/// Fewer bodies, contacts and joints than this are solved by the thread that asks.
-const LEAST_SHARED: usize = 256;
-/// More threads than this only wait for each other.
-const MOST_HELPERS: usize = 31;
 /// Blocks for each thread, so that who is done early finds something to take over.
 const BLOCKS_EACH: usize = 4;
+
+/// Finds out which of the bodies with joints are [`HIT`], and whether one is.
+///
+/// # Safety
+/// They are places of awake bodies, and nobody else uses these meanwhile.
+unsafe fn mark_hits(jointed: &[u32], run: &Run) -> bool {
+    let mut any = false;
+    for &place in jointed {
+        let place = place as usize;
+        // SAFETY: the caller promises it.
+        let (state, before) = unsafe { (run.states.get_mut(place), run.before.get(place)) };
+        let hit = (state.velocity - before.velocity).length_sq() > HARD_HIT_SQ;
+        state.flags = state.flags & !HIT | if hit { HIT } else { 0 };
+        any |= hit;
+    }
+    any
+}
 
 /// The stages of a step in their order. The overflow is solved by this thread between them, before
 /// the colours, so that everything else has the last word.
 fn go(
-    lead: &mut Lead,
+    team: &mut Team,
     run: &Run,
     plan: &Plan,
     overflow: &mut Plain,
+    jointed: &mut Vec<u32>,
     mut clock: Clock,
     times: &mut Times,
 ) {
     let step = run.step;
-    let mut stage = |stage: Stage, blocks: &Range<usize>| lead.stage(stage as u8, blocks.clone());
+    let mut stage = |stage: Stage, blocks: &Range<usize>| {
+        team.stage(blocks.clone(), &|block| run.block(stage, block));
+    };
     let last = &run.graph.colours()[OVERFLOW];
     let joints = |stage: Stage| {
         for &joint in &last.joints {
@@ -838,7 +788,12 @@ fn go(
     // SAFETY: as above. It is only used between the stages.
     let states = || unsafe { run.states.part(0, run.states.len()) };
 
-    let has_joints = !last.joints.is_empty() || colours().any(|(joints, _)| !joints.is_empty());
+    jointed.clear();
+    if !last.joints.is_empty() || colours().any(|(joints, _)| !joints.is_empty()) {
+        let all = states()[..run.awake.len()].iter().enumerate();
+        let with_joints = all.filter(|(_, state)| state.flags & flag::JOINTED != 0);
+        jointed.extend(with_joints.map(|(place, _)| place as u32));
+    }
 
     for substep in 0..step.substeps {
         if substep == 0 {
@@ -855,33 +810,12 @@ fn go(
         joints(Stage::Push);
         overflow.push(states(), step);
         colours().for_each(|(_, all)| stage(Stage::Push, all));
-        // Extra joint passes only for jointed bodies that took a hard contact impact in this
-        // substep (zero cost when calm or in free fall). Each pass propagates `HIT` to neighbours
-        // so the impulse reaches across a limb and heavy torso before bodies move.
-        let mut any_hit = false;
-        if has_joints {
-            // SAFETY: this thread is the only one running between stages.
-            let (awake_states, awake_before) = unsafe {
-                (
-                    run.states.part(0, run.awake.len()),
-                    run.before.part(0, run.awake.len()),
-                )
-            };
-            for (s, b) in awake_states.iter_mut().zip(awake_before) {
-                if s.flags & flag::JOINTED != 0 {
-                    if (s.velocity - b.velocity).length_sq() > HARD_HIT_SQ {
-                        s.flags |= HIT;
-                        any_hit = true;
-                    } else {
-                        s.flags &= !HIT;
-                    }
-                }
-            }
-            if any_hit {
-                for _ in 0..HIT_PUSH_ROUNDS {
-                    joints(Stage::PushHit);
-                    colours().for_each(|(joints, _)| stage(Stage::PushHit, joints));
-                }
+        // SAFETY: this thread is the only one that does something between the stages.
+        let any_hit = unsafe { mark_hits(jointed, run) };
+        if any_hit {
+            for _ in 0..HIT_PUSH_ROUNDS {
+                joints(Stage::PushHit);
+                colours().for_each(|(joints, _)| stage(Stage::PushHit, joints));
             }
         }
         clock.lap(&mut times.push);

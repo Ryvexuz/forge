@@ -52,6 +52,10 @@ pub mod flag {
     pub const ROUND: u32 = 1 << 15;
     /// For the solver: it has joints.
     pub const JOINTED: u32 = 1 << 16;
+    /// Some bodies pass through it, see [`crate::world::World::set_passing`].
+    pub const PASSES: u32 = 1 << 17;
+    /// Has sides and moves less than [`crate::tuning::SLOW`], so that it may soon rest on them.
+    pub const SLOW: u32 = 1 << 18;
     /// For the solver: it turned so far in a substep, other than about its axle, that its inertia is
     /// worked out anew and what touches it pushes from the beginning. Only together with
     /// [`TURNS`].

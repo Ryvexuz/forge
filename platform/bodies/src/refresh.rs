@@ -15,9 +15,9 @@ use crate::manifold::{LocalManifold, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3, quat_between, turned};
 use crate::shape::Shape;
 use crate::surface::{self, Surface};
-use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
+use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 
-/// Barrels and capsules that run past others faster than this, in metres per second, are looked at anew
+/// What rolls and runs past others faster than this, in metres per second, are looked at anew
 /// in each step. Slower ones are about to fall asleep.
 const ROLLS: f32 = 0.07;
 /// How many steps ahead they are looked at; see [`Soon`]. Less for what is pressed hard, which
@@ -49,15 +49,25 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     }
     let poses = bodies.map(|b| b.pose);
     let b_in_a = poses[0].seen(&poses[1]);
+    // Most contacts are kept, and those should need no more memory than they must.
+    if contact.flags & flag::KNOWN == 0 {
+        let rocks = colliders.iter().any(|c| c.shape.rocks());
+        contact.flags &= !flag::ROCKS;
+        contact.flags |= if rocks { flag::ROCKS } else { 0 };
+    }
     // Where a limb goes is up to its joints as well.
-    let free = bodies.iter().all(|b| b.joints.is_empty());
-    let rocks = free && colliders.iter().any(|c| c.shape.rocks());
+    let free = || bodies.iter().all(|b| b.joints.is_empty());
+    let rocks = contact.flags & flag::ROCKS != 0 && free();
     let pressed = if rocks {
         pressed(contact, bodies, dt)
     } else {
         0.0
     };
-    let rolls = rocks && pressed < STUCK && speed(bodies) > ROLLS;
+    let rolls = if rocks {
+        pressed < STUCK
+    } else {
+        leans(bodies) && free()
+    } && speed(bodies) > ROLLS;
     if contact.flags & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
         contact.flags |= flag::RECYCLED;
         follow(contact, bodies);
@@ -69,8 +79,7 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     contact.flags |= flag::KNOWN;
     let shapes = colliders.map(|c| &c.shape);
     let surface = Surface::of(shapes[0]);
-    // Which sides of a surface count depends on where one is now.
-    let (soon, b_in_a) = if rocks && contact.is_solid() && surface.is_none() {
+    let (soon, b_in_a) = if rocks && contact.is_solid() {
         let soon = Soon::after(AHEAD * dt / (1.0 + 20.0 * pressed), bodies);
         let b_in_a = soon.poses[0].seen(&soon.poses[1]);
         (soon, b_in_a)
@@ -130,7 +139,10 @@ fn on_surface(
     let seen = contact.surface.get_or_insert_default();
     LISTS.with_borrow_mut(|(found, old)| {
         match shape {
-            Shape::Round(round) => rolling::on_surface(surface, round, b_in_a, seen, found),
+            Shape::Round(round) => {
+                let turn = soon.poses[0].turn;
+                rolling::on_surface(surface, round, b_in_a, turn, seen, found);
+            }
             _ => surface::collide(surface, shape, b_in_a, seen, found),
         }
         old.clear();
@@ -171,8 +183,13 @@ fn hardly_moved(contact: &Contact, b_in_a: &Pose, bodies: [&Body; 2]) -> bool {
     {
         return false;
     }
+    let slow = |b: &Body| b.kind != Kind::Dynamic || b.flags & body_flag::SLOW != 0;
     let most = if contact.is_touching() {
-        RECYCLE_DISTANCE
+        if bodies.into_iter().all(slow) {
+            RECYCLE_SLOW
+        } else {
+            RECYCLE_DISTANCE
+        }
     } else {
         // It has no points, and where some would be may be this near.
         SPECULATIVE
@@ -205,9 +222,9 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
     if contact.manifolds().is_empty() {
         return;
     }
-    let turns = [0, 1].map(|i| {
+    let back = [0, 1].map(|i| {
         let turn = bodies[i].pose.turn * contact.turns[i].conjugate();
-        takes(bodies[i], contact.turns[i], turn)
+        takes(bodies[i], contact.turns[i], turn).conjugate()
     });
     let centres = bodies[1].centre - bodies[0].centre;
     for manifold in contact.manifolds_mut() {
@@ -217,10 +234,11 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
             bases,
             ..
         } = *manifold;
+        // Turning the normal back once is as good as turning every point on.
+        let [one, two] = back.map(|back| back.rotate_vec(normal));
+        let (common, other) = (centres.dot(normal) + between.dot(two), two - one);
         for (p, base) in manifold.points_mut().iter_mut().zip(bases) {
-            let b = p.a + between;
-            let apart = centres + (turns[1].mul_vec3(b) - turns[0].mul_vec3(p.a));
-            p.gap = base + apart.dot(normal);
+            p.gap = base + (common + p.a.dot(other));
         }
     }
 }
@@ -235,6 +253,13 @@ fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
     push * a.max(b) * dt
 }
 
+/// Whether one of them is a ball with its weight not in the middle. As it leans, its weight goes to the
+/// side of where it touches. With points from some steps ago the ground pushes it back too late, and it
+/// swings higher and higher however short the steps are.
+fn leans(bodies: [&Body; 2]) -> bool {
+    bodies.iter().any(|b| matches!(b.axle, Axle::Balls(_)))
+}
+
 /// The fastest that any place of one can run past the other.
 fn speed(bodies: [&Body; 2]) -> f32 {
     let [a, b] = bodies.map(|b| match b.kind {
@@ -246,14 +271,14 @@ fn speed(bodies: [&Body; 2]) -> f32 {
 
 /// What `turn` does to the places where a body touches that was turned like `was` before. What is round
 /// touches right below its axle however it turns about that, so for it only what turns the axle counts.
-fn takes(body: &Body, was: Quat, turn: Quat) -> Mat3 {
+fn takes(body: &Body, was: Quat, turn: Quat) -> Quat {
     match (body.kind, body.axle) {
-        (Kind::Static, _) | (_, Axle::Ball) => Mat3::IDENTITY,
-        (_, Axle::Round(_)) => {
+        (Kind::Static, _) | (_, Axle::Ball) => Quat::IDENTITY,
+        (_, Axle::Round(_) | Axle::Balls(_)) => {
             let axle = was.rotate_vec(body.axle.way().unwrap_or(Vec3::Y));
-            quat_between(axle, turn.rotate_vec(axle)).to_mat3()
+            quat_between(axle, turn.rotate_vec(axle))
         }
-        _ => turn.to_mat3(),
+        _ => turn,
     }
 }
 
@@ -297,7 +322,7 @@ impl Soon {
         Self {
             poses,
             centres,
-            turns: [0, 1].map(|i| takes(bodies[i], bodies[i].pose.turn, turns[i])),
+            turns: [0, 1].map(|i| takes(bodies[i], bodies[i].pose.turn, turns[i]).to_mat3()),
             apart,
         }
     }

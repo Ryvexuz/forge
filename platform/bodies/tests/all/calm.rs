@@ -1,10 +1,9 @@
 //! What a player would notice of the solver: whether stacks stand, slopes hold and tops spin. Nothing
 //! may sleep in here, so that it is never sleep that keeps something in its place.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::BodyId;
 use bodies::collider::Material;
 use bodies::hull::Hull;
@@ -12,7 +11,6 @@ use bodies::math::{Pose, Quat, Vec3, outside, quat_from_axis_angle};
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, Weight, World};
-use common::*;
 
 const G: f32 = 9.81;
 

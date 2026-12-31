@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::axle::Axle;
+use crate::contact::flag as contact;
+use crate::manifold::Cache;
 use crate::math::{atan2, outside, unit};
 
 impl World {
@@ -64,6 +66,7 @@ impl World {
     pub fn remove_body(&mut self, id: BodyId) -> Result<(), Error> {
         let index = self.find_body(id)?;
         self.drop_joints(index);
+        self.pass_none(index);
         while let Some(&collider) = self.bodies[index as usize].colliders.last() {
             self.take_collider(collider);
         }
@@ -102,12 +105,16 @@ impl World {
 
     /// Whether a collider can be put on a body, and what it weighs.
     fn look_at(&self, owner: u32, new: &NewCollider) -> Result<Mass, Error> {
-        new.shape.check()?;
         check_material(&new.material)?;
         new.materials.iter().try_for_each(check_material)?;
+        self.look_at_shape(owner, &new.shape, new.weight)
+    }
+
+    fn look_at_shape(&self, owner: u32, shape: &Shape, weight: Weight) -> Result<Mass, Error> {
+        shape.check()?;
         let dynamic = self.bodies[owner as usize].kind == Kind::Dynamic;
-        need(!(dynamic && is_surface(&new.shape)), SURFACE_MOVES)?;
-        weigh(&new.shape, new.weight)
+        need(!(dynamic && is_surface(shape)), SURFACE_MOVES)?;
+        weigh(shape, weight)
     }
 
     fn put(&mut self, owner: u32, new: &NewCollider, mass: Mass) -> Result<ColliderId, Error> {
@@ -383,6 +390,39 @@ impl World {
         self.colliders[index as usize].filter = filter;
         self.show(index);
         self.wake_body(owner);
+        Ok(())
+    }
+
+    /// Gives a collider another shape and weight where it is: somebody ducks, something grows. It is still
+    /// the same collider. As long as one hull follows another, one capsule another or one ball another it
+    /// goes on touching what it touched; else those contacts end, and begin again where they still are.
+    ///
+    /// What the new shape is inside of now pushes it out, as fast as any other overlap.
+    pub fn set_shape(&mut self, id: ColliderId, shape: Shape, weight: Weight) -> Result<(), Error> {
+        let index = self.find_collider(id)?;
+        let owner = self.colliders[index as usize].body;
+        let mass = self.look_at_shape(owner, &shape, weight)?;
+        self.wake_touching(owner);
+        if shape.rank() == self.colliders[index as usize].shape.rank() && !is_surface(&shape) {
+            for &contact in &self.bodies[owner as usize].contacts {
+                let contact = &mut self.contacts[contact as usize];
+                if contact.colliders.contains(&index) {
+                    // What it says about edges and corners is about those of the old shape.
+                    contact.cache = Cache::Nothing;
+                    contact.flags &= !contact::KNOWN;
+                }
+            }
+        } else {
+            self.drop_contacts(owner, |contact| contact.colliders.contains(&index));
+        }
+        self.hide(index);
+        let collider = &mut self.colliders[index as usize];
+        (collider.shape, collider.mass) = (shape, mass);
+        self.show(index);
+        self.weigh_body(owner);
+        self.wake_body(owner);
+        // Those near it may sleep and touch it now.
+        (self.looked_at).extend(&self.bodies[owner as usize].contacts);
         Ok(())
     }
 

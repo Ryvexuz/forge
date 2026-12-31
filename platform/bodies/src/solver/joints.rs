@@ -4,6 +4,7 @@
 //! graph changes (not on every step). Leftover joints (< 8), joints with drives/muscles/locks not
 //! covered by the wide form, other joint kinds, and the overflow colour stay one at a time.
 
+use std::mem::MaybeUninit;
 use std::ops::Range;
 
 use super::{Before, HIT, Weight};
@@ -376,6 +377,7 @@ unsafe fn scatter_vw_before<W: Wide>(
     pushed: u8,
     v: Wide3<W>,
     w: Wide3<W>,
+    mark: u32,
 ) {
     if pushed == 0 {
         return;
@@ -400,6 +402,7 @@ unsafe fn scatter_vw_before<W: Wide>(
                 let new_w = Vec3::new(wx[i], wy[i], wz[i]);
                 state.velocity = new_v;
                 state.spin = new_w;
+                state.flags |= mark;
                 let b = before.get_mut(p);
                 b.velocity += new_v - old_v;
                 b.spin += new_w - old_w;
@@ -426,8 +429,8 @@ unsafe fn warm_balls_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = b.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
         }
     }
 }
@@ -450,8 +453,8 @@ unsafe fn warm_hinges_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = h.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
         }
     }
 }
@@ -474,8 +477,8 @@ unsafe fn warm_swings_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = s.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
         }
     }
 }
@@ -566,6 +569,54 @@ pub(super) unsafe fn inertia_now(
     })
 }
 
+/// How joints are gone through.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Pass {
+    pub per_h: f32,
+    /// Whether what has come apart is pulled together too.
+    pub push: bool,
+    /// Only the joints of which a body is [`HIT`]. The other one is so too then, so that the next pass reaches
+    /// further.
+    pub hit: bool,
+}
+
+/// The lanes with a joint of which a body is [`HIT`].
+///
+/// # Safety
+/// Nobody writes to the bodies of `meta` meanwhile.
+#[inline(always)]
+unsafe fn hits(states: Shared<'_, State>, meta: &Meta) -> u8 {
+    let mut hits = 0;
+    for lane in 0..8 {
+        // SAFETY: the caller promises it.
+        let [a, b] = meta
+            .places
+            .map(|side| unsafe { states.get(side[lane] as usize) }.flags);
+        hits |= u8::from((a | b) & HIT != 0) << lane;
+    }
+    hits
+}
+
+/// Gives some lanes of a pack of joints back what they `were`.
+///
+/// # Safety
+/// `T` is nothing but rows of eight numbers, of four bytes each.
+unsafe fn put_back<T>(pack: &mut T, was: &T, lanes: u8) {
+    type Row = [MaybeUninit<u32>; 8];
+    const { assert!(size_of::<T>().is_multiple_of(size_of::<Row>())) };
+    let (pack, was) = (
+        std::ptr::from_mut(pack).cast::<Row>(),
+        std::ptr::from_ref(was).cast::<Row>(),
+    );
+    for row in 0..size_of::<T>() / size_of::<Row>() {
+        for lane in (0..8).filter(|lane| lanes >> lane & 1 != 0) {
+            // SAFETY: the caller promises that both are such rows. What only fills them up at the end
+            // may be anything.
+            unsafe { (*pack.add(row))[lane] = (*was.add(row))[lane] };
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn solve_balls_k<W: Wide>(
     balls: Shared<'_, BallWide8>,
@@ -573,20 +624,34 @@ unsafe fn solve_balls_k<W: Wide>(
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
-    push: bool,
+    pass: Pass,
 ) {
     for i in range {
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let b = balls.get_mut(i);
             let m = *meta.get(i);
+            let (which, mark) = if pass.hit {
+                (hits(states, &m), HIT)
+            } else {
+                (0xFF, 0)
+            };
+            if which == 0 {
+                continue;
+            }
+            let b = balls.get_mut(i);
+            let was = (which != 0xFF).then(|| b.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) = b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, push);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            let (v_a, w_a, v_b, w_b) =
+                b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.push);
+            if let Some(was) = &was {
+                put_back(b, was, !which);
+            }
+            let pushed = m.pushed.map(|lanes| lanes & which);
+            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
+            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
         }
     }
 }
@@ -598,22 +663,35 @@ unsafe fn solve_hinges_k<W: Wide>(
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
+    pass: Pass,
 ) {
     for i in range {
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let h = hinges.get_mut(i);
             let m = *meta.get(i);
+            let (which, mark) = if pass.hit {
+                (hits(states, &m), HIT)
+            } else {
+                (0xFF, 0)
+            };
+            if which == 0 {
+                continue;
+            }
+            let h = hinges.get_mut(i);
+            let was = (which != 0xFF).then(|| h.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) =
-                h.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            let (v_a, w_a, v_b, w_b) = h.solve_step(
+                v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.per_h, pass.push,
+            );
+            if let Some(was) = &was {
+                put_back(h, was, !which);
+            }
+            let pushed = m.pushed.map(|lanes| lanes & which);
+            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
+            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
         }
     }
 }
@@ -625,22 +703,35 @@ unsafe fn solve_swings_k<W: Wide>(
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
+    pass: Pass,
 ) {
     for i in range {
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
-            let s = swings.get_mut(i);
             let m = *meta.get(i);
+            let (which, mark) = if pass.hit {
+                (hits(states, &m), HIT)
+            } else {
+                (0xFF, 0)
+            };
+            if which == 0 {
+                continue;
+            }
+            let s = swings.get_mut(i);
+            let was = (which != 0xFF).then(|| s.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) =
-                s.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
+            let (v_a, w_a, v_b, w_b) = s.solve_step(
+                v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.per_h, pass.push,
+            );
+            if let Some(was) = &was {
+                put_back(s, was, !which);
+            }
+            let pushed = m.pushed.map(|lanes| lanes & which);
+            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
+            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
         }
     }
 }
@@ -682,7 +773,7 @@ on_widest! {
         range: Range<usize>,
         states: Shared<'_, State>,
         before: Shared<'_, Before>,
-        push: bool,
+        pass: Pass,
     ) = solve_balls_k;
 }
 
@@ -693,8 +784,7 @@ on_widest! {
         range: Range<usize>,
         states: Shared<'_, State>,
         before: Shared<'_, Before>,
-        per_h: f32,
-        push: bool,
+        pass: Pass,
     ) = solve_hinges_k;
 }
 
@@ -705,8 +795,7 @@ on_widest! {
         range: Range<usize>,
         states: Shared<'_, State>,
         before: Shared<'_, Before>,
-        per_h: f32,
-        push: bool,
+        pass: Pass,
     ) = solve_swings_k;
 }
 
@@ -741,7 +830,7 @@ pub(super) unsafe fn warm(
     }
 }
 
-/// Solves the wide joint packs in `range` (with position bias when `push` is true).
+/// Solves the wide joint packs in `range` as `pass` says.
 ///
 /// # Safety
 /// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
@@ -750,25 +839,16 @@ pub(super) unsafe fn solve(
     range: Range<usize>,
     states: Shared<'_, State>,
     before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
+    pass: Pass,
 ) {
     let (balls, hinges, swings) = split_range(&work, range);
     // SAFETY: caller guarantees disjoint access to each sub-range and its dynamic bodies.
     unsafe {
         if !balls.is_empty() {
-            solve_balls(work.balls, work.ball_meta, balls, states, before, push);
+            solve_balls(work.balls, work.ball_meta, balls, states, before, pass);
         }
         if !hinges.is_empty() {
-            solve_hinges(
-                work.hinges,
-                work.hinge_meta,
-                hinges,
-                states,
-                before,
-                per_h,
-                push,
-            );
+            solve_hinges(work.hinges, work.hinge_meta, hinges, states, before, pass);
         }
         if !swings.is_empty() {
             solve_swings(
@@ -777,249 +857,7 @@ pub(super) unsafe fn solve(
                 swings,
                 states,
                 before,
-                per_h,
-                push,
-            );
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn hit_mask(states: Shared<'_, State>, meta: &Meta) -> u8 {
-    let mut mask = 0u8;
-    for lane in 0..8 {
-        // SAFETY: caller guarantees no concurrent writes to these bodies' flags during this check.
-        let (a, b) = unsafe {
-            (
-                states.get(meta.places[0][lane] as usize).flags,
-                states.get(meta.places[1][lane] as usize).flags,
-            )
-        };
-        if (a | b) & HIT != 0 {
-            mask |= 1 << lane;
-        }
-    }
-    mask
-}
-
-#[inline(always)]
-unsafe fn scatter_vw_before_hit<W: Wide>(
-    states: Shared<'_, State>,
-    before: Shared<'_, Before>,
-    places: &[u32; 8],
-    pushed: u8,
-    v: Wide3<W>,
-    w: Wide3<W>,
-) {
-    if pushed == 0 {
-        return;
-    }
-    let vx = v.x.to_array();
-    let vy = v.y.to_array();
-    let vz = v.z.to_array();
-    let wx = w.x.to_array();
-    let wy = w.y.to_array();
-    let wz = w.z.to_array();
-    for i in 0..8 {
-        if pushed & (1 << i) != 0 {
-            let p = places[i] as usize;
-            // SAFETY: `pushed` bit `i` is only set for dynamic bodies in this colour; the
-            // constraint graph guarantees no two joints or contacts in a colour push the same
-            // dynamic body.
-            unsafe {
-                let state = states.get_mut(p);
-                let old_v = state.velocity;
-                let old_w = state.spin;
-                let new_v = Vec3::new(vx[i], vy[i], vz[i]);
-                let new_w = Vec3::new(wx[i], wy[i], wz[i]);
-                state.velocity = new_v;
-                state.spin = new_w;
-                state.flags |= HIT;
-                let b = before.get_mut(p);
-                b.velocity += new_v - old_v;
-                b.spin += new_w - old_w;
-            }
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn solve_balls_hit_k<W: Wide>(
-    balls: Shared<'_, BallWide8>,
-    meta: Shared<'_, Meta>,
-    range: Range<usize>,
-    states: Shared<'_, State>,
-    before: Shared<'_, Before>,
-    push: bool,
-) {
-    for i in range {
-        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
-        unsafe {
-            let m = *meta.get(i);
-            let mask = hit_mask(states, &m);
-            if mask == 0 {
-                continue;
-            }
-            let b = balls.get_mut(i);
-            let saved = (mask != 0xFF).then(|| b.save_state());
-            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
-            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
-            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
-            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) = b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, push);
-            if let Some(saved) = &saved {
-                b.restore_unmasked(saved, mask);
-            }
-            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
-            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn solve_hinges_hit_k<W: Wide>(
-    hinges: Shared<'_, HingeWide8>,
-    meta: Shared<'_, Meta>,
-    range: Range<usize>,
-    states: Shared<'_, State>,
-    before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
-) {
-    for i in range {
-        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
-        unsafe {
-            let m = *meta.get(i);
-            let mask = hit_mask(states, &m);
-            if mask == 0 {
-                continue;
-            }
-            let h = hinges.get_mut(i);
-            let saved = (mask != 0xFF).then(|| h.save_state());
-            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
-            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
-            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
-            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) =
-                h.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
-            if let Some(saved) = &saved {
-                h.restore_unmasked(saved, mask);
-            }
-            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
-            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn solve_swings_hit_k<W: Wide>(
-    swings: Shared<'_, SwingTwistWide8>,
-    meta: Shared<'_, Meta>,
-    range: Range<usize>,
-    states: Shared<'_, State>,
-    before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
-) {
-    for i in range {
-        // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
-        unsafe {
-            let m = *meta.get(i);
-            let mask = hit_mask(states, &m);
-            if mask == 0 {
-                continue;
-            }
-            let s = swings.get_mut(i);
-            let saved = (mask != 0xFF).then(|| s.save_state());
-            let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
-            let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
-            let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
-            let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
-            let (v_a, w_a, v_b, w_b) =
-                s.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, per_h, push);
-            if let Some(saved) = &saved {
-                s.restore_unmasked(saved, mask);
-            }
-            scatter_vw_before_hit(states, before, &m.places[0], m.pushed[0] & mask, v_a, w_a);
-            scatter_vw_before_hit(states, before, &m.places[1], m.pushed[1] & mask, v_b, w_b);
-        }
-    }
-}
-
-on_widest! {
-    unsafe fn solve_balls_hit(
-        balls: Shared<'_, BallWide8>,
-        meta: Shared<'_, Meta>,
-        range: Range<usize>,
-        states: Shared<'_, State>,
-        before: Shared<'_, Before>,
-        push: bool,
-    ) = solve_balls_hit_k;
-}
-
-on_widest! {
-    unsafe fn solve_hinges_hit(
-        hinges: Shared<'_, HingeWide8>,
-        meta: Shared<'_, Meta>,
-        range: Range<usize>,
-        states: Shared<'_, State>,
-        before: Shared<'_, Before>,
-        per_h: f32,
-        push: bool,
-    ) = solve_hinges_hit_k;
-}
-
-on_widest! {
-    unsafe fn solve_swings_hit(
-        swings: Shared<'_, SwingTwistWide8>,
-        meta: Shared<'_, Meta>,
-        range: Range<usize>,
-        states: Shared<'_, State>,
-        before: Shared<'_, Before>,
-        per_h: f32,
-        push: bool,
-    ) = solve_swings_hit_k;
-}
-
-/// Solves only lanes in `range` whose bodies were marked [`HIT`] by a hard contact impact, and
-/// propagates [`HIT`] across solved joints so the next pass reaches further up the chain.
-///
-/// # Safety
-/// Nobody else writes to the packs in `range` or their dynamic bodies' states/before.
-pub(super) unsafe fn solve_hit(
-    work: Work<'_>,
-    range: Range<usize>,
-    states: Shared<'_, State>,
-    before: Shared<'_, Before>,
-    per_h: f32,
-    push: bool,
-) {
-    let (balls, hinges, swings) = split_range(&work, range);
-    // SAFETY: caller guarantees disjoint access to each sub-range and its dynamic bodies.
-    unsafe {
-        if !balls.is_empty() {
-            solve_balls_hit(work.balls, work.ball_meta, balls, states, before, push);
-        }
-        if !hinges.is_empty() {
-            solve_hinges_hit(
-                work.hinges,
-                work.hinge_meta,
-                hinges,
-                states,
-                before,
-                per_h,
-                push,
-            );
-        }
-        if !swings.is_empty() {
-            solve_swings_hit(
-                work.swing_twists,
-                work.swing_twist_meta,
-                swings,
-                states,
-                before,
-                per_h,
-                push,
+                pass,
             );
         }
     }
@@ -1145,16 +983,18 @@ mod tests {
         let mut scratch = Scratch::default();
         run_with(with, || {
             for _ in 0..8 {
-                solve(Solving {
-                    step: &step,
-                    pool: &pool,
-                    bodies: &mut bodies,
-                    awake: &awake,
-                    resting: &[],
-                    contacts: &mut [],
-                    joints: &mut joints,
-                    graph: &graph,
-                    scratch: &mut scratch,
+                crate::team::with(&pool, |team| {
+                    solve(Solving {
+                        step: &step,
+                        team,
+                        bodies: &mut bodies,
+                        awake: &awake,
+                        resting: &[],
+                        contacts: &mut [],
+                        joints: &mut joints,
+                        graph: &graph,
+                        scratch: &mut scratch,
+                    })
                 });
             }
         });

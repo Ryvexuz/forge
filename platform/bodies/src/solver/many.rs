@@ -5,6 +5,7 @@ use super::moves::{free, less_than_a_turn, limit, most_spins, turns};
 use super::sym::Sym;
 use super::wide::{LANES, Sym8};
 use super::{Before, Drive};
+use crate::axle::Axle;
 use crate::body::{Body, State, flag};
 use crate::math::Vec3;
 use crate::simd::{Wide, Wide3, on_widest};
@@ -20,7 +21,9 @@ pub struct Tumble {
     inertia: Sym,
     /// Of what is round, where its axle was when the step began, in the world. Zero for a ball.
     pub axle: Vec3,
-    spare: [f32; 3],
+    /// How much of an arm stays upright however that swings, see [`Axle::Balls`].
+    pub core: f32,
+    spare: [f32; 2],
 }
 
 impl Tumble {
@@ -29,7 +32,12 @@ impl Tumble {
             turn: body.pose.turn.to_xyzw(),
             inertia: Sym::of(&body.local_inertia),
             axle: (body.axle.way()).map_or(Vec3::ZERO, |way| body.pose.turn.rotate_vec(way)),
-            spare: [0.0; 3],
+            core: if matches!(body.axle, Axle::Balls(_)) {
+                body.inner
+            } else {
+                0.0
+            },
+            spare: [0.0; 2],
         }
     }
 }

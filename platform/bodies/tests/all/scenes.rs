@@ -1,10 +1,6 @@
 //! The scenes of the engine benchmark, on any number of threads.
 
-#[path = "common/bench.rs"]
-mod bench;
-mod common;
-
-use bench::scene::{SCENES, Scene};
+use crate::bench::scene::{SCENES, Scene};
 use bodies::world::Config;
 use threads::Pool;
 
@@ -14,12 +10,12 @@ fn after(scene: &Scene, threads: usize, steps: usize) -> u64 {
         pool: Pool::new(threads),
         ..Config::default()
     };
-    let (mut world, _) = bench::build(scene, config).expect("a world");
+    let (mut world, _) = crate::bench::build(scene, config).expect("a world");
     for _ in 0..steps {
         world.step(scene.dt).expect("a step");
     }
     world.check();
-    common::hash(&world)
+    crate::common::hash(&world)
 }
 
 #[test]
@@ -40,13 +36,13 @@ fn a_scene_is_the_same_on_any_number_of_threads() {
 #[test]
 fn ragdolls_stay_together_when_they_land() {
     let scene = Scene::build("ragdolls").expect("a scene");
-    let (mut world, ids) = bench::build(&scene, Config::default()).expect("a world");
+    let (mut world, ids) = crate::bench::build(&scene, Config::default()).expect("a world");
     let joints: Vec<_> = (scene.joints.iter())
         .map(|joint| {
             let (a, b, anchor) = joint.bodies();
             [a, b].map(|i| {
                 let pose = world.body(ids[i]).expect("a body").pose;
-                (ids[i], pose.point_in(bench::v(anchor)))
+                (ids[i], pose.point_in(crate::bench::v(anchor)))
             })
         })
         .collect();

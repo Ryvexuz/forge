@@ -1,6 +1,8 @@
 //! The solver against itself: eight at once against one after the other, one thread against many, and
 //! each kind of instructions against the others, all on tangles made by chance.
 
+use threads::Pool;
+
 use super::super::*;
 use super::toy::solve_plainly;
 use crate::axle::Axle;
@@ -11,6 +13,7 @@ use crate::joint::{Ball, Fixed, Hinge, JointKind};
 use crate::manifold::{Cache, Manifold, Point, Pushes};
 use crate::math::{Mat3, Pose, Quat, square, unit};
 use crate::simd::{With, run_with};
+use crate::team::with;
 use crate::tuning::{MOST_MANIFOLDS, POINTS};
 
 /// Numbers by chance, the same ones for the same seed.
@@ -136,8 +139,12 @@ impl Tangle {
             body.axle = match chance.below(6) {
                 0 => Axle::Ball,
                 1 => Axle::about(chance.way()),
+                2 => Axle::balls_about(chance.way()),
                 _ => Axle::None,
             };
+            if matches!(body.axle, Axle::Balls(_)) {
+                body.inner = 0.3;
+            }
             let about = body.axle.way().map(|way| body.pose.turn.rotate_vec(way));
             let about = about.unwrap_or_else(|| chance.way());
             body.spin += match chance.below(4) {
@@ -154,16 +161,18 @@ impl Tangle {
             body.force = body.velocity * -3.0;
             body.torque = body.spin * -0.3;
         }
-        solve(Solving {
-            step: &Step::new(1.0 / 60.0, 4, Vec3::new(0.0, -10.0, 0.0)),
-            pool,
-            bodies: &mut self.bodies,
-            awake: &self.awake,
-            resting: &[],
-            contacts: &mut self.contacts,
-            joints: &mut self.joints,
-            graph: &self.graph,
-            scratch,
+        with(pool, |team| {
+            solve(Solving {
+                step: &Step::new(1.0 / 60.0, 4, Vec3::new(0.0, -10.0, 0.0)),
+                team,
+                bodies: &mut self.bodies,
+                awake: &self.awake,
+                resting: &[],
+                contacts: &mut self.contacts,
+                joints: &mut self.joints,
+                graph: &self.graph,
+                scratch,
+            })
         });
     }
 

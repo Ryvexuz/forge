@@ -140,6 +140,16 @@ Of `pairs` with six threads two thirds are the search through the trees. That an
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
+## Where the solver does more than one pass
+
+- **Flat landings.** One after the other, the points of a contact would give a box that lands flat a spin.
+  So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
+  that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
+  with fixed things always do.
+- **Blows on what has joints.** A body with joints that contacts push hard in a substep is `HIT`, and
+  its joints are gone through three times more. That is also so for a limb at rest that carries more than eight
+  times its weight. Without it a thin arm under a heavy trunk creeps away.
+
 ## Things that turn fast
 
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
@@ -156,10 +166,27 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   from one substep to the next, or whatever is below is squeezed.
   What rolls faster than `ROLL_TURN` gets new arms and keeps its pushes, so that a wheel still
   carries its car.
+- What touches the ground with balls keeps the part of its arm that goes from the middle of the ball
+  to the ground (`Axle::Balls`, `Tumble::core`), however its axle swings. A barrel leans over an edge,
+  so its whole arm swings.
+- A ball with its weight not in the middle gets its points anew in each step while it moves
+  (`refresh::leans`). With kept ones the ground pushes it back too late, and it swings higher and higher
+  with steps of any length. A capsule whose weight is off its line has no axle yet: its whole arm swings,
+  and it comes to rest too soon.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
   spins along itself has a hundred times the energy if the same spin comes to go across it.
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a
   step into parts of an eighth turn at most.
+- Contacts know where an end was when the step began. What spins fast has it through a thin wall before
+  they notice, so `sweep` also looks how deep each end is behind what lies between it and the middle of
+  the body (`Mover::pokes`). At two centimetres (`POKES`) the body stops, and the end loses the speed at
+  which it goes further in (`hold_up`). With triangles it looks at eight moments of the way, since an end
+  goes in through one and is behind its neighbour by the end. For the same reason a corner is only left to
+  contacts if it was near when the step began, not when a later part of the way did. What runs along the ground is left to
+  contacts, and so is what hangs on a joint. `tests/all/spin.rs` asks that no end gets three centimetres
+  through a wall or a sheet and that nothing sticks in it. Of 9,000 other throws, at up to 370 rad/s or
+  400 m/s, half against a wall and half against a sheet, 2 had an end deeper than that, for one step
+  each, the worst 13 cm.
 
 ## On meshes and ground from heights
 
@@ -198,6 +225,41 @@ half a metre):
 | Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
 | Ray onto heights, onto a mesh (ns) | 156, 315 | 112, 424 | 123, 611 |
 
+## Looking for things
+
+`Broad` has one tree for what stands and one for what moves. A ray has to wait for memory more than it
+has to calculate, so for what stands there is a second tree, only for rays (`eights.rs`): eight boxes in
+a node, each side in one byte, all of them compared at once, and the nearest child first. It is made in
+the step after somebody has asked for enough rays to pay for it (8 to 30 ms for 100,000 bodies), and then
+follows whatever is added or taken away. Many rays at once (`Space::rays`) go through it 32 together, and
+while one waits for memory the next one goes on. Both ways find the same, which a test compares with
+asking every body.
+
+The wide kernels must have no calls in them: a closure is not compiled for AVX2 with the function around
+it, and every call then moves all registers to memory and back. So they are plain loops and functions
+with `#[inline(always)]`.
+
+The same input for each engine, one thread unless it says otherwise, on a Ryzen 7 7445HS in turns on
+30 December 2026 (`examples/search_bench.rs`). First the best, then the middle of the calmest round. The
+clock of this computer jumps between two speeds, which changes all of them alike:
+
+| | ours | Box3D | Rapier, Parry |
+|---|---|---|---|
+| Nearest hit of a ray among 100,000 bodies (µs) | 0.67, 0.68 | 1.60, 1.66 | 1.86, 1.88 |
+| Any hit (µs) | 0.59, 0.60 | 1.40, 1.46 | |
+| Many rays, each, 1 thread (µs) | 0.60, 0.60 | | |
+| Many rays, each, 6 threads (µs) | 0.13, 0.13 | | |
+| Ray onto a mesh (µs) | 0.57, 0.68 | 0.78, 0.80 | 1.36, 1.38 |
+| New pairs of 10,000 that move, 1 thread (ms) | 0.95, 1.25 | 0.82, 1.19 | |
+| New pairs, 6 threads (ms) | 0.37, 0.51 | 0.21, 0.28 | |
+| Trees after that, on one thread beside the contacts (ms) | 0.49, 0.51 | 0.55, 0.59 | |
+| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.56, 1.80 | 1.36, 1.61 | 3.80, 4.71 |
+| Distance of two shapes, again (ns) | 83, 84 | 101, 101 | 340, 340 |
+| Distance, never asked before (ns) | 156, 157 | 159, 159 | |
+| Two boxes, again and new (ns) | 93, 93 and 191, 193 | 135, 136 and 243, 247 | 256, 261 |
+| Two hulls, again and new (ns) | 109, 109 and 247, 252 | 148, 149 and 266, 274 | 441, 448 |
+| When two shapes meet on their way (µs) | 1.12, 1.12 | 1.35, 1.35 | 9.84, 9.85 |
+
 ## Parts and what they offer each other
 
 Files belong to one part. Whoever needs something else from another's file asks for it, or adds it in
@@ -208,7 +270,7 @@ a commit of its own.
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
 | hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
-| search | `tree.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
+| search | `tree.rs eights.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
 | joints | `joint/*.rs` | `Joint`, with `prepare`, `warm`, `solve`, `load` |
 | world | `world.rs island.rs events.rs`, `game-physics/bench`, `examples/` | `World`: bodies, colliders, joints, `step`, events, sleep; the benchmark |
@@ -221,10 +283,11 @@ a commit of its own.
 their impulses, and sets `TOUCHING`, `BEGAN`, `ENDED`, `RECYCLED`. It touches one contact only, so any
 number run at once.
 
-Barrels, cones and capsules without joints are looked at two steps ahead, except on surfaces, and anew
-in each step while they roll. The solver keeps
-normals and levers for a whole step; with old ones a barrel that rocks gains energy, with later ones it
-loses some and comes to rest. On straight ways neither is so.
+Barrels, cones and capsules without joints are looked at two steps ahead, and anew in each step while
+they roll. The solver keeps normals and levers for a whole step; with old ones a barrel that rocks gains
+energy, with later ones it loses some and comes to rest. On straight ways neither is so. On a surface a
+hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
+the slopes under it look.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 

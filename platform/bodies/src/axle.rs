@@ -14,6 +14,10 @@ pub enum Axle {
     /// Round about every line.
     Ball,
     Round(Way),
+    /// The same, and it touches the ground with balls about that line, as capsules do and balls whose weight is
+    /// not in the middle. What is between the line and the ground stays upright however the line
+    /// swings, while a barrel leans over an edge.
+    Balls(Way),
     /// A hull with so many sides that it is nearly round. While it turns slowly it still has sides to
     /// lie on.
     Sides(Way),
@@ -56,6 +60,11 @@ impl Axle {
     pub fn about(way: Vec3) -> Self {
         Self::Round(Way::new(way))
     }
+
+    /// The same for what touches with balls.
+    pub fn balls_about(way: Vec3) -> Self {
+        Self::Balls(Way::new(way))
+    }
 }
 
 /// How far a shape may be from round, as a part of its radius: twelve sides are.
@@ -76,8 +85,9 @@ impl Axle {
     /// What all of these shapes are round about, if they have one line in common and it goes through
     /// `centre`.
     pub fn of<'a>(shapes: impl Iterator<Item = &'a Shape>, centre: Vec3) -> Self {
-        let mut all = None;
+        let (mut all, mut balls) = (None, true);
         for shape in shapes {
+            balls &= matches!(shape, Shape::Sphere(_) | Shape::Capsule(_));
             let Some(one) = about(shape, centre) else {
                 return Self::None;
             };
@@ -103,6 +113,7 @@ impl Axle {
         match all {
             None => Self::None,
             Some(Of::All) => Self::Ball,
+            Some(Of::Line { way, sides: false }) if balls => Self::Balls(Way::new(way)),
             Some(Of::Line { way, sides: false }) => Self::Round(Way::new(way)),
             Some(Of::Line { way, sides: true }) => Self::Sides(Way::new(way)),
         }
@@ -113,7 +124,7 @@ impl Axle {
         match self {
             Self::None => None,
             Self::Ball => Some(Vec3::ZERO),
-            Self::Round(way) | Self::Sides(way) => Some(way.get()),
+            Self::Round(way) | Self::Balls(way) | Self::Sides(way) => Some(way.get()),
         }
     }
 
@@ -241,7 +252,8 @@ mod tests {
             axle
         };
         assert_eq!(of(&[&ball(0.0)]), Axle::Ball);
-        assert!(matches!(along(of(&[&ball(0.5)])), Axle::Round(_)));
+        assert!(matches!(along(of(&[&ball(0.5)])), Axle::Balls(_)));
+        assert!(matches!(along(of(&[&pill(Vec3::ZERO)])), Axle::Balls(_)));
         assert!(matches!(along(of(&[&drum, &ball(0.0)])), Axle::Round(_)));
         assert!(matches!(
             along(of(&[&pill(Vec3::ZERO), &drum])),

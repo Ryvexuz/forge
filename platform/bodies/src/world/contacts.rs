@@ -1,11 +1,13 @@
 //! Contacts: from two boxes that overlap to bodies that hold each other, and back.
 
-use super::joints::held_apart;
+use super::joints::apart;
 use super::*;
 use crate::contact::flag;
 use crate::events::{Blow, Pair};
 use crate::manifold::{Cache, Manifold};
 use crate::math::Quat;
+use crate::shared::fetch;
+use crate::team::Team;
 
 /// The box that a collider needs in the tree: whoever comes that near gets a contact.
 pub(super) fn near(shape: &Shape, pose: &Pose) -> Aabb {
@@ -99,16 +101,29 @@ impl World {
     }
 
     /// Makes contacts for the pairs that are new. Looks at boxes only.
-    pub(super) fn find_pairs(&mut self) {
-        let (colliders, bodies, contacts) = (&self.colliders, &self.bodies, &self.contacts);
-        let joints = &self.joints;
-        let pairs = self.broad.pairs(&self.config.pool, |a, b| {
+    pub(super) fn find_pairs(&mut self, team: &mut Team) {
+        let (colliders, bodies) = (&self.colliders, &self.bodies);
+        let (joints, passing) = (&self.joints, &self.passing);
+        let pairs = self.broad.pairs(team, |a, b| {
             let owners = [a, b].map(|c| colliders[c as usize].body);
-            wanted(a, b, colliders, bodies)
-                && !known(a, b, colliders, bodies, contacts)
-                && !held_apart(owners[0], owners[1], bodies, joints)
+            wanted(a, b, colliders, bodies) && !apart(owners[0], owners[1], bodies, joints, passing)
         });
-        for &(a, b) in pairs {
+        let pairs = pairs.len();
+        for i in 0..pairs {
+            // All they are made of lies scattered.
+            if let Some(&(a, b)) = self.broad.found().get(i + 8) {
+                for collider in [a, b] {
+                    fetch(&self.colliders[collider as usize], 0..4);
+                }
+            }
+            if let Some(&(a, b)) = self.broad.found().get(i + 4) {
+                for collider in [a, b] {
+                    let body = self.colliders[collider as usize].body;
+                    fetch(&self.bodies[body as usize], 0..6);
+                }
+            }
+            let (a, b) = self.broad.found()[i];
+            self.broad.tie([a, b]);
             let mut contact = new_contact(a, b, &self.colliders, &self.bodies);
             if contact.flags & flag::SURFACE != 0 {
                 let mut lists = self.spare.pop().unwrap_or_default();
@@ -121,7 +136,12 @@ impl World {
                     index
                 }
                 None => {
+                    self.make_room();
                     self.contacts.push(contact);
+                    // Room for all to end, so that no later step has to ask for memory.
+                    let all = self.contacts.capacity();
+                    self.free_contacts.reserve(all);
+                    self.spare.reserve(all.saturating_sub(self.spare.len()));
                     self.contacts.len() as u32 - 1
                 }
             };
@@ -148,6 +168,16 @@ impl World {
             if self.contacts[index as usize].colliders[0] != NONE {
                 self.awake_contacts.add(index);
             }
+        }
+    }
+
+    /// Contacts are large, and copying them to a larger place takes longer than all else in a step. So when
+    /// the first bodies meet there is room for as many as there will be if all of them lie in a heap.
+    fn make_room(&mut self) {
+        let count = self.contacts.len();
+        if count == self.contacts.capacity() {
+            let more = (ROOM * self.awake.len()).max(2 * count).max(64) - count;
+            self.contacts.reserve_exact(more);
         }
     }
 
@@ -193,7 +223,8 @@ impl World {
         contact.flags = 0;
         self.spare.extend(contact.surface.take());
         let (bodies, places) = (contact.bodies, contact.in_body);
-        contact.colliders = [NONE; 2];
+        self.broad
+            .untie(std::mem::replace(&mut contact.colliders, [NONE; 2]));
         for (body, place) in bodies.into_iter().zip(places) {
             let list = &mut self.bodies[body as usize].contacts;
             list.swap_remove(place as usize);
@@ -280,11 +311,26 @@ impl World {
     }
 
     /// Goes through what was `seen` of the contacts in `which`, in the order of their numbers.
-    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen]) {
+    /// `news` is only a list to use again.
+    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen], news: &mut Vec<(u32, u8)>) {
         self.begun.clear();
-        for (&index, &Seen { changed, .. }) in which.iter().zip(seen) {
-            if changed == 0 {
-                continue;
+        news.clear();
+        news.reserve(which.len());
+        let all = which.iter().zip(seen);
+        news.extend(
+            all.filter_map(|(&index, one)| (one.changed != 0).then_some((index, one.changed))),
+        );
+        for (i, &(index, changed)) in news.iter().enumerate() {
+            // They lie all over the memory, so they are asked for some time before their turn.
+            if let Some(&(index, _)) = news.get(i + 12) {
+                fetch(&self.contacts[index as usize], 0..CONTACT_LINES);
+            }
+            if let Some(&(index, _)) = news.get(i + 6) {
+                for body in self.contacts[index as usize].bodies {
+                    let body = &self.bodies[body as usize];
+                    fetch(body, 0..1);
+                    fetch(&body.contacts, 0..1);
+                }
             }
             let (flags, bodies) = {
                 let contact = &self.contacts[index as usize];
@@ -330,6 +376,13 @@ impl World {
     }
 }
 
+/// Lines of 64 bytes.
+const CONTACT_LINES: usize = size_of::<Contact>().div_ceil(64);
+
+/// Room for contacts is made for so many of each body that is awake. A heap has about four, and what is not
+/// used costs next to nothing: the system gives memory only once it is written to.
+const ROOM: usize = 6;
+
 /// Room for so many more contacts in the list of a body that has more than a few.
 const CROWD: usize = 28;
 
@@ -348,16 +401,6 @@ fn wanted(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> bool {
         // Surfaces have no inside that another one could be in.
         && a.shape.rank().min(b.shape.rank()) < SURFACE
         && a.filter.lets(&b.filter)
-}
-
-/// Whether there is a contact between them already.
-fn known(a: u32, b: u32, colliders: &[Collider], bodies: &[Body], contacts: &[Contact]) -> bool {
-    let [one, two] = [a, b].map(|c| &bodies[colliders[c as usize].body as usize].contacts);
-    let fewer = if one.len() < two.len() { one } else { two };
-    fewer.iter().any(|&contact| {
-        let pair = contacts[contact as usize].colliders;
-        pair == [a, b] || pair == [b, a]
-    })
 }
 
 fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Contact {

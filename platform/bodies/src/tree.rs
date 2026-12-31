@@ -7,8 +7,6 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use threads::Pool;
-
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
 use crate::simd::Four;
@@ -339,9 +337,6 @@ struct Middle {
     kept: u32,
 }
 
-/// Above so many branches and leaves two threads share the work.
-const SHARED: usize = 512;
-
 impl Tree {
     pub fn new() -> Self {
         Self::default()
@@ -431,10 +426,10 @@ impl Tree {
         }
     }
 
-    /// [`Tree::enlarge`] for many at once.
-    pub fn enlarge_all(&mut self, all: impl ExactSizeIterator<Item = (u32, Aabb)>) {
+    /// [`Tree::enlarge`] for `count` at once.
+    pub fn enlarge_all(&mut self, count: usize, all: impl Iterator<Item = (u32, Aabb)>) {
         // One pass over the whole tree is cheaper than many ways up.
-        if !self.ordered || all.len() * 8 < self.count {
+        if !self.ordered || count * 8 < self.count {
             return all.for_each(|(leaf, area)| self.enlarge(leaf, area));
         }
         for (leaf, area) in all {
@@ -657,29 +652,27 @@ impl Tree {
     /// Builds again whatever has something marked below it, or `all`. What did not move stays together.
     /// Takes the marks away and puts the nodes in the order in which they are visited.
     pub fn rebuild(&mut self, all: bool) {
-        let (_, next) = self.renew(all);
+        let next = self.renew(all);
         if let Some(next) = next {
-            next.build(&Pool::one());
+            next.build();
             self.take_over();
         }
     }
 
     /// The first half of [`Tree::rebuild`]: the nodes as they are, for others to look at meanwhile, and
     /// what makes the next ones out of them, if anything is to do. [`Tree::take_over`] is the other half.
-    pub(crate) fn renew(&mut self, all: bool) -> (&[Node], Option<Next<'_>>) {
+    pub(crate) fn renew(&mut self, all: bool) -> Option<Next<'_>> {
         let need = self.count > 0 && (all || self.has_moved() || !self.ordered);
-        let nodes = &self.nodes[..];
-        let next = need.then_some(Next {
+        need.then_some(Next {
             all,
             count: self.count,
-            nodes,
+            nodes: &self.nodes,
             places: &self.places,
             spare: &mut self.spare,
             parents: &mut self.parents,
             kept: &mut self.kept,
             middles: &mut self.middles,
-        });
-        (nodes, next)
+        })
     }
 
     /// The nodes that [`Next::build`] made become those of the tree.
@@ -817,7 +810,7 @@ pub(crate) struct Next<'a> {
 }
 
 impl Next<'_> {
-    pub fn build(self, pool: &Pool) {
+    pub fn build(self) {
         self.kept.clear();
         self.middles.clear();
         let mut left = Stack::new(0);
@@ -842,7 +835,6 @@ impl Next<'_> {
         self.spare[1] = EMPTY;
         self.parents[..2].fill(NONE);
         let grower = Grower {
-            pool,
             nodes: self.nodes,
             places: self.places,
             kept: self.kept,
@@ -867,7 +859,6 @@ struct Plot<'a> {
 }
 
 struct Grower<'a> {
-    pool: &'a Pool,
     nodes: &'a [Node],
     places: &'a Places,
     kept: &'a [Node],
@@ -912,11 +903,7 @@ impl Grower<'_> {
             nodes: nodes_high,
             parents: parents_high,
         };
-        let (one, two) = if count > SHARED {
-            (self.pool).join(|| self.grow(low, one), || self.grow(high, two))
-        } else {
-            (self.grow(low, one), self.grow(high, two))
-        };
+        let (one, two) = (self.grow(low, one), self.grow(high, two));
         up.fill(at);
         pair.copy_from_slice(&[one, two]);
         Node::joining(&one, &two, first)
@@ -1066,43 +1053,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Several threads build the very same tree, from nothing and when only a part of it moved.
-    #[test]
-    fn threads_build_what_one_builds() {
-        let mut dice = Dice::new(4);
-        let pool = Pool::new(6);
-        let mut trees = [Tree::new(), Tree::new()];
-        for item in 0..6000 {
-            let area = dice.area(60.0);
-            trees.iter_mut().for_each(|tree| {
-                tree.insert(area, item, true);
-            });
-        }
-        for moving in [6000, 6000, 2500, 40, 1, 0, 3000] {
-            for _ in 0..moving {
-                let (leaf, area) = (dice.below(6000) as u32, dice.area(60.0));
-                trees.iter_mut().for_each(|tree| tree.enlarge(leaf, area));
-            }
-            let [one, many] = &mut trees;
-            one.rebuild(false);
-            if let (_, Some(next)) = many.renew(false) {
-                next.build(&pool);
-                many.take_over();
-            }
-            let bits = |tree: &Tree| -> Vec<_> {
-                let lanes = tree
-                    .nodes
-                    .iter()
-                    .map(|n| [n.low, n.high].map(Four::to_array));
-                lanes.map(|n| n.map(|v| v.map(f32::to_bits))).collect()
-            };
-            assert!(bits(one) == bits(many) && one.parents == many.parents);
-            assert!((0..6000).all(|leaf| one.place(leaf) == many.place(leaf)));
-            many.check();
-            assert!(!many.has_moved() && many.len() == 6000);
-        }
-    }
-
     /// Everything that can be done to a tree, in any order, against a plain list.
     #[test]
     fn finds_the_same_as_a_list() {
@@ -1132,7 +1082,7 @@ pub(crate) mod tests {
                         one.2 = Aabb::new(one.2.min + Vec3::X, one.2.max + Vec3::X);
                     }
                     let moved: Vec<_> = list.iter().step_by(some).map(|o| (o.0, o.2)).collect();
-                    tree.enlarge_all(moved.into_iter());
+                    tree.enlarge_all(moved.len(), moved.into_iter());
                 }
                 11 if dice.below(8) == 0 => tree.rebuild(dice.below(3) == 0),
                 _ => {}
@@ -1253,7 +1203,7 @@ pub(crate) mod tests {
             let moved: Vec<_> = (all.iter().skip(step % 3).step_by(3))
                 .map(|o| (o.0, o.1))
                 .collect();
-            tree.enlarge_all(moved.into_iter());
+            tree.enlarge_all(moved.len(), moved.into_iter());
             tree.rebuild(false);
         }
         tree.check();

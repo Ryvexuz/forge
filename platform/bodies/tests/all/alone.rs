@@ -1,11 +1,9 @@
 //! Single bodies that rest while others of their heap move, with `Config::rest_alone`.
 
-mod common;
-
+use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::math::Vec3;
 use bodies::world::{Config, World};
-use common::*;
 
 fn world_of(rest_alone: bool) -> World {
     let config = Config {

@@ -711,25 +711,6 @@ impl BallWide8 {
         )
     }
 
-    /// Saves per-lane mutable impulse state so unmasked lanes can be restored after a masked pass.
-    #[inline(always)]
-    pub(crate) fn save_state(&self) -> [[f32; 8]; 3] {
-        self.linear_impulse
-    }
-
-    /// Restores mutable impulse state for lanes whose bit in `keep_mask` is 0.
-    #[inline(always)]
-    pub(crate) fn restore_unmasked(&mut self, saved: &[[f32; 8]; 3], keep_mask: u8) {
-        let mut restore = !keep_mask;
-        while restore != 0 {
-            let lane = restore.trailing_zeros() as usize;
-            restore &= restore - 1;
-            for k in 0..3 {
-                self.linear_impulse[k][lane] = saved[k][lane];
-            }
-        }
-    }
-
     /// Prepares up to 8 ball joints (remaining lanes padded with inactive dummies).
     pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
         let mut block = Self::default();
@@ -1330,42 +1311,6 @@ impl HingeWide8 {
         }
 
         (v_a, w_a, v_b, w_b)
-    }
-
-    /// Saves per-lane mutable solver state so unmasked lanes can be restored after a masked pass.
-    #[inline(always)]
-    pub(crate) fn save_state(&self) -> HingeSaved8 {
-        HingeSaved8 {
-            linear_impulse: self.linear_impulse,
-            perp_impulse: self.perp_impulse,
-            friction_impulse: self.friction_impulse,
-            lower_impulse: self.lower_impulse,
-            upper_impulse: self.upper_impulse,
-            position: self.position,
-            perp_y: self.perp_y,
-            perp_z: self.perp_z,
-        }
-    }
-
-    /// Restores mutable solver state for lanes whose bit in `keep_mask` is 0.
-    #[inline(always)]
-    pub(crate) fn restore_unmasked(&mut self, saved: &HingeSaved8, keep_mask: u8) {
-        let mut restore = !keep_mask;
-        while restore != 0 {
-            let lane = restore.trailing_zeros() as usize;
-            restore &= restore - 1;
-            for k in 0..3 {
-                self.linear_impulse[k][lane] = saved.linear_impulse[k][lane];
-                self.perp_y[k][lane] = saved.perp_y[k][lane];
-                self.perp_z[k][lane] = saved.perp_z[k][lane];
-            }
-            self.perp_impulse[0][lane] = saved.perp_impulse[0][lane];
-            self.perp_impulse[1][lane] = saved.perp_impulse[1][lane];
-            self.friction_impulse[lane] = saved.friction_impulse[lane];
-            self.lower_impulse[lane] = saved.lower_impulse[lane];
-            self.upper_impulse[lane] = saved.upper_impulse[lane];
-            self.position[lane] = saved.position[lane];
-        }
     }
 
     pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
@@ -2108,41 +2053,6 @@ impl SwingTwistWide8 {
         (v_a, w_a, v_b, w_b)
     }
 
-    /// Saves per-lane mutable solver state so unmasked lanes can be restored after a masked pass.
-    #[inline(always)]
-    pub(crate) fn save_state(&self) -> SwingTwistSaved8 {
-        SwingTwistSaved8 {
-            linear_impulse: self.linear_impulse,
-            swing_impulse: self.swing_impulse,
-            cone_friction: self.cone_friction,
-            relax_load: self.relax_load,
-            twist_lower_impulse: self.twist_lower_impulse,
-            twist_upper_impulse: self.twist_upper_impulse,
-            swing_axis: self.swing_axis,
-            twist_axis: self.twist_axis,
-        }
-    }
-
-    /// Restores mutable solver state for lanes whose bit in `keep_mask` is 0.
-    #[inline(always)]
-    pub(crate) fn restore_unmasked(&mut self, saved: &SwingTwistSaved8, keep_mask: u8) {
-        let mut restore = !keep_mask;
-        while restore != 0 {
-            let lane = restore.trailing_zeros() as usize;
-            restore &= restore - 1;
-            for k in 0..3 {
-                self.linear_impulse[k][lane] = saved.linear_impulse[k][lane];
-                self.cone_friction[k][lane] = saved.cone_friction[k][lane];
-                self.swing_axis[k][lane] = saved.swing_axis[k][lane];
-                self.twist_axis[k][lane] = saved.twist_axis[k][lane];
-            }
-            self.swing_impulse[lane] = saved.swing_impulse[lane];
-            self.relax_load[lane] = saved.relax_load[lane];
-            self.twist_lower_impulse[lane] = saved.twist_lower_impulse[lane];
-            self.twist_upper_impulse[lane] = saved.twist_upper_impulse[lane];
-        }
-    }
-
     pub fn prepare(joints: &[&Joint], bodies: &[Body], step: &Step) -> Self {
         let mut block = Self::default();
         let world = world_body();
@@ -2279,30 +2189,6 @@ on_widest! {
 on_widest! {
     /// Solves a slice of 8-wide SwingTwist joint blocks.
     pub fn solve_swing_twists_wide(blocks: &mut [SwingTwistWide8], states: &mut [State], per_h: f32, push: bool) = solve_swing_twists_kernel;
-}
-
-/// Saved per-lane mutable solver state for [`HingeWide8`].
-pub(crate) struct HingeSaved8 {
-    linear_impulse: [[f32; 8]; 3],
-    perp_impulse: [[f32; 8]; 2],
-    friction_impulse: [f32; 8],
-    lower_impulse: [f32; 8],
-    upper_impulse: [f32; 8],
-    position: [f32; 8],
-    perp_y: [[f32; 8]; 3],
-    perp_z: [[f32; 8]; 3],
-}
-
-/// Saved per-lane mutable solver state for [`SwingTwistWide8`].
-pub(crate) struct SwingTwistSaved8 {
-    linear_impulse: [[f32; 8]; 3],
-    swing_impulse: [f32; 8],
-    cone_friction: [[f32; 8]; 3],
-    relax_load: [f32; 8],
-    twist_lower_impulse: [f32; 8],
-    twist_upper_impulse: [f32; 8],
-    swing_axis: [[f32; 8]; 3],
-    twist_axis: [[f32; 8]; 3],
 }
 
 #[cfg(test)]
