@@ -314,6 +314,31 @@ The fixed lengths (`SLOP`, `SPECULATIVE`, `RECYCLE_DISTANCE`) are large for a di
 5 mm know how deep they are in each other to 0.8 mm at worst, larger ones much better. Letting how
 far a contact may be kept follow the size made nothing better, and making it a tenth made towers fall again.
 
+**What a blow drives together.** Foundry's wall of 3.4 m, all its bricks loose between two pillars, right after the blast
+(42.5 kJ, mean of eight). Both engines have the same law of friction: one for each face, with a twist, bounded by what
+pushes, and only in the pass that corrects no overlap. A brick that slides, spins or is squeezed between two that run
+past loses the same in both. In ever shorter steps both come to the same: the wall jams, 126 bricks stay up and
+nothing moves any more. Moving after 7 steps of a sixtieth, in joules, and in brackets after 17:
+
+| Substeps × steps in a sixtieth | Rapier | ours before | ours |
+|---|---|---|---|
+| 4 × 1, as games step | 4,911 (4,112) | 12,221 (12,463) | 5,812 (4,982) |
+| 8 × 1 | 1,914 (864) | 7,177 (6,822) | 2,686 (1,499) |
+| 16 × 1 | 1,184 (228) | 5,897 (5,017) | 1,803 (528) |
+| 64 × 1 | 367 (14) | 2,776 (1,431) | 604 (29) |
+| 4 × 4 | 1,660 (768) | 2,456 (1,259) | 2,456 (1,259) |
+| 16 × 16 | 88 (1) | 54 (1) | not measured |
+
+The difference was not friction itself, as without any all give the same at four substeps. It was `hardly_moved` in
+`refresh.rs`: as in Box3D nothing that was fast kept its points, however little it moved against its neighbour,
+and with points looked for anew in each step things lose their grip. It is the same with the column in the table at the top.
+Neither the pushes that the new points inherit nor how far ahead points are looked for changed anything. Now
+only how fast two are against each other counts. Leaving the exception out altogether lets boxes and barrels sink
+into the ground: what lands comes down on other corners than those it has.
+What has joints is still looked at anew: in 130 heaps of ragdolls, each begun a little differently, it made no difference (22
+and 23 have somebody awake after five seconds, all sleep after 4.55 and 4.56 s in the mean). Nor in 432 heaps
+of hulls, of which 4 and 5 do not come to rest within 15 s.
+
 ## Things that turn fast
 
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
