@@ -99,9 +99,19 @@ impl Cut {
     /// Cuts every triangle into its parts over each column of a field.
     pub(crate) fn new(low: [f32; 2], width: usize, grid: &Grid, triangles: &[Triangle]) -> Self {
         let mut faces = Vec::with_capacity(triangles.len());
-        let mut pieces = Vec::with_capacity(2 * triangles.len());
-        let mut cutter = Cutter::new(width);
         let far = width as f32 * grid.cell;
+        // About as many as there will be: one for each column below them, and those at their edges.
+        let corners = triangles.iter().flat_map(|triangle| triangle.corners);
+        let nothing = (Vec2::splat(far), Vec2::ZERO);
+        let (from, to) = corners.fold(nothing, |(from, to), at| {
+            let at = Vec2::new(at.x - low[0], at.z - low[1]);
+            let at = at.max(Vec2::ZERO).min(Vec2::splat(far));
+            (from.min(at), to.max(at))
+        });
+        let across = (to - from).max(Vec2::ZERO) * (1.0 / grid.cell);
+        let below = (across.x + 1.0) * (across.y + 1.0);
+        let mut pieces = Vec::with_capacity(2 * (below as usize + triangles.len()));
+        let mut cutter = Cutter::new(width);
         let missed = Face {
             area: 0,
             bank: false,

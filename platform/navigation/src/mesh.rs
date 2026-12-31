@@ -543,13 +543,39 @@ impl NavMesh {
             && zs.fold(f32::MIN, f32::max) >= low.1
     }
 
+    /// Those tiles with geometry that `are` something, from the one with the point `low` to that
+    /// with `high` and one further. Goes through whatever is less: all tiles or all places there.
+    fn tiles_between(
+        &self,
+        low: [f32; 2],
+        high: [f32; 2],
+        are: impl Fn((i32, i32)) -> bool,
+    ) -> Vec<(i32, i32)> {
+        let size = self.grid.tile_size();
+        let first = low.map(|v| (v / size).floor() as i32 - 1);
+        let last = high.map(|v| (v / size).floor() as i32 + 1);
+        let tiles = &self.tile_sources;
+        let wide = |axis: usize| i64::from(last[axis]) - i64::from(first[axis]) + 1;
+        if wide(0).saturating_mul(wide(1)) > tiles.len() as i64 {
+            return tiles.keys().copied().filter(|&at| are(at)).collect();
+        }
+        let places = (first[0]..=last[0]).flat_map(|x| (first[1]..=last[1]).map(move |z| (x, z)));
+        places
+            .filter(|at| tiles.contains_key(at) && are(*at))
+            .collect()
+    }
+
     fn mark_volume(&mut self, volume: &Volume) {
-        let touched: Vec<_> = self
-            .tile_sources
-            .keys()
-            .copied()
-            .filter(|&coord| self.overlaps(volume, coord))
-            .collect();
+        let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for at in &volume.outline {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(at[axis]);
+                high[axis] = high[axis].max(at[axis]);
+            }
+        }
+        let margin = self.grid.margin();
+        let (first, last) = (low.map(|v| v - margin), high.map(|v| v + margin));
+        let touched = self.tiles_between(first, last, |coord| self.overlaps(volume, coord));
         for coord in touched {
             self.mark(coord);
         }
@@ -737,7 +763,15 @@ impl NavMesh {
     fn tiles_changed(&mut self, changed: &BTreeSet<(i32, i32)>) {
         if !changed.is_empty() {
             self.reconnect(changed);
-            self.attach_links();
+            let size = self.grid.tile_size();
+            // Only what an end can reach decides where it is.
+            self.attach_links(|_, point, reach| {
+                let tile = |at: f32| (at / size).floor() as i32;
+                let (first, last) = (tile(point.x - reach), tile(point.x + reach));
+                let mut near = changed.range((first, i32::MIN)..=(last, i32::MAX));
+                let (low, high) = (tile(point.z - reach), tile(point.z + reach));
+                near.any(|&(_, z)| (low..=high).contains(&z))
+            });
             self.revision += 1;
         }
     }
@@ -980,7 +1014,7 @@ impl NavMesh {
                 ends: [None, None],
             },
         );
-        self.attach_links();
+        self.attach_links(|other, _, _| other == id);
         self.revision += 1;
         Ok(())
     }
@@ -988,7 +1022,7 @@ impl NavMesh {
     pub fn remove_link(&mut self, id: u64) -> bool {
         let removed = self.links.remove(&id).is_some();
         if removed {
-            self.attach_links();
+            self.attach_links(|_, _, _| false);
             self.revision += 1;
         }
         removed
@@ -1017,13 +1051,19 @@ impl NavMesh {
             .is_some_and(|state| state.ends.iter().all(Option::is_some))
     }
 
-    pub(crate) fn attach_links(&mut self) {
+    /// Finds the ground at those ends of links that `look`, told the link, the place and how far
+    /// from it ground may be, wants looked at.
+    fn attach_links(&mut self, look: impl Fn(u64, Vec3, f32) -> bool) {
         let filter = Filter::default();
         let ends: Vec<_> = self
             .links
             .iter()
             .map(|(&id, state)| {
                 let link = state.link;
+                let is_far = |&end: &Vec3| !look(id, end, link.snap_radius);
+                if [link.start, link.end].iter().all(is_far) {
+                    return (id, state.ends);
+                }
                 let extent = Vec3::new(
                     link.snap_radius,
                     link.snap_radius.max(self.shape.max_climb),

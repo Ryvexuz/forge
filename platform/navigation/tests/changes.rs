@@ -8,8 +8,8 @@ use std::sync::Arc;
 use common::*;
 use foundation::rng::Rng;
 use navigation::{
-    AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Geometry, Method, NavMesh,
-    Status, Volume,
+    AgentParams, AgentShape, BuildSettings, Crowd, CrowdSettings, Filter, Geometry, Link, Method,
+    NavMesh, Status, Volume,
 };
 
 /// 80 walkers that all go from one side of a floor of 60 by 40 m to the other, side by side.
@@ -209,6 +209,22 @@ fn what_is_built_again_in_part_is_the_same_as_built_whole() {
     played.keep_changes(false);
     let mut things: BTreeMap<u64, Arc<Geometry>> = BTreeMap::new();
     let mut volumes: BTreeMap<u64, Volume> = BTreeMap::new();
+    let links = [0u64; 12].map(|_| {
+        let mut end = || v(between(0.0, 24.0), between(-0.5, 3.0), between(0.0, 24.0));
+        let (start, end) = (end(), end());
+        Link {
+            start,
+            end,
+            snap_radius: between(0.2, 1.5),
+            bidirectional: true,
+            area: 0,
+            extra_cost: 0.0,
+        }
+    });
+    for (&link, id) in links.iter().zip(0..) {
+        played.set_link(id, link).unwrap();
+    }
+    let mut joined = 0;
     for round in 0..80 {
         // Before and after the ground in the order of the sources.
         let id = between(1.0, 12.9) as u64;
@@ -261,6 +277,22 @@ fn what_is_built_again_in_part_is_the_same_as_built_whole() {
         }
         whole.rebuild();
         assert!(whole.polygon_count() >= 4, "{}", whole.polygon_count());
+        for (&link, id) in links.iter().zip(0..) {
+            whole.set_link(id, link).unwrap();
+        }
         assert!(played.to_bytes() == whole.to_bytes(), "round {round}");
+        for (link, id) in links.iter().zip(0..) {
+            let there = whole.link_is_connected(id);
+            assert_eq!(played.link_is_connected(id), there, "round {round}");
+            joined += usize::from(there);
+            // Over the link itself, unless the ground is shorter.
+            let way = |mesh: &NavMesh| {
+                let way = mesh.find_path(link.start, link.end, &Filter::default());
+                way.map_or(-1.0, |way| way.length())
+            };
+            let (now, then) = (way(&played), way(&whole));
+            assert!((now - then).abs() < 0.01, "round {round}: {now} {then}");
+        }
     }
+    assert!((100..900).contains(&joined), "{joined}");
 }
