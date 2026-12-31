@@ -49,6 +49,10 @@ const WORTH_A_LOOK: f32 = 1.0;
 
 /// So many seconds without getting on, and those who come the other way walk back.
 const WALK_BACK: u8 = 2;
+/// If even that does not let the first of them get on in so many seconds, the two sides change
+/// places for as long, and so on. Two that are wedged into a doorway side by side may fit no
+/// further in, but the way they came they always get out.
+const CHANGE: u8 = 8;
 
 /// So many seconds without getting on, and with it a new search for a way, and a walker is content
 /// to stand beside those who wanted to go to the same place and are done.
@@ -510,7 +514,8 @@ impl Neighborhood {
         let mut held = vec![false; agents];
         let mut sides = Vec::with_capacity(agents);
         for (index, &ahead) in ahead.iter().enumerate() {
-            let along = bodies[index].journey().dot(bodies[ahead].journey()) >= 0.0;
+            let same = bodies[index].journey().dot(bodies[ahead].journey()) >= 0.0;
+            let along = same == (bodies[ahead].waits / CHANGE).is_multiple_of(2);
             held[ahead] |= along && bodies[index].waits >= WALK_BACK;
             sides.push(along);
         }
@@ -1397,7 +1402,8 @@ impl Crowd {
             agent.mark_age = 0.0;
             agent.aim = agent.corner;
             if agent.remaining > agent.mark - 0.2 * agent.params.max_speed.min(1.0) {
-                agent.stalls = agent.stalls.saturating_add(1);
+                // It goes on counting in rounds of twice CHANGE.
+                agent.stalls = agent.stalls.checked_add(1).unwrap_or(u8::MAX - 15);
                 if agent.stalls.is_multiple_of(3) {
                     agent.ask(step);
                 }
