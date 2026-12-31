@@ -9,7 +9,7 @@ use crate::Surface;
 use crate::cluster::morton_code_3d;
 use crate::pieces::{Bound, PIECE_TRIANGLES, Piece, Pieces};
 use crate::quant::{FxHashMap, cross3, dot3, sub3};
-use crate::simpler::{TURN, Unfit, Whole};
+use crate::simpler::{Moved, TURN, Unfit, Until, Whole};
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
@@ -55,6 +55,16 @@ pub struct Vertices {
     pub uvs: Vec<[f32; 2]>,
     /// As in [`Surface::more`].
     pub more: Vec<f32>,
+}
+
+impl Vertices {
+    fn add(&mut self, new: Self) {
+        self.was.extend(new.was);
+        self.positions.extend(new.positions);
+        self.normals.extend(new.normals);
+        self.uvs.extend(new.uvs);
+        self.more.extend(new.more);
+    }
 }
 
 struct Maker<'a> {
@@ -437,12 +447,7 @@ impl Maker<'_> {
     /// Adds vertices to those that there are.
     fn add(&mut self, new: Vertices, places: &[u32]) {
         self.places.extend(places);
-        let all = &mut self.new;
-        all.was.extend(new.was);
-        all.positions.extend(new.positions);
-        all.normals.extend(new.normals);
-        all.uvs.extend(new.uvs);
-        all.more.extend(new.more);
+        self.new.add(new);
     }
 
     /// Normal, picture and the rest of a vertex.
@@ -701,6 +706,51 @@ impl Maker<'_> {
         indices.as_chunks::<3>().0.iter().map(area).sum()
     }
 
+    /// What the simplifier has to know of vertices: how they are lit, and what else strays with them.
+    fn numbers(&self, all: impl ExactSizeIterator<Item = u32>) -> (Vec<f32>, Vec<f32>) {
+        let mut lit = Vec::with_capacity(all.len() * 3);
+        let mut slid = Vec::with_capacity(all.len() * (2 + self.more));
+        for i in all {
+            let (normal, uv, more) = self.look(i);
+            lit.extend(normal.map(|v| v * TURN));
+            slid.extend(uv.map(|v| v * self.slid));
+            slid.extend(more);
+        }
+        (lit, slid)
+    }
+
+    /// The way back. `was` says which vertex is meant by a number of the simplifier.
+    fn vertices(&self, new: Moved, was: impl Fn(u32) -> u32) -> Vertices {
+        let own = self.of.positions.len();
+        let first = |i: &u32| {
+            let i = was(*i);
+            (i as usize).checked_sub(own).map_or(i, |i| self.new.was[i])
+        };
+        let unit = |n: &[f32; 3]| {
+            let long = dot3(*n, *n).sqrt();
+            if long > 0.0 {
+                n.map(|v| v / long)
+            } else {
+                [0.0, 1.0, 0.0]
+            }
+        };
+        let picture = |(s, i): (&[f32], &u32)| {
+            if self.slid > 0.0 {
+                [s[0] / self.slid, s[1] / self.slid]
+            } else {
+                self.look(was(*i)).1
+            }
+        };
+        let slid = || new.slid.chunks_exact(2 + self.more);
+        Vertices {
+            was: new.was.iter().map(first).collect(),
+            normals: new.lit.as_chunks::<3>().0.iter().map(unit).collect(),
+            uvs: slid().zip(&new.was).map(picture).collect(),
+            more: slid().flat_map(|s| &s[2..]).copied().collect(),
+            positions: new.positions,
+        }
+    }
+
     /// Half as many triangles for the same surface. `None` when it cannot be done.
     fn halve(&self, group: &[Cluster], shared: &[bool]) -> Option<Halved> {
         let mut known: FxHashMap<u32, u32> = FxHashMap::default();
@@ -713,15 +763,7 @@ impl Maker<'_> {
             }));
         }
         let positions: Vec<V3> = all.iter().map(|i| self.at(*i)).collect();
-        let far = 2 + self.more;
-        let mut lit = Vec::with_capacity(all.len() * 3);
-        let mut slid = Vec::with_capacity(all.len() * far);
-        for i in &all {
-            let (normal, uv, more) = self.look(*i);
-            lit.extend(normal.map(|v| v * TURN));
-            slid.extend(uv.map(|v| v * self.slid));
-            slid.extend(more);
-        }
+        let (lit, slid) = self.numbers(all.iter().copied());
         let held = |i: &u32| {
             let i = *i as usize;
             shared[self.places[i] as usize] || self.of.held.get(i).is_some_and(|held| *held)
@@ -732,7 +774,7 @@ impl Maker<'_> {
             lit: &lit,
             light: 3,
             slid: &slid,
-            far,
+            far: 2 + self.more,
             parts: &[],
             held: &all.iter().map(held).collect::<Vec<_>>(),
             moving: self.moving,
@@ -756,31 +798,6 @@ impl Maker<'_> {
         if out.len() * 100 > indices.len() * STUCK || bare {
             return None;
         }
-        let own = self.of.positions.len();
-        let first = |i: &u32| {
-            let i = all[*i as usize] as usize;
-            if i < own {
-                i as u32
-            } else {
-                self.new.was[i - own]
-            }
-        };
-        let unit = |n: &[f32; 3]| {
-            let long = dot3(*n, *n).sqrt();
-            if long > 0.0 {
-                n.map(|v| v / long)
-            } else {
-                [0.0, 1.0, 0.0]
-            }
-        };
-        let picture = |(s, was): (&[f32], &u32)| {
-            if self.slid > 0.0 {
-                [s[0] / self.slid, s[1] / self.slid]
-            } else {
-                self.look(all[*was as usize]).1
-            }
-        };
-        let slid = || new.slid.chunks_exact(far);
         let place = |i: &u32| {
             let at = number(i);
             self.places.get(at as usize).copied().unwrap_or(at)
@@ -789,13 +806,7 @@ impl Maker<'_> {
             places: beside.iter().map(place).collect(),
             indices: out,
             shows,
-            new: Vertices {
-                was: new.was.iter().map(first).collect(),
-                normals: new.lit.as_chunks::<3>().0.iter().map(unit).collect(),
-                uvs: slid().zip(&new.was).map(picture).collect(),
-                more: slid().flat_map(|s| &s[2..]).copied().collect(),
-                positions: new.positions,
-            },
+            new: self.vertices(new, |i| all[i as usize]),
         })
     }
 
@@ -838,13 +849,56 @@ impl Maker<'_> {
     }
 }
 
+/// Simpler versions of a surface.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Versions {
+    /// Indices from the number of vertices on are for those in `new`.
+    pub all: Vec<Vec<u32>>,
+    pub new: Vertices,
+}
+
 impl Surface<'_> {
-    /// Cuts it into pieces and makes coarser ones, as [`Surface::pieces`] does. If vertices may be `moving`, coarser pieces
-    /// have some of their own.
+    /// One version for each of these errors, which grow: triangles that are nowhere further than about so much from these, in
+    /// the units of the positions, or so few that nothing is left. Unlike [`Surface::coarser`] it thins out leaves, and if
+    /// vertices may be `moving`, versions have some of their own.
     ///
     /// # Errors
     /// If an index has no vertex, or the lists of what vertices have differ in length.
-    pub fn tree(&self, moving: bool) -> Result<Tree, Unfit> {
+    pub fn versions(&self, moving: bool, errors: &[f32]) -> Result<Versions, Unfit> {
+        let maker = self.maker(moving)?;
+        let (lit, slid) = maker.numbers(0..self.positions.len() as u32);
+        let whole = Whole {
+            indices: self.indices,
+            positions: self.positions,
+            lit: &lit,
+            light: 3,
+            slid: &slid,
+            far: 2 + maker.more,
+            parts: &[],
+            held: self.held,
+            moving,
+        };
+        let until: Vec<Until> = (errors.iter())
+            .map(|error| Until {
+                triangles: 0,
+                error: *error,
+            })
+            .collect();
+        let mut out = Versions::default();
+        for mut version in whole.simpler(&until)? {
+            let more = out.new.was.len() as u32;
+            let own = self.positions.len() as u32;
+            for i in version.indices.iter_mut().filter(|i| **i >= own) {
+                *i += more;
+            }
+            out.all.push(version.indices);
+            out.new.add(maker.vertices(version.moved, |i| i));
+        }
+        Ok(out)
+    }
+
+    /// What makes them, once it is known that all fits.
+    fn maker(&self, moving: bool) -> Result<Maker<'_>, Unfit> {
         let count = self.positions.len();
         let more = self.more.len() / count.max(1);
         if self.normals.len() != count
@@ -858,18 +912,28 @@ impl Surface<'_> {
         if let Some(i) = self.indices.iter().find(|i| **i as usize >= count) {
             return Err(Unfit::Index(*i));
         }
+        Ok(Maker {
+            of: self,
+            moving,
+            new: Vertices::default(),
+            places: Vec::new(),
+            slid: self.length_of_uv(),
+            more,
+        })
+    }
+
+    /// Cuts it into pieces and makes coarser ones, as [`Surface::pieces`] does. If vertices may be `moving`, coarser pieces
+    /// have some of their own.
+    ///
+    /// # Errors
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    pub fn tree(&self, moving: bool) -> Result<Tree, Unfit> {
+        let mut maker = self.maker(moving)?;
         let extent = self.extent();
         if self.indices.len() < 3 || extent <= 0.0 || !extent.is_finite() {
             return Ok(Tree::default());
         }
-        let mut maker = Maker {
-            of: self,
-            moving,
-            new: Vertices::default(),
-            places: first_there(self.positions),
-            slid: self.length_of_uv(),
-            more,
-        };
+        maker.places = first_there(self.positions);
         let mut out = Pieces::default();
         // Each round has half as many as the one before.
         out.indices.reserve(2 * self.indices.len());

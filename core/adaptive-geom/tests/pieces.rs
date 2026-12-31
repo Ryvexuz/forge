@@ -253,6 +253,32 @@ fn held_stay(by: By) {
 }
 
 #[test]
+fn versions_stay_within_their_errors() {
+    let ball = ball(48);
+    let own = ball.strays(&ball.indices);
+    let errors = [0.001, 0.004, 0.016];
+    for moving in [false, true] {
+        let made = ball.surface(&[]).versions(moving, &errors).unwrap();
+        assert_eq!(made.all.len(), errors.len());
+        assert_eq!(made.new.was.is_empty(), !moving);
+        let mut all = ball.clone();
+        all.positions.extend(&made.new.positions);
+        let mut before = ball.indices.len();
+        for (version, error) in made.all.iter().zip(errors) {
+            assert_eq!(all.gaps(version), 0);
+            let strays = all.strays(version);
+            assert!(strays < own + 1.5 * error, "{strays} instead of {error}");
+            assert!(
+                version.len() < before * 7 / 10,
+                "{} are left",
+                version.len()
+            );
+            before = version.len();
+        }
+    }
+}
+
+#[test]
 fn nothing_comes_of_nothing() {
     let ball = ball(1);
     let empty = Ball {
