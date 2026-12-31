@@ -683,7 +683,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         out.find_islands(known, crowd);
         let best = in_pieces(count, |range, around, best: &mut Vec<Best>| {
             for a in range {
-                if out.held[a as usize] || out.single(a) {
+                if out.stays(a) {
                     best.push(NEVER);
                 } else {
                     out.see(a, around);
@@ -1421,7 +1421,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// Finds the best neighbour for a place to go to.
     fn find_best(&self, a: u32, around: &Around) -> Best {
-        if self.held[a as usize] || self.last(a, around) {
+        if self.stays(a) || self.last(a, around) {
             return NEVER;
         }
         let border = around.open();
@@ -1477,9 +1477,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         best
     }
 
-    /// Whether an island is a single triangle, which no corner of it leaves.
-    fn single(&self, a: u32) -> bool {
-        self.islands[self.island[a as usize] as usize].left == 1
+    /// Whether a place never goes anywhere by itself: one that has to stay, one that no triangle with a surface has, and the
+    /// corners of an island that is a single triangle.
+    fn stays(&self, a: u32) -> bool {
+        let island = self.islands.get(self.island[a as usize] as usize);
+        self.held[a as usize] || island.is_none_or(|island| island.left <= 1)
     }
 
     /// Whether a place is a corner of the last triangle of an island. That goes only as a whole, for what the island is
@@ -1917,7 +1919,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let corner = |own: u32, most: f32| {
             let a = own as usize;
             let still = self.gone[a] == NONE && self.at[a] == self.was[a] && self.alive(a);
-            if still || self.islands[self.island[a] as usize].thinned {
+            if still || self.leaves_or_none(a) {
                 most
             } else {
                 far(self.was[a], own, most)
@@ -1943,7 +1945,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 if self.corners[i * 3] != NONE && own.into_iter().all(same) {
                     continue;
                 }
-                if self.islands[self.island[own[0] as usize] as usize].thinned {
+                if self.leaves_or_none(own[0] as usize) {
                     continue;
                 }
                 // The first two corners at the ends of its longest edge.
@@ -1985,6 +1987,12 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             out.push(most);
         }));
         self.strayed(inside)
+    }
+
+    /// Whether a place is of leaves that others took the place of, or of nothing that has a surface.
+    fn leaves_or_none(&self, a: usize) -> bool {
+        let island = self.islands.get(self.island[a] as usize);
+        island.is_none_or(|island| island.thinned)
     }
 
     /// The place that one went to in the end.
@@ -2067,8 +2075,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let there = |t: &[u32; 3]| t[0] != NONE;
         let left = self.corners.as_chunks::<3>().0.iter().filter(|t| there(t));
         let left = left.flatten().map(|v| self.place[*v as usize] as usize);
-        let left = left
-            .filter(|a| least[*a].is_finite() && !self.islands[self.island[*a] as usize].thinned);
+        let left = left.filter(|a| least[*a].is_finite() && !self.leaves_or_none(*a));
         left.map(|a| least[a]).fold(most, f32::max)
     }
 }

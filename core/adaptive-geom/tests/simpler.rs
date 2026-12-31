@@ -587,7 +587,13 @@ fn broken_input_is_an_error_or_does_no_harm() {
     odd.indices.extend(&again);
     odd.indices.extend(again.iter().rev());
     odd.indices.extend([0, 0, 1, 3, 3, 3, 0, 1, 2]);
-    for mesh in [&odd, &sheet] {
+    // Lines and points where nothing else is.
+    let mut bare = sheet.clone();
+    bare.indices.truncate(3 * 20);
+    let last = bare.positions.len() as u32 - 1;
+    bare.indices.extend([last; 3]);
+    bare.indices.extend([last - 1, last, last]);
+    for mesh in [&odd, &bare, &sheet] {
         for moving in [false, true] {
             for made in mesh.simpler(moving, &[count(60), error(0.01), count(0)]) {
                 let vertices = mesh.positions.len() + made.moved.positions.len();

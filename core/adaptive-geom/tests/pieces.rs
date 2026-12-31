@@ -346,6 +346,34 @@ fn broken_input_is_an_error() {
     }
 }
 
+/// Models have triangles with two corners in one place, some of them where no other triangle is, or in a place that is held.
+#[test]
+fn triangles_without_surface_do_no_harm() {
+    let mut ball = ball(24);
+    let first = ball.positions.len() as u32;
+    for i in 0..40 {
+        let away = [2.0 + i as f32 * 0.1, 0.0, 0.0];
+        for p in [away, away, [away[0], 0.05, 0.0]] {
+            ball.positions.push(p);
+            ball.normals.push([0.0, 0.0, 1.0]);
+            ball.uvs.push([0.0; 2]);
+        }
+        (ball.indices).extend([0, 1, 2].map(|k| first + i * 3 + k));
+        // One that hangs on the ball by its corner, and one that is nothing but a place.
+        (ball.indices).extend([i, i, first + i * 3 + 2]);
+        (ball.indices).extend([first + i * 3; 3]);
+    }
+    let held: Vec<bool> = (0..ball.positions.len()).map(|i| i % 7 == 0).collect();
+    for by in ALL {
+        for held in [&[][..], &held] {
+            let (_, pieces) = ball.pieces(by, held);
+            assert_eq!(pieces.finest, ball.indices.len(), "{by:?}");
+            let least = chosen(&pieces, |bound| bound.error < f32::MAX).len();
+            assert!(least < ball.indices.len(), "{by:?}: {least}");
+        }
+    }
+}
+
 #[test]
 fn any_number_of_threads_makes_the_same_tree() {
     // More than are cut in one go.
