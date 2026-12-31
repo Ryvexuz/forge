@@ -360,6 +360,16 @@ fn every_crowd_gets_through_and_comes_to_rest() {
     );
 }
 
+/// Two crowds that filled a narrow doorway from both sides, with nobody able to make room for more
+/// than who was next to them. 27 of the 60 stood there for ever.
+#[test]
+fn one_side_walks_back_where_neither_gets_through() {
+    let door = Doorway::new(1.3, 0.5 - 0.77, 0.55);
+    let (waiting, restless, off, _) = door.send(60, true, true, -0.45, Pool::one());
+    assert_eq!((waiting, restless), (0, 0));
+    assert!(off < 0.051, "{off}");
+}
+
 #[test]
 fn a_jam_comes_loose_in_the_same_way_with_any_number_of_threads() {
     let door = Doorway::new(1.3, 0.2, 0.4);
