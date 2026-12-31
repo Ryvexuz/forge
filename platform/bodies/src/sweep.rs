@@ -236,6 +236,8 @@ pub struct Impact {
     pub normal: Vec3,
     /// In the world.
     pub point: Vec3,
+    /// See [`Stop::pokes`].
+    pub(crate) pokes: bool,
 }
 
 /// The first moment, before `most` of the way, at which `b` comes as close to `a` as things rest on each
@@ -294,6 +296,7 @@ fn meet_wide<W: Wide>(
                 part: part as f32,
                 normal: place_a.way(near.normal).into(),
                 point: place_a.point(middle).into(),
+                pokes: false,
             })
         };
         // If it takes too long, which happens to a capsule that turns around the corner of a triangle,
@@ -537,6 +540,8 @@ pub struct Stop {
     /// Of length one, from what it met to the body.
     pub normal: Vec3,
     pub point: Vec3,
+    /// An end of it is in there and spins further in, so that it cannot be left to contacts.
+    pub pokes: bool,
 }
 
 /// Some of the fast bodies, for one thread, and what stops them.
@@ -573,6 +578,10 @@ const FAST_PART: f32 = 0.5;
 /// What would sink in no deeper than this part of its inner radius, or than the other, is left to contacts.
 const LITTLE_PART: f64 = 0.2;
 const LITTLE: f64 = 2.0 * SLOP as f64;
+/// No end of what spins gets deeper into something thin than this.
+const POKES: f64 = 0.02;
+/// So many times in a part of its way somebody looks how deep an end is behind a triangle.
+const LOOKS: u32 = 8;
 /// What runs into something at no more than this angle (its sine) is not stopped by it, only turned.
 pub(crate) const GRAZES: f64 = 0.25;
 /// The middle of a shape goes no further towards something that is as close as this already.
@@ -713,6 +722,12 @@ pub fn stop_fast<'s>(
             }
         }
     }
+    // What hangs on a joint never pokes, so each of these lies where it was when it struck.
+    for stop in scratch.stops.iter().filter(|stop| stop.pokes) {
+        let against = &bodies[colliders[stop.against as usize].body as usize];
+        let speed = against.velocity + against.spin.cross(stop.point - against.centre);
+        hold_up(&mut bodies[stop.body as usize], stop, speed);
+    }
     &scratch.stops
 }
 
@@ -733,6 +748,29 @@ fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
     body.velocity -= step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+}
+
+/// Takes away how fast the end of a body that pokes into something goes further in.
+///
+/// Contacts push what turns far in a substep for how it lies after that, or it would get energy from
+/// nowhere. If its end is out again by then, they leave its spin as it was, and it would come round
+/// again and again. Here it lies as it does when it strikes, so the blow is right, and as it does not
+/// bounce it only ever takes energy.
+fn hold_up(body: &mut Body, stop: &Stop, speed: Vec3) {
+    let arm = stop.point - body.centre;
+    let enters = (speed - body.velocity - body.spin.cross(arm)).dot(stop.normal);
+    if enters <= 0.0 {
+        return;
+    }
+    let lever = arm.cross(stop.normal);
+    let turns = body.inverse_inertia.mul_vec3(lever);
+    let moves = free(stop.normal * body.inverse_mass, body.flags & flag::LOCKED);
+    let gives = moves.dot(stop.normal) + turns.dot(lever);
+    if gives > 0.0 {
+        let push = enters / gives;
+        body.velocity += moves * push;
+        body.spin += turns * push;
+    }
 }
 
 fn first_stop(
@@ -808,6 +846,7 @@ fn stop_in_part(
                             part: hit.part,
                             normal: hit.normal,
                             point: hit.point,
+                            pokes: hit.pokes,
                         });
                     }
                 }
@@ -833,6 +872,14 @@ fn deepest(cloud: &Cloud, place: &Place, point: DVec3, normal: DVec3) -> f64 {
     let points = (0..cloud.count()).map(|i| place.point(cloud.point(i as u8)));
     let deep = points.map(|p| (point - p).dot(normal));
     deep.fold(f64::NEG_INFINITY, f64::max) + f64::from(cloud.radius)
+}
+
+/// How far the second of two points is behind the face of something through which the way from the first
+/// to it goes in, and which way that face looks. `None` if nothing is between them.
+fn behind(other: &Cloud, [from, to]: [DVec3; 2]) -> Option<(f64, DVec3)> {
+    let way = to - from;
+    let (part, normal) = other.enters(from, way)?;
+    (part > 0.0 && part < 1.0).then(|| ((part - 1.0) * way.dot(normal), normal))
 }
 
 /// A shape on its way.
@@ -976,6 +1023,9 @@ impl<'a> Mover<'a> {
         // Whatever is met is all behind the plane through the point.
         let ways = self.middles.map(|m| (m - point).dot(normal));
         let thick = deepest(other, there, point, normal);
+        if !self.held && other.count() != 3 && self.deepest(point, normal) > thick + POKES {
+            return false;
+        }
         (self.held || gentle) && self.left_to_contacts(ways, point, normal, thick)
     }
 
@@ -998,13 +1048,90 @@ impl<'a> Mover<'a> {
         let there = place.at(0.0);
         let hit = meet(other, place, &self.cloud, &self.path, most.into(), gap)?;
         if hit.part > 0.0 && !self.is_hidden(&hit, other, &there) {
-            return (!self.goes_on(&hit, other, &there)).then_some(hit);
+            if !self.goes_on(&hit, other, &there) {
+                return Some(hit);
+            }
+            // A triangle has no back at which too much would come out, so its depth is looked at here.
+            let thin = other.count() == 3;
+            return thin.then(|| self.pokes(other, place, most)).flatten();
         }
         // They touch already, or would not. Then at least the middle must stay on its side, and who
         // lies on one end can still come down on the other.
         let middle = self.middle_meets(other, place, most);
         let most = middle.map_or(most, |hit| hit.part);
-        self.comes_down(other, place, most).or(middle)
+        let down = self.comes_down(other, place, most).or(middle);
+        let most = down.map_or(most, |hit| hit.part);
+        self.pokes(other, place, most).or(down)
+    }
+
+    /// The first moment at which an end of it is too deep in something that is between that end and the
+    /// middle. Whoever touches is left to contacts, but those are worked out for where it was when
+    /// the step began: what spins fast has its ends through a thin wall before they notice.
+    fn pokes(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
+        let moves = self.middles[0].distance(self.middles[1]) + self.turned;
+        if self.held || moves < self.little() {
+            return None;
+        }
+        let spins = self.turned >= self.little();
+        let there = place.at(0.0);
+        let mut first: Option<Impact> = None;
+        for i in 0..self.cloud.count() {
+            let corner = self.cloud.point(i as u8);
+            let deep = |part: f64| {
+                let own = self.path.at(part);
+                let ends = [own.point(self.middle.into()), own.point(corner)];
+                behind(other, ends.map(|p| there.point_in(p)))
+            };
+            let limit = (POKES - f64::from(self.cloud.radius)).max(0.0);
+            let limit = deep(0.0).map_or(limit, |deep| deep.0.max(limit));
+            let most = f64::from(first.map_or(most, |hit| hit.part));
+            // What goes in through one triangle may be behind the next by the end, so with those somebody
+            // looks on the way too. What only slides and sinks a little into the ground is for contacts,
+            // unless it comes out at the back.
+            let sheet = other.count() == 3;
+            let looks = if sheet { LOOKS } else { 1 };
+            let begins = self.path.at(0.0).point(corner);
+            let too_deep = (1..=looks).find_map(|i| {
+                let part = most * f64::from(i) / f64::from(looks);
+                let (deep, normal) = deep(part).filter(|deep| deep.0 > limit)?;
+                let (end, up) = (self.path.at(part).point(corner), there.way(normal));
+                let face = end + up * deep;
+                let counts = if sheet {
+                    let way = end - begins;
+                    (spins && i == looks) || -way.dot(up) > GRAZES * way.length()
+                } else {
+                    spins || deep > deepest(other, &there, face, up) + limit
+                };
+                counts.then_some((part, face, up, normal))
+            });
+            let Some((then, face, up, mut normal)) = too_deep else {
+                continue;
+            };
+            // It may have gone in through the triangle next to this one, so the face counts as if it
+            // had no end, unless it was behind that from the beginning.
+            let below = |part: f64| (face - self.path.at(part).point(corner)).dot(up);
+            let flat = below(0.0) <= limit;
+            let (mut before, mut after) = (0.0, then);
+            for _ in 0..12 {
+                let part = 0.5 * (before + after);
+                let now = if flat {
+                    Some((below(part), normal))
+                } else {
+                    deep(part)
+                };
+                match now {
+                    Some((now, face)) if now > limit => (after, normal) = (part, face),
+                    _ => before = part,
+                }
+            }
+            first = Some(Impact {
+                part: before as f32,
+                normal: there.way(normal).into(),
+                point: self.path.at(before).point(corner).into(),
+                pokes: true,
+            });
+        }
+        first
     }
 
     fn middle_meets(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {

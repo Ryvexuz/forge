@@ -385,7 +385,7 @@ fn ray_capsule(c: &Capsule, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
     best
 }
 
-fn ray_hull(hull: &Hull, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
+pub(crate) fn ray_hull(hull: &Hull, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
     let (mut enter, mut leave) = (0.0, f64::INFINITY);
     let mut face = DVec3::ZERO;
     for plane in &hull.planes {

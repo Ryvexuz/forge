@@ -11,6 +11,7 @@ use foundation::mat::DMat3;
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
+use crate::cast::ray_hull;
 use crate::hull::Hull;
 use crate::manifold::Cache;
 use crate::math::{Pose, Quat, Vec3};
@@ -137,6 +138,28 @@ impl<'a> Cloud<'a> {
         match &self.points {
             Points::Few(few, _) => few[usize::from(i)].into(),
             Points::Hull(hull) => hull.corners[usize::from(i)].into(),
+        }
+    }
+
+    /// Where a line comes into it from outside, and out of which face. Nothing with less than three
+    /// corners has one.
+    pub(crate) fn enters(&self, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
+        match &self.points {
+            Points::Hull(hull) => ray_hull(hull, from, way),
+            Points::Few([a, b, c], 3) => {
+                let [a, b, c] = [a, b, c].map(|&p| DVec3::from(p));
+                let up = (b - a).cross(c - a);
+                let up = up * (1.0 / up.length());
+                let speed = way.dot(up);
+                if speed >= 0.0 {
+                    return None;
+                }
+                let part = (a - from).dot(up) / speed;
+                let p = from + way * part;
+                let inside = |a: DVec3, b: DVec3| (b - a).cross(p - a).dot(up) >= 0.0;
+                (inside(a, b) && inside(b, c) && inside(c, a)).then_some((part, up))
+            }
+            Points::Few(..) => None,
         }
     }
 
