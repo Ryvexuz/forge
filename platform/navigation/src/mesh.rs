@@ -7,6 +7,7 @@ use foundation::hash::Fnv1a64Hasher;
 use foundation::vec::Vec3;
 
 use crate::build::{Grid, Triangle, build_tile};
+use crate::changes::{Changes, News};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
 use crate::survey::Surveyor;
@@ -205,6 +206,14 @@ pub(crate) struct LinkEnd {
     pub forward: bool,
 }
 
+/// Where there was no tile.
+static EMPTY: TileData = TileData {
+    vertices: Vec::new(),
+    polys: Vec::new(),
+    details: Vec::new(),
+    detail_triangles: Vec::new(),
+};
+
 /// What a call of [`NavMesh::rebuild`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BuildReport {
@@ -324,6 +333,7 @@ pub struct NavMesh {
     /// Looked up, never walked through: its order is not fixed.
     pub(crate) poly_links: ByPoly<Vec<LinkEnd>>,
     revision: u64,
+    changes: Changes,
     pub(crate) regions: crate::regions::Cache,
 }
 
@@ -348,6 +358,7 @@ impl NavMesh {
             links: BTreeMap::new(),
             poly_links: ByPoly::default(),
             revision: 0,
+            changes: Changes::default(),
             regions: Default::default(),
         })
     }
@@ -363,6 +374,11 @@ impl NavMesh {
     /// Rises with every change of the tiles or the links.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// What has become of the ground since `revision`, if that is still known.
+    pub(crate) fn news(&self, revision: u64) -> Option<News<'_>> {
+        self.changes.since(revision)
     }
 
     /// Width of a tile in metres.
@@ -756,7 +772,13 @@ impl NavMesh {
             }
         };
         let entry = &mut self.slots[slot as usize];
-        entry.version = entry.version.wrapping_add(1).max(1);
+        let before = entry.version;
+        entry.version = before.wrapping_add(1).max(1);
+        let versions = [before, entry.version];
+        let old = entry.tile.as_ref().map(|tile| &tile.data);
+        let (old, new) = (old.unwrap_or(&EMPTY), Some(&data));
+        self.changes
+            .replaced(self.revision + 1, slot as usize, versions, old, new);
         entry.tile = Some(Tile::new(coord, hash, data));
     }
 
@@ -764,7 +786,13 @@ impl NavMesh {
         let Some(slot) = self.coords.remove(&coord) else {
             return false;
         };
-        self.slots[slot as usize].tile = None;
+        let entry = &mut self.slots[slot as usize];
+        if let Some(tile) = entry.tile.take() {
+            // The next tile here has another version.
+            let versions = [entry.version; 2];
+            self.changes
+                .replaced(self.revision + 1, slot as usize, versions, &tile.data, None);
+        }
         self.free.push(slot);
         true
     }
@@ -925,6 +953,10 @@ impl NavMesh {
         if state.enabled != enabled {
             state.enabled = enabled;
             self.revision += 1;
+            if enabled && state.ends.iter().all(Option::is_some) {
+                let ends = [state.link.start, state.link.end];
+                self.changes.opened(self.revision, ends.into_iter());
+            }
         }
         true
     }
@@ -960,10 +992,16 @@ impl NavMesh {
             let Some(state) = self.links.get_mut(&id) else {
                 continue;
             };
+            let was_open = state.ends.iter().all(Option::is_some);
             state.ends = ends;
             let (Some((from, _)), Some((to, _))) = (ends[0], ends[1]) else {
                 continue;
             };
+            if !was_open && state.enabled {
+                // Whoever calls this raises the revision then.
+                let ends = [state.link.start, state.link.end];
+                self.changes.opened(self.revision + 1, ends.into_iter());
+            }
             self.poly_links
                 .entry(from)
                 .or_default()

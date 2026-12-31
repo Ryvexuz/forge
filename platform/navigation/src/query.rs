@@ -120,11 +120,12 @@ impl NavMesh {
             }
         };
         let (used, found) = self.advance_search(&mut query.search, &query.filter, allowance);
-        let Some((corridor, complete)) = found else {
+        let Some((mut corridor, complete)) = found else {
             return (used, None);
         };
         // Finding the ends and drawing the line cost something too.
         let used = used + 8 + corridor.len();
+        self.rename(&mut corridor, revision);
         if revision != self.revision() && !self.still_there(&corridor) {
             query.begun = None;
             return (used, None);

@@ -1,0 +1,172 @@
+//! Walkers while the ground changes under and around them.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use navigation::{AgentParams, Crowd, CrowdSettings, Geometry, NavMesh, Status};
+
+/// 80 walkers that all go from one side of a floor of 60 by 40 m to the other, side by side.
+fn walkers() -> Crowd {
+    // As much for each as in a crowd of a thousand.
+    let mut crowd = Crowd::new(CrowdSettings {
+        paths_per_step: 5,
+        search_nodes_per_step: 256,
+        ..CrowdSettings::default()
+    });
+    for id in 0..80u64 {
+        let z = 1.0 + (id % 40) as f32 * 0.97;
+        let x = 1.5 + (id / 40) as f32 * 2.0;
+        crowd.add(id, AgentParams::default(), v(x, 0.0, z)).unwrap();
+        crowd.move_to(id, v(x + 54.0, 0.0, z));
+    }
+    crowd
+}
+
+fn crate_at(x: f32, z: f32) -> Arc<Geometry> {
+    let mut geometry = Geometry::default();
+    solid(&mut geometry, v(x, 0.0, z), v(x + 0.6, 1.2, z + 0.6));
+    Arc::new(geometry)
+}
+
+/// Steps in which one of them, on its way, wanted to go at less than half of its speed.
+fn halts(crowd: &Crowd) -> usize {
+    let slow = |id: &u64| {
+        let state = crowd.state(*id).unwrap();
+        state.remaining > 3.0 && state.wanted.length() < 1.75
+    };
+    crowd.ids().filter(slow).count()
+}
+
+#[test]
+fn nobody_stops_because_a_crate_is_put_down_somewhere() {
+    let mut surfaces = [build(floor_only(60.0, 40.0))];
+    let mut crowd = walkers();
+    for _ in 0..90 {
+        tick(&mut crowd, &surfaces);
+    }
+    let mut halted = 0;
+    for n in 0..60u64 {
+        // Every tenth of a second one comes, or one goes, at places all over the floor.
+        let (x, z) = ((n * 23 % 56) as f32 + 2.0, (n * 17 % 37) as f32 + 1.0);
+        let is_free = crowd.ids().all(|id| {
+            let away = crowd.state(id).unwrap().position - v(x, 0.0, z);
+            away.x.abs() > 3.0 || away.z.abs() > 3.0
+        });
+        if n % 3 == 2 {
+            surfaces[0].remove_source(100 + n - 2);
+        } else if is_free {
+            surfaces[0].set_source(100 + n, crate_at(x, z)).unwrap();
+        }
+        surfaces[0].rebuild();
+        for _ in 0..6 {
+            tick(&mut crowd, &surfaces);
+            halted += halts(&crowd);
+        }
+    }
+    // Of 28,800. Some of them meet at a crate and have to wait for each other there.
+    assert!(halted < 150, "{halted}");
+}
+
+/// A wall across a floor of 40 by 40 m, open from z = 36 on, with a door of 2 m at z = 20.
+fn with_a_door() -> [NavMesh; 1] {
+    let mut geometry = floor_only(40.0, 40.0);
+    solid(&mut geometry, v(19.8, 0.0, -0.2), v(20.2, 3.0, 19.0));
+    solid(&mut geometry, v(19.8, 0.0, 21.0), v(20.2, 3.0, 36.0));
+    [build(geometry)]
+}
+
+fn set_door(mesh: &mut NavMesh, is_open: bool) {
+    if is_open {
+        mesh.remove_source(7);
+    } else {
+        let mut geometry = Geometry::default();
+        solid(&mut geometry, v(19.8, 0.0, 18.9), v(20.2, 3.0, 21.1));
+        mesh.set_source(7, Arc::new(geometry)).unwrap();
+    }
+    mesh.rebuild();
+}
+
+/// One walker on its way across, once it is at full speed.
+fn under_way(surfaces: &[NavMesh]) -> Crowd {
+    let mut crowd = Crowd::new(CrowdSettings::default());
+    crowd
+        .add(1, AgentParams::default(), v(4.0, 0.0, 20.0))
+        .unwrap();
+    crowd.move_to(1, v(36.0, 0.0, 20.0));
+    for _ in 0..60 {
+        tick(&mut crowd, surfaces);
+    }
+    crowd
+}
+
+/// Walks on until it is there. Returns how many steps that took and how slow it was on the way.
+fn arrive(crowd: &mut Crowd, surfaces: &[NavMesh]) -> (usize, f32) {
+    let mut slowest = f32::MAX;
+    for step in 0..1500 {
+        tick(crowd, surfaces);
+        let state = crowd.state(1).unwrap();
+        if state.status == Status::Arrived {
+            return (step, slowest);
+        }
+        if state.remaining > 3.0 {
+            slowest = slowest.min(state.wanted.length());
+        }
+    }
+    panic!("not there: {:?}", crowd.state(1));
+}
+
+#[test]
+fn a_walker_takes_the_hole_in_a_wall_from_the_next_step_on() {
+    let mut surfaces = with_a_door();
+    set_door(&mut surfaces[0], false);
+    let mut crowd = under_way(&surfaces);
+    let round = crowd.state(1).unwrap().remaining;
+    assert!(round > 35.0, "{round}");
+    set_door(&mut surfaces[0], true);
+    tick(&mut crowd, &surfaces);
+    let through = crowd.state(1).unwrap().remaining;
+    assert!(through < 31.0, "{through}");
+    let (_, slowest) = arrive(&mut crowd, &surfaces);
+    // It turns on the spot where it was, by less than half a circle.
+    assert!(slowest > 2.0, "{slowest}");
+}
+
+#[test]
+fn a_walker_turns_away_from_a_door_that_closes_without_standing_still() {
+    let mut surfaces = with_a_door();
+    let mut crowd = under_way(&surfaces);
+    assert!(crowd.state(1).unwrap().remaining < 31.0);
+    set_door(&mut surfaces[0], false);
+    tick(&mut crowd, &surfaces);
+    let state = crowd.state(1).unwrap();
+    assert_eq!(state.status, Status::Moving);
+    assert!(state.remaining > 35.0 && !state.partial, "{state:?}");
+    let (_, slowest) = arrive(&mut crowd, &surfaces);
+    assert!(slowest > 2.0, "{slowest}");
+}
+
+#[test]
+fn a_way_that_a_change_does_not_touch_stays_as_it_is() {
+    let mut surfaces = with_a_door();
+    let mut crowd = under_way(&surfaces);
+    let mut other = under_way(&surfaces);
+    // In a tile that the way leads through, and in one far from it.
+    for (n, (x, z)) in [(28.0, 23.5), (30.0, 5.0), (6.0, 36.0)]
+        .into_iter()
+        .enumerate()
+    {
+        surfaces[0]
+            .set_source(50 + n as u64, crate_at(x, z))
+            .unwrap();
+        surfaces[0].rebuild();
+    }
+    let still = with_a_door();
+    for _ in 0..600 {
+        tick(&mut crowd, &surfaces);
+        tick(&mut other, &still);
+        let at = |crowd: &Crowd| crowd.state(1).unwrap().position;
+        assert!(at(&crowd).distance(at(&other)) < 0.02);
+    }
+}

@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, HashMap};
 use foundation::vec::{Vec2, Vec3};
 use threads::Pool;
 
+use crate::changes::News;
 use crate::geom::{closest_on_segment, flat, flat_distance, side};
 use crate::mesh::NavMesh;
-use crate::orca::{Line, neighbor_line, solve, wall_line};
+use crate::orca::{Line, neighbor_line, past_wall, solve, wall_line};
 use crate::path::{Hop, NavPoint, Path, PathPoint, Step};
 use crate::query::Search;
 use crate::types::{Error, Filter, usable_point};
@@ -35,6 +36,11 @@ const GOAL_DRIFT: f32 = 4.0;
 const PARTIAL_GAIN: f32 = 0.5;
 /// How far a goal that cannot be reached moves before the walker is said to plan again.
 const WORTH_A_LOOK: f32 = 1.0;
+
+/// Polygons that an agent looks at to get around a broken part of its way at once.
+const MEND: usize = 256;
+/// A change must be able to shorten a way by this much, in metres, for a walker to look at it.
+const WORTH_TURNING: f32 = 0.5;
 
 /// A path search of an agent that did not end in the step it began in.
 struct Begun {
@@ -215,6 +221,8 @@ struct Body {
     id: u64,
     position: Vec3,
     velocity: Vec2,
+    /// Where it would go if it were not hemmed in.
+    stuck: Option<Vec2>,
     radius: f32,
     height: f32,
     /// Infinite for an obstacle, which gives way to nobody.
@@ -760,7 +768,7 @@ impl Crowd {
     }
 
     /// Sends the agent along the path its search ended with.
-    fn take_path(&mut self, index: usize, begun: &Begun, path: Path, surfaces: &[NavMesh]) {
+    fn take_path(&mut self, index: usize, begun: &Begun, mut path: Path, surfaces: &[NavMesh]) {
         let step = self.steps;
         let agent = &mut self.agents[index];
         agent.wants_path = None;
@@ -769,6 +777,7 @@ impl Crowd {
             return;
         };
         if begun.revision != mesh.revision() {
+            mesh.rename(&mut path.corridor, begun.revision);
             // Parts of the way may be gone, and a way that fell short may no
             // longer do so.
             if !mesh.still_there(&path.corridor) {
@@ -816,6 +825,8 @@ impl Crowd {
                 id: agent.id,
                 position: agent.position,
                 velocity: agent.velocity,
+                stuck: (agent.status == Status::Moving && agent.stalls > 0)
+                    .then_some(agent.preferred),
                 radius: agent.params.radius,
                 height: agent.params.height,
                 weight: agent.weight(),
@@ -827,6 +838,7 @@ impl Crowd {
             id,
             position: obstacle.position,
             velocity: flat(obstacle.velocity),
+            stuck: None,
             radius: obstacle.radius,
             height: obstacle.height,
             weight: f32::INFINITY,
@@ -978,8 +990,8 @@ impl Crowd {
         }
         for index in arrived {
             let agent = &mut self.agents[index];
+            // It stops from the next step on. In this one those behind it count on it to go on.
             agent.status = Status::Arrived;
-            agent.wanted = Vec2::ZERO;
         }
         for agent in &mut self.agents {
             if agent.status != Status::Moving {
@@ -1044,24 +1056,142 @@ fn set_goal(agent: &mut Agent, goal: Vec3, step: u64) {
     }
 }
 
+/// Sees what a change of the surface means for the way of an agent. What is still there of it is
+/// kept. Where it is broken it is led around that, if there is a way close by, and otherwise it
+/// goes on as far as it can while the agent looks for another one: nobody stands still because
+/// something happened far ahead.
+fn notice(agent: &mut Agent, mesh: &NavMesh, step: u64) {
+    agent.walls_stale = true;
+    let news = mesh.news(agent.revision);
+    if let Some(news) = &news {
+        if let Some(ground) = &mut agent.ground {
+            ground.poly = news.name(ground.poly).unwrap_or(ground.poly);
+        }
+        for s in &mut agent.corridor {
+            s.poly = news.name(s.poly).unwrap_or(s.poly);
+        }
+    }
+    let broken = !mesh.still_there(&agent.corridor);
+    if broken && !(agent.link.is_none() && agent.goal.is_some() && mend(agent, mesh)) {
+        // A link already being crossed is finished.
+        agent.corridor.clear();
+        agent.complete = false;
+    }
+    let Some(goal) = agent.goal else {
+        return;
+    };
+    let is_other = news.as_ref().is_none_or(News::is_any);
+    let worth_it = if broken {
+        true
+    } else if agent.complete {
+        // Only if it can be shorter than the way that it has. Some ground is cheaper than
+        // its length: then nobody knows.
+        let length = agent.remaining - WORTH_TURNING;
+        let is_even = agent.params.filter.cheapest() >= 1.0;
+        news.is_none_or(|news| {
+            is_other && (!is_even || news.may_shorten(agent.position, goal, length))
+        })
+    } else {
+        is_other
+    };
+    if worth_it {
+        agent.ask(step);
+        if agent.status == Status::Unreachable {
+            agent.status = Status::Planning;
+        }
+    }
+}
+
+/// Leads the way of an agent around the parts of it that are gone. False if nothing is left of
+/// it to go on with.
+fn mend(agent: &mut Agent, mesh: &NavMesh) -> bool {
+    let is_whole = |s: &Step| {
+        let links = &mesh.links;
+        let is_open = |hop: Hop| links.get(&hop.link).is_some_and(|state| state.enabled);
+        mesh.is_valid(s.poly) && s.hop.is_none_or(is_open)
+    };
+    let filter = &agent.params.filter;
+    let find = |at: Vec3| mesh.nearest(at, mesh.default_extent(), filter);
+    let corridor = &agent.corridor;
+    let (Some(first), Some(last)) = (
+        corridor.iter().position(|s| !is_whole(s)),
+        corridor.iter().rposition(|s| !is_whole(s)),
+    ) else {
+        return true;
+    };
+    // From the last polygon before it, or from where the agent is now.
+    let start = match first.checked_sub(1).map(|before| corridor[before].poly) {
+        Some(poly) => mesh.poly(poly).map(|(tile, index)| NavPoint {
+            poly,
+            position: tile.closest(index, agent.position).0,
+        }),
+        None => find(agent.position),
+    };
+    let Some(start) = start else {
+        return false;
+    };
+    // To the first one after it, to the link that leads on from there, or to the end.
+    let after = corridor.get(last + 1).copied();
+    let target = match after {
+        Some(Step { hop: Some(hop), .. }) => find(hop.from),
+        Some(Step { poly, hop: None }) => mesh.poly(poly).map(|(tile, index)| NavPoint {
+            poly,
+            position: tile.closest(index, start.position).0,
+        }),
+        None => find(agent.end),
+    };
+    let mut search = Search::default();
+    let around = target.and_then(|target| {
+        mesh.begin_search(&mut search, start, target, filter);
+        let (_, found) = mesh.advance_search(&mut search, filter, MEND);
+        let (around, complete) = found?;
+        complete.then_some((around, target))
+    });
+    if let Some((around, target)) = around {
+        let mut whole = corridor[..first.saturating_sub(1)].to_vec();
+        whole.extend(around);
+        match after {
+            // Already there: the way around ends with it.
+            Some(Step { hop: None, .. }) => whole.extend_from_slice(&corridor[last + 2..]),
+            Some(_) => whole.extend_from_slice(&corridor[last + 1..]),
+            None => agent.end = target.position,
+        }
+        without_loops(&mut whole);
+        agent.corridor = whole;
+        return true;
+    }
+    if first == 0 {
+        return false;
+    }
+    agent.corridor.truncate(first);
+    agent.complete = false;
+    if let Some((tile, index)) = mesh.poly(start.poly) {
+        agent.end = tile.closest(index, agent.end).0;
+    }
+    true
+}
+
+/// Takes out what a way goes twice.
+fn without_loops(way: &mut Vec<Step>) {
+    let mut at = 0;
+    while at < way.len() {
+        // The last time that it comes through here on foot.
+        let poly = way[at].poly;
+        if let Some(again) = way.iter().rposition(|s| s.poly == poly)
+            && again > at
+        {
+            way.drain(at + 1..=again);
+        }
+        at += 1;
+    }
+}
+
 /// Finds the ground under the agent and drops the part of its corridor that is
 /// behind it.
 fn locate(agent: &mut Agent, mesh: &NavMesh, step: u64) {
     if agent.revision != mesh.revision() {
+        notice(agent, mesh, step);
         agent.revision = mesh.revision();
-        agent.walls_stale = true;
-        let broken = !mesh.still_there(&agent.corridor);
-        if broken {
-            // A link already being crossed is finished.
-            agent.corridor.clear();
-            agent.complete = false;
-        }
-        if agent.goal.is_some() && (broken || !agent.complete) {
-            agent.ask(step);
-            if agent.status == Status::Unreachable {
-                agent.status = Status::Planning;
-            }
-        }
     }
     if agent.link.is_some() {
         return;
@@ -1434,9 +1564,17 @@ fn avoid(
             }
             (offset * (1.0 / distance), distance)
         };
-        if distance <= reach {
-            lines.push(wall_line(away, distance, settings.wall_horizon));
+        if distance > reach {
+            continue;
         }
+        let front = wall_line(away, distance, settings.wall_horizon);
+        let line = if front.forbids(agent.preferred) > 0.0 {
+            // Ways lead close by the ends of walls. Whoever goes past one need not slow down.
+            past_wall(me, a, b, agent.preferred).unwrap_or(front)
+        } else {
+            front
+        };
+        lines.push(line);
     }
     let walls = lines.len();
 
@@ -1467,10 +1605,13 @@ fn avoid(
         if mine <= 0.0 {
             continue;
         }
+        // Who stands about makes room for someone who is hemmed in, though that one stands too.
+        let pushes = other.stuck.filter(|_| !agent.walking());
+        let their_velocity = pushes.unwrap_or(other.velocity);
         lines.push(neighbor_line(
             offset,
             agent.velocity,
-            other.velocity,
+            their_velocity,
             params.radius + other.radius + 0.01,
             settings.time_horizon,
             dt,
@@ -1523,6 +1664,13 @@ fn keep_off_walls(agent: &mut Agent, dt: f32) {
         let distance = (me - a).dot(inward).max(0.0);
         let towards = -agent.wanted.dot(inward);
         if towards > distance / dt {
+            // Not if it is past the end of the wall by then, to within a centimetre.
+            let length = along.length();
+            let there = me + agent.wanted * (distance / towards) - a;
+            let at = there.dot(along) / length;
+            if at < 0.01 || at > length - 0.01 {
+                continue;
+            }
             agent.wanted += inward * (towards - distance / dt);
         }
     }

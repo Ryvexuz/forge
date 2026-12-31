@@ -46,6 +46,7 @@
 #![forbid(unsafe_code)]
 
 mod build;
+mod changes;
 mod crowd;
 mod erode;
 mod field;

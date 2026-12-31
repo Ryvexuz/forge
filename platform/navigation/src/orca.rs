@@ -17,7 +17,7 @@ pub(crate) struct Line {
 }
 
 impl Line {
-    fn forbids(&self, velocity: Vec2) -> f32 {
+    pub(crate) fn forbids(&self, velocity: Vec2) -> f32 {
         cross(self.direction, self.point - velocity)
     }
 }
@@ -29,6 +29,24 @@ pub(crate) fn wall_line(away: Vec2, distance: f32, horizon: f32) -> Line {
         point: away * (-distance / horizon),
         direction: Vec2::new(away.y, -away.x),
     }
+}
+
+/// The limit of a wall for someone at `me`, on its left seen from `a` to `b`, who wants to go past
+/// one of its ends: to stay on that side of it. `None` if the wish leads into the wall.
+pub(crate) fn past_wall(me: Vec2, a: Vec2, b: Vec2, wish: Vec2) -> Option<Line> {
+    // A way leads right along the end, to within what rounding makes of that.
+    const GRAZE: f32 = 0.02;
+    // Towards `b` the wall is on the right, and towards `a` on the left.
+    [(b, 1.0), (a, -1.0)].into_iter().find_map(|(end, hand)| {
+        let to = end - me;
+        let length = to.length();
+        let line = Line {
+            point: Vec2::ZERO,
+            direction: to * (hand / length.max(EPSILON)),
+        };
+        let graze = GRAZE * wish.length();
+        (length > 1.0e-3 && line.forbids(wish) <= graze).then_some(line)
+    })
 }
 
 /// The limit a neighbour sets. `offset` leads from me to it, `radius` is the
