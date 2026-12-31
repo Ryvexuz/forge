@@ -1,7 +1,7 @@
 //! Opt-in Voronoi debris on top of the fracture layer (`crash-sim-core`).
 //!
 //! Geometry partitioning (`voronoi_solid`) is pure-Rust std. Stepping of rigid debris chunks
-//! delegates through [`DebrisWorldFactory`] so `crash-sim-core` stays decoupled from Rapier,
+//! delegates through [`DebrisWorldFactory`] so `crash-sim-core` stays decoupled from the engine,
 //! while still providing a deterministic point-mass rigid-body fallback when no external backend
 //! factory is installed.
 
@@ -48,7 +48,7 @@ pub type DebrisWorldFactory = fn(
     h: f64,
 ) -> Result<Box<dyn DebrisWorld>, String>;
 
-/// Pure-std deterministic point-mass debris fallback (used when no Rapier backend is plugged in).
+/// Pure-std deterministic point-mass debris fallback (used when no engine is plugged in).
 #[derive(Clone)]
 struct FallbackDebrisWorld {
     pos: Vec<Vec3>,

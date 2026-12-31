@@ -4,7 +4,7 @@ use crash_sim::format;
 use crash_sim::solver::{step_error_with, Solver, State, SymplecticEuler};
 use crash_sim::solver_implicit::{ImplicitEuler, M5_TOLERANCES};
 use crash_sim::solver_m5::SolverM5;
-use crash_sim::solver_rapier::RapierSoftSolver;
+use crash_sim::solver_plateau::PlateauSolver;
 use crash_sim::structural::{
     BoxRailSection, StructuralSim, StructuralSolverConfig, VehicleGeometrySpec,
 };
@@ -99,16 +99,16 @@ fn symplectic_euler_and_step_error_reject_bad_mass_and_dt_transactionally() {
 }
 
 #[test]
-fn rapier_soft_solver_fails_closed_and_is_transactional() {
+fn plateau_solver_fails_closed_and_is_transactional() {
     let (pos0, vel0, beams, _) = two_node_state();
 
     for bad_mass in [
         vec![1.0, 0.0],
         vec![1.0, -3.0],
         vec![1.0, f64::NAN],
-        vec![1.0, 1e50], // f32 overflow -> Inf
+        vec![1.0, 1e50], // heavier than a node can be
     ] {
-        let mut r = RapierSoftSolver::default();
+        let mut r = PlateauSolver::default();
         let (mut pos, mut vel) = (pos0.clone(), vel0.clone());
         r.step(
             State {
@@ -120,13 +120,13 @@ fn rapier_soft_solver_fails_closed_and_is_transactional() {
             },
             1e-4,
         );
-        assert!(r.check().is_some(), "expected Rapier error for mass={bad_mass:?}");
+        assert!(r.check().is_some(), "expected an error for mass={bad_mass:?}");
         assert_eq!(pos, pos0);
         assert_eq!(vel, vel0);
     }
 
     // Non-finite position must report check() error and leave vel untouched
-    let mut r2 = RapierSoftSolver::default();
+    let mut r2 = PlateauSolver::default();
     let (mut pos, mut vel) = (pos0.clone(), vel0.clone());
     pos[1].x = f64::NAN;
     let pos_snap = pos.clone();
@@ -145,7 +145,7 @@ fn rapier_soft_solver_fails_closed_and_is_transactional() {
     assert_eq!(vel, vel0);
 
     // step_with_forces rejects NaN extra force transactionally
-    let mut r3 = RapierSoftSolver::default();
+    let mut r3 = PlateauSolver::default();
     let (mut pos, mut vel) = (pos0.clone(), vel0.clone());
     r3.step_with_forces(
         State {

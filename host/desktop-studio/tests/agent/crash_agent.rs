@@ -129,7 +129,7 @@ fn describe_builtin_cube_and_cube_file() {
 fn describe_refuses_bad_input() {
     let spec_solver = err_message(
         "scenario_describe",
-        json!({"spec": {"solver": "rapier", "nodes": []}}),
+        json!({"spec": {"solver": "plateau", "nodes": []}}),
     );
     assert!(spec_solver.contains("spec.solver"), "{spec_solver}");
 

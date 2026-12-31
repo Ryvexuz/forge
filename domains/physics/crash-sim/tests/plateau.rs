@@ -1,4 +1,4 @@
-//! Stage 6 on the Rapier soft-body backend.
+//! Stage 6 on the solver whose crushed beams keep their force.
 //!
 //! The legacy solver's byte-identical CSV is `tests/solver.rs`. These tests check the
 //! behaviour Lazlo asked for: a stable beam body, a box that stays crumpled, a car that
@@ -56,12 +56,12 @@ fn max_node_speed(sim: &Sim) -> f64 {
 }
 
 #[test]
-fn rapier_cube_settles_without_exploding() {
+fn plateau_cube_settles_without_exploding() {
     let cfg = Config {
         duration: 4.0,
         ..physics()
     };
-    let mut world = World::cube(cfg, Backend::Rapier, 7);
+    let mut world = World::cube(cfg, Backend::Plateau, 7);
     let mut fastest_after_3s: f64 = 0.0;
     let mut lowest = f64::MAX;
     let mut obs = world.observe();
@@ -92,9 +92,9 @@ fn rapier_cube_settles_without_exploding() {
 }
 
 #[test]
-fn rapier_box_crumples_and_stays_crumpled() {
+fn plateau_box_crumples_and_stays_crumpled() {
     let plastic = body("scenarios/box_wall.bsn");
-    let mut world = World::load(physics(), &plastic, Backend::Rapier, 1).unwrap();
+    let mut world = World::load(physics(), &plastic, Backend::Plateau, 1).unwrap();
     let start = group_gap(&world.sim, &plastic, "back", "front");
     assert!((start - 2.0).abs() < 1.0e-6, "start length {start}");
     for _ in 0..150 {
@@ -122,9 +122,9 @@ fn rapier_box_crumples_and_stays_crumpled() {
 }
 
 #[test]
-fn rapier_elastic_box_does_not_stay_crumpled() {
+fn plateau_elastic_box_does_not_stay_crumpled() {
     let elastic = body("scenarios/box_wall_elastic.bsn");
-    let mut world = World::load(physics(), &elastic, Backend::Rapier, 1).unwrap();
+    let mut world = World::load(physics(), &elastic, Backend::Plateau, 1).unwrap();
     let start = group_gap(&world.sim, &elastic, "back", "front");
     for _ in 0..200 {
         world
@@ -140,10 +140,10 @@ fn rapier_elastic_box_does_not_stay_crumpled() {
 }
 
 #[test]
-fn rapier_car_drives_then_a_wall_stops_it() {
+fn plateau_car_drives_then_a_wall_stops_it() {
     let cfg = physics();
     let car = body("scenarios/car_basic.bsn");
-    let mut drive = World::load_car(cfg.clone(), &car, Backend::Rapier, 3).unwrap();
+    let mut drive = World::load_car(cfg.clone(), &car, Backend::Plateau, 3).unwrap();
     let mut peak: f64 = 0.0;
     for _ in 0..200 {
         let obs = drive
@@ -171,7 +171,7 @@ fn rapier_car_drives_then_a_wall_stops_it() {
             ..Config::default()
         },
         &wall,
-        Backend::Rapier,
+        Backend::Plateau,
         4,
     )
     .unwrap();
@@ -255,7 +255,7 @@ fn nhtsa_delta_v_and_crush_within_20_percent_on_a_and_held_out_b() {
                 "--substeps",
                 "10",
                 "--solver",
-                "rapier",
+                "plateau",
                 "--pulse-sensor",
                 "sensor",
                 "--pulse-crush-groups",
@@ -315,11 +315,11 @@ fn nhtsa_delta_v_and_crush_within_20_percent_on_a_and_held_out_b() {
     }
 }
 
-/// A beam with both a yield strain and a break strain must be able to break. Rapier flows
-/// the rest length inside the step; the break check has to see the length against the rest
+/// A beam with both a yield strain and a break strain must be able to break. The rest length
+/// flows inside the step; the break check has to see the length against the rest
 /// from before that flow, or the strain stays at the yield strain and the beam never breaks.
 #[test]
-fn rapier_break_is_judged_before_plastic_flow() {
+fn plateau_break_is_judged_before_plastic_flow() {
     let pulled = "bsn 1
 material m stiffness 20000 damping 0 yield_strain 0.005 break_strain 0.015
 node 0 0 1 0 mass 1
@@ -330,7 +330,7 @@ group right 1
 velocity left -10 0 0
 velocity right 10 0 0
 ";
-    let mut world = World::load(step_cfg(), &parse(pulled).unwrap(), Backend::Rapier, 1).unwrap();
+    let mut world = World::load(step_cfg(), &parse(pulled).unwrap(), Backend::Plateau, 1).unwrap();
     let obs = world.step(Action::coast()).expect("finite");
     assert_eq!(
         obs.broken_beams, 1,
@@ -344,7 +344,7 @@ velocity right 10 0 0
         "velocity left -10 0 0\nvelocity right 10 0 0\n",
         "velocity left -2.5 0 0\nvelocity right 2.5 0 0\n",
     );
-    let mut world = World::load(step_cfg(), &parse(&yielded).unwrap(), Backend::Rapier, 1).unwrap();
+    let mut world = World::load(step_cfg(), &parse(&yielded).unwrap(), Backend::Plateau, 1).unwrap();
     let obs = world.step(Action::coast()).expect("finite");
     assert_eq!(
         obs.broken_beams, 0,
@@ -367,7 +367,7 @@ velocity a 5 0 0
 velocity b -5 0 0
 ";
     let body = parse(text).unwrap();
-    let mut world = World::load(step_cfg(), &body, Backend::Rapier, 1).unwrap();
+    let mut world = World::load(step_cfg(), &body, Backend::Plateau, 1).unwrap();
     let mut forces = Vec::new();
     for _ in 0..300 {
         world.step(Action::coast()).expect("finite");
@@ -430,17 +430,17 @@ fn step_cfg() -> Config {
     }
 }
 
-/// `unload_return` changes `Beam::rest` after the step. Rapier would put its own rest length
+/// `unload_return` changes `Beam::rest` after the step. This solver puts its own rest length
 /// back on the next step, so the body is refused instead of quietly dropping the hysteresis.
 #[test]
-fn rapier_refuses_unload_return() {
+fn plateau_refuses_unload_return() {
     let text = "bsn 1
 material m stiffness 20000 damping 20 yield_strain 0.02 unload_return 0.5
 node 0 0 1 0 mass 1
 node 1 1 1 0 mass 1
 beam 0 1 m
 ";
-    let err = match World::load(step_cfg(), &parse(text).unwrap(), Backend::Rapier, 1) {
+    let err = match World::load(step_cfg(), &parse(text).unwrap(), Backend::Plateau, 1) {
         Ok(_) => panic!("unload_return must be refused"),
         Err(err) => err,
     };
@@ -456,7 +456,7 @@ beam 0 1 m
 /// beam had been stopped by an old plastic-strain cap. `finish_contacts` also projects a node
 /// the wheel-axis correction left inside a plane back out, so none should stay 2 mm inside.
 #[test]
-fn rapier_accent_crush_is_not_pinned_at_the_plastic_cap() {
+fn plateau_accent_crush_is_not_pinned_at_the_plastic_cap() {
     let cfg = Config {
         duration: 0.2,
         dt: 0.001,
@@ -467,7 +467,7 @@ fn rapier_accent_crush_is_not_pinned_at_the_plastic_cap() {
         ..Config::default()
     };
     let car = body("scenarios/validation_wall.bsn");
-    let mut world = World::load_car(cfg, &car, Backend::Rapier, 1).unwrap();
+    let mut world = World::load_car(cfg, &car, Backend::Plateau, 1).unwrap();
     let mut deepest = 0.0_f64;
     for _ in 0..200 {
         world.step(Action::coast()).expect("accent stays finite");
@@ -501,8 +501,8 @@ fn same_seed_and_actions_match() {
         duration: 1.0,
         ..physics()
     };
-    let mut a = World::cube(cfg.clone(), Backend::Rapier, 11);
-    let mut b = World::cube(cfg, Backend::Rapier, 11);
+    let mut a = World::cube(cfg.clone(), Backend::Plateau, 11);
+    let mut b = World::cube(cfg, Backend::Plateau, 11);
     for _ in 0..30 {
         let oa = a.step(Action::coast()).unwrap();
         let ob = b.step(Action::coast()).unwrap();

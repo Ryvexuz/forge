@@ -1560,12 +1560,12 @@
         "backends": [
           {
             "crate_path": "core/mesh-kernel::spatial",
-            "id": "parry3d",
+            "id": "spatial_tree",
             "is_default": false,
-            "license": "Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "parry3d 0.31.1",
-            "summary": "4-wide SIMD BVH TriMesh point projection, raycast, AABB, and GJK/EPA contact queries"
+            "provider": "Broadsword mesh-kernel",
+            "summary": "f64 tree of boxes over a triangle mesh: closest point, inside or outside, watertight rays, boxes, and GJK/EPA contact"
           },
           {
             "crate_path": "core/mesh-kernel::predicates",
@@ -1623,7 +1623,7 @@
           "max_samples_per_pixel": 0,
           "max_timeout_ms": 30000
         },
-        "summary": "Execute parry3d BVH spatial queries, robust Shewchuk exact predicates, and meshopt optimization/QEM/meshlets.",
+        "summary": "Execute mesh spatial queries on our own tree, robust Shewchuk exact predicates, and meshopt optimization/QEM/meshlets.",
         "supported_features": [
           "bvh_point_projection",
           "bvh_raycast",
@@ -1734,94 +1734,6 @@
             "reject_unknown_keys"
           ]
         },
-        "parry3d": {
-          "actions": [
-            "spatial_query"
-          ],
-          "backend": {
-            "crate_path": "core/mesh-kernel::spatial",
-            "id": "parry3d",
-            "is_default": false,
-            "license": "Apache-2.0",
-            "maturity": "integrated",
-            "provider": "parry3d 0.31.1",
-            "summary": "4-wide SIMD BVH TriMesh point projection, raycast, AABB, and GJK/EPA contact queries"
-          },
-          "backend_id": "parry3d",
-          "capability_id": "geometry.mesh_ops",
-          "domain": "geometry",
-          "error_codes": [
-            "budget_exceeded",
-            "policy_denied",
-            "unknown_entity",
-            "validation_failed",
-            "unsupported_schema_version",
-            "unsupported_capability",
-            "serialization_error"
-          ],
-          "output_shape": {
-            "details": [
-              {
-                "description": "parry3d::shape::TriMesh+Bvh",
-                "field_type": "string",
-                "name": "engine"
-              }
-            ],
-            "metrics": [
-              {
-                "description": "Indexed BVH triangle count",
-                "field_type": "f64",
-                "name": "triangle_count"
-              },
-              {
-                "description": "Point projection distance",
-                "field_type": "f64",
-                "name": "proj_distance"
-              },
-              {
-                "description": "1.0 if ray intersected mesh",
-                "field_type": "f64",
-                "name": "ray_hit"
-              },
-              {
-                "description": "Ray time-of-impact or -1.0",
-                "field_type": "f64",
-                "name": "ray_toi"
-              },
-              {
-                "description": "1.0 if sphere contact found",
-                "field_type": "f64",
-                "name": "contact_found"
-              }
-            ],
-            "payload_kind": "backend_completed",
-            "produces_output_uri": false
-          },
-          "parameters": [],
-          "permission": {
-            "allow_generative_hallucination": false,
-            "allowed_modes": [
-              "deterministic",
-              "headless"
-            ],
-            "denied_operations": [],
-            "requires_explicit_approval": false,
-            "scope": "compute"
-          },
-          "resource_budget": {
-            "max_batch_items": 256,
-            "max_memory_mb": 512,
-            "max_resolution": [
-              0,
-              0
-            ],
-            "max_samples_per_pixel": 0,
-            "max_timeout_ms": 30000
-          },
-          "security_policies": [
-            "reject_unknown_keys"
-          ]
-        },
         "robust": {
           "actions": [
             "exact_predicates"
@@ -1880,6 +1792,94 @@
                 "description": "Exact point-in-tet sign",
                 "field_type": "f64",
                 "name": "point_in_tet"
+              }
+            ],
+            "payload_kind": "backend_completed",
+            "produces_output_uri": false
+          },
+          "parameters": [],
+          "permission": {
+            "allow_generative_hallucination": false,
+            "allowed_modes": [
+              "deterministic",
+              "headless"
+            ],
+            "denied_operations": [],
+            "requires_explicit_approval": false,
+            "scope": "compute"
+          },
+          "resource_budget": {
+            "max_batch_items": 256,
+            "max_memory_mb": 512,
+            "max_resolution": [
+              0,
+              0
+            ],
+            "max_samples_per_pixel": 0,
+            "max_timeout_ms": 30000
+          },
+          "security_policies": [
+            "reject_unknown_keys"
+          ]
+        },
+        "spatial_tree": {
+          "actions": [
+            "spatial_query"
+          ],
+          "backend": {
+            "crate_path": "core/mesh-kernel::spatial",
+            "id": "spatial_tree",
+            "is_default": false,
+            "license": "FirstParty",
+            "maturity": "integrated",
+            "provider": "Broadsword mesh-kernel",
+            "summary": "f64 tree of boxes over a triangle mesh: closest point, inside or outside, watertight rays, boxes, and GJK/EPA contact"
+          },
+          "backend_id": "spatial_tree",
+          "capability_id": "geometry.mesh_ops",
+          "domain": "geometry",
+          "error_codes": [
+            "budget_exceeded",
+            "policy_denied",
+            "unknown_entity",
+            "validation_failed",
+            "unsupported_schema_version",
+            "unsupported_capability",
+            "serialization_error"
+          ],
+          "output_shape": {
+            "details": [
+              {
+                "description": "mesh_kernel::spatial::SpatialMeshQuery",
+                "field_type": "string",
+                "name": "engine"
+              }
+            ],
+            "metrics": [
+              {
+                "description": "Indexed BVH triangle count",
+                "field_type": "f64",
+                "name": "triangle_count"
+              },
+              {
+                "description": "Point projection distance",
+                "field_type": "f64",
+                "name": "proj_distance"
+              },
+              {
+                "description": "1.0 if ray intersected mesh",
+                "field_type": "f64",
+                "name": "ray_hit"
+              },
+              {
+                "description": "Ray time-of-impact or -1.0",
+                "field_type": "f64",
+                "name": "ray_toi"
+              },
+              {
+                "description": "1.0 if sphere contact found",
+                "field_type": "f64",
+                "name": "contact_found"
               }
             ],
             "payload_kind": "backend_completed",
@@ -2875,13 +2875,13 @@
             "summary": "Deterministic f64 SAP broadphase + GJK/EPA + sequential-impulse PGS solver"
           },
           {
-            "crate_path": "domains/physics/rigid-body::rapier_backend",
-            "id": "rapier3d",
+            "crate_path": "domains/physics/rigid-body::own_backend",
+            "id": "rigid_bodies",
             "is_default": false,
-            "license": "Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "rapier3d 0.36.1",
-            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+            "provider": "Broadsword bodies",
+            "summary": "Sweep broadphase + SAT/GJK narrowphase + substepped f32 solver with TriMesh support, stops for fast bodies, and sleep"
           }
         ],
         "domain": "physics",
@@ -2935,7 +2935,7 @@
           "max_samples_per_pixel": 0,
           "max_timeout_ms": 60000
         },
-        "summary": "Step rigid-body dynamics, joints, and TriMesh/convex collisions via Rapier3d or BuiltinPgs.",
+        "summary": "Step rigid-body dynamics, joints, and TriMesh/convex collisions via our own bodies engine or BuiltinPgs.",
         "supported_features": [
           "rigid_step",
           "trimesh_collision",
@@ -3096,20 +3096,20 @@
             "reject_non_positive_dt"
           ]
         },
-        "rapier3d": {
+        "rigid_bodies": {
           "actions": [
             "step_drop"
           ],
           "backend": {
-            "crate_path": "domains/physics/rigid-body::rapier_backend",
-            "id": "rapier3d",
+            "crate_path": "domains/physics/rigid-body::own_backend",
+            "id": "rigid_bodies",
             "is_default": false,
-            "license": "Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "rapier3d 0.36.1",
-            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+            "provider": "Broadsword bodies",
+            "summary": "Sweep broadphase + SAT/GJK narrowphase + substepped f32 solver with TriMesh support, stops for fast bodies, and sleep"
           },
-          "backend_id": "rapier3d",
+          "backend_id": "rigid_bodies",
           "capability_id": "physics.rigid_body",
           "domain": "physics",
           "error_codes": [

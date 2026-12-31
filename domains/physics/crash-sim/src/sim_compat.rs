@@ -1,27 +1,27 @@
-//! Facade compatibility wrappers connecting `crash-sim-core` with `rapier3d`.
+//! Puts the solvers and the debris of this crate into a [`Sim`] of `crash-sim-core`.
 
-use crate::rapier_voronoi::rapier_debris_factory;
-use crate::solver_rapier::RapierSoftSolver;
+use crate::debris::debris_factory;
+use crate::solver_plateau::PlateauSolver;
 use crash_sim_core::model::Body;
 use crash_sim_core::solver::Solver;
 use crash_sim_core::vec3::Vec3;
 use crash_sim_core::{Config, Sim};
 
-pub fn from_body_rapier_debris(cfg: Config, body: &Body) -> Result<Sim, String> {
+pub fn from_body_with_debris(cfg: Config, body: &Body) -> Result<Sim, String> {
     Sim::from_body_with_solver_and_debris(
         cfg,
         body,
         Box::new(crash_sim_core::solver::SymplecticEuler::default()),
-        Some(rapier_debris_factory),
+        Some(debris_factory),
     )
 }
 
-pub fn from_car_rapier_debris(cfg: Config, body: &Body) -> Result<Sim, String> {
+pub fn from_car_with_debris(cfg: Config, body: &Body) -> Result<Sim, String> {
     Sim::from_car_with_solver_and_debris(
         cfg,
         body,
         Box::new(crash_sim_core::solver::SymplecticEuler::default()),
-        Some(rapier_debris_factory),
+        Some(debris_factory),
     )
 }
 
@@ -32,7 +32,8 @@ pub mod world {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum Backend {
         Legacy,
-        Rapier,
+        /// Crushed beams keep their force; planes stop nodes with Coulomb friction.
+        Plateau,
     }
 
     pub struct World {
@@ -44,7 +45,7 @@ pub mod world {
     fn backend_solver(backend: Backend) -> Box<dyn Solver> {
         match backend {
             Backend::Legacy => Box::new(crash_sim_core::solver::SymplecticEuler::default()),
-            Backend::Rapier => Box::new(RapierSoftSolver::default()),
+            Backend::Plateau => Box::new(PlateauSolver::default()),
         }
     }
 
@@ -62,7 +63,7 @@ pub mod world {
                 cfg,
                 body,
                 backend_solver(backend),
-                Some(rapier_debris_factory),
+                Some(debris_factory),
             )?;
             Ok(Self {
                 sim,
@@ -81,7 +82,7 @@ pub mod world {
                 cfg,
                 body,
                 backend_solver(backend),
-                Some(rapier_debris_factory),
+                Some(debris_factory),
             )?;
             Ok(Self {
                 sim,

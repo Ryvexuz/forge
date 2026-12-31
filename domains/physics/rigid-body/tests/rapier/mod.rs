@@ -1,19 +1,12 @@
+//! Rapier behind the same door as [`rigid_body::step::World`], to compare our engine with.
+#![allow(dead_code)]
+
 use rapier3d::prelude::*;
 
-use crate::body::{Body, BodyArena, BodyId, BodyKind, Shape};
-use crate::joints::{Joint, JointId, JointKind};
-use crate::settings::Rigid31Settings;
-use crate::{PhysicsError, Quat, Vec3};
-
-/// Replaceable rigid-body physics solver backend.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum RigidBackend {
-    /// Explicit determinism-oracle `f64` SAP broadphase + GJK/EPA + sequential-impulse PGS solver.
-    BuiltinPgs,
-    /// Canonical `rapier3d 0.36.1` (Apache-2.0) BVH broadphase + Parry narrowphase + impulse PGS/CCD solver.
-    #[default]
-    Rapier3d,
-}
+use rigid_body::body::{Body, BodyArena, BodyDesc, BodyId, BodyKind, Shape};
+use rigid_body::joints::{Joint, JointArena, JointId, JointKind};
+use rigid_body::settings::Rigid31Settings;
+use rigid_body::{PhysicsError, Quat, Vec3};
 
 #[inline]
 fn to_rapier_vec(v: Vec3) -> Vector {
@@ -201,8 +194,9 @@ impl RapierBackendState {
         physics.integration_parameters.friction_model = FrictionModel::Coulomb;
         physics.integration_parameters.num_solver_iterations = 8;
         physics.integration_parameters.max_ccd_substeps = 4;
-        physics.integration_parameters.normalized_max_linear_velocity =
-            settings.rigid31_vel_abs_max as f32;
+        physics
+            .integration_parameters
+            .normalized_max_linear_velocity = settings.rigid31_vel_abs_max as f32;
 
         Ok(Self {
             physics,
@@ -391,7 +385,8 @@ impl RapierBackendState {
             act.angular_threshold = -1.0;
             rb.wake_up(true);
         } else {
-            act.normalized_linear_threshold = RigidBodyActivation::default_normalized_linear_threshold();
+            act.normalized_linear_threshold =
+                RigidBodyActivation::default_normalized_linear_threshold();
             act.angular_threshold = RigidBodyActivation::default_angular_threshold();
         }
         Ok(())
@@ -449,30 +444,47 @@ impl RapierBackendState {
     }
 }
 
-/// Convenience wrapper for `World` configured with `RigidBackend::Rapier3d`.
-#[derive(Debug, Clone)]
-pub struct RapierRigidWorld(pub crate::step::World);
+/// As much of a [`rigid_body::step::World`] as the scenes need, stepped by Rapier.
+pub struct RapierWorld {
+    pub arena: BodyArena,
+    joints: JointArena,
+    settings: Rigid31Settings,
+    rapier: RapierBackendState,
+}
 
-impl RapierRigidWorld {
+impl RapierWorld {
     pub fn new(settings: Rigid31Settings, gravity: Vec3) -> Result<Self, PhysicsError> {
-        crate::step::World::with_backend(settings, gravity, RigidBackend::Rapier3d).map(Self)
+        Ok(Self {
+            arena: BodyArena::new(settings.rigid31_max_bodies),
+            joints: JointArena::new(settings.rigid31_max_joints),
+            rapier: RapierBackendState::new(&settings, gravity)?,
+            settings,
+        })
     }
 
-    pub fn into_inner(self) -> crate::step::World {
-        self.0
+    pub fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
+        let id = self.arena.insert(desc, &self.settings)?;
+        self.rapier.insert_body(self.arena.get(id)?)?;
+        Ok(id)
     }
-}
 
-impl std::ops::Deref for RapierRigidWorld {
-    type Target = crate::step::World;
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
+    pub fn add_joint(&mut self, kind: JointKind) -> Result<(), PhysicsError> {
+        let id = self.joints.add_joint(kind, &self.arena, &self.settings)?;
+        match self.joints.iter().find(|j| j.id == id) {
+            Some(joint) => self.rapier.add_joint(joint),
+            None => Ok(()),
+        }
     }
-}
 
-impl std::ops::DerefMut for RapierRigidWorld {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
+    pub fn set_body_ccd(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
+        self.rapier.set_ccd_enabled(id, enabled)
+    }
+
+    pub fn is_body_sleeping(&self, id: BodyId) -> Result<bool, PhysicsError> {
+        self.rapier.is_sleeping(id)
+    }
+
+    pub fn step(&mut self, dt: f64) -> Result<(), PhysicsError> {
+        self.rapier.step(dt, &mut self.arena, &self.settings)
     }
 }

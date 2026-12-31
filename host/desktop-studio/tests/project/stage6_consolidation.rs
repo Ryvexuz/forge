@@ -12,7 +12,7 @@ use desktop_studio::capability_pipeline::{
 };
 use fem::HyperelasticModel;
 use live_link::{GameRigidBodyDesc, LengthUnit, MaterialSpec, UpAxis};
-use rigid_body::rapier_backend::RigidBackend;
+use rigid_body::step::RigidBackend;
 use soft_body::NedoExecMode;
 
 fn dispatch_json(
@@ -166,20 +166,20 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
             .is_some()
     );
 
-    // 3. Geometry: parry3d + robust + meshopt
-    let parry_rep = dispatch_json(
+    // 3. Geometry: spatial_tree + robust + meshopt
+    let mesh_rep = dispatch_json(
         &pipe,
         &mut sess,
-        "geo-parry",
+        "geo-mesh",
         "geometry.mesh_ops",
-        "parry3d",
+        "spatial_tree",
         "spatial_query",
         BTreeMap::new(),
     );
-    assert!(parry_rep.metrics["triangle_count"] >= 12.0);
-    assert_eq!(parry_rep.metrics["ray_hit"], 1.0);
-    assert!(parry_rep.metrics["ray_toi"] > 0.0);
-    assert_eq!(parry_rep.metrics["contact_found"], 1.0);
+    assert!(mesh_rep.metrics["triangle_count"] >= 12.0);
+    assert_eq!(mesh_rep.metrics["ray_hit"], 1.0);
+    assert!(mesh_rep.metrics["ray_toi"] > 0.0);
+    assert_eq!(mesh_rep.metrics["contact_found"], 1.0);
 
     let robust_rep = dispatch_json(
         &pipe,
@@ -295,16 +295,16 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
     assert!((wasm_rep.metrics["result_f64"] - 8.25).abs() < 1e-12);
     assert_eq!(wasm_rep.details["sandbox"], "wasmi");
 
-    // 7. Physics: Rapier3d + BuiltinPgs + NedoSoftBodyBackend + Pure XPBD
+    // 7. Physics: bodies + BuiltinPgs + NedoSoftBodyBackend + Pure XPBD
     let mut rb_params = BTreeMap::new();
     rb_params.insert("steps".into(), JsonValue::Int(24));
     rb_params.insert("drop_height_m".into(), JsonValue::Float(2.0));
-    let rapier_rep = dispatch_json(
+    let bodies_rep = dispatch_json(
         &pipe,
         &mut sess,
-        "phys-rapier",
+        "phys-bodies",
         "physics.rigid_body",
-        "rapier3d",
+        "rigid_bodies",
         "step_drop",
         rb_params.clone(),
     );
@@ -317,8 +317,8 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
         "step_drop",
         rb_params,
     );
-    assert!(rapier_rep.metrics["final_y_m"] < 2.0);
-    assert!((rapier_rep.metrics["final_y_m"] - pgs_rep.metrics["final_y_m"]).abs() < 0.05);
+    assert!(bodies_rep.metrics["final_y_m"] < 2.0);
+    assert!((bodies_rep.metrics["final_y_m"] - pgs_rep.metrics["final_y_m"]).abs() < 0.05);
 
     let nedo_sb_rep = dispatch_json(
         &pipe,
@@ -402,9 +402,9 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
         1.5,
         15,
         1.0 / 60.0,
-        RigidBackend::Rapier3d,
+        RigidBackend::Bodies,
     )
-    .expect("direct rapier3d");
+    .expect("direct bodies");
     assert!(rb_direct.final_y_m < 1.5);
 
     let mut nl_mat = MaterialSpec::structural_steel();

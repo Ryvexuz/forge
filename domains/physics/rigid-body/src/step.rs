@@ -2,9 +2,19 @@ use crate::body::{Body, BodyArena, BodyDesc, BodyId, BodyKind};
 use crate::broadphase::SapBroadphase;
 use crate::contact::ContactSolver;
 use crate::joints::{JointArena, JointId, JointKind};
-use crate::rapier_backend::{RapierBackendState, RigidBackend};
+use crate::own_backend::OwnBackend;
 use crate::settings::Rigid31Settings;
 use crate::{PhysicsError, Quat, Vec3};
+
+/// What steps a [`World`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RigidBackend {
+    /// Explicit determinism-oracle `f64` SAP broadphase + GJK/EPA + sequential-impulse PGS solver.
+    BuiltinPgs,
+    /// Our own engine, `platform/bodies`, in `f32`: triangle meshes, fast bodies, sleep.
+    #[default]
+    Bodies,
+}
 
 #[derive(Debug, Clone)]
 pub struct World {
@@ -16,13 +26,13 @@ pub struct World {
     pub broadphase: SapBroadphase,
     pub contacts: ContactSolver,
     backend: RigidBackend,
-    rapier: Option<RapierBackendState>,
+    own: Option<OwnBackend>,
     rollback_bodies: Vec<(usize, Vec3, Quat, Vec3, Vec3)>,
     rollback_joints: Vec<[f64; 5]>,
 }
 
 impl World {
-    /// Creates a rigid-body world using the canonical default backend (`RigidBackend::Rapier3d`).
+    /// Creates a rigid-body world using the canonical default backend (`RigidBackend::Bodies`).
     pub fn new(settings: Rigid31Settings, gravity: Vec3) -> Result<Self, PhysicsError> {
         Self::with_backend(settings, gravity, RigidBackend::default())
     }
@@ -46,9 +56,9 @@ impl World {
         let max_pairs = settings.rigid31_max_pairs;
         let max_joints = settings.rigid31_max_joints;
         let coord_max = settings.rigid31_coord_abs_max;
-        let rapier = match backend {
+        let own = match backend {
             RigidBackend::BuiltinPgs => None,
-            RigidBackend::Rapier3d => Some(RapierBackendState::new(&settings, g)?),
+            RigidBackend::Bodies => Some(OwnBackend::new(&settings, g)?),
         };
 
         Ok(Self {
@@ -60,7 +70,7 @@ impl World {
             broadphase: SapBroadphase::new(max_bodies, max_pairs, coord_max),
             contacts: ContactSolver::new(max_bodies, max_pairs),
             backend,
-            rapier,
+            own,
             rollback_bodies: Vec::with_capacity(max_bodies.min(1024)),
             rollback_joints: Vec::with_capacity(max_joints.min(256)),
         })
@@ -73,57 +83,89 @@ impl World {
 
     pub fn set_body_ccd(&mut self, id: BodyId, enabled: bool) -> Result<(), PhysicsError> {
         let _ = self.arena.get(id)?;
-        if let Some(rapier) = &mut self.rapier {
-            rapier.set_ccd_enabled(id, enabled)?;
+        if let Some(own) = &mut self.own {
+            own.set_ccd_enabled(id, enabled)?;
         }
         Ok(())
     }
 
     pub fn set_body_can_sleep(&mut self, id: BodyId, can_sleep: bool) -> Result<(), PhysicsError> {
         let _ = self.arena.get(id)?;
-        if let Some(rapier) = &mut self.rapier {
-            rapier.set_can_sleep(id, can_sleep)?;
+        if let Some(own) = &mut self.own {
+            own.set_can_sleep(id, can_sleep)?;
         }
         Ok(())
     }
 
     pub fn is_body_sleeping(&self, id: BodyId) -> Result<bool, PhysicsError> {
         let _ = self.arena.get(id)?;
-        if let Some(rapier) = &self.rapier {
-            return rapier.is_sleeping(id);
+        if let Some(own) = &self.own {
+            return own.is_sleeping(id);
         }
         Ok(false)
     }
 
-    pub fn set_rapier_solver_iterations(&mut self, iters: usize) {
-        if let Some(rapier) = &mut self.rapier {
-            rapier.physics.integration_parameters.num_solver_iterations = iters.max(1);
-        }
-    }
-
-    pub fn set_rapier_max_ccd_substeps(&mut self, substeps: usize) {
-        if let Some(rapier) = &mut self.rapier {
-            rapier.physics.integration_parameters.max_ccd_substeps = substeps;
+    /// Whether what is fast is stopped at what stands in its way, as it is from the start. The exact
+    /// solver does not do that.
+    pub fn set_sweep(&mut self, sweep: bool) {
+        if let Some(own) = &mut self.own {
+            own.set_sweep(sweep);
         }
     }
 
     pub fn add_body(&mut self, desc: &BodyDesc) -> Result<BodyId, PhysicsError> {
-        if self.backend == RigidBackend::BuiltinPgs
-            && matches!(desc.shape, crate::body::Shape::TriMesh { .. })
-        {
-            return Err(PhysicsError::InvalidBody {
-                detail: "TriMesh shape requires RigidBackend::Rapier3d".to_string(),
-            });
-        }
+        self.check_shape(desc)?;
         let id = self.arena.insert(desc, &self.settings)?;
-        if let Some(rapier) = &mut self.rapier {
+        if let Some(own) = &mut self.own {
             let body = self.arena.get(id)?.clone();
-            if let Err(err) = rapier.insert_body(&body) {
+            if let Err(err) = own.insert_body(&body) {
                 let _ = self.arena.remove(id);
                 return Err(err);
             }
         }
         Ok(id)
+    }
+
+    /// Adds many at once, such as the pieces of something that breaks. That is less work than one after the
+    /// other. If one cannot be used, none is added.
+    pub fn add_bodies(&mut self, all: &[BodyDesc]) -> Result<Vec<BodyId>, PhysicsError> {
+        let mut added = Vec::with_capacity(all.len());
+        let done = self.add_each(all, &mut added);
+        if let Err(error) = done {
+            for id in added.into_iter().rev() {
+                self.arena.remove(id)?;
+            }
+            return Err(error);
+        }
+        Ok(added)
+    }
+
+    fn add_each(&mut self, all: &[BodyDesc], added: &mut Vec<BodyId>) -> Result<(), PhysicsError> {
+        let mut bodies = Vec::with_capacity(all.len());
+        for desc in all {
+            self.check_shape(desc)?;
+            let id = self.arena.insert(desc, &self.settings)?;
+            added.push(id);
+            if self.own.is_some() {
+                bodies.push(self.arena.get(id)?.clone());
+            }
+        }
+        match &mut self.own {
+            Some(own) => own.insert_bodies(&bodies),
+            None => Ok(()),
+        }
+    }
+
+    /// The exact solver takes no meshes.
+    fn check_shape(&self, desc: &BodyDesc) -> Result<(), PhysicsError> {
+        if self.backend == RigidBackend::BuiltinPgs
+            && matches!(desc.shape, crate::body::Shape::TriMesh { .. })
+        {
+            return Err(PhysicsError::InvalidBody {
+                detail: "TriMesh shape requires RigidBackend::Bodies".to_string(),
+            });
+        }
+        Ok(())
     }
 
     pub fn remove_body(&mut self, id: BodyId) -> Result<Body, PhysicsError> {
@@ -133,17 +175,17 @@ impl World {
                 detail: format!("cannot remove body 0x{:016x} still referenced by a joint", id.raw()),
             });
         }
-        if let Some(rapier) = &mut self.rapier {
-            rapier.remove_body(id)?;
+        if let Some(own) = &mut self.own {
+            own.remove_body(id)?;
         }
         self.arena.remove(id)
     }
 
     pub fn add_joint(&mut self, kind: JointKind) -> Result<JointId, PhysicsError> {
         let jid = self.joints.add_joint(kind, &self.arena, &self.settings)?;
-        if let Some(rapier) = &mut self.rapier
+        if let Some(own) = &mut self.own
             && let Some(joint) = self.joints.iter().find(|j| j.id == jid) {
-                rapier.add_joint(joint)?;
+                own.add_joint(joint)?;
             }
         Ok(jid)
     }
@@ -180,8 +222,8 @@ impl World {
             .settings
             .validate_ang_vel_vec(cand_w, "apply_impulse.angular_velocity")?;
 
-        if let Some(rapier) = &mut self.rapier {
-            rapier.set_velocity(id, clean_v, clean_w)?;
+        if let Some(own) = &mut self.own {
+            own.set_velocity(id, clean_v, clean_w)?;
         }
 
         let body_mut = self.arena.get_mut(id)?;
@@ -201,7 +243,7 @@ impl World {
             });
         }
 
-        if let Some(rapier) = &mut self.rapier {
+        if let Some(own) = &mut self.own {
             self.rollback_bodies.clear();
             for slot in 0..self.arena.slot_count() {
                 if let Some(b) = self.arena.get_slot(slot) {
@@ -214,7 +256,7 @@ impl World {
                     ));
                 }
             }
-            if let Err(err) = rapier.step(dt, &mut self.arena, &self.settings) {
+            if let Err(err) = own.step(dt, &mut self.arena, &self.settings) {
                 for &(slot, pos, q, v, w) in &self.rollback_bodies {
                     if let Some(b) = self.arena.get_slot_mut(slot) {
                         b.position = pos;

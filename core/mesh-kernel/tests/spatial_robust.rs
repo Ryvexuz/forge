@@ -23,7 +23,7 @@ fn convert(fixture: r#gen::Mesh, offset: [f64; 3]) -> Mesh {
 }
 
 #[test]
-fn parry3d_bvh_point_projection_raycast_and_overlap() {
+fn point_projection_raycast_and_overlap() {
     let cube = convert(r#gen::closed_box_with_triangles(48).unwrap(), [0.0; 3]);
     let query = SpatialMeshQuery::from_mesh_oriented(&cube).expect("build SpatialMeshQuery");
     assert_eq!(query.triangle_count(), 48);
@@ -70,11 +70,6 @@ fn parry3d_bvh_point_projection_raycast_and_overlap() {
         .expect("ray from inside must hit exit face");
     assert!((exit_hit.time_of_impact - 1.0).abs() < 1e-4);
 
-    // BVH overlap pairs against shifted cube.
-    let shifted = convert(r#gen::closed_box_with_triangles(48).unwrap(), [1.5, 0.0, 0.0]);
-    let query_b = SpatialMeshQuery::from_mesh(&shifted).unwrap();
-    let pairs = query.bvh_overlap_pairs(&query_b);
-    assert!(!pairs.is_empty());
     let aabb_tris = query.intersect_aabb(Vec3::new(0.4, -0.5, -0.5), Vec3::new(1.1, 0.5, 0.5));
     assert!(!aabb_tris.is_empty());
     let sphere_tris = query.intersect_sphere_aabb(Vec3::new(1.0, 0.0, 0.0), 0.5);
@@ -82,7 +77,7 @@ fn parry3d_bvh_point_projection_raycast_and_overlap() {
 }
 
 #[test]
-fn parry3d_gjk_epa_distance_and_penetration() {
+fn contact_distance_and_penetration() {
     let cube = convert(r#gen::closed_box_with_triangles(12).unwrap(), [0.0; 3]);
     let query = SpatialMeshQuery::from_mesh(&cube).unwrap();
 

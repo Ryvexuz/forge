@@ -12,7 +12,7 @@ use crate::json_escape;
 use asset_db::{AssetDb, AssetId, AssetKind, Sha256Hasher};
 use live_link::level::{LevelEntity, LevelEntityKind, PlayableLevel};
 use rigid_body::body::{BodyDesc, BodyId};
-use rigid_body::rapier_backend::RigidBackend;
+use rigid_body::step::RigidBackend;
 use rigid_body::step::World as PhysicsWorld;
 use rigid_body::{Quat as RbQuat, Vec3 as RbVec3};
 use soft_body::{

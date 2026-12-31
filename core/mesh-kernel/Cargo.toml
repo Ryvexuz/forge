@@ -6,8 +6,10 @@ rust-version.workspace = true
 
 [dependencies]
 foundation = { path = "../foundation" }
-parry3d = "0.31.1"
 robust = "1.2.0"
+
+[dev-dependencies]
+parry3d = "0.31.1"
 
 [lints]
 workspace = true

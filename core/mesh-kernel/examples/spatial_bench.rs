@@ -17,13 +17,7 @@ fn convert(fixture: r#gen::Mesh) -> Mesh {
     .unwrap()
 }
 
-fn naive_ray_triangle(
-    origin: Vec3,
-    dir: Vec3,
-    a: Vec3,
-    b: Vec3,
-    c: Vec3,
-) -> Option<f64> {
+fn naive_ray_triangle(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f64> {
     let e1 = b - a;
     let e2 = c - a;
     let pvec = dir.cross(e2);
@@ -117,7 +111,7 @@ fn bench_mesh(target_tris: usize, n_queries: usize, n_naive: usize) {
     let bvh_pt_mqueries_s = (n_queries as f64 / bvh_pt_s) / 1e6;
 
     println!(
-        "tris={} bvh_build_ms={:.2} naive_ray={:.5} Mq/s ({} hits) parry3d_ray={:.3} Mq/s ({} hits, {:.1}x) parry3d_proj={:.3} Mq/s (dsum={:.1})",
+        "tris={} bvh_build_ms={:.2} naive_ray={:.5} Mq/s ({} hits) tree_ray={:.3} Mq/s ({} hits, {:.1}x) tree_proj={:.3} Mq/s (dsum={:.1})",
         actual_tris,
         build_ms,
         naive_mqueries_s,
@@ -139,7 +133,13 @@ fn main() {
     for i in 0..500_000_u32 {
         let eps = 1e-12 * ((i & 3) as f64 - 1.5);
         acc += i64::from(
-            orient3d([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.25, 0.25, eps]).unwrap(),
+            orient3d(
+                [0.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                [0.25, 0.25, eps],
+            )
+            .unwrap(),
         );
         acc += i64::from(incircle([1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0 + eps]).unwrap());
         acc += i64::from(

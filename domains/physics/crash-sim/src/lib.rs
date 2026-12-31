@@ -1,8 +1,9 @@
-//! Thin ADR 0005 physics facade over `crash-sim-core`, `crash-sim-io`, and `rapier3d`.
+//! Thin ADR 0005 physics facade over `crash-sim-core` and `crash-sim-io`, with a solver whose crushed
+//! beams keep their force and with debris on our own engine, `platform/bodies`.
 
-pub mod rapier_voronoi;
+pub mod debris;
 pub mod sim_compat;
-pub mod solver_rapier;
+pub mod solver_plateau;
 
 pub use crash_sim_core::{
     analysis, broadphase, cad, car_contact, collide, cora, multi_car, physics, pulse, race_hash,

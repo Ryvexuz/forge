@@ -17,7 +17,7 @@ use live_link::level::{LevelBiome, LevelEntity, LevelEntityKind, PlayableLevel, 
 use self::gpu::RendererChoice;
 use crate::audio_fx::{GameAudioEngine, GameAudioKind};
 use crate::physics::{
-    BodyDrive, BodyId, KinematicFallback, PhysicsSettings, PhysicsWorld, RapierPhysicsWorld,
+    BodyDrive, BodyId, EnginePhysicsWorld, KinematicFallback, PhysicsSettings, PhysicsWorld,
     TerrainField, sample_terrain_height, sample_terrain_height_rect,
 };
 use crate::GameRuntime;
@@ -83,11 +83,11 @@ const CAM_MAX_PIVOT_LAG_Y: f32 = 3.0;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PlayConfig {
     /// Route the runner's vertical integration and grounding through
-    /// [`RapierPhysicsWorld`] (a `rapier3d` heightfield plus an upright 75 kg capsule) instead
+    /// [`EnginePhysicsWorld`] (solid ground plus an upright 75 kg capsule) instead
     /// of the default [`KinematicFallback`]. The default keeps the original kinematic runner
     /// bit-for-bit. Horizontal steering, slope sliding and prop pushes stay in gameplay code
     /// for both backends.
-    pub use_rapier_physics: bool,
+    pub use_engine_physics: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -448,8 +448,8 @@ impl PlayableGame {
 
     fn new_physics(&self) -> Box<dyn PhysicsWorld> {
         let settings = Self::physics_settings();
-        let mut physics: Box<dyn PhysicsWorld> = if self.config.use_rapier_physics {
-            Box::new(RapierPhysicsWorld::new(settings))
+        let mut physics: Box<dyn PhysicsWorld> = if self.config.use_engine_physics {
+            Box::new(EnginePhysicsWorld::new(settings).expect("the runner's gravity is a number"))
         } else {
             Box::new(KinematicFallback::new(settings))
         };

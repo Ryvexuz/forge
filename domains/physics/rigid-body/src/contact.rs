@@ -868,7 +868,7 @@ impl ContactSolver {
             let (normal, point_count) = match (&ba.shape, &bb.shape) {
                 (Shape::TriMesh { .. }, _) | (_, Shape::TriMesh { .. }) => {
                     return Err(PhysicsError::InvalidBody {
-                        detail: "TriMesh collision requires RigidBackend::Rapier3d".to_string(),
+                        detail: "TriMesh collision requires RigidBackend::Bodies".to_string(),
                     });
                 }
                 (Shape::Plane { normal, offset }, _) => {

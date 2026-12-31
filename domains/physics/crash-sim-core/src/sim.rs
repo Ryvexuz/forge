@@ -147,7 +147,7 @@ pub(crate) struct DynamicsCheckpoint {
     yield_refused: Vec<usize>,
     car: Option<vehicle::Car>,
     first_contact_s: Option<f64>,
-    /// Opt-in debris, including the Rapier world once a group has shattered.
+    /// Opt-in debris, including its world once a group has shattered.
     /// `None` on every body that has no `voronoi` line.
     voronoi: Option<voronoi::State>,
 }
@@ -936,7 +936,7 @@ impl Sim {
         };
         self.integrate(h);
         // Breaking is judged before the solver's new rest lengths are copied, and before
-        // `apply_yield`. Rapier flows an edge's rest length inside the step; copying first
+        // `apply_yield`. The plateau solver flows a beam's rest length inside the step; copying first
         // would leave the strain at the yield strain, so a beam with both limits could never
         // reach its break strain.
         self.apply_breaks(substep, h);

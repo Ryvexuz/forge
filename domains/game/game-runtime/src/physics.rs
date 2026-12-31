@@ -7,9 +7,9 @@
 //!   (gravity, world-edge clamp, barycentric heightfield grounding with step-down snapping),
 //!   moved here operation for operation so the default `PlayableGame` stays bit-for-bit
 //!   identical to the pre-facade build. Bodies do not collide with each other.
-//! * [`RapierPhysicsWorld`] wraps `rapier3d 0.36.1`: a real heightfield collider, dynamic
-//!   boxes and capsules, impulse-based contacts and CCD. It is opt-in through
-//!   [`crate::play::PlayConfig::use_rapier_physics`].
+//! * [`EnginePhysicsWorld`] wraps our own engine (`platform/bodies`): solid ground, boxes and capsules
+//!   that push each other, and nothing fast goes through anything. It is opt-in through
+//!   [`crate::play::PlayConfig::use_engine_physics`].
 //!
 //! Both backends share these conventions:
 //!
@@ -23,12 +23,15 @@
 //! * Heights use the [`TerrainField`] layout: `(grid_n + 1)^2` row-major heights where the
 //!   row index advances along +z, centred on the origin, triangulated as
 //!   `[i00, i01, i10]` / `[i10, i01, i11]`. That is both `SourceMesh::terrain_grid` and the
-//!   default (non-zigzag) parry heightfield split, so analytic and Rapier ground agree.
+//!   split of the engine's ground, so both agree.
 
-use rapier3d::prelude::{
-    Array2, ColliderBuilder, ColliderHandle, HeightFieldFlags, QueryFilter, Ray, RigidBodyBuilder,
-    RigidBodyHandle, Vector,
-};
+use bodies::body::{BodyId as EngineId, Kind};
+use bodies::collider::Material;
+use bodies::hull::Hull;
+use bodies::math::{Pose, Quat, Vec3 as Point};
+use bodies::shape::{Capsule, Shape, ShapeError};
+use bodies::surface::Height;
+use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
 
 /// A world-space vector or point in metres.
 pub type Vec3 = [f32; 3];
@@ -233,7 +236,7 @@ pub struct PhysicsSettings {
     /// Vertical gravity in m/s^2 (negative is down).
     pub gravity_y: f32,
     /// Bodies are clamped to `[-half + margin, half - margin]` on x and z while a heightfield
-    /// is present (fallback: all bodies; Rapier: capsules).
+    /// is present (fallback: all bodies; engine: capsules).
     pub edge_margin_m: f32,
     /// A grounded body snaps down to ground at most this far below its base.
     pub snap_down_m: f32,
@@ -345,7 +348,7 @@ pub struct ContactReport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PhysicsBackend {
     KinematicFallback,
-    Rapier3d,
+    Engine,
 }
 
 /// Replaceable physics world used by the playable runtime.
@@ -746,7 +749,7 @@ impl PhysicsWorld for KinematicFallback {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Rapier backend
+// Our own engine
 // ---------------------------------------------------------------------------------------------
 
 /// Friction of character capsules. Low so the runner's own velocity model keeps control,
@@ -754,71 +757,65 @@ impl PhysicsWorld for KinematicFallback {
 const CHARACTER_FRICTION: f32 = 0.3;
 const PROP_FRICTION: f32 = 0.7;
 const TERRAIN_FRICTION: f32 = 0.8;
-/// Speculative contact distance. Rapier's 2 cm default lets a body falling at 8 m/s sink
-/// 10 cm into the ground for one frame before the contact exists; 0.25 m covers 15 m/s at
-/// 60 Hz, so impacts are caught before penetration instead of corrected after it.
-const PREDICTION_DISTANCE_M: f32 = 0.25;
 /// A character whose capsule is within this gap of tangent ground counts as grounded.
 const GROUND_CONTACT_EPS_M: f32 = 0.02;
 /// Ground normals flatter than this (cos 78 degrees) are walls, not floors.
 const MIN_FLOOR_NORMAL_Y: f32 = 0.2;
+/// Into so many steps of the engine one of ours is divided. A box that lands at 9 m/s is 10 cm deep in the
+/// ground for one frame if it is a single one, and less than 4 cm with two.
+const PARTS: u8 = 2;
+/// The axes that a character may not turn about: all three.
+const UPRIGHT: u32 = 8 | 16 | 32;
+/// What the ground has instead of the number of a body.
+const GROUND: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug)]
-struct RapierBody {
-    handle: RigidBodyHandle,
-    collider: ColliderHandle,
+struct EngineBody {
+    /// Nothing if the engine refused it, such as a box without a size.
+    own: Option<EngineId>,
     shape: BodyShape,
     mass_kg: f32,
     grounded: bool,
 }
 
-/// `rapier3d 0.36.1` behind the [`PhysicsWorld`] trait.
+/// Our own engine behind the [`PhysicsWorld`] trait.
 ///
-/// One single-threaded `rapier3d::prelude::PhysicsWorld` steps all bodies with CCD enabled,
-/// which keeps identical call sequences bit-identical. The heightfield is a fixed parry
-/// heightfield built from [`TerrainField`] heights with matching triangulation and
-/// `FIX_INTERNAL_EDGES`. After each step, capsules (characters) are clamped to the world
-/// edge, probed with a downward ray, lifted out of the ground if they sank below it, and
-/// snapped onto tangent ground when they were grounded and the ground is within
-/// [`PhysicsSettings::snap_down_m`]. Ray casts see poses as of the last step (a heightfield added to an empty world
-/// is ray-castable at once).
-pub struct RapierPhysicsWorld {
-    world: rapier3d::prelude::PhysicsWorld,
+/// It gives the same bits on every computer. After each step, capsules (characters) are clamped to the
+/// world edge, probed with a downward ray, lifted out of the ground if they sank below it, and snapped
+/// onto tangent ground when they were grounded and the ground is within
+/// [`PhysicsSettings::snap_down_m`]. Ray casts see everything where it is at that moment.
+#[derive(Clone, Debug)]
+pub struct EnginePhysicsWorld {
+    world: World,
     settings: PhysicsSettings,
-    terrain: Option<(TerrainField, ColliderHandle)>,
-    bodies: Vec<RapierBody>,
+    terrain: Option<(TerrainField, EngineId)>,
+    bodies: Vec<EngineBody>,
+    /// What touched at the end of the last step, with what they pushed in all of it.
+    contacts: Vec<ContactReport>,
 }
 
-impl std::fmt::Debug for RapierPhysicsWorld {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RapierPhysicsWorld")
-            .field("settings", &self.settings)
-            .field("has_terrain", &self.terrain.is_some())
-            .field("bodies", &self.bodies.len())
-            .finish()
-    }
+fn point(v: Vec3) -> Point {
+    Point::from_array(v)
 }
 
-fn rv(v: Vec3) -> Vector {
-    Vector::new(v[0], v[1], v[2])
+fn upright(at: Vec3) -> Pose {
+    Pose::new(point(at), Quat::IDENTITY)
 }
 
-fn av(v: Vector) -> Vec3 {
-    [v.x, v.y, v.z]
-}
-
-impl RapierPhysicsWorld {
-    pub fn new(settings: PhysicsSettings) -> Self {
-        let mut world = rapier3d::prelude::PhysicsWorld::new();
-        world.gravity = Vector::new(0.0, settings.gravity_y, 0.0);
-        world.integration_parameters.normalized_prediction_distance =
-            PREDICTION_DISTANCE_M / world.integration_parameters.length_unit;
-        Self {
-            world,
+impl EnginePhysicsWorld {
+    /// Refuses gravity that is not a number.
+    pub fn new(settings: PhysicsSettings) -> Result<Self, String> {
+        let config = Config {
+            gravity: Point::new(0.0, settings.gravity_y, 0.0),
+            ..Config::default()
+        };
+        Ok(Self {
+            world: World::new(config).map_err(|e| e.to_string())?,
             settings,
             terrain: None,
             bodies: Vec::new(),
-        }
+            contacts: Vec::new(),
+        })
     }
 
     pub fn settings(&self) -> &PhysicsSettings {
@@ -827,30 +824,9 @@ impl RapierPhysicsWorld {
 
     fn insert(&mut self, base: Vec3, shape: BodyShape, mass_kg: f32) -> BodyId {
         let id = BodyId::from_index(self.bodies.len());
-        let center = upright_center(base, shape.base_offset());
-        let mut rb = RigidBodyBuilder::dynamic()
-            .translation(rv(center))
-            .ccd_enabled(true)
-            .user_data(u128::from(id.0));
-        let collider = match shape {
-            BodyShape::Box { half_extents } => {
-                ColliderBuilder::cuboid(half_extents[0], half_extents[1], half_extents[2])
-                    .friction(PROP_FRICTION)
-            }
-            BodyShape::Capsule {
-                half_height,
-                radius,
-            } => {
-                rb = rb.lock_rotations().can_sleep(false);
-                ColliderBuilder::capsule_y(half_height, radius).friction(CHARACTER_FRICTION)
-            }
-        }
-        .restitution(0.0)
-        .mass(mass_kg);
-        let (handle, collider) = self.world.insert(rb, collider);
-        self.bodies.push(RapierBody {
-            handle,
-            collider,
+        let own = self.add(id, base, shape, mass_kg).ok();
+        self.bodies.push(EngineBody {
+            own,
             shape,
             mass_kg,
             grounded: false,
@@ -858,27 +834,118 @@ impl RapierPhysicsWorld {
         id
     }
 
-    fn contact_body(&self, collider: ColliderHandle) -> ContactBody {
-        self.bodies
-            .iter()
-            .position(|b| b.collider == collider)
-            .map_or(ContactBody::Terrain, |i| {
-                ContactBody::Body(BodyId::from_index(i))
-            })
+    fn add(
+        &mut self,
+        id: BodyId,
+        base: Vec3,
+        shape: BodyShape,
+        mass_kg: f32,
+    ) -> Result<EngineId, Error> {
+        let stands = matches!(shape, BodyShape::Capsule { .. });
+        let body = NewBody {
+            kind: Kind::Dynamic,
+            pose: upright(upright_center(base, shape.base_offset())),
+            locked: if stands { UPRIGHT } else { 0 },
+            may_sleep: !stands,
+            bullet: true,
+            user: u64::from(id.0),
+            ..NewBody::default()
+        };
+        let (shape, friction) = match shape {
+            BodyShape::Box { half_extents } => {
+                let hull = Hull::cube(point(half_extents))?;
+                (Shape::Hull(hull.into()), PROP_FRICTION)
+            }
+            BodyShape::Capsule {
+                half_height,
+                radius,
+            } => {
+                let up = Point::Y * half_height;
+                let capsule = Capsule {
+                    a: -up,
+                    b: up,
+                    radius,
+                };
+                (Shape::Capsule(capsule), CHARACTER_FRICTION)
+            }
+        };
+        self.add_with(&body, shape, friction, Weight::Mass(mass_kg))
     }
 
-    /// Clamp, probe and snap one character capsule after the pipeline step.
-    fn settle_character(&mut self, index: usize) {
+    fn add_with(
+        &mut self,
+        body: &NewBody,
+        shape: Shape,
+        friction: f32,
+        weight: Weight,
+    ) -> Result<EngineId, Error> {
+        let collider = NewCollider {
+            weight,
+            material: Material {
+                friction,
+                bounce: 0.0,
+                ..Material::default()
+            },
+            ..NewCollider::new(shape)
+        };
+        let own = self.world.add_bodies(&[(body.clone(), &[collider])])?;
+        own.first().copied().ok_or(Error::Unknown)
+    }
+
+    /// Whose place in the engine this is.
+    fn who(&self, index: u32) -> ContactBody {
+        match self.world.space().bodies[index as usize].user {
+            GROUND => ContactBody::Terrain,
+            user => ContactBody::Body(BodyId(user as u32)),
+        }
+    }
+
+    fn own(&self, id: BodyId) -> Option<EngineId> {
+        self.bodies.get(id.index())?.own
+    }
+
+    /// What touches now, with what they pushed in the last step of the engine.
+    fn touching(&self) -> Vec<ContactReport> {
+        let mut out = Vec::new();
+        for own in self.bodies.iter().filter_map(|body| body.own) {
+            for contact in self.world.contacts_of(own) {
+                let Some(manifold) = contact.manifolds().first() else {
+                    continue;
+                };
+                // The engine's normal points from the first to the second, and the load is on the second.
+                let normal = manifold.normal.to_array();
+                let impulse = contact.load(self.world.config().substeps).to_array();
+                let [c1, c2] = contact.bodies.map(|body| self.who(body));
+                // Each contact is with both of its bodies.
+                if contact.bodies[usize::from(c1 <= c2)] as usize != own.index() {
+                    continue;
+                }
+                let (a, b, normal, impulse) = if c1 <= c2 {
+                    (c1, c2, normal, impulse)
+                } else {
+                    (c2, c1, normal.map(|v| -v), impulse.map(|v| -v))
+                };
+                out.push(ContactReport {
+                    a,
+                    b,
+                    normal,
+                    impulse,
+                });
+            }
+        }
+        out.sort_by_key(|c| (c.a, c.b));
+        out
+    }
+
+    /// Clamp, probe and snap one character capsule after the step.
+    fn settle_character(&mut self, index: usize, own: EngineId) -> Result<(), Error> {
         let body = self.bodies[index];
         let BodyShape::Capsule { radius, .. } = body.shape else {
-            return;
+            return Ok(());
         };
         let offset = body.shape.base_offset();
-        let Some(rb) = self.world.bodies.get(body.handle) else {
-            return;
-        };
-        let mut center = rb.translation();
-        let mut linvel = rb.linvel();
+        let now = self.world.body(own).ok_or(Error::Unknown)?;
+        let (mut center, mut linvel) = (now.pose.at, now.velocity);
 
         if let Some((terrain, _)) = &self.terrain {
             let ((lo_x, hi_x), (lo_z, hi_z)) = edge_bounds(terrain, self.settings.edge_margin_m);
@@ -886,18 +953,15 @@ impl RapierPhysicsWorld {
             center.z = center.z.clamp(lo_z, hi_z);
         }
 
-        let ray = Ray::new(center, Vector::new(0.0, -1.0, 0.0));
         let reach = offset + self.settings.snap_down_m + 1.0;
-        let filter = QueryFilter::default().exclude_rigid_body(body.handle);
-        let hit = self
-            .world
-            .cast_ray_and_get_normal(&ray, reach, true, filter);
+        let others = |_, c: &bodies::collider::Collider| c.body as usize != own.index();
+        let found = self.world.space().ray(center, -Point::Y, reach, others);
         let mut grounded = body.grounded;
-        match hit {
-            Some((_, inter)) if inter.normal.y >= MIN_FLOOR_NORMAL_Y => {
+        match found.map(|found| found.hit) {
+            Some(hit) if hit.normal.y >= MIN_FLOOR_NORMAL_Y => {
                 // A sphere resting on a plane with normal n sits r/n.y - r above it along -y.
-                let rest_gap = radius * (1.0 / inter.normal.y - 1.0);
-                let gap = inter.time_of_impact - offset - rest_gap;
+                let rest_gap = radius * (1.0 / hit.normal.y - 1.0);
+                let gap = hit.part - offset - rest_gap;
                 if gap < 0.0 {
                     // Sunk below tangent ground (fast uphill running): lift out, like a
                     // character controller, instead of waiting for soft contact correction.
@@ -919,46 +983,42 @@ impl RapierPhysicsWorld {
             _ => grounded = false,
         }
 
-        if let Some(rb) = self.world.bodies.get_mut(body.handle) {
-            if rb.translation() != center {
-                rb.set_translation(center, true);
-            }
-            if rb.linvel() != linvel {
-                rb.set_linvel(linvel, true);
-            }
+        let (at, velocity) = (now.pose.at, now.velocity);
+        if at != center {
+            (self.world).set_pose(own, Pose::new(center, Quat::IDENTITY))?;
+        }
+        if velocity != linvel {
+            self.world.set_velocity(own, linvel, Point::ZERO)?;
         }
         self.bodies[index].grounded = grounded;
+        Ok(())
     }
 }
 
-impl PhysicsWorld for RapierPhysicsWorld {
+fn ground(terrain: &TerrainField) -> Result<Shape, ShapeError> {
+    // Both have rows along +z and columns along +x.
+    let size = Point::new(terrain.world_size, 1.0, terrain.world_size_z);
+    let height = Height::new(&terrain.heights, terrain.grid_n + 1, size)?;
+    Ok(Shape::Height(height.into()))
+}
+
+impl PhysicsWorld for EnginePhysicsWorld {
     fn backend(&self) -> PhysicsBackend {
-        PhysicsBackend::Rapier3d
+        PhysicsBackend::Engine
     }
 
     fn add_heightfield(&mut self, terrain: &TerrainField) {
         if let Some((_, old)) = self.terrain.take() {
-            self.world.remove_collider(old);
+            let _ = self.world.remove_body(old);
         }
-        let n1 = terrain.grid_n + 1;
-        let heights = &terrain.heights;
-        // parry rows advance along +z and columns along +x, like the TerrainField layout.
-        let grid = Array2::from_fn(n1, n1, |row, col| heights[row * n1 + col]);
-        let scale = Vector::new(terrain.world_size, 1.0, terrain.world_size_z);
-        let collider = ColliderBuilder::heightfield_with_flags(
-            grid,
-            scale,
-            HeightFieldFlags::FIX_INTERNAL_EDGES,
-        )
-        .friction(TERRAIN_FRICTION)
-        .restitution(0.0);
-        let handle = self.world.insert_collider(collider, None);
-        self.terrain = Some((terrain.clone(), handle));
-        if self.bodies.is_empty() {
-            // Make the ground ray-castable before the first step. With bodies present the
-            // collision pass would run outside the island manager, so wait for `step`.
-            self.world.detect_collisions(&(), &());
-        }
+        let body = NewBody {
+            user: GROUND,
+            ..NewBody::default()
+        };
+        let own = ground(terrain)
+            .map_err(Error::from)
+            .and_then(|shape| self.add_with(&body, shape, TERRAIN_FRICTION, Weight::Density(0.0)));
+        self.terrain = own.ok().map(|own| (terrain.clone(), own));
     }
 
     fn spawn_dynamic_box(&mut self, base: Vec3, half_extents: Vec3, mass_kg: f32) -> BodyId {
@@ -988,56 +1048,73 @@ impl PhysicsWorld for RapierPhysicsWorld {
 
     fn body_state(&self, id: BodyId) -> Option<BodyState> {
         let body = self.bodies.get(id.index())?;
-        let rb = self.world.bodies.get(body.handle)?;
-        let center = av(rb.translation());
-        let r = rb.rotation();
+        let now = self.world.body(body.own?)?;
+        let center = now.pose.at.to_array();
+        let r = now.pose.turn;
         Some(BodyState {
             shape: body.shape,
             mass_kg: body.mass_kg,
             base: [center[0], center[1] - body.shape.base_offset(), center[2]],
             center,
             rotation: [r.x, r.y, r.z, r.w],
-            linvel: av(rb.linvel()),
-            angvel: av(rb.angvel()),
+            linvel: now.velocity.to_array(),
+            angvel: now.spin.to_array(),
             grounded: body.grounded,
         })
     }
 
     fn drive_body(&mut self, id: BodyId, drive: BodyDrive) -> bool {
-        let Some(body) = self.bodies.get_mut(id.index()) else {
+        let Some(now) = self.own(id).and_then(|own| self.world.body(own)) else {
             return false;
         };
-        let Some(rb) = self.world.bodies.get_mut(body.handle) else {
+        let (turn, spin) = (now.pose.turn, now.spin);
+        let body = &mut self.bodies[id.index()];
+        let Some(own) = body.own else {
             return false;
         };
-        rb.set_translation(
-            rv(upright_center(drive.base, body.shape.base_offset())),
-            true,
-        );
-        rb.set_linvel(rv(drive.linvel), true);
-        body.grounded = drive.grounded;
-        true
+        let center = point(upright_center(drive.base, body.shape.base_offset()));
+        let done = (self.world.set_pose(own, Pose::new(center, turn)))
+            .and_then(|()| self.world.set_velocity(own, point(drive.linvel), spin));
+        if done.is_ok() {
+            body.grounded = drive.grounded;
+        }
+        done.is_ok()
     }
 
     fn step(&mut self, dt: f32) {
         if !(dt.is_finite() && dt > 0.0) {
             return;
         }
-        self.world.integration_parameters.dt = dt;
-        self.world.step();
+        let mut before: Vec<ContactReport> = Vec::new();
+        for _ in 0..PARTS {
+            if self.world.step(dt / f32::from(PARTS)).is_err() {
+                return;
+            }
+            let mut now = self.touching();
+            for contact in &mut now {
+                let pair = (contact.a, contact.b);
+                if let Ok(same) = before.binary_search_by_key(&pair, |c| (c.a, c.b)) {
+                    for (sum, more) in contact.impulse.iter_mut().zip(before[same].impulse) {
+                        *sum += more;
+                    }
+                }
+            }
+            before = now;
+        }
+        self.contacts = before;
         for i in 0..self.bodies.len() {
+            let Some(own) = self.bodies[i].own else {
+                continue;
+            };
             match self.bodies[i].shape {
-                BodyShape::Capsule { .. } => self.settle_character(i),
+                BodyShape::Capsule { .. } => {
+                    let _ = self.settle_character(i, own);
+                }
                 BodyShape::Box { .. } => {
-                    let on_terrain = self.terrain.as_ref().is_some_and(|&(_, terrain)| {
-                        self.world
-                            .contact_pairs_with(self.bodies[i].collider)
-                            .any(|p| {
-                                p.has_any_active_contact()
-                                    && (p.collider1 == terrain || p.collider2 == terrain)
-                            })
+                    self.bodies[i].grounded = self.world.contacts_of(own).any(|contact| {
+                        let of = contact.bodies.map(|body| self.who(body));
+                        of.contains(&ContactBody::Terrain)
                     });
-                    self.bodies[i].grounded = on_terrain;
                 }
             }
         }
@@ -1054,51 +1131,21 @@ impl PhysicsWorld for RapierPhysicsWorld {
         if !(max_toi.is_finite() && max_toi >= 0.0) || origin.iter().any(|v| !v.is_finite()) {
             return None;
         }
-        let ray = Ray::new(rv(origin), rv(dir));
-        let mut filter = QueryFilter::default();
-        if let Some(b) = exclude.and_then(|id| self.bodies.get(id.index())) {
-            filter = filter.exclude_rigid_body(b.handle);
-        }
-        let (collider, inter) = self
-            .world
-            .cast_ray_and_get_normal(&ray, max_toi, true, filter)?;
+        let not = exclude.and_then(|id| self.own(id)).map(EngineId::index);
+        let space = self.world.space();
+        let found = space.ray(point(origin), point(dir), max_toi, |_, collider| {
+            Some(collider.body as usize) != not
+        })?;
         Some(RayHit {
-            toi: inter.time_of_impact,
-            point: av(ray.point_at(inter.time_of_impact)),
-            normal: av(inter.normal),
-            hit: self.contact_body(collider),
+            toi: found.hit.part,
+            point: found.hit.point.to_array(),
+            normal: found.hit.normal.to_array(),
+            hit: self.who(space.colliders[found.collider as usize].body),
         })
     }
 
     fn contacts(&self) -> Vec<ContactReport> {
-        let mut out = Vec::new();
-        for pair in self.world.contact_pairs() {
-            if !pair.has_any_active_contact() {
-                continue;
-            }
-            let Some(manifold) = pair.manifolds().iter().find(|m| !m.points.is_empty()) else {
-                continue;
-            };
-            let c1 = self.contact_body(pair.collider1);
-            let c2 = self.contact_body(pair.collider2);
-            // rapier's normal points from collider1 to collider2 and the total impulse acts
-            // on collider2 along it.
-            let normal = av(manifold.data.normal);
-            let impulse = av(pair.total_impulse());
-            let (a, b, normal, impulse) = if c1 <= c2 {
-                (c1, c2, normal, impulse)
-            } else {
-                (c2, c1, normal.map(|v| -v), impulse.map(|v| -v))
-            };
-            out.push(ContactReport {
-                a,
-                b,
-                normal,
-                impulse,
-            });
-        }
-        out.sort_by_key(|c| (c.a, c.b));
-        out
+        self.contacts.clone()
     }
 
     fn snapshot_hash(&self) -> u64 {

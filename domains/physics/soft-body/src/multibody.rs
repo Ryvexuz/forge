@@ -107,7 +107,7 @@ impl ArticulatedSkeleton {
             }
         }
         // Sub-millimeter (0.15 mm) articulated bone proxies require f64 BuiltinPgs precision
-        // rather than Rapier3d's f32 solver tolerances.
+        // rather than the f32 solver's tolerances.
         let mut world = World::new_determinism_oracle(settings.clone(), gravity)?;
         let n = skeleton.bones.len();
         let topo_order = topological_bone_order(skeleton);

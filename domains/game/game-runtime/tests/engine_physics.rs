@@ -1,9 +1,9 @@
-//! `game_runtime::physics` facade: Rapier heightfield simulation and the bit-exact kinematic
+//! `game_runtime::physics` facade: our own engine on solid ground and the bit-exact kinematic
 //! fallback behind `PlayConfig`.
 
 use game_runtime::physics::{
-    BodyDrive, BodyId, BodyShape, BodyState, ContactBody, KinematicFallback, PhysicsBackend,
-    PhysicsSettings, PhysicsWorld, RapierPhysicsWorld, TerrainField,
+    BodyDrive, BodyId, BodyShape, BodyState, ContactBody, EnginePhysicsWorld, KinematicFallback,
+    PhysicsBackend, PhysicsSettings, PhysicsWorld, TerrainField,
 };
 use game_runtime::play::{FIXED_DT, PlayConfig, PlayableGame};
 
@@ -78,12 +78,13 @@ struct SimReport {
 /// Heightfield + 10 dropped boxes + a character capsule that walks into box 0 from tick 60.
 fn simulate() -> SimReport {
     let terrain = test_terrain();
-    let mut world = RapierPhysicsWorld::new(PhysicsSettings {
+    let mut world = EnginePhysicsWorld::new(PhysicsSettings {
         edge_margin_m: 1.0,
         ..PhysicsSettings::default()
-    });
+    })
+    .unwrap();
     world.add_heightfield(&terrain);
-    assert_eq!(world.backend(), PhysicsBackend::Rapier3d);
+    assert_eq!(world.backend(), PhysicsBackend::Engine);
 
     // Box 0 sits in the player's path; boxes 1..10 drop onto a ring of hills.
     let mut props = Vec::new();
@@ -192,7 +193,7 @@ fn simulate() -> SimReport {
 }
 
 #[test]
-fn rapier_heightfield_props_player_300_ticks_replay_deterministic_without_tunneling() {
+fn engine_heightfield_props_player_300_ticks_replay_deterministic_without_tunneling() {
     let a = simulate();
     let b = simulate();
     assert_eq!(a.hashes.len(), TICKS);
@@ -224,7 +225,7 @@ fn rapier_heightfield_props_player_300_ticks_replay_deterministic_without_tunnel
 }
 
 #[test]
-fn rapier_player_push_transfers_real_impulse_to_prop() {
+fn engine_player_push_transfers_real_impulse_to_prop() {
     let r = simulate();
     eprintln!(
         "rest speed {} m/s, player->prop impulse {} N*s, max momentum {} kg*m/s, travel {} m",
@@ -257,10 +258,10 @@ fn rapier_player_push_transfers_real_impulse_to_prop() {
 }
 
 #[test]
-fn rapier_raycast_grounding_error_below_1mm() {
+fn engine_raycast_grounding_error_below_1mm() {
     let terrain = test_terrain();
-    let mut rapier = RapierPhysicsWorld::new(PhysicsSettings::default());
-    rapier.add_heightfield(&terrain);
+    let mut engine = EnginePhysicsWorld::new(PhysicsSettings::default()).unwrap();
+    engine.add_heightfield(&terrain);
     let mut fallback = KinematicFallback::new(PhysicsSettings::default());
     fallback.add_heightfield(&terrain);
 
@@ -276,7 +277,7 @@ fn rapier_raycast_grounding_error_below_1mm() {
                 ([x - 6.0, 30.0, z + 3.0], [0.25, -1.0, -0.125]),
             ];
             for (origin, dir) in rays {
-                for (k, world) in [&rapier as &dyn PhysicsWorld, &fallback]
+                for (k, world) in [&engine as &dyn PhysicsWorld, &fallback]
                     .into_iter()
                     .enumerate()
                 {
@@ -298,12 +299,12 @@ fn rapier_raycast_grounding_error_below_1mm() {
     }
     assert_eq!(casts, 41 * 41 * 2);
     eprintln!(
-        "ray grounding error rapier {} m, fallback {} m",
+        "ray grounding error engine {} m, fallback {} m",
         max_err[0], max_err[1]
     );
     assert!(
         max_err[0] < 1e-3,
-        "rapier ray grounding error {} m",
+        "engine ray grounding error {} m",
         max_err[0]
     );
     assert!(
@@ -455,7 +456,7 @@ fn runner_trace(mut game: PlayableGame, ticks: usize) -> Vec<([u32; 3], [u32; 3]
 
 #[test]
 fn default_play_config_replays_new_bit_for_bit() {
-    assert!(!PlayConfig::default().use_rapier_physics);
+    assert!(!PlayConfig::default().use_engine_physics);
     let configured = PlayableGame::with_config(PlayConfig::default());
     assert_eq!(
         configured.physics().backend(),
@@ -508,13 +509,13 @@ fn runner_run(config: PlayConfig) -> RunnerRun {
 }
 
 #[test]
-fn rapier_play_config_drives_runner_deterministically() {
+fn engine_play_config_drives_runner_deterministically() {
     let config = PlayConfig {
-        use_rapier_physics: true,
+        use_engine_physics: true,
     };
     let game = PlayableGame::with_config(config);
     assert_eq!(game.play_config(), config);
-    assert_eq!(game.physics().backend(), PhysicsBackend::Rapier3d);
+    assert_eq!(game.physics().backend(), PhysicsBackend::Engine);
     let capsule = game
         .physics()
         .body_state(game.player_body())
@@ -531,41 +532,41 @@ fn rapier_play_config_drives_runner_deterministically() {
     assert_eq!(radius, 0.55);
     assert_eq!(capsule.mass_kg, 75.0);
 
-    let rapier = runner_run(config);
+    let engine = runner_run(config);
     let replay = runner_run(config);
-    assert_eq!(rapier.trace, replay.trace, "rapier runner replay diverged");
+    assert_eq!(engine.trace, replay.trace, "engine runner replay diverged");
 
     let kinematic = runner_run(PlayConfig::default());
     let positions = |r: &RunnerRun| r.trace.iter().map(|e| e.0).collect::<Vec<_>>();
     assert_ne!(
-        positions(&rapier),
+        positions(&engine),
         positions(&kinematic),
-        "rapier config must actually change the runner's integration"
+        "engine config must actually change the runner's integration"
     );
     eprintln!(
-        "rapier: sink {} m, grounded {}/{TICKS}, moved {} m; kinematic: sink {} m, grounded {}/{TICKS}, moved {} m",
-        rapier.worst_below,
-        rapier.grounded_ticks,
-        rapier.moved_m,
+        "engine: sink {} m, grounded {}/{TICKS}, moved {} m; kinematic: sink {} m, grounded {}/{TICKS}, moved {} m",
+        engine.worst_below,
+        engine.grounded_ticks,
+        engine.moved_m,
         kinematic.worst_below,
         kinematic.grounded_ticks,
         kinematic.moved_m
     );
     assert!(
-        rapier.worst_below < 0.05,
+        engine.worst_below < 0.05,
         "runner sank {} m into the heightfield",
-        rapier.worst_below
+        engine.worst_below
     );
     assert!(
-        rapier.grounded_ticks * 4 >= kinematic.grounded_ticks * 3,
-        "rapier runner grounded {} ticks vs kinematic {}",
-        rapier.grounded_ticks,
+        engine.grounded_ticks * 4 >= kinematic.grounded_ticks * 3,
+        "engine runner grounded {} ticks vs kinematic {}",
+        engine.grounded_ticks,
         kinematic.grounded_ticks
     );
     assert!(
-        rapier.moved_m > 3.0,
-        "runner moved only {} m under rapier",
-        rapier.moved_m
+        engine.moved_m > 3.0,
+        "runner moved only {} m under engine",
+        engine.moved_m
     );
 }
 
@@ -573,6 +574,6 @@ fn rapier_play_config_drives_runner_deterministically() {
 fn physics_backends_and_game_stay_thread_safe() {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<KinematicFallback>();
-    assert_send_sync::<RapierPhysicsWorld>();
+    assert_send_sync::<EnginePhysicsWorld>();
     assert_send_sync::<PlayableGame>();
 }

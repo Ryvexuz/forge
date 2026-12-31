@@ -6,7 +6,7 @@ use rigid_body::body::{BodyDesc, BodyId, BodyKind, BodyKindSpec};
 use rigid_body::joints::JointKind;
 use rigid_body::replay::serialize_world_snapshot;
 use rigid_body::step::World;
-use rigid_body::{PhysicsError, RapierRigidWorld, RigidBackend, Vec3};
+use rigid_body::{PhysicsError, RigidBackend, Vec3};
 
 use support::stability::obb_obb_penetration;
 use support::{load_crate_settings, sha256_hex};
@@ -109,10 +109,10 @@ fn total_kinetic_energy(world: &World, ids: &[BodyId]) -> f64 {
 }
 
 #[test]
-fn rapier_gravity_fall_and_plane_rest() {
+fn gravity_fall_and_plane_rest() {
     let (_, settings) = load_crate_settings();
     let dt = settings.rigid31_step_seconds;
-    let mut world = RapierRigidWorld::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut world = World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
 
     world
         .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
@@ -133,18 +133,18 @@ fn rapier_gravity_fall_and_plane_rest() {
     assert!(b.position.is_finite());
     assert!(
         (b.position.y - 0.5).abs() <= 0.01,
-        "Rapier box did not rest on y=0 plane: y={}",
+        "box did not rest on y=0 plane: y={}",
         b.position.y
     );
     assert!(
         b.linear_velocity.norm() <= 0.02,
-        "Rapier box still moving: v={:?}",
+        "box still moving: v={:?}",
         b.linear_velocity
     );
 }
 
 #[test]
-fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
+fn sphere_capsule_convexhull_trimesh_collisions() {
     let (_, settings) = load_crate_settings();
     let dt = 1.0 / 60.0;
 
@@ -152,7 +152,7 @@ fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
     let mut world = World::with_backend(
         settings.clone(),
         Vec3::new(0.0, -9.81, 0.0),
-        RigidBackend::Rapier3d,
+        RigidBackend::Bodies,
     )
     .unwrap();
     let floor_verts = vec![
@@ -225,12 +225,12 @@ fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
         h.position.y
     );
 
-    // Confirm canonical World::new defaults to Rapier3d
+    // Confirm canonical World::new defaults to our engine
     assert_eq!(
         World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0))
             .unwrap()
             .backend(),
-        RigidBackend::Rapier3d
+        RigidBackend::Bodies
     );
 
     // Confirm BuiltinPgs oracle rejects TriMesh cleanly with InvalidBody
@@ -244,13 +244,13 @@ fn rapier_sphere_capsule_convexhull_trimesh_collisions() {
 }
 
 #[test]
-fn rapier_joints_distance_and_hinge() {
+fn joints_distance_and_hinge() {
     let (_, settings) = load_crate_settings();
     let dt = 1.0 / 60.0;
     let mut world = World::with_backend(
         settings,
         Vec3::new(0.0, -9.81, 0.0),
-        RigidBackend::Rapier3d,
+        RigidBackend::Bodies,
     )
     .unwrap();
 
@@ -312,24 +312,24 @@ fn rapier_joints_distance_and_hinge() {
 }
 
 #[test]
-fn rapier_deterministic_replay_and_head_to_head_1000_boxes() {
+fn deterministic_replay_and_head_to_head_1000_boxes() {
     let steps = 180;
-    let (ms_r1, pen_r1, ke_r1, drift_r1, hash_r1) = run_1000_box_grid(RigidBackend::Rapier3d, steps);
-    let (_ms_r2, _pen_r2, _ke_r2, _drift_r2, hash_r2) = run_1000_box_grid(RigidBackend::Rapier3d, steps);
-    assert_eq!(hash_r1, hash_r2, "Rapier3d 1,000-box replay must be deterministic!");
+    let (ms_r1, pen_r1, ke_r1, drift_r1, hash_r1) = run_1000_box_grid(RigidBackend::Bodies, steps);
+    let (_ms_r2, _pen_r2, _ke_r2, _drift_r2, hash_r2) = run_1000_box_grid(RigidBackend::Bodies, steps);
+    assert_eq!(hash_r1, hash_r2, "Bodies 1,000-box replay must be deterministic!");
 
     let (ms_b, pen_b, ke_b, drift_b, hash_b) = run_1000_box_grid(RigidBackend::BuiltinPgs, steps);
     let (_, _, _, _, hash_b2) = run_1000_box_grid(RigidBackend::BuiltinPgs, steps);
     assert_eq!(hash_b, hash_b2, "BuiltinPgs 1,000-box replay must be deterministic!");
 
-    assert!(pen_r1 <= 0.02, "Rapier3d max penetration too large: {pen_r1}");
+    assert!(pen_r1 <= 0.02, "Bodies max penetration too large: {pen_r1}");
     assert!(pen_b <= 0.02, "BuiltinPgs max penetration too large: {pen_b}");
-    assert!(ke_r1 < 1.0, "Rapier3d boxes should settle near rest, KE={ke_r1}");
+    assert!(ke_r1 < 1.0, "Bodies boxes should settle near rest, KE={ke_r1}");
     assert!(ke_b < 1.0, "BuiltinPgs boxes should settle near rest, KE={ke_b}");
 
     println!(
         "A3/A5 1000-box ({steps} steps): BuiltinPgs wall={ms_b:.1}ms pen={pen_b:.6} ke={ke_b:.6} drift={drift_b:.6} sha={}\n\
-         Rapier3d   wall={ms_r1:.1}ms pen={pen_r1:.6} ke={ke_r1:.6} drift={drift_r1:.6} sha={}",
+         Bodies     wall={ms_r1:.1}ms pen={pen_r1:.6} ke={ke_r1:.6} drift={drift_r1:.6} sha={}",
         &hash_b[..12],
         &hash_r1[..12],
     );
@@ -338,7 +338,7 @@ fn rapier_deterministic_replay_and_head_to_head_1000_boxes() {
 #[test]
 fn adversarial_zero_mass_nan_inf_rejection() {
     let (_, settings) = load_crate_settings();
-    for backend in [RigidBackend::BuiltinPgs, RigidBackend::Rapier3d] {
+    for backend in [RigidBackend::BuiltinPgs, RigidBackend::Bodies] {
         let mut world = World::with_backend(settings.clone(), Vec3::new(0.0, -9.81, 0.0), backend).unwrap();
         world
             .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 2.0, 0.0)))
@@ -403,13 +403,13 @@ fn adversarial_ccd_tunneling_enabled_vs_disabled() {
         let mut world = World::with_backend(
             settings.clone(),
             Vec3::ZERO,
-            RigidBackend::Rapier3d,
+            RigidBackend::Bodies,
         )
         .unwrap();
         if !ccd_on {
-            world.set_rapier_max_ccd_substeps(0);
+            world.set_sweep(false);
         } else {
-            world.set_rapier_max_ccd_substeps(4);
+            world.set_sweep(true);
         }
 
         // Thin wall at x = 2.0 (thickness = 0.02 m)
@@ -453,7 +453,7 @@ fn adversarial_resting_sleep_stability() {
     let mut world = World::with_backend(
         settings,
         Vec3::new(0.0, -9.81, 0.0),
-        RigidBackend::Rapier3d,
+        RigidBackend::Bodies,
     )
     .unwrap();
 
@@ -484,14 +484,14 @@ fn adversarial_resting_sleep_stability() {
 }
 
 #[test]
-fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
+fn adversarial_overflow_nan_joint_and_vel_rejected() {
     use rigid_body::body::{Body, BodyArena};
     use rigid_body::joints::JointArena;
-    use rigid_body::rapier_backend::RapierBackendState;
+    use rigid_body::own_backend::OwnBackend;
     use rigid_body::Quat;
 
     let (_, settings) = load_crate_settings();
-    let mut state = RapierBackendState::new(&settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut state = OwnBackend::new(&settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
     let mut arena = BodyArena::new(16);
 
     let b1 = arena
@@ -509,7 +509,7 @@ fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
     state.insert_body(arena.get(b1).unwrap()).unwrap();
     state.insert_body(arena.get(b2).unwrap()).unwrap();
 
-    // 1. Direct RapierBackendState::set_velocity rejects NaN / Inf / f32-overflow
+    // 1. Direct OwnBackend::set_velocity rejects NaN / Inf / f32-overflow
     assert!(matches!(
         state.set_velocity(b1, Vec3::new(f64::NAN, 0.0, 0.0), Vec3::ZERO),
         Err(PhysicsError::NonFinite { .. })
@@ -519,8 +519,8 @@ fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
         Err(PhysicsError::NonFinite { .. })
     ));
 
-    // 2. World(Rapier3d) & direct RapierBackendState::add_joint reject NaN & f32-overflow joints
-    let mut rw = RapierRigidWorld::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    // 2. World(Bodies) & direct OwnBackend::add_joint reject NaN & f32-overflow joints
+    let mut rw = World::new(settings.clone(), Vec3::new(0.0, -9.81, 0.0)).unwrap();
     let rb1 = rw
         .add_body(&BodyDesc::dynamic_box(1.0, Vec3::splat(0.5), Vec3::new(0.0, 2.0, 0.0)))
         .unwrap();
@@ -559,7 +559,7 @@ fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
         Err(PhysicsError::NonFinite { .. })
     ));
 
-    // 3. Direct RapierBackendState::insert_body rejects f32-overflowing mass/position
+    // 3. Direct OwnBackend::insert_body rejects f32-overflowing mass/position
     let bad_body = Body {
         id: BodyId::new(9, 0),
         kind: BodyKind::Dynamic {
@@ -586,7 +586,99 @@ fn adversarial_rapier_overflow_nan_joint_and_vel_rejected() {
         Err(PhysicsError::NonFinite { .. })
     ));
 
-    // 4. Direct RapierBackendState::step rejects zero / non-finite dt
+    // 4. Direct OwnBackend::step rejects zero / non-finite dt
     assert!(state.step(0.0, &mut arena, &settings).is_err());
     assert!(state.step(f64::NAN, &mut arena, &settings).is_err());
+}
+
+/// The engine takes 128 corners in one hull. A stone of 1,000 is not made simpler for that.
+#[test]
+fn a_stone_of_a_thousand_corners_rests_on_its_real_shape() {
+    let (_, settings) = load_crate_settings();
+    let mut world = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    world
+        .add_body(&BodyDesc::static_plane(Vec3::Y, 0.0))
+        .unwrap();
+    // Even over a ball, in a spiral.
+    let corners: Vec<Vec3> = (0..1000)
+        .map(|i| {
+            let y = 1.0 - (2.0 * f64::from(i) + 1.0) / 1000.0;
+            let (sin, cos) = (2.399_963 * f64::from(i)).sin_cos();
+            let across = (1.0 - y * y).sqrt();
+            Vec3::new(0.5 * across * cos, 0.35 * y, 0.45 * across * sin)
+        })
+        .collect();
+    let mut stone = BodyDesc::dynamic_convex_hull(10.0, corners.clone(), Vec3::new(0.0, 0.6, 0.0));
+    stone.friction = 0.6;
+    let stone = world.add_body(&stone).unwrap();
+    for _ in 0..600 {
+        world.step(1.0 / 60.0).unwrap();
+    }
+    let body = world.arena.get(stone).unwrap();
+    let low = corners
+        .iter()
+        .map(|&p| body.position.y + body.orientation.rotate_vec3(p).y)
+        .fold(f64::MAX, f64::min);
+    assert!(low.abs() < 1e-3, "its lowest corner is at {low} m");
+    assert!(world.is_body_sleeping(stone).unwrap());
+}
+
+/// What falls for longer than it takes to reach the limit of the settings goes on at that speed.
+#[test]
+fn a_fall_stays_at_the_limit_of_the_settings() {
+    let (_, settings) = load_crate_settings();
+    let limit = settings.rigid31_vel_abs_max;
+    let mut world = World::new(settings, Vec3::new(0.0, -9.81, 0.0)).unwrap();
+    let mut ball = BodyDesc::dynamic_sphere(1.0, 0.1, Vec3::ZERO);
+    ball.linear_velocity = Vec3::new(0.0, 1.0 - limit, 0.0);
+    let ball = world.add_body(&ball).unwrap();
+    for _ in 0..60 {
+        world.step(1.0 / 60.0).unwrap();
+    }
+    let speed = -world.arena.get(ball).unwrap().linear_velocity.y;
+    assert!((speed / limit - 1.0).abs() < 1e-6, "{speed} m/s");
+}
+
+/// Many at once are what they are one by one, with either solver, and none is there if one cannot be used.
+#[test]
+fn many_at_once_are_the_same_as_one_by_one() {
+    let (_, settings) = load_crate_settings();
+    for backend in [RigidBackend::Bodies, RigidBackend::BuiltinPgs] {
+        let world = || {
+            let mut world =
+                World::with_backend(settings.clone(), Vec3::new(0.0, -9.81, 0.0), backend).unwrap();
+            world.add_body(&BodyDesc::static_plane(Vec3::Y, 0.0)).unwrap();
+            world
+        };
+        let mut pieces: Vec<BodyDesc> = (0..60)
+            .map(|i| {
+                let middle = Vec3::new(1.1 * f64::from(i % 5), 0.6 + 1.1 * f64::from(i / 5), 0.0);
+                match i % 3 {
+                    0 => BodyDesc::dynamic_sphere(1.0, 0.5, middle),
+                    // Of two sizes, so that what was made last is not always the right one.
+                    n => BodyDesc::dynamic_box(1.0, Vec3::splat(0.2 + 0.1 * f64::from(n)), middle),
+                }
+            })
+            .collect();
+        let (mut one_by_one, mut at_once, mut refused) = (world(), world(), world());
+
+        pieces.push(BodyDesc::dynamic_box(-1.0, Vec3::splat(0.5), Vec3::ZERO));
+        assert!(refused.add_bodies(&pieces).is_err());
+        assert_eq!(refused.arena.len(), 1);
+        pieces.pop();
+
+        let ids = at_once.add_bodies(&pieces).unwrap();
+        let singly: Vec<BodyId> = (pieces.iter())
+            .map(|piece| one_by_one.add_body(piece).unwrap())
+            .collect();
+        assert_eq!(ids, singly);
+        for _ in 0..30 {
+            one_by_one.step(1.0 / 60.0).unwrap();
+            at_once.step(1.0 / 60.0).unwrap();
+        }
+        for id in ids {
+            let [a, b] = [&one_by_one, &at_once].map(|world| world.arena.get(id).unwrap());
+            assert_eq!((a.position, a.orientation), (b.position, b.orientation));
+        }
+    }
 }

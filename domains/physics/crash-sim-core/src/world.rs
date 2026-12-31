@@ -2,8 +2,8 @@
 //! actions. Instances do not share state, so callers can run them side by side.
 //!
 //! The crash and race scenarios are the first worlds. The backend is swappable: `Legacy`
-//! is the original symplectic Euler integrator (the default CSV), `Rapier` is the
-//! soft-body solver.
+//! is the original symplectic Euler integrator (the default CSV), `Plateau` has
+//! beams that keep their force while they are crushed.
 
 use crate::model::Body;
 use crate::solver::{Solver, SymplecticEuler};

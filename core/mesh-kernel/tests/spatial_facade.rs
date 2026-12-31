@@ -1,14 +1,16 @@
-//! `MeshSpatialBackend` facade: generic `&dyn` callers, `FoundationBvhSpatialBackend`
-//! vs `ParrySpatialBackend` geometric parity, and identical fail-closed validation.
+//! `MeshSpatialBackend` facade: generic `&dyn` callers, `SpatialMeshQuery` against Parry
+//! (`parry::ParryQuery`), and identical fail-closed validation.
+
+mod parry;
 
 use mesh_kernel::r#gen::{self, SeededRng};
 use mesh_kernel::halfedge::Mesh;
 use mesh_kernel::spatial::{
-    MeshSpatialBackend, ParrySpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit,
-    SpatialBackendKind, SpatialMeshQuery, SpatialQueryError,
+    MeshSpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit, SpatialMeshQuery,
+    SpatialQueryError,
 };
-use mesh_kernel::spatial_bvh::FoundationBvhSpatialBackend;
 use mesh_kernel::vec3::Vec3;
+use parry::ParryQuery;
 
 const TOL: f64 = 1e-5;
 const CULLINGS: [RayCulling; 3] = [
@@ -55,15 +57,9 @@ fn backends(
     f: &Fixture,
     oriented: bool,
 ) -> (Box<dyn MeshSpatialBackend>, Box<dyn MeshSpatialBackend>) {
-    let parry = SpatialBackendKind::Parry
-        .build_from_triangles_f64(&f.vertices, &f.triangles, oriented)
-        .unwrap();
-    let bvh = SpatialBackendKind::FoundationBvh
-        .build_from_triangles_f64(&f.vertices, &f.triangles, oriented)
-        .unwrap();
-    assert_eq!(parry.kind(), SpatialBackendKind::Parry);
-    assert_eq!(bvh.kind(), SpatialBackendKind::FoundationBvh);
-    (parry, bvh)
+    let parry = ParryQuery::from_triangles_f64(&f.vertices, &f.triangles, oriented).unwrap();
+    let bvh = SpatialMeshQuery::from_triangles_f64(&f.vertices, &f.triangles, oriented).unwrap();
+    (Box::new(parry), Box::new(bvh))
 }
 
 fn uniform(rng: &mut SeededRng, lo: f64, hi: f64) -> f64 {
@@ -173,11 +169,6 @@ impl BruteForceWindingBackend {
 }
 
 impl MeshSpatialBackend for BruteForceWindingBackend {
-    fn kind(&self) -> SpatialBackendKind {
-        // Custom backends reuse an existing tag; the facade does not dispatch on it.
-        SpatialBackendKind::FoundationBvh
-    }
-
     fn triangle_count(&self) -> usize {
         self.triangles.len()
     }
@@ -294,24 +285,25 @@ fn generic_dyn_caller_drives_parry_foundation_and_custom_backends() {
         vertices: cube.vertices.clone(),
         triangles: cube.triangles.clone(),
     };
-    let list: [&dyn MeshSpatialBackend; 3] = [parry.as_ref(), bvh.as_ref(), &custom];
-    for backend in list {
+    let list: [(&str, &dyn MeshSpatialBackend); 3] = [
+        ("Parry", parry.as_ref()),
+        ("ours", bvh.as_ref()),
+        ("the slow way", &custom),
+    ];
+    for (name, backend) in list {
         let (count, inside, outside, dist, toi) = surface_report(backend);
         assert_eq!(count, 48);
-        assert!(inside, "{:?} must contain the cube centre", backend.kind());
+        assert!(inside, "{name} must contain the cube centre");
         assert!(!outside);
         assert!((dist - 2.0).abs() < TOL, "distance {dist}");
         assert!((toi.expect("ray must hit +X face") - 4.0).abs() < TOL);
     }
-    // Default kind is the unchanged parry path.
-    assert_eq!(SpatialBackendKind::default(), SpatialBackendKind::Parry);
 }
 
 #[test]
-fn parry_trait_impl_is_bit_identical_to_inherent_methods() {
+fn trait_impl_is_bit_identical_to_inherent_methods() {
     let f = fixture("icosphere2", r#gen::icosphere(2).unwrap());
-    let query: ParrySpatialBackend =
-        SpatialMeshQuery::from_triangles_f64(&f.vertices, &f.triangles, true).unwrap();
+    let query = SpatialMeshQuery::from_triangles_f64(&f.vertices, &f.triangles, true).unwrap();
     let dynq: &dyn MeshSpatialBackend = &query;
     let mut rng = SeededRng::new(11);
     for _ in 0..200 {
@@ -682,18 +674,10 @@ fn identical_fail_closed_validation() {
     ];
     for (name, verts, tris, expected) in cases {
         for oriented in [false, true] {
-            let parry = SpatialMeshQuery::from_triangles_f64(&verts, &tris, oriented).err();
-            let bvh =
-                FoundationBvhSpatialBackend::from_triangles_f64(&verts, &tris, oriented).err();
+            let parry = ParryQuery::from_triangles_f64(&verts, &tris, oriented).err();
+            let bvh = SpatialMeshQuery::from_triangles_f64(&verts, &tris, oriented).err();
             assert_eq!(parry, Some(expected), "{name} parry");
             assert_eq!(bvh, Some(expected), "{name} bvh");
-            for kind in [SpatialBackendKind::Parry, SpatialBackendKind::FoundationBvh] {
-                assert_eq!(
-                    kind.build_from_triangles_f64(&verts, &tris, oriented).err(),
-                    Some(expected),
-                    "{name} {kind:?}"
-                );
-            }
         }
     }
 
@@ -725,13 +709,10 @@ fn identical_fail_closed_validation() {
         ),
     ];
     for (name, verts, tris, expected) in cases32 {
-        for kind in [SpatialBackendKind::Parry, SpatialBackendKind::FoundationBvh] {
-            assert_eq!(
-                kind.build_from_triangles_f32(&verts, &tris, true).err(),
-                Some(expected),
-                "{name} {kind:?}"
-            );
-        }
+        let parry = ParryQuery::from_triangles_f32(&verts, &tris, true).err();
+        let bvh = SpatialMeshQuery::from_triangles_f32(&verts, &tris, true).err();
+        assert_eq!(parry, Some(expected), "{name} parry");
+        assert_eq!(bvh, Some(expected), "{name} bvh");
     }
 
     // Half-edge mesh entry point: same success and same triangle count.
@@ -745,18 +726,15 @@ fn identical_fail_closed_validation() {
         &fixture.triangles,
     )
     .unwrap();
-    for kind in [SpatialBackendKind::Parry, SpatialBackendKind::FoundationBvh] {
-        let b = kind.build_from_mesh(&mesh, true).unwrap();
+    let parry = ParryQuery::from_mesh_oriented(&mesh).unwrap();
+    let bvh = SpatialMeshQuery::from_mesh_oriented(&mesh).unwrap();
+    for b in [&parry as &dyn MeshSpatialBackend, &bvh] {
         assert_eq!(b.triangle_count(), 48);
         assert!(b.contains_point(Vec3::new(0.2, 0.1, -0.3)));
     }
-    let oriented = FoundationBvhSpatialBackend::from_mesh_oriented(&mesh).unwrap();
+    let oriented = SpatialMeshQuery::from_mesh_oriented(&mesh).unwrap();
     assert!(oriented.is_oriented());
-    assert!(
-        !FoundationBvhSpatialBackend::from_mesh(&mesh)
-            .unwrap()
-            .is_oriented()
-    );
+    assert!(!SpatialMeshQuery::from_mesh(&mesh).unwrap().is_oriented());
 }
 
 // ---------------------------------------------------------------------------
@@ -779,8 +757,7 @@ fn far_origin_ray_terminates_when_step_rounds_away() {
     // Unit icosphere(6): 81,920 triangles, BVH cell ~0.16. At x = 4e15 one ulp is 0.5,
     // so `s + cell` rounds back to `s`: the march must still make progress.
     let f = fixture("icosphere6", r#gen::icosphere(6).unwrap());
-    let bvh =
-        FoundationBvhSpatialBackend::from_triangles_f64(&f.vertices, &f.triangles, false).unwrap();
+    let bvh = SpatialMeshQuery::from_triangles_f64(&f.vertices, &f.triangles, false).unwrap();
     let (miss, hit) = within(60, move || {
         let dir = Vec3::new(-1.0, 0.0, 0.0);
         let miss = bvh.cast_ray(
@@ -859,8 +836,7 @@ fn sliver_triangle_projects_on_its_longest_edge() {
         vertices: vertices.clone(),
         triangles: triangles.clone(),
     };
-    let bvh =
-        FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+    let bvh = SpatialMeshQuery::from_triangles_f64(&vertices, &triangles, false).unwrap();
     for p in [
         // Projects inside the sliver's face strip, where foundation collapses to vertex `a`.
         Vec3::new(0.5, 5e-14, 1.0),
@@ -895,8 +871,7 @@ fn tiny_well_shaped_triangle_projects_on_its_face() {
             vertices: vertices.clone(),
             triangles: triangles.clone(),
         };
-        let bvh =
-            FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+        let bvh = SpatialMeshQuery::from_triangles_f64(&vertices, &triangles, false).unwrap();
         for p in [
             Vec3::new(3e-8, 3e-8, 1e-8),
             Vec3::new(1e-8, 2e-8, -4e-8),
@@ -935,8 +910,7 @@ fn deep_bvh_queries_match_brute_force() {
         vertices: vertices.clone(),
         triangles: triangles.clone(),
     };
-    let bvh =
-        FoundationBvhSpatialBackend::from_triangles_f64(&vertices, &triangles, false).unwrap();
+    let bvh = SpatialMeshQuery::from_triangles_f64(&vertices, &triangles, false).unwrap();
     for k in 0..N {
         let x = 2.0_f64.powi(k);
         let p = Vec3::new(x, 0.6, 0.6);
