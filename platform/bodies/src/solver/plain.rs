@@ -224,7 +224,9 @@ impl Plain {
                 states,
                 masses,
                 inertias,
-                soft: if masses[0] == 0.0 || masses[1] == 0.0 {
+                soft: if (weights[0].flags | weights[1].flags) & flag::SMALL != 0 {
+                    step.small
+                } else if masses[0] == 0.0 || masses[1] == 0.0 {
                     step.fixed
                 } else {
                     step.contact

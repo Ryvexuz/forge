@@ -212,6 +212,8 @@ pub struct Head {
     renewed: bool,
     /// Whether some lane has a surface, whose manifolds lie elsewhere.
     surfaces: bool,
+    /// Lanes that have something small.
+    small: u8,
     /// The first of its touches, spots, rolls and flies. The others follow.
     first: [u32; 4],
 }
@@ -474,6 +476,7 @@ impl Colour {
                 round: false,
                 renewed: false,
                 surfaces: false,
+                small: 0,
                 first: *need,
             });
             need[0] += touches;
@@ -1049,7 +1052,8 @@ unsafe fn push_wide<W: Wide>(
     let (zero, one) = (W::zero(), W::all(1.0));
     let per_h = W::all(step.per_h);
     let slowest = W::all(-step.part_speed);
-    let soft = [step.fixed, step.contact].map(|s| [s.mass * s.bias, s.mass, s.impulse].map(W::all));
+    let soft = [step.fixed, step.contact, step.small]
+        .map(|s| [s.mass * s.bias, s.mass, s.impulse].map(W::all));
     for i in which {
         // SAFETY: the caller promises that nobody else has these heads and their bodies.
         unsafe {
@@ -1060,8 +1064,13 @@ unsafe fn push_wide<W: Wide>(
             }
             // What touches something fixed is held more firmly.
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
-            let [rate, mass, lets_go]: [W; 3] =
-                std::array::from_fn(|i| fixed.pick(soft[0][i], soft[1][i]));
+            let mut firm: [W; 3] = std::array::from_fn(|i| fixed.pick(soft[0][i], soft[1][i]));
+            if head.small != 0 {
+                let small = std::array::from_fn(|lane| f32::from(head.small >> lane & 1));
+                let small = zero.less(W::from_array(small));
+                firm = std::array::from_fn(|i| small.pick(soft[2][i], firm[i]));
+            }
+            let [rate, mass, lets_go] = firm;
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1499,6 +1508,7 @@ unsafe fn prepare_wide<W: Wide>(
             head.round = false;
             head.renewed = false;
             head.surfaces = false;
+            head.small = 0;
             for (lane, &c) in order.iter().enumerate().filter(|(_, c)| **c != NONE) {
                 let contact = contacts.get(c as usize);
                 head.surfaces |= contact.surface.is_some();
@@ -1516,6 +1526,7 @@ unsafe fn prepare_wide<W: Wide>(
                     head.pushed[side] |= u8::from(has & flag::DYNAMIC != 0) << lane;
                     flags |= has;
                 }
+                head.small |= u8::from(flags & flag::SMALL != 0) << lane;
                 head.round |= flags & (flag::ROUND | flag::ON_BALLS) != 0;
                 if flags & flag::STOPPED != 0 {
                     // What was stopped on its way in stands a hair off, so that it is not thrown back.

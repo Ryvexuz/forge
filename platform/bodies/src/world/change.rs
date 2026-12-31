@@ -562,6 +562,8 @@ impl World {
         let turns = body.local_inverse_inertia != Mat3::ZERO;
         let tumbles = turns && uneven(&body.local_inertia);
         set(&mut body.flags, flag::GYROSCOPIC, tumbles);
+        let small = body.outer > 0.0 && body.outer <= crate::tuning::SMALL;
+        set(&mut body.flags, flag::SMALL, small);
         let old = std::mem::replace(&mut body.centre, body.pose.point(body.local_centre));
         body.last_centre = body.centre;
         if had_mass {

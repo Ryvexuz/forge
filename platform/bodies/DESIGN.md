@@ -124,11 +124,12 @@ scenes than the column, a stack of 1 km that falls over in every engine.
 | ragdolls | overlap | 71 / 7 | 61 / 7 | 86 / 22 | 70 / 11 |
 | ragdolls | widest joint gap, mm | 19.6 | 55.6 | 55.0 | 79.9 |
 
-The widest overlap and the widest gap of one run are luck. So here is the mean of 16 copies of a scene in
-which everything starts up to a centimetre elsewhere, ours and Box3D's: hulls 272 and 232 mm at most, for a
-moment while they fall, and 9 and 110 at the end; the pile 125 and 123 at most, 89 and 80 at the end;
-the widest joint gap of ragdolls 26 and 62. Ours are pressed deeper into each other when they land. That none
-stay so is because what is slow is looked at again after a centimetre (`RECYCLE_SLOW`).
+The widest overlap and the widest gap of one run are luck. So here is the mean of 48 copies of a scene in
+which everything starts up to a centimetre elsewhere, looked at after every step, ours and Box3D's: hulls
+306 ± 4 and 318 ± 7 mm at most, for a moment while they fall. All overlaps together are 526 and 570 m then.
+In 16 copies, looked at every tenth step: hulls 9 and 110 mm at the end; the pile 125 and 123 at most, 89
+and 80 at the end; the widest joint gap of ragdolls 26 and 62. That no hulls stay deep in each other is
+because what is slow is looked at again after a centimetre (`RECYCLE_SLOW`).
 
 **Many threads.** Where a mean step of the 10,000 boxes of `rain` goes, in ms, both engines in the same two
 minutes (load 23). In Box3D `solve` has the new poses and boxes in it, which are `finish` in ours.
@@ -237,6 +238,21 @@ them, and what players could walk through after one blast may need a second one.
   creeps away. These joints are copied into eights of their own, colour by colour, so that nobody else
   pays: all joints that share an eight or a colour with one that was hit once went along, which was a
   third of the time of a heap of ragdolls.
+
+## Small things
+
+A contact is a spring whose stiffness goes with the lighter mass, so gravity presses it in by the same length
+whatever its size: 0.3 mm with something light on top, 2.8 mm below ten boxes. For boxes of 30 cm that is nothing. A
+tower of ten dice of 2 cm bends under itself like a column that is too thin, and falls, in Box3D and in
+Rapier as well. So what reaches no farther than `SMALL` (5 cm) from its centre is held as firmly as the
+substeps can follow (`Step::small`): at a quarter of their rate. Half as much again shakes every tower down.
+From starts that are up to 3 % of a width off, ten of them stand from 16 mm on with four substeps and from
+5 mm on with eight, on a box, a mesh and heights. In Box3D none up to 20 mm do with either; in Rapier some
+of 20 mm with eight.
+
+The fixed lengths (`SLOP`, `SPECULATIVE`, `RECYCLE_DISTANCE`) are large for a die, but do no harm: at rest two of
+5 mm know how deep they are in each other to 0.8 mm at worst, larger ones much better. Letting how
+far a contact may be kept follow the size made nothing better, and making it a tenth made towers fall again.
 
 ## Things that turn fast
 

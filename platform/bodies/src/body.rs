@@ -58,6 +58,8 @@ pub mod flag {
     pub const SLOW: u32 = 1 << 18;
     /// For the solver: it touches with balls and is round about nothing, see [`Axle::OnBalls`].
     pub const ON_BALLS: u32 = 1 << 19;
+    /// For the solver: it is no larger than [`crate::tuning::SMALL`].
+    pub const SMALL: u32 = 1 << 20;
     /// For the solver: it turned so far in a substep, other than about its axle, that its inertia is
     /// worked out anew and what touches it pushes from the beginning. Only together with
     /// [`TURNS`].
