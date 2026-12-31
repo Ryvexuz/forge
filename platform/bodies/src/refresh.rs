@@ -133,7 +133,7 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     }
     if touching != was_touching {
         contact.flags |= if touching { flag::BEGAN } else { flag::ENDED };
-        contact.placed = if touching && contact.is_solid() {
+        contact.placed = if touching && contact.is_solid() && free() {
             let deep = -least - came(bodies);
             if deep > LEAST_PLACED { deep } else { 0.0 }
         } else {
@@ -157,6 +157,8 @@ fn came(bodies: [&Body; 2]) -> f32 {
 
 /// Two that were put into each other are not driven apart like what sinks in, or whatever is jammed between
 /// walls would be shot out. They get no deeper, and leave each other slowly.
+///
+/// Not what has joints: a cape in which limbs appear as somebody falls has to get out from between them.
 fn leave_gently(contact: &mut Contact, deep: f32, dt: f32) {
     let placed = contact.placed;
     let less = (placed * PLACED_RATE).max(PLACED_SPEED) * dt;
