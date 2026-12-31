@@ -3,6 +3,8 @@
 
 pub mod audio;
 pub mod capi;
+pub mod clean_net;
+mod clean_sums;
 pub mod codec;
 pub mod container;
 pub mod denoise;

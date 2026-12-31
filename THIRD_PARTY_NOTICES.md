@@ -558,6 +558,8 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 `domains/render/path-tracer/src/tree.rs` and `tree_build.rs`, our own tree for tracing rays, are written in Rust and follow in some places [Embree](https://github.com/RenderKit/embree), 4.5.0, Apache-2.0 (section 5), Copyright 2009-2021 Intel Corporation. The files say in which.
 
+`platform/mediaio/src/clean_net.rs`, our own net that cleans noise out of film pictures, follows papers and no code: Bako and others 2017 and Vogels and others 2018 for what the net says, Lavin and Gray 2016 for how `clean_sums.rs` adds it up. It learned from pictures of our own tracer alone, with [PyTorch](https://github.com/pytorch/pytorch) (BSD-3-Clause), which is no part of Forge.
+
 `domains/render/path-tracer/tests/film/judge.rs`, which says how different two pictures look, is `src/cpp/FLIP.h` of [FLIP](https://github.com/NVlabs/flip) written again in Rust. Only tests and measurements use it:
 
 ```text

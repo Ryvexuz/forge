@@ -2,20 +2,25 @@
 //!
 //! `cleaning make FOLDER [SCENE…]`: pictures of all scenes with 1, 4, 16 and 64 samples and what they
 //! look like with thousands, on the graphics card, which rests as long as it works;
+//! `cleaning lessons FOLDER FROM TO`: scenes with these numbers, put together by chance, to learn from;
 //! `cleaning judge FOLDER [SCENE…]`: cleans them in every way and says how far each is from the truth.
 //! The pictures go into `FOLDER/SCENE`, one PNG for each way;
-//! `FORGE_FILM_WAYS=atrous,intel` leaves out the other ways;
+//! `FORGE_FILM_WAYS=net,intel` leaves out the other ways,
+//! and `FORGE_FILM_NET` is the file with weights for the ways `net` and `net-on-card`;
 //! `cleaning time FOLDER`: time and memory at 1920 by 1080;
 //! `cleaning compare A.png B.png`: FLIP of two pictures, as NVIDIA's program says it.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use gpu::clean_net::CleanNet;
 use gpu::compute_rt::{
     GpuPathTracer, RayTracingBackend, RtRenderOptions, RtRenderOutput, RtRenderParams,
 };
+use mediaio::clean_net::{Net, Seen};
 use mediaio::denoise::{
     AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser,
     OidnDevicePreference,
@@ -30,9 +35,12 @@ use threads::Pool;
 mod film;
 #[path = "../tests/film/judge.rs"]
 mod judge;
+#[path = "../tests/film/lessons.rs"]
+mod lessons;
 #[path = "../tests/film/stages.rs"]
 mod stages;
 use film::V;
+use lessons::lesson;
 use stages::{NAMES, Stage, stage};
 
 const WIDE: u32 = 960;
@@ -44,12 +52,29 @@ type Any = Box<dyn std::error::Error>;
 
 /// What the tracer knows of a noisy picture.
 struct Noisy {
+    samples: u32,
     /// Two pictures that each saw half of the samples; the same one twice if there was only one.
     halves: [Vec<V>; 2],
     color: Vec<V>,
     albedo: Vec<V>,
     normal: Vec<V>,
     depth: Vec<f32>,
+    /// Whether no lens blurs what is out of focus.
+    sharp: bool,
+}
+
+impl Noisy {
+    fn seen(&self, wide: u32) -> Seen<'_> {
+        let [a, b] = &self.halves;
+        Seen {
+            wide: wide as usize,
+            halves: (a, (a != b).then_some(b)),
+            albedo: &self.albedo,
+            normal: &self.normal,
+            depth: &self.depth,
+            sharp: self.sharp,
+        }
+    }
 }
 
 // ---------- Making them ----------
@@ -83,7 +108,8 @@ fn trace(
         };
         let begun = Instant::now();
         let out = tracer.render_with_options(&stage.shot.camera, &stage.shot.env, &options)?;
-        std::thread::sleep(begun.elapsed());
+        // At most a second: it may have stood still in between while somebody else measured.
+        std::thread::sleep(begun.elapsed().min(Duration::from_secs(1)));
         if last {
             return Ok(out);
         }
@@ -249,8 +275,109 @@ fn make(folder: &Path, names: &[&str]) -> Result<(), Any> {
 
 // ---------- Judging them ----------
 
-fn read_noisy(path: &Path) -> Result<Noisy, Any> {
-    let all = load(path)?;
+/// How far apart a screen would show two pictures, from 0 to 1.
+fn apart(a: &[V], b: &[V]) -> f32 {
+    let bright = brightness(a);
+    let [a, b] = [a, b].map(|p| shown(p, bright));
+    let both = a.as_flattened().iter().zip(b.as_flattened());
+    both.map(|(a, b)| (a.sqrt() - b.sqrt()).abs()).sum::<f32>() / (3 * a.len()) as f32
+}
+
+/// Scenes to learn from: for each a file with what [`look`] gives for 1, 4, 16 and 64 samples and then the
+/// truth, all as numbers of two bytes. The truth has as many samples as it takes until its two halves
+/// agree well enough: what noise is left in it is as often too bright as too dark, so nobody learns it, and
+/// more scenes teach more than cleaner ones. Where they never would, the scene is left out.
+fn lessons(folder: &Path, numbers: std::ops::Range<u32>) -> Result<(), Any> {
+    const SIZE: (u32, u32) = (512, 288);
+    const TRUTH: u32 = 256;
+    const ROUNDS: u32 = 6;
+    const ENOUGH: f32 = 0.015;
+    const MOST: f32 = 0.05;
+    std::fs::create_dir_all(folder)?;
+    // Whoever learns is told where a lens makes even colours and normals noisy, as in a film job.
+    let blurred: Vec<u32> = Pool::shared()
+        .each(numbers.len(), |i| {
+            let number = numbers.start + i as u32;
+            (lesson(number).shot.camera.aperture_radius > 0.0).then_some(number)
+        })
+        .into_iter()
+        .flatten()
+        .collect();
+    let list: String = blurred.iter().map(|n| format!("{n:04}\n")).collect();
+    std::fs::write(folder.join("lens.txt"), list)?;
+    let mut tracer = GpuPathTracer::with_rt_backend(RayTracingBackend::Auto)?;
+    for number in numbers {
+        let to = folder.join(format!("{number:04}.f16"));
+        if to.exists() {
+            continue;
+        }
+        let begun = Instant::now();
+        let mut stage = lesson(number);
+        tracer.upload_scene(&mut stage.shot.scene)?;
+        tracer.set_hdri_env(None)?;
+        let mut halves = [(); 2].map(|()| vec![[0.0; 3]; (SIZE.0 * SIZE.1) as usize]);
+        let mut off = f32::INFINITY;
+        let mut rounds = 0;
+        // Noise goes down with the root of the samples, so the first rounds tell what the last would say.
+        while rounds == 0
+            || (off > ENOUGH
+                && rounds < ROUNDS
+                && off * (rounds as f32 / ROUNDS as f32).sqrt() < MOST)
+        {
+            for (seed, half) in (0..).zip(&mut halves) {
+                let seed = 1_000_003 + 2 * rounds + seed;
+                let more = trace(&mut tracer, &stage, SIZE, 0..TRUTH, seed)?;
+                let share = 1.0 / (rounds + 1) as f32;
+                let more = three(more.hdr_rgba32f)?;
+                let both = half.as_flattened_mut().iter_mut().zip(more.as_flattened());
+                both.for_each(|(sum, v)| *sum += (v - *sum) * share);
+            }
+            rounds += 1;
+            off = apart(&halves[0], &halves[1]);
+        }
+        if off > MOST {
+            println!("{number}: left out, its halves are {off:.3} apart");
+            std::fs::write(to, [])?;
+            continue;
+        }
+        let mut all = Vec::new();
+        for samples in SAMPLES {
+            all.extend(look(&mut tracer, &stage, SIZE, samples)?);
+        }
+        let [first, second] = halves;
+        let truth = first.as_flattened().iter().zip(second.as_flattened());
+        all.extend(truth.map(|(a, b)| 0.5 * (a + b)));
+        let bytes: Vec<u8> = all.iter().flat_map(|v| half(*v).to_le_bytes()).collect();
+        // Under another name until it is whole, so that nobody learns from a part.
+        let part = to.with_extension("part");
+        std::fs::write(&part, bytes)?;
+        std::fs::rename(part, &to)?;
+        println!(
+            "{number}: {} triangles, halves {off:.4} apart after {rounds} rounds, {:.1} s",
+            stage.shot.scene.triangles.len(),
+            begun.elapsed().as_secs_f64()
+        );
+    }
+    Ok(())
+}
+
+/// A number in two bytes, the nearest one.
+fn half(v: f32) -> u16 {
+    let sign = ((v.to_bits() >> 16) & 0x8000) as u16;
+    let v = v.abs().min(65504.0);
+    if v.is_nan() || v < 6.0e-8 {
+        return sign;
+    }
+    // Below the smallest whole exponent steps are of one size.
+    if v < 6.103_515_6e-5 {
+        return sign | (v * 16_777_216.0).round() as u16;
+    }
+    sign | (((v.to_bits() + 0x0000_1000) >> 13) - (112 << 10)).min(0x7BFF) as u16
+}
+
+fn read_noisy(folder: &Path, samples: u32, sharp: bool) -> Result<Noisy, Any> {
+    let path = folder.join(format!("{samples}.f32"));
+    let all = load(&path)?;
     let pixels = (WIDE * HIGH) as usize;
     if all.len() != pixels * 13 {
         return Err(format!("{} is not a picture of {WIDE} by {HIGH}", path.display()).into());
@@ -263,6 +390,7 @@ fn read_noisy(path: &Path) -> Result<Noisy, Any> {
     };
     let halves: [Vec<V>; 2] = [part(0), part(1)];
     Ok(Noisy {
+        samples,
         color: halves[0]
             .iter()
             .zip(&halves[1])
@@ -272,6 +400,7 @@ fn read_noisy(path: &Path) -> Result<Noisy, Any> {
         albedo: part(2),
         normal: part(3),
         depth: all[12 * pixels..].to_vec(),
+        sharp,
     })
 }
 
@@ -354,7 +483,7 @@ fn intels(clean_aux: bool) -> Result<OidnDenoiser, Any> {
 }
 
 fn ways() -> Result<Vec<Way>, Any> {
-    Ok(vec![
+    let mut all = vec![
         Way {
             name: "noisy",
             clean: Box::new(|noisy, _| Ok(noisy.color.clone())),
@@ -362,7 +491,26 @@ fn ways() -> Result<Vec<Way>, Any> {
         with(JointATrousDenoiser::default(), "atrous"),
         with(intels(true)?, "intel-as-used"),
         with(intels(false)?, "intel"),
-    ])
+    ];
+    // Weights that `training/pack.py` wrote, on the processor and on the graphics card.
+    if let Some(weights) = std::env::var_os("FORGE_FILM_NET") {
+        let net = Arc::new(Net::read(&std::fs::read(weights)?)?);
+        let context = gpu::shared_context()?;
+        let card = CleanNet::new(context, &net)?;
+        all.push(Way {
+            name: "net",
+            clean: Box::new(move |noisy, wide| {
+                Ok(net.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
+            }),
+        });
+        all.push(Way {
+            name: "net-on-card",
+            clean: Box::new(move |noisy, wide| {
+                Ok(card.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
+            }),
+        });
+    }
+    Ok(all)
 }
 
 fn judge(folder: &Path, names: &[&str]) -> Result<(), Any> {
@@ -393,9 +541,10 @@ fn judge(folder: &Path, names: &[&str]) -> Result<(), Any> {
             is_linear: true,
         };
         let true_image = as_image(&seen);
+        let sharp = stage(name).is_none_or(|s| s.shot.camera.aperture_radius == 0.0);
         let mut results = Vec::new();
         for samples in SAMPLES {
-            let noisy = read_noisy(&from.join(format!("{samples}.f32")))?;
+            let noisy = read_noisy(&from, samples, sharp)?;
             for way in &ways {
                 results.push((samples, way.name, (way.clean)(&noisy, WIDE)?));
             }
@@ -446,7 +595,7 @@ fn most_memory() -> f64 {
 
 /// One way for each run, so that the memory is its own.
 fn time(folder: &Path, wanted: &str) -> Result<(), Any> {
-    let small = read_noisy(&folder.join("room/4.f32"))?;
+    let small = read_noisy(&folder.join("room"), 4, true)?;
     let (wide, high) = (1920_usize, 1080_usize);
     let larger = |p: &[V]| -> Vec<V> {
         (0..wide * high)
@@ -454,6 +603,7 @@ fn time(folder: &Path, wanted: &str) -> Result<(), Any> {
             .collect()
     };
     let noisy = Noisy {
+        samples: small.samples,
         halves: small.halves.each_ref().map(|h| larger(h)),
         color: larger(&small.color),
         albedo: larger(&small.albedo),
@@ -461,6 +611,7 @@ fn time(folder: &Path, wanted: &str) -> Result<(), Any> {
         depth: (0..wide * high)
             .map(|i| small.depth[i / wide / 2 * WIDE as usize + i % wide / 2])
             .collect(),
+        sharp: small.sharp,
     };
     let before = most_memory();
     let ways = ways()?;
@@ -514,9 +665,10 @@ fn main() -> Result<(), Any> {
     };
     match words.as_slice() {
         ["make", _, ..] => make(&folder, &named(2)),
+        ["lessons", _, from, to] => lessons(&folder, from.parse()?..to.parse()?),
         ["judge", _, ..] => judge(&folder, &named(2)),
         ["time", _, way] => time(&folder, way),
         ["compare", a, b] => compare(a, b),
-        _ => Err("cleaning make|judge FOLDER [SCENE…], time FOLDER WAY, or compare A B".into()),
+        _ => Err("cleaning make|judge FOLDER [SCENE…], lessons FOLDER FROM TO, time FOLDER WAY, or compare A B".into()),
     }
 }

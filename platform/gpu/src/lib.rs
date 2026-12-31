@@ -1,6 +1,7 @@
 //! GPU compute and render abstraction backed by `wgpu` (Vulkan & DX12),
 //! paired with deterministic CPU references for cross-backend parity checks.
 
+pub mod clean_net;
 pub mod compute_rt;
 pub mod flat;
 pub mod nedo_compute;
@@ -946,6 +947,9 @@ impl GpuContext {
         if !adapter_info.is_software_fallback {
             if avail.contains(wgpu::Features::SUBGROUP) {
                 features |= wgpu::Features::SUBGROUP;
+            }
+            if avail.contains(wgpu::Features::SHADER_F16) {
+                features |= wgpu::Features::SHADER_F16;
             }
             if avail.contains(wgpu::Features::TIMESTAMP_QUERY) {
                 features |= wgpu::Features::TIMESTAMP_QUERY;
