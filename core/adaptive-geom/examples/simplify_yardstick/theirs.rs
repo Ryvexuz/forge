@@ -1,19 +1,23 @@
-//! A surface in small pieces that come in several sizes, for models with more triangles than a
-//! picture has pixels. What is near can then be fine while the rest of the same model is coarse, and
-//! no gap opens between the two (as with Unreal's Nanite). It goes about it like Arseny Kapoulkine's
-//! `clusterlod`, on the same functions of meshoptimizer: neighbouring pieces are taken together, their
-//! common triangles halved while the edge around them stays, and the rest cut into pieces again.
-use crate::Surface;
+//! What the renderer used before ours: simpler versions and pieces of several sizes with the functions of meshoptimizer,
+//! kept to compare with. The pieces go about it like Arseny Kapoulkine's `clusterlod`: neighbouring ones are taken
+//! together, their common triangles halved while the edge around them stays, and the rest cut into pieces again.
+use adaptive_geom::{Bound, PIECE_TRIANGLES, Piece, Pieces, Surface};
 use meshopt::{
     PositionDataAdapter, RadiusDataAdapter, SimplifyOptions, VertexDataAdapter,
     build_meshlets_flex, compute_sphere_bounds, generate_position_remap,
-    partition_clusters_with_positions, simplify_sloppy_with_locks,
+    optimize_vertex_cache_in_place, partition_clusters_with_positions, simplify_sloppy_with_locks,
     simplify_with_attributes_and_locks, spatial_sort_triangles, typed_to_bytes,
 };
 use std::collections::HashMap;
 
-/// No piece has more triangles.
-pub const PIECE_TRIANGLES: usize = 128;
+/// How much it counts when normals turn, or colours change. The simplifier takes the difference between two for a distance and
+/// multiplies it by how long the place is where that happens. So the wrong light on something small counts for
+/// little, and on a large plate for much.
+const TURN: f32 = 0.5;
+/// What else a vertex has is a distance already, and must not be multiplied by the length of the place. That
+/// is about as long as this many times what may stray, or as an edge if that is longer.
+const PLACE: f32 = 16.0;
+
 /// Pieces have no fewer, where there are enough.
 const LEAST: usize = PIECE_TRIANGLES / 3;
 /// How many are taken together, more or less.
@@ -27,56 +31,9 @@ const STUCK: usize = 85;
 const LEFT: f32 = 0.75;
 /// A normal that is off by its own length counts as straying by so many edges of the triangles there.
 /// That keeps the light on them. Where edges are smaller than what may stray, nothing keeps them.
-const TURN: f32 = 10.0;
+const TURN_IN_PIECES: f32 = 10.0;
 /// What had to be simplified without regard to anything but where it is looks worse than it strays.
 const SLOPPY: f32 = 2.0;
-
-/// How far something strays from the surface, and a sphere around all that depends on it.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Bound {
-    pub center: [f32; 3],
-    pub radius: f32,
-    /// In the units of the positions. As large as it gets for what nothing coarser stands for.
-    pub error: f32,
-}
-
-/// Neighbouring triangles.
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Piece {
-    /// A sphere around it.
-    pub center: [f32; 3],
-    pub radius: f32,
-    /// How far it strays. The same for all pieces that replace the same finer ones.
-    pub own: Bound,
-    /// How far those stray that replace it and its neighbours.
-    pub next: Bound,
-    /// Its first index and how many it has.
-    pub first: u32,
-    pub count: u32,
-}
-
-/// Pieces of a surface, and coarser ones that may stand for them.
-///
-/// Say for every bound whether it strays by little enough, and take each piece whose own does and
-/// whose next does not. Together they are the whole surface without gaps, as long as a bound never
-/// strays by little enough while one inside of its sphere with a smaller error does not.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Pieces {
-    pub all: Vec<Piece>,
-    /// Those of the pieces that are the surface itself come first.
-    pub indices: Vec<u32>,
-    /// How many those are.
-    pub finest: usize,
-}
-
-impl Piece {
-    /// Whether it is in the picture, when `fine` says whether something strays by little enough.
-    pub fn stands(&self, fine: impl Fn(&Bound) -> bool) -> bool {
-        (self.own.error <= 0.0 || fine(&self.own)) && !fine(&self.next)
-    }
-}
 
 /// The smallest sphere around spheres, or nearly.
 fn around(spheres: &[[f32; 4]]) -> ([f32; 3], f32) {
@@ -220,10 +177,10 @@ impl Maker<'_> {
             ..*self.of
         };
         let (extent, edge) = (own.extent().max(f32::MIN_POSITIVE), own.edge());
-        let mut weights = vec![TURN * edge / extent; 3];
+        let mut weights = vec![TURN_IN_PIECES * edge / extent; 3];
         weights.extend([self.slid / extent; 2]);
         weights.resize(5 + self.of.more(), 1.0 / extent);
-        weights.resize(self.width, TURN * edge / extent);
+        weights.resize(self.width, TURN_IN_PIECES * edge / extent);
         let attributes = (part.all.iter())
             .flat_map(|v| &self.attributes[*v as usize * self.width..][..self.width]);
         let attributes: Vec<f32> = attributes.copied().collect();
@@ -342,13 +299,142 @@ impl Local {
     }
 }
 
-impl Surface<'_> {
+fn add(out: &mut Pieces, group: &[Cluster], next: Bound) {
+    for cluster in group {
+        out.all.push(Piece {
+            center: cluster.center,
+            radius: cluster.radius,
+            own: cluster.own,
+            next,
+            first: out.indices.len() as u32,
+            count: cluster.indices.len() as u32,
+        });
+        out.indices.extend(&cluster.indices);
+    }
+}
+
+/// Twice the area of a triangle.
+fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
+    let (e, f): ([f32; 3], [f32; 3]) = (
+        std::array::from_fn(|k| b[k] - a[k]),
+        std::array::from_fn(|k| c[k] - a[k]),
+    );
+    let across = [
+        e[1] * f[2] - e[2] * f[1],
+        e[2] * f[0] - e[0] * f[2],
+        e[0] * f[1] - e[1] * f[0],
+    ];
+    f64::from(across.iter().map(|v| v * v).sum::<f32>().sqrt())
+}
+
+/// As ours, by meshoptimizer.
+pub trait Theirs {
+    fn coarser(&self, error: f32) -> Vec<u32>;
+    fn pieces(&self) -> Pieces;
+}
+
+trait Known {
+    fn check(&self);
+    fn more(&self) -> usize;
+    fn width(&self) -> usize;
+    fn attributes(&self) -> Vec<f32>;
+    fn edge(&self) -> f32;
+}
+
+impl Known for Surface<'_> {
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    fn check(&self) {
+        let count = self.positions.len();
+        assert!(self.normals.len() == count && self.uvs.len() == count);
+        assert!(self.colors.is_empty() || self.colors.len() == count);
+        let more = self.more();
+        assert!(self.more.len() == more * count && more <= 16);
+        assert!(self.held.is_empty() || self.held.len() == count);
+        assert!(self.indices.iter().all(|i| (*i as usize) < count));
+    }
+
+    /// How many numbers more each vertex has.
+    fn more(&self) -> usize {
+        self.more.len() / self.positions.len().max(1)
+    }
+
+    /// How many [`Surface::attributes`] a vertex has.
+    fn width(&self) -> usize {
+        5 + self.more() + if self.colors.is_empty() { 0 } else { 4 }
+    }
+
+    /// Normals, places in pictures, the rest and colours, for one vertex after the other.
+    fn attributes(&self) -> Vec<f32> {
+        let more = self.more();
+        let mut attributes = Vec::with_capacity(self.positions.len() * self.width());
+        for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
+            attributes.extend([x, y, z, u, v]);
+            attributes.extend(&self.more[i * more..][..more]);
+            attributes.extend(self.colors.get(i).into_iter().flatten());
+        }
+        attributes
+    }
+
+    /// How long the edges of its triangles are, more or less.
+    fn edge(&self) -> f32 {
+        let area: f64 = (self.indices.as_chunks::<3>().0.iter())
+            .map(|t| double_area(t.map(|i| self.positions[i as usize])))
+            .sum();
+        (area / (self.indices.len() / 3).max(1) as f64).sqrt() as f32
+    }
+}
+
+impl Theirs for Surface<'_> {
+    /// Triangles that are nowhere further than about `error` from these, in the units of the
+    /// positions. What is painted on them moves no further than that either, and light falls on
+    /// them alike. There may be as many as before.
+    ///
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    fn coarser(&self, error: f32) -> Vec<u32> {
+        self.check();
+        let count = self.positions.len();
+        let extent = self.extent();
+        if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
+            return self.indices.to_vec();
+        }
+        let place = self.edge().max(PLACE * error);
+        let slid = self.length_of_uv() / place;
+        let mut weights = vec![TURN, TURN, TURN, slid, slid];
+        weights.resize(5 + self.more(), 1.0 / place);
+        weights.resize(self.width(), TURN);
+        let attributes = self.attributes();
+        let none;
+        let held = if self.held.is_empty() {
+            none = vec![false; count];
+            &none
+        } else {
+            self.held
+        };
+        let adapter = VertexDataAdapter::new(typed_to_bytes(self.positions), 12, 0)
+            .expect("positions follow each other");
+        let mut out = simplify_with_attributes_and_locks(
+            self.indices,
+            &adapter,
+            &attributes,
+            &weights,
+            weights.len() * size_of::<f32>(),
+            held,
+            0,
+            error,
+            SimplifyOptions::ErrorAbsolute | SimplifyOptions::Permissive | SimplifyOptions::Prune,
+            None,
+        );
+        optimize_vertex_cache_in_place(&mut out, count);
+        out
+    }
+
     /// Cuts it into pieces and makes coarser ones.
     ///
     /// # Panics
     /// If an index has no vertex, or the lists of what vertices have differ in length.
-    #[must_use]
-    pub fn pieces(&self) -> Pieces {
+    fn pieces(&self) -> Pieces {
         self.check();
         let extent = self.extent();
         if self.indices.len() < 3 || extent <= 0.0 || !extent.is_finite() {
@@ -370,7 +456,7 @@ impl Surface<'_> {
             let coarser = threads::each(groups.len(), |i| maker.coarser(&groups[i], &shared));
             clusters = Vec::new();
             for (group, (next, made)) in groups.iter().zip(coarser) {
-                out.add(group, next);
+                add(&mut out, group, next);
                 clusters.extend(made);
             }
             // The first round has all of the surface itself.
@@ -379,21 +465,5 @@ impl Surface<'_> {
             }
         }
         out
-    }
-}
-
-impl Pieces {
-    fn add(&mut self, group: &[Cluster], next: Bound) {
-        for cluster in group {
-            self.all.push(Piece {
-                center: cluster.center,
-                radius: cluster.radius,
-                own: cluster.own,
-                next,
-                first: self.indices.len() as u32,
-                count: cluster.indices.len() as u32,
-            });
-            self.indices.extend(&cluster.indices);
-        }
     }
 }

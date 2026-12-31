@@ -1,10 +1,5 @@
-//! Fewer triangles for the same surface, over the vertices that it already has.
+//! Triangles with what their vertices have, which [`crate::tree`] and [`crate::simpler`] make simpler.
 use crate::quant::FxHashMap;
-use meshopt::{
-    SimplifyOptions, VertexDataAdapter, optimize_vertex_cache_in_place,
-    simplify_with_attributes_and_locks, typed_to_bytes,
-};
-
 /// Triangles and what is known of their vertices.
 #[derive(Clone, Copy, Debug)]
 pub struct Surface<'a> {
@@ -76,14 +71,6 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
     out
 }
 
-/// How much it counts when normals turn, or colours change. The simplifier takes the difference between two for a distance and
-/// multiplies it by how long the place is where that happens. So the wrong light on something small counts for
-/// little, and on a large plate for much.
-const TURN: f32 = 0.5;
-/// What else a vertex has is a distance already, and must not be multiplied by the length of the place. That
-/// is about as long as this many times what may stray, or as an edge if that is longer.
-const PLACE: f32 = 16.0;
-
 /// Twice the area of a triangle.
 fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
     let (e, f): ([f32; 3], [f32; 3]) = (
@@ -99,63 +86,6 @@ fn double_area([a, b, c]: [[f32; 3]; 3]) -> f64 {
 }
 
 impl Surface<'_> {
-    /// Triangles that are nowhere further than about `error` from these, in the units of the
-    /// positions. What is painted on them moves no further than that either, and light falls on
-    /// them alike. There may be as many as before.
-    ///
-    /// # Panics
-    /// If an index has no vertex, or the lists of what vertices have differ in length.
-    #[must_use]
-    pub fn coarser(&self, error: f32) -> Vec<u32> {
-        self.check();
-        let count = self.positions.len();
-        let extent = self.extent();
-        if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
-            return self.indices.to_vec();
-        }
-        let place = self.edge().max(PLACE * error);
-        let slid = self.length_of_uv() / place;
-        let mut weights = vec![TURN, TURN, TURN, slid, slid];
-        weights.resize(5 + self.more(), 1.0 / place);
-        weights.resize(self.width(), TURN);
-        let attributes = self.attributes();
-        let none;
-        let held = if self.held.is_empty() {
-            none = vec![false; count];
-            &none
-        } else {
-            self.held
-        };
-        let adapter = VertexDataAdapter::new(typed_to_bytes(self.positions), 12, 0)
-            .expect("positions follow each other");
-        let mut out = simplify_with_attributes_and_locks(
-            self.indices,
-            &adapter,
-            &attributes,
-            &weights,
-            weights.len() * size_of::<f32>(),
-            held,
-            0,
-            error,
-            SimplifyOptions::ErrorAbsolute | SimplifyOptions::Permissive | SimplifyOptions::Prune,
-            None,
-        );
-        optimize_vertex_cache_in_place(&mut out, count);
-        out
-    }
-
-    /// # Panics
-    /// If an index has no vertex, or the lists of what vertices have differ in length.
-    pub(crate) fn check(&self) {
-        let count = self.positions.len();
-        assert!(self.normals.len() == count && self.uvs.len() == count);
-        assert!(self.colors.is_empty() || self.colors.len() == count);
-        let more = self.more();
-        assert!(self.more.len() == more * count && more <= 16);
-        assert!(self.held.is_empty() || self.held.len() == count);
-        assert!(self.indices.iter().all(|i| (*i as usize) < count));
-    }
-
     /// What part of the surface is left with these triangles, by area. Leaves and needles vanish one by one
     /// although nothing strays far, and a tree that has lost all of them is another thing.
     ///
@@ -176,36 +106,9 @@ impl Surface<'_> {
         }
     }
 
-    /// How many numbers more each vertex has.
-    pub(crate) fn more(&self) -> usize {
-        self.more.len() / self.positions.len().max(1)
-    }
-
-    /// How many [`Surface::attributes`] a vertex has.
-    pub(crate) fn width(&self) -> usize {
-        5 + self.more() + if self.colors.is_empty() { 0 } else { 4 }
-    }
-
-    /// Normals, places in pictures, the rest and colours, for one vertex after the other.
-    pub(crate) fn attributes(&self) -> Vec<f32> {
-        let more = self.more();
-        let mut attributes = Vec::with_capacity(self.positions.len() * self.width());
-        for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
-            attributes.extend([x, y, z, u, v]);
-            attributes.extend(&self.more[i * more..][..more]);
-            attributes.extend(self.colors.get(i).into_iter().flatten());
-        }
-        attributes
-    }
-
-    /// How long the edges of its triangles are, more or less.
-    pub(crate) fn edge(&self) -> f32 {
-        let (area, _) = self.areas();
-        (area / (self.indices.len() / 3).max(1) as f64).sqrt() as f32
-    }
-
     /// The longest side of the box around it.
-    pub(crate) fn extent(&self) -> f32 {
+    #[must_use]
+    pub fn extent(&self) -> f32 {
         let side = |k: usize| {
             let along = self.positions.iter().map(|p| p[k]);
             let (lo, hi) = along.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
@@ -215,7 +118,8 @@ impl Surface<'_> {
     }
 
     /// How long one unit of the pictures is on the surface.
-    pub(crate) fn length_of_uv(&self) -> f32 {
+    #[must_use]
+    pub fn length_of_uv(&self) -> f32 {
         let (area, painted) = self.areas();
         let length = (area / painted).sqrt();
         if painted > 0.0 && length.is_finite() {

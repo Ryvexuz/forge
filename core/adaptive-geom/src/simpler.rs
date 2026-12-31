@@ -2088,6 +2088,8 @@ pub(crate) struct Halved {
     pub made: Simpler,
     /// How much of that can be seen, as a length: how far off it is, or less where that is narrow.
     pub shows: f32,
+    /// Whether leaves are gone, or have grown for others.
+    pub thinned: bool,
     /// For each vertex that has moved, one in the same place: the first of those, or one that has not moved.
     pub beside: Vec<u32>,
 }
@@ -2162,6 +2164,7 @@ impl Whole<'_> {
         Halved {
             made: work.version(false),
             shows: work.shows.cbrt() * work.scale,
+            thinned: work.islands.iter().any(|i| i.thinned),
             beside: work.beside,
         }
     }

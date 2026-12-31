@@ -1,16 +1,17 @@
-//! A surface in small pieces that come in several sizes, made without meshoptimizer. What comes of it is the same as in
-//! [`crate::pieces`]: neighbouring pieces are taken together, their common triangles halved while the edge around them stays,
-//! and the rest is cut into pieces again.
+//! A surface in small pieces that come in several sizes, for models with more triangles than a picture has pixels. What is
+//! near can then be fine while the rest of the same model is coarse, and no gap opens between the two. Neighbouring pieces
+//! are taken together, their common triangles halved while the edge around them stays, and the rest is cut into pieces again.
 //!
 //! The idea is that of Karis, Stubbe and Wihlidal, "Nanite: a deep dive" (2021), and how the steps follow each other is as in
 //! `clusterlod.h` by Arseny Kapoulkine (MIT).
 use crate::Surface;
 use crate::cut::{AT_ONCE, Kind, PARTS, along, around_points, first_there, gap, pieces, sphere};
-use crate::pieces::{Bound, PIECE_TRIANGLES, Piece, Pieces};
 use crate::quant::{cross3, dot3, sub3};
 use crate::simpler::{Known, Moved, Stand, TINT, TURN, Unfit, Until, Whole, stands};
 
 type V3 = [f32; 3];
+/// No piece has more triangles.
+pub const PIECE_TRIANGLES: usize = 128;
 const NONE: u32 = u32::MAX;
 
 /// What the pieces are like.
@@ -29,9 +30,59 @@ const STUCK: usize = 85;
 /// Nor is what is left of a whole model, if it would then have fewer triangles than this. It saves nothing, and somebody who
 /// walks towards the model sees it jump from one shape to the next.
 const FEW: usize = 48;
+/// The leaves of a crown are all about as large, and it would lose half of them everywhere at the same distance. So a group
+/// of them is taken for up to this part further off than it is, each by another.
+const SPREAD: f32 = 0.25;
 /// Where vertices stay, nor are those that would lose more of their surface than leaves this part of it, which leaves and
 /// needles do. Where they may move, other leaves grow.
 const LEFT: f32 = 0.75;
+/// How far something strays from the surface, and a sphere around all that depends on it.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bound {
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// In the units of the positions. As large as it gets for what nothing coarser stands for.
+    pub error: f32,
+}
+
+/// Neighbouring triangles.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    /// A sphere around it.
+    pub center: [f32; 3],
+    pub radius: f32,
+    /// How far it strays. The same for all pieces that replace the same finer ones.
+    pub own: Bound,
+    /// How far those stray that replace it and its neighbours.
+    pub next: Bound,
+    /// Its first index and how many it has.
+    pub first: u32,
+    pub count: u32,
+}
+
+/// Pieces of a surface, and coarser ones that may stand for them.
+///
+/// Say for every bound whether it strays by little enough, and take each piece whose own does and
+/// whose next does not. Together they are the whole surface without gaps, as long as a bound never
+/// strays by little enough while one inside of its sphere with a smaller error does not.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Pieces {
+    pub all: Vec<Piece>,
+    /// Those of the pieces that are the surface itself come first.
+    pub indices: Vec<u32>,
+    /// How many those are.
+    pub finest: usize,
+}
+
+impl Piece {
+    /// Whether it is in the picture, when `fine` says whether something strays by little enough.
+    pub fn stands(&self, fine: impl Fn(&Bound) -> bool) -> bool {
+        (self.own.error <= 0.0 || fine(&self.own)) && !fine(&self.next)
+    }
+}
+
 /// Triangles that will be a piece once it is known what becomes of them.
 struct Cluster {
     indices: Vec<u32>,
@@ -146,6 +197,7 @@ struct Halved {
     count: usize,
     /// How much of it can be seen, as [`crate::simpler::Halved::shows`].
     shows: f32,
+    thinned: bool,
     new: Vertices,
     /// As [`Maker::places`], of the new ones.
     places: Vec<u32>,
@@ -550,7 +602,7 @@ impl Maker<'_> {
         };
         let made = made.piece(known, until);
         let before: f32 = group.iter().map(|c| self.area(&c.indices, &[])).sum();
-        let (shows, beside, made) = (made.shows, made.beside, made.made);
+        let (shows, thinned, beside, made) = (made.shows, made.thinned, made.beside, made.made);
         let number = |i: &u32| {
             let i = *i as usize;
             all.get(i)
@@ -587,6 +639,7 @@ impl Maker<'_> {
             places: beside.iter().map(place).collect(),
             indices: out,
             shows,
+            thinned,
             new: self.vertices(new, |i| all[i as usize]),
         })
     }
@@ -609,6 +662,7 @@ impl Maker<'_> {
             corners,
             count,
             shows,
+            thinned,
             new,
             places,
         }) = halved
@@ -622,6 +676,13 @@ impl Maker<'_> {
         };
         let mut clusters = self.cut(&indices, (corners, count), &new.positions, Some(next));
         let before = group.iter().map(|c| c.own.error).fold(0.0, f32::max);
+        let shows = if thinned {
+            // Any number that is another one for each group and always the same.
+            let own = group[0].indices[0].wrapping_mul(0x9e37_79b9) >> 16;
+            shows * (1.0 + SPREAD * own as f32 / 65536.0)
+        } else {
+            shows
+        };
         next.error = shows.max(before);
         for cluster in &mut clusters {
             cluster.own = next;
@@ -645,7 +706,7 @@ pub struct Versions {
 
 impl Surface<'_> {
     /// One version for each of these errors, which grow: triangles that are nowhere further than about so much from these, in
-    /// the units of the positions, or so few that nothing is left. Unlike [`Surface::coarser`] it thins out leaves, and if
+    /// the units of the positions, or so few that nothing is left. It thins out leaves, and if
     /// vertices may be `moving`, versions have some of their own.
     ///
     /// # Errors
@@ -711,7 +772,7 @@ impl Surface<'_> {
         })
     }
 
-    /// Cuts it into pieces and makes coarser ones, as [`Surface::pieces`] does. If vertices may be `moving`, coarser pieces
+    /// Cuts it into pieces and makes coarser ones, which may stand for them. If vertices may be `moving`, coarser pieces
     /// have some of their own.
     ///
     /// # Errors

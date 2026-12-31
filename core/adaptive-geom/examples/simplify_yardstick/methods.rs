@@ -1,5 +1,6 @@
 //! Everything that makes a simpler version of a model, each called as a game would call it.
 use crate::models::{Shape, V3, Vertex};
+use crate::theirs::Theirs;
 use adaptive_geom::simpler::{TINT, TURN, Until, Whole};
 use adaptive_geom::tree::Tree;
 use adaptive_geom::{Bound, Pieces, Surface};
@@ -242,14 +243,14 @@ impl<'a> Maker<'a> {
 
     /// The pieces that the renderer shows when nothing may stray further than this.
     pub fn within(&self, error: f32) -> Vec<u32> {
-        let (parts, made, times) = match self {
-            Self::Pieces(parts, made) => (parts, made, 1.0),
-            Self::Trees(parts, made, _) => (parts, made, PIECES),
+        let (parts, made, error) = match self {
+            Self::Pieces(parts, made) => (parts, made, error),
+            Self::Trees(parts, made, _) => (parts, made, said(error, PIECES)),
             _ => return Vec::new(),
         };
         let all = parts.iter().zip(made);
         all.flat_map(|(part, made)| {
-            let own = standing(made, error / times).into_iter();
+            let own = standing(made, error).into_iter();
             own.map(|i| i + part.first)
         })
         .collect()
@@ -454,6 +455,12 @@ const STRAYS: [f32; 9] = [
 /// What the renderer takes ours for, times what they say, as in `gpu::scene::levels`.
 const SHOWS: f32 = 2.2;
 const PIECES: f32 = 1.1;
+const SMALL: f32 = 14.0;
+
+/// What ours may say so that the renderer takes it for this. The radius is one.
+fn said(taken: f32, times: f32) -> f32 {
+    ((1.0 + 4.0 * SMALL * taken / times).sqrt() - 1.0) / (2.0 * SMALL)
+}
 
 /// The versions that the renderer keeps, with how far it takes them to stray, and the vertices of all of them.
 pub fn stages(shape: &Shape, ours: bool) -> (Vec<Vertex>, Vec<(f32, Vec<u32>)>) {
@@ -461,7 +468,7 @@ pub fn stages(shape: &Shape, ours: bool) -> (Vec<Vertex>, Vec<(f32, Vec<u32>)>) 
     let made: Vec<Vec<u32>> = if ours {
         let until = STRAYS.map(|error| Until {
             triangles: 0,
-            error: error / SHOWS,
+            error: said(error, SHOWS),
         });
         let own = shape.vertices.len() as u32;
         let made = ours_all(shape, shape.pose.is_empty(), &until).into_iter();

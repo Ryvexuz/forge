@@ -21,6 +21,7 @@ mod methods;
 mod models;
 mod picture;
 mod rest;
+mod theirs;
 mod walk;
 
 use measure::{Off, Tree, off, places, tips};

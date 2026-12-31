@@ -6,7 +6,7 @@
 use super::light::View;
 use super::model::{Geometry, Model, PackedLook, pack_direction, stretch, unpack_direction};
 use super::renderer::unorm8x4;
-use adaptive_geom::tree::{Tree, Vertices};
+use adaptive_geom::tree::Vertices;
 use adaptive_geom::{Bound, Piece, Pieces, Surface, welded};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -26,8 +26,6 @@ const LEFT: f32 = 0.7;
 const FEW: usize = 48;
 /// Vertices are in one place when they are closer than this part of the radius.
 const SAME: f32 = 2e-5;
-/// With more triangles than this, each version is made from the one before.
-const MANY: usize = 100_000;
 /// Those with as many are cut into pieces, which are chosen by how near each is, see
 /// [`super::pieces`].
 pub(super) const LARGE: usize = 30_000;
@@ -39,25 +37,29 @@ pub(super) const STEPS: [f32; 12] = [
 /// What bends may stray more than it did when the triangles were chosen.
 const BENDING: f32 = 1.5;
 
-/// Who makes them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum By {
-    Meshoptimizer,
-    /// Our own simplifier. What does not bend gets new vertices where those fit better.
-    Us,
-}
-
-/// So many times what our simplifier says a version or a piece strays is what the renderer takes it for. Ours uses up what
-/// is allowed everywhere, where meshoptimizer stays below it in many places. With these, the wood, the Foundry, the yard and
-/// the Bistro look at least as close to the full models as with meshoptimizer, for fewer triangles.
+/// So many times what is said of a version or a piece is what it is taken for. All that may stray does, nearly everywhere,
+/// and that shows more than one place that is furthest off. With these, the wood, the Foundry, the yard and the Bistro have
+/// fewer triangles and fewer pixels that are far off than with meshoptimizer. On the whole the Foundry and the yard are closer
+/// to the full models, the wood is level, and the Bistro is a little further off.
 const SHOWS: f32 = 2.2;
 const PIECES: f32 = 1.1;
-/// The same for our pieces where bounced light meets them. What they say is made for being looked at, and light that falls
-/// on a whole wall shows more of it than a picture of its edges does.
+/// The same for pieces where bounced light meets them. What they say is made for being looked at, and light that falls on a
+/// whole wall shows more of it than a picture of its edges does.
 const LIGHT: f32 = 5.0;
+/// What strays by one part in so many of the radius is taken for as much again. By then it is seen all over the model: light
+/// falls on all of it in another way, and all of it changes at once when somebody comes closer.
+const SMALL: f32 = 14.0;
 
-/// Until ours is at least as good and as fast for everything.
-pub(super) const BY: By = By::Meshoptimizer;
+/// What something is taken for that is said to stray so far, on a model of this radius.
+fn taken(said: f32, radius: f32, times: f32) -> f32 {
+    said * times * (1.0 + SMALL * said / radius)
+}
+
+/// What may be said of something that is to be taken for this.
+fn said(taken: f32, radius: f32, times: f32) -> f32 {
+    let part = SMALL / radius;
+    ((1.0 + 4.0 * part * taken / times).sqrt() - 1.0) / (2.0 * part)
+}
 
 /// One simpler version.
 #[derive(Clone, Debug, PartialEq)]
@@ -431,67 +433,29 @@ fn in_pieces(model: &Model) -> bool {
 }
 
 /// So many times what a version is said to stray counts where light meets it.
-pub(super) fn in_light(by: By, model: &Model) -> f32 {
-    if by == By::Us && in_pieces(model) {
-        LIGHT
-    } else {
-        1.0
-    }
+pub(super) fn in_light(model: &Model) -> f32 {
+    if in_pieces(model) { LIGHT } else { 1.0 }
 }
 
 /// Makes them, and adds their triangles after those of the model in `indices`. Large models come in
 /// pieces too. The triangles of the model itself may change places then.
-pub(super) fn make(by: By, model: &Model, indices: &mut Vec<u32>) -> Simpler {
+pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> Simpler {
     let mut out: Vec<Level> = Vec::new();
     if !worthwhile(model) {
         return Simpler::default();
     }
     let radius = model.bounds().1;
     let shapes = Shapes::new(model, radius);
-    let bends = !model.skin.is_empty() || !model.deltas.is_empty();
     if in_pieces(model) {
         let mut added = Added::default();
-        let cut = cut(by, model, radius, &shapes, (&mut out, &mut added), indices);
+        let cut = cut(model, radius, &shapes, (&mut out, &mut added), indices);
         return Simpler {
             levels: out,
             cut: Some(cut),
             added,
         };
     }
-    if by == By::Us {
-        return versions(model, radius, &shapes, indices);
-    }
-    let news = vec![0; shapes.all.len()];
-    // Making each version from the model itself gives the best ones. From the one before it is faster.
-    let chained = model.indices.len() > 3 * MANY;
-    let mut last = shapes.indices.clone();
-    let mut before = 0.0;
-    for part in STRAYS {
-        let error = part * radius;
-        for (i, (_, grown)) in shapes.all.iter().enumerate() {
-            let from = if chained {
-                &last[i]
-            } else {
-                &shapes.indices[i]
-            };
-            if *grown > 0.0 {
-                let left = if chained { error - before } else { error };
-                let next = shapes.surface(i, from).coarser(left / grown);
-                if shapes.stands_for(i, &next, error / grown) {
-                    last[i] = next;
-                }
-            }
-        }
-        before = error;
-        let strays = error * if bends { BENDING } else { 1.0 };
-        if !shapes.keep(model, (strays, &last), &news, &mut out, indices) {
-            break;
-        }
-    }
-    Simpler {
-        levels: out,
-        ..Simpler::default()
-    }
+    versions(model, radius, &shapes, indices)
 }
 
 /// The simpler versions of a model that is not cut into pieces.
@@ -503,7 +467,7 @@ fn versions(model: &Model, radius: f32, shapes: &Shapes, indices: &mut Vec<u32>)
         if grown <= 0.0 {
             return None;
         }
-        let errors = STRAYS.map(|part| part * radius / grown / SHOWS);
+        let errors = STRAYS.map(|part| said(part * radius / grown, radius / grown, SHOWS));
         (shapes.surface(i, &shapes.indices[i]))
             .versions(moving, &errors)
             .ok()
@@ -578,7 +542,6 @@ fn standing<'a>(pieces: &'a Pieces, error: f32) -> impl Iterator<Item = &'a [u32
 
 /// Cuts it up. Its simpler versions are of the same pieces.
 fn cut(
-    by: By,
     model: &Model,
     radius: f32,
     shapes: &Shapes,
@@ -587,25 +550,17 @@ fn cut(
 ) -> Cut {
     let mut news = Vec::new();
     let mut cut: Vec<Pieces> = Vec::new();
-    for (i, (shape, _)) in shapes.all.iter().enumerate() {
+    for (i, (shape, grown)) in shapes.all.iter().enumerate() {
         let surface = shapes.surface(i, &shapes.indices[i]);
-        let made = match by {
-            By::Meshoptimizer => Tree {
-                pieces: surface.pieces(),
-                ..Tree::default()
-            },
-            By::Us => {
-                let mut made = surface.tree(true).unwrap_or_default();
-                for piece in &mut made.pieces.all {
-                    piece.own.error *= PIECES;
-                    // The last of all have no next.
-                    if piece.next.error < f32::MAX {
-                        piece.next.error *= PIECES;
-                    }
-                }
-                made
+        let mut made = surface.tree(true).unwrap_or_default();
+        let radius = radius / grown.max(1e-9);
+        for piece in &mut made.pieces.all {
+            piece.own.error = taken(piece.own.error, radius, PIECES);
+            // The last of all have no next.
+            if piece.next.error < f32::MAX {
+                piece.next.error = taken(piece.next.error, radius, PIECES);
             }
-        };
+        }
         cut.push(made.pieces);
         news.push(added.add(model, shape, made.new));
     }
@@ -615,9 +570,7 @@ fn cut(
         for (i, (pieces, (_, grown))) in cut.iter().zip(&shapes.all).enumerate() {
             let own = error / grown.max(1e-9);
             let next: Vec<u32> = standing(pieces, own).flatten().copied().collect();
-            if by == By::Us || shapes.stands_for(i, &next, own) {
-                version[i] = next;
-            }
+            version[i] = next;
         }
         if !shapes.keep(model, (error, &version), &news, out, indices) {
             break;

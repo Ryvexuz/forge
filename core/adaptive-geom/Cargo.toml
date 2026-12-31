@@ -6,11 +6,12 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-meshopt = { workspace = true }
 threads = { path = "../threads" }
 
 [dev-dependencies]
 image = { workspace = true }
+# Only to compare with.
+meshopt = { workspace = true }
 scene = { path = "../scene", default-features = false }
 
 [lints]

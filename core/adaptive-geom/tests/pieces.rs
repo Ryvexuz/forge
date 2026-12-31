@@ -10,15 +10,14 @@ fn reach([x, y, z]: [f32; 3]) -> f32 {
     1.0 + 0.04 * (7.0 * x).sin() * (6.0 * y).cos() + 0.01 * (31.0 * z + 17.0 * x).sin()
 }
 
-/// Who makes the pieces: meshoptimizer, or we, with vertices that stay or that move.
+/// Whether vertices stay or move.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum By {
-    Meshopt,
-    Us,
-    UsMoving,
+    Staying,
+    Moving,
 }
 
-const ALL: [By; 3] = [By::Meshopt, By::Us, By::UsMoving];
+const ALL: [By; 2] = [By::Staying, By::Moving];
 
 #[derive(Clone)]
 struct Ball {
@@ -87,11 +86,8 @@ impl Ball {
     fn pieces(&self, by: By, held: &[bool]) -> (Self, Pieces) {
         let surface = self.surface(held);
         let mut all = self.clone();
-        if by == By::Meshopt {
-            return (all, surface.pieces());
-        }
-        let Tree { pieces, new } = surface.tree(by == By::UsMoving).unwrap();
-        assert!(by == By::UsMoving || new.positions.is_empty());
+        let Tree { pieces, new } = surface.tree(by == By::Moving).unwrap();
+        assert!(by == By::Moving || new.positions.is_empty());
         for (i, was) in new.was.iter().enumerate() {
             assert!((*was as usize) < self.positions.len());
             let long: f32 = new.normals[i].iter().map(|v| v * v).sum();
@@ -450,13 +446,11 @@ fn what_is_painted_on_a_flat_sheet_stays() {
         }
         sum
     };
-    let none = Vertices::default();
     let check = |what: &str, indices: &[u32], new: &Vertices| {
         let (count, wrong) = (indices.len() / 3, wrong(indices, new));
         assert!(count * 4 < sheet.indices.len() / 3, "{what}: {count}");
         assert!(wrong < 0.02, "{what}: {count} triangles, {wrong} off");
     };
-    check("meshopt", &painted.coarser(0.01), &none);
     for moving in [false, true] {
         let made = painted.versions(moving, &[0.01]).unwrap();
         check("ours", &made.all[0], &made.new);
@@ -521,7 +515,7 @@ fn leaves_apart(back: bool) {
     };
     let whole = area(&crown, &crown.indices);
     // Those that may not move cannot grow, and all of them stay.
-    let (all, pieces) = crown.pieces(By::UsMoving, &[]);
+    let (all, pieces) = crown.pieces(By::Moving, &[]);
     for error in [0.1, 0.2] {
         let standing = pieces.all.iter().filter(|p| p.stands(|b| b.error <= error));
         let range = |p: &Piece| p.first as usize..(p.first + p.count) as usize;

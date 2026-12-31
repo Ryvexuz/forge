@@ -36,22 +36,27 @@ off, by the clock while other programs were compiling:
 
 ## Simpler versions of models
 
-Every model gets up to nine simpler versions of itself while it loads, with
-[meshoptimizer](https://github.com/zeux/meshoptimizer), and nobody has to ask for them or look after them.
-Versions are further lists of triangles over the same vertices. Each says how far it strays from the model, and
+Every model gets up to nine simpler versions of itself while it loads, and nobody has to ask for them or look after
+them. They are made by our own simplifier (`core/adaptive-geom`), which follows
+[meshoptimizer](https://github.com/zeux/meshoptimizer) (MIT) in places and replaced it here.
+Versions are further lists of triangles. What bends uses the vertices of the model, everything else gets new ones where
+those fit better. Models with 30,000 triangles or more are cut into pieces that come in several sizes instead, so that
+their near side can be fine while the rest is coarse. Each says how far it strays from the model, and
 a picture takes the simplest one that strays by less than `Quality::models` says: one pixel at `high`. The same
 one is drawn for depth and shadows, so that a surface never shades itself.
 
 - What bends keeps the rings it bends at. The way joints and morph targets move a vertex counts like a place it
   is at, so an elbow stays round although the arm was straight when it was made simpler.
 - Pictures move no further on the surface than the surface itself, and light may fall a little differently only
-  as far as the shape changes. A flat face next to a round one stays flat: meshoptimizer weighs how much a direction
-  turns by the area that turns, so a large face that tips a little counts as much as a small one that tips far.
+  as far as the shape changes. A flat face next to a round one stays flat: how much a direction turns is weighed by
+  the area that turns, so a large face that tips a little counts as much as a small one that tips far.
+- What strays by a good part of the whole model counts for more than its pixels, because it shows all over it. So a model
+  jumps less from one shape to the next while somebody comes closer.
 - Parts with different materials meet at vertices that stay, so no gaps open between them.
 - A part that is smaller than what may stray goes away altogether.
-- No version of a larger part has less than 70 % of its surface. Each leaf or needle of a tree may be smaller than a
-  pixel, but the tree would be bare without all of them. Parts that are mostly such small pieces keep all of their
-  triangles, which `Model::lighter` is for.
+- Each leaf or needle of a tree may be smaller than a pixel, but the tree would be bare without all of them. So they go
+  one by one, and those that are left grow for those that are gone. What bends keeps its vertices, so there leaves cannot
+  grow: no version of a larger part of it has less than 70 % of its surface.
 - Models with fewer than 48 triangles have none, and neither has a version that would save less than 30 % over
   the one before.
 - Copies of plants and stones (`Stand`) take them too, each by its own distance and size. Plants also have [versions with
@@ -65,8 +70,8 @@ one is drawn for depth and shadows, so that a surface never shades itself.
 
 Making them takes long, so they are kept on the disk with the compressed pictures (`compress_pictures`), under a
 name that is worked out from the model, and exported games bring theirs. The street of the Bistro, 144 models with
-2.8 million triangles, needs 9.2 s of processor time for them the first time: its first picture is there after
-20 s, and on later starts after 5 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
+2.8 million triangles, needs 9.1 s of processor time for them the first time: its first picture is there after
+8 s, and on later starts after 2.5 s. Who changes how they are made has to raise `VERSION` in `cuts.rs`.
 
 `cargo run --release --example model_levels MODEL.glb` draws a model with and without them at the distances
 where they take over, and says what they save and how much the pictures differ.
@@ -109,7 +114,7 @@ A model with 30,000 triangles or more is not one piece, see below.
 A model that somebody stands in front of is near on one side and far on the other. As one piece it would need
 all of its triangles for the near side. So models with at least 30,000 triangles that neither joints nor morph
 targets bend are cut into pieces of up to 128 while they load, and about 16 neighbours at a time are made
-coarser together, again and again (`core/adaptive-geom/src/pieces.rs`). The edge around such a group stays as it
+coarser together, again and again (`core/adaptive-geom/src/tree.rs`). The edge around such a group stays as it
 is, so fine and coarse pieces meet without gaps.
 
 - A compute pass finds out for the picture, and for the near and middle shadows of the sun, which pieces are in

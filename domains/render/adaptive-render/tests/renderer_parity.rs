@@ -14,8 +14,6 @@
 //!   notice a mesh replaced by one with the same name and the same counts.
 //! - Unknown `mesh_id`: `gpu` leaves the instance out, as `DagScene::select_cut` does; this
 //!   crate returns an error.
-//! - Non-uniform scale, which `DagInstance` does not support: `gpu` blends vertex normals and
-//!   then transforms them; this crate transforms and normalizes them first.
 //! - Only `gpu` has an albedo texture and partial cluster updates. Only this crate has separate
 //!   Hi-Z, culling and cut-selection calls.
 
@@ -421,15 +419,14 @@ fn gpu_leaves_out_instances_of_unknown_meshes() {
     assert_same("unknown mesh", &scene, &view, &a, &g);
 }
 
-/// With one normal for the whole mesh there is nothing to blend, and the difference is gone.
+/// Both blend the normals of vertices first and then transform them, so nothing is rounded in another way either.
 #[test]
-fn stretched_instances_differ_only_through_normal_blending() {
-    let view = look([0.0, 4.0, 22.0], [0.0; 3]);
+fn stretched_instances_are_the_same() {
     let ball = SourceMesh::icosphere(3, 5.0);
     let mut one_normal = ball.clone();
     one_normal.normals.fill([0.6, 0.8, 0.0]);
 
-    let [blended, constant] = [ball, one_normal].map(|mesh| {
+    for (what, mesh) in [("blended", ball), ("constant", one_normal)] {
         let mut scene = DagScene::new();
         let id = scene.add_mesh("ball", ClusterDag::build(&mesh));
         scene
@@ -442,11 +439,13 @@ fn stretched_instances_differ_only_through_normal_blending() {
         inst.world_bounds_radius *= 2.0;
         let mut p = Pair::new();
         p.upload(&scene, &gi_grid());
-        let a = adaptive_frame(&mut p.adaptive, &scene, &view, AMode::Shaded);
-        let g = gpu_frame(&mut p.gpu, &scene, &view, GMode::Shaded);
-        assert_eq!((a.1, a.1[2]), (g.1, 0), "cut counters, no bricks");
-        differing(&a.0, &g.0).0
-    });
-    assert_ne!(blended, 0, "normals are now blended the same way");
-    assert_eq!(constant, 0, "pixels differ with a constant normal");
+        for turn in 0..8 {
+            let (s, c) = (turn as f32 * std::f32::consts::FRAC_PI_4).sin_cos();
+            let view = look([22.0 * s, 4.0, 22.0 * c], [0.0; 3]);
+            let a = adaptive_frame(&mut p.adaptive, &scene, &view, AMode::Shaded);
+            let g = gpu_frame(&mut p.gpu, &scene, &view, GMode::Shaded);
+            assert_eq!((a.1, a.1[2]), (g.1, 0), "cut counters, no bricks");
+            assert_eq!(differing(&a.0, &g.0).0, 0, "{what} normals, turn {turn}");
+        }
+    }
 }

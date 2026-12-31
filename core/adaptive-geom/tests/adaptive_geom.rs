@@ -36,11 +36,8 @@ fn approved_dependencies_manifest() {
         .collect();
     assert_eq!(
         non_empty_lines,
-        [
-            "meshopt = { workspace = true }",
-            "threads = { path = \"../threads\" }"
-        ],
-        "adaptive-geom must depend only on the approved meshopt crate and the shared threads"
+        ["threads = { path = \"../threads\" }"],
+        "adaptive-geom must depend only on the shared threads"
     );
 }
 

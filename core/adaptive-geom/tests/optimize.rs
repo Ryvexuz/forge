@@ -102,6 +102,11 @@ fn sheet(n: u32, wave: f32) -> Sheet {
     (indices, positions, normals, uvs)
 }
 
+/// A simpler version over the same vertices.
+fn coarser(surface: &adaptive_geom::Surface, error: f32) -> Vec<u32> {
+    surface.versions(false, &[error]).unwrap().all.remove(0)
+}
+
 #[test]
 fn a_coarser_surface_stays_within_its_error() {
     let (indices, positions, normals, uvs) = sheet(48, 0.05);
@@ -116,7 +121,7 @@ fn a_coarser_surface_stays_within_its_error() {
     };
     let mut before = indices.len();
     for error in [0.0005, 0.002, 0.008] {
-        let less = surface.coarser(error);
+        let less = coarser(&surface, error);
         assert!(less.len() * 10 < before * 9, "{} of {before}", less.len());
         before = less.len();
         // Its height differs from the wave by no more than that, wherever a triangle is.
@@ -128,7 +133,23 @@ fn a_coarser_surface_stays_within_its_error() {
             assert!(off.abs() < 2.0 * error, "{off} with {error}");
         }
     }
-    assert_eq!(surface.coarser(0.0), indices);
+    // Where nothing may stray only rows go, along which the wave is straight. It has the same shape as long as every one of
+    // its columns is there and no triangle reaches over one.
+    let same = coarser(&surface, 0.0);
+    for corners in same.as_chunks::<3>().0 {
+        let across = corners.map(|i| positions[i as usize][0]);
+        let wide = across.into_iter().fold(f32::MIN, f32::max)
+            - across.into_iter().fold(f32::MAX, f32::min);
+        assert!(wide < 1.01 / 48.0, "{wide}");
+    }
+    let area = |own: &[u32]| -> f32 {
+        let from_above = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| positions[i as usize]);
+            0.5 * ((b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0])).abs()
+        };
+        own.as_chunks::<3>().0.iter().map(from_above).sum()
+    };
+    assert!((area(&same) - area(&indices)).abs() < 1e-4);
 }
 
 #[test]
@@ -153,18 +174,18 @@ fn what_is_held_and_what_else_a_vertex_has_stays() {
         let there = all.iter().filter(|i| positions[**i as usize][0] == x);
         there.count()
     };
-    assert_eq!(flat.coarser(0.01).len(), 6);
+    assert_eq!(coarser(&flat, 0.01).len(), 6);
     let kept = adaptive_geom::Surface {
         held: &held,
         ..flat
     };
-    assert_eq!(used(&kept.coarser(0.01), 0.0), 25);
+    assert_eq!(used(&coarser(&kept, 0.01), 0.0), 25);
     let folds = adaptive_geom::Surface {
         colors: &[],
         more: &more,
         ..flat
     };
-    let folds = folds.coarser(0.01);
+    let folds = coarser(&folds, 0.01);
     assert!(folds.len() >= 12 && used(&folds, 0.5) >= 2);
 }
 
@@ -238,7 +259,7 @@ fn a_plate_stays_flat_next_to_what_is_round() {
         held: &[],
     };
     for error in [0.001, 0.003] {
-        let less = surface.coarser(error);
+        let less = coarser(&surface, error);
         assert!(less.len() * 10 < indices.len() * 9, "{}", less.len());
         // By how much the plate leans anywhere, for each triangle that has much of it.
         for corners in less.as_chunks::<3>().0 {
@@ -370,7 +391,11 @@ fn odd_triangles_do_no_harm() {
     assert_eq!(same(ordered.clone()), same(indices.clone()));
     let hidden = optimize_mesh_overdraw(&ordered, &positions, 1.05);
     assert_eq!(same(hidden), same(indices.clone()));
-    assert!(build_meshlets(&positions, &[], 64, 124, 0.5).descriptors.is_empty());
+    assert!(
+        build_meshlets(&positions, &[], 64, 124, 0.5)
+            .descriptors
+            .is_empty()
+    );
     assert!(optimize_mesh_vertex_cache(&[], 5).is_empty());
     assert!(optimize_mesh_overdraw(&[], &positions, 1.05).is_empty());
 }

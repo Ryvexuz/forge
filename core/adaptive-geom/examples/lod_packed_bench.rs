@@ -62,11 +62,11 @@ fn main() {
         held: &[],
     };
     let t0 = Instant::now();
-    let coarse = surface.coarser(0.002);
+    let coarse = surface.versions(true, &[0.002]).unwrap().all.remove(0);
     let coarser_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     let t0 = Instant::now();
-    let pieces = surface.pieces();
+    let pieces = surface.tree(true).unwrap().pieces;
     let pieces_ms = t0.elapsed().as_secs_f64() * 1e3;
 
     // Meshopt packed views decode benchmark (500k verts x 16B = 8 MB, plus 500k tris)

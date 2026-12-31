@@ -4,7 +4,6 @@
 // round the same way in both. Colors are rounded to 8 bits, so even a reordered sum can change
 // a pixel. Each renderer appends this file to its own `visbuffer.wgsl`, which declares:
 //   struct Uniforms
-//   fn tri_world_normal(model, n0, n1, n2, b0, b1, b2) -> vec3<f32>
 //   fn tri_albedo(albedo, world_pos, normal) -> vec3<f32>
 //
 // VisBuffer u32 packing (single-pass when active primitives fit 18-bit index):
@@ -132,8 +131,8 @@ fn decode_cluster_vert(cluster: GpuCluster, local_vi: u32) -> DecodedVert {
     return DecodedVert(pos, norm, vec3<f32>(r, g, b));
 }
 
-// Blends the vertex normals in the instance's space, then transforms the result.
-fn blend_normals_then_transform(
+// Blends the vertex normals in the instance's space, then transforms the result, for stretched instances too.
+fn tri_world_normal(
     model: mat4x4<f32>,
     n0: vec3<f32>,
     n1: vec3<f32>,

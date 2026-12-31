@@ -1,6 +1,6 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
 use super::super::glows::{self, Panels, Patch, Spot};
-use super::super::levels::{AllVertices, BY, Level, in_light};
+use super::super::levels::{AllVertices, Level, in_light};
 use super::super::model::{
     Model, Picture, after, maps_of, moved, pack_direction, stretch, unpack_direction,
 };
@@ -245,7 +245,7 @@ impl Body {
         }
         // Light meets both sides of a leaf, as if there were a triangle for each.
         let sides = |part: &super::super::model::Part| 1 + usize::from(part.geometry.twins);
-        let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1) / in_light(BY, model);
+        let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1) / in_light(model);
         let count = |level: &Level| {
             let parts = level.parts.iter().zip(&model.parts);
             let parts = parts.map(|((_, count), part)| *count as usize * sides(part));

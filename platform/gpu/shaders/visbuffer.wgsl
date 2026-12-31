@@ -1,5 +1,5 @@
 // `gpu::visbuffer`'s part of the visibility buffer shader: its uniforms, the albedo texture and
-// the two functions that `visbuffer_shared.wgsl` calls. That file is appended to this one.
+// the function that `visbuffer_shared.wgsl` calls. That file is appended to this one.
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -34,18 +34,6 @@ fn sample_albedo_tex(uv: vec2<f32>) -> vec3<f32> {
     let c01 = textureLoad(albedo_tex, vec2<i32>(x0, y1), 0).xyz;
     let c11 = textureLoad(albedo_tex, vec2<i32>(x1, y1), 0).xyz;
     return mix(mix(c00, c10, tx), mix(c01, c11, tx), ty);
-}
-
-fn tri_world_normal(
-    model: mat4x4<f32>,
-    n0: vec3<f32>,
-    n1: vec3<f32>,
-    n2: vec3<f32>,
-    b0: f32,
-    b1: f32,
-    b2: f32,
-) -> vec3<f32> {
-    return blend_normals_then_transform(model, n0, n1, n2, b0, b1, b2);
 }
 
 fn tri_albedo(vertex_albedo: vec3<f32>, world_pos: vec3<f32>, normal: vec3<f32>) -> vec3<f32> {

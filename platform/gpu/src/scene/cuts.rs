@@ -1,6 +1,6 @@
 //! The simpler versions of models as files, for making them takes long: 9 seconds of processor time
 //! for a street of 2.8 million triangles.
-use super::levels::{self, Added, BY, Cut, CutPart, Level, STEPS, STRAYS, Simpler};
+use super::levels::{self, Added, Cut, CutPart, Level, STEPS, STRAYS, Simpler};
 use super::model::Model;
 use adaptive_geom::{Bound, Piece};
 use bytemuck::cast_slice;
@@ -9,27 +9,27 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Raise this when the same model gets other versions than before, or when the files change.
-const VERSION: u32 = 5;
+const VERSION: u32 = 9;
 /// Numbers for each piece.
 const PIECE: usize = 16;
 
 /// The same as [`levels::make`], from `store` if somebody made them before.
 pub(super) fn make(store: Option<&Arc<Store>>, model: &Model, indices: &mut Vec<u32>) -> Simpler {
     let Some(store) = store.filter(|_| levels::worthwhile(model)) else {
-        return levels::make(BY, model, indices);
+        return levels::make(model, indices);
     };
     let sum = sum_of(model);
     if let Some(found) = store.find(sum).and_then(|file| read(&file, model, indices)) {
         return found;
     }
-    let made = levels::make(BY, model, indices);
+    let made = levels::make(model, indices);
     store.write_down(sum, written(model, indices, &made));
     made
 }
 
 /// Of all that the versions depend on.
 fn sum_of(model: &Model) -> Sum {
-    let mut parts = vec![VERSION, BY as u32, u32::from(model.flat)];
+    let mut parts = vec![VERSION, u32::from(model.flat)];
     parts.extend(STRAYS.iter().chain(&STEPS).map(|v| v.to_bits()));
     for part in &model.parts {
         let shape = &part.geometry;
@@ -236,7 +236,6 @@ fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<Simpler> {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::levels::By;
     use super::super::renderer::unorm8x4;
     use super::*;
     use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
@@ -307,13 +306,12 @@ pub(super) mod tests {
     fn what_was_written_down_is_what_was_made() {
         // The second one is large enough for pieces.
         let sizes = [(60, false), (130, true)];
-        let all = [By::Meshoptimizer, By::Us].map(|by| sizes.map(|size| (by, size)));
-        for (by, (squares, cut)) in all.into_iter().flatten() {
+        for (squares, cut) in sizes {
             let model = waves(squares);
             let mut indices = model.indices.clone();
-            let made = levels::make(by, &model, &mut indices);
+            let made = levels::make(&model, &mut indices);
             assert!(made.levels.len() > 2 && made.cut.is_some() == cut);
-            assert_eq!(made.added.was.is_empty(), by == By::Meshoptimizer);
+            assert!(!made.added.was.is_empty());
             // Every new vertex is there, looks like something, and has a triangle.
             let all = levels::AllVertices::of(&model, &made.added);
             let count = model.positions.len() + made.added.was.len();
@@ -358,24 +356,22 @@ pub(super) mod tests {
             for (look, [x, ..]) in model.looks.iter_mut().zip(&model.positions) {
                 look.color = unorm8x4([shade(*x), 1.0, 1.0, 1.0]);
             }
-            for by in [By::Meshoptimizer, By::Us] {
-                let mut indices = model.indices.clone();
-                let made = levels::make(by, &model, &mut indices);
-                let all = levels::AllVertices::of(&model, &made.added);
-                let red = |i: u32| f32::from(all.looks[i as usize].color.to_le_bytes()[0]) / 255.0;
-                for level in made.levels.iter().take(3) {
-                    let (first, count) = level.parts[0];
-                    let own = &indices[first as usize..(first + count) as usize];
-                    let (mut wrong, mut whole) = (0.0, 0.0);
-                    for t in own.as_chunks::<3>().0 {
-                        let [a, b, c] = t.map(|i| all.positions[i as usize]);
-                        let area = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
-                        let mean = t.map(red).iter().sum::<f32>() / 3.0;
-                        wrong += (mean - shade((a[0] + b[0] + c[0]) / 3.0)).abs() * area.abs();
-                        whole += area.abs();
-                    }
-                    assert!(wrong < 0.02 * whole, "{by:?} {squares}: {}", wrong / whole);
+            let mut indices = model.indices.clone();
+            let made = levels::make(&model, &mut indices);
+            let all = levels::AllVertices::of(&model, &made.added);
+            let red = |i: u32| f32::from(all.looks[i as usize].color.to_le_bytes()[0]) / 255.0;
+            for level in made.levels.iter().take(3) {
+                let (first, count) = level.parts[0];
+                let own = &indices[first as usize..(first + count) as usize];
+                let (mut wrong, mut whole) = (0.0, 0.0);
+                for t in own.as_chunks::<3>().0 {
+                    let [a, b, c] = t.map(|i| all.positions[i as usize]);
+                    let area = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+                    let mean = t.map(red).iter().sum::<f32>() / 3.0;
+                    wrong += (mean - shade((a[0] + b[0] + c[0]) / 3.0)).abs() * area.abs();
+                    whole += area.abs();
                 }
+                assert!(wrong < 0.02 * whole, "{squares}: {}", wrong / whole);
             }
         }
     }
@@ -416,7 +412,9 @@ pub(super) mod tests {
         // Something else of that name with a right sum shows that the file is what counts.
         let other = Simpler {
             levels: vec![first.0.levels[0].clone()],
-            ..Simpler::default()
+            cut: None,
+            // Its triangles have some of these.
+            added: first.0.added.clone(),
         };
         store.write_down(sum_of(&model), written(&model, &first.1, &other));
         store.finish();
