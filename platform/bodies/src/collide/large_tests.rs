@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use foundation::vec::DVec3;
+
 use super::convex;
 use super::tests::{
     Dice, ball, best_gap, capsule, check, cube, gap_along, odd_hulls, touch, try_pairs,
@@ -108,6 +110,39 @@ fn stones_in_each_other_get_the_shortest_way_out_too() {
             }
         }
     }
+}
+
+/// Elsewhere, turned, stretched and mirrored it has the corners and faces that it had, and its triangles hold
+/// what it weighs.
+#[test]
+fn a_large_hull_keeps_its_faces_wherever_it_is_put() {
+    let mut dice = Dice::new(12);
+    let Shape::Large(hull) = stone(1000, &mut dice) else {
+        panic!("a large one")
+    };
+    for scale in [Vec3::splat(1.0), Vec3::new(2.0, 0.5, -1.5)] {
+        let pose = Pose::new(dice.vec() * 20.0, dice.turn());
+        let moved = hull.scaled(scale, &pose).unwrap();
+        assert_eq!(moved.planes.len(), hull.planes.len());
+        assert_eq!(moved.corners.len(), hull.corners.len());
+        for (a, b) in hull.corners.iter().zip(&moved.corners) {
+            assert_eq!(pose.point(*a * scale), *b);
+        }
+        for plane in &moved.planes {
+            let highest = moved.corners[moved.support(plane.normal)];
+            assert!(plane.distance(highest).abs() < 2e-5);
+        }
+        let grown = (scale.x * scale.y * scale.z).abs();
+        assert!((moved.volume / hull.volume - grown).abs() < 1e-3);
+        let tip = DVec3::from(moved.centre);
+        let six = moved.triangles().iter().fold(0.0, |sum, corners| {
+            let [a, b, c] = corners.map(|i| DVec3::from(moved.corners[i as usize]) - tip);
+            sum + a.dot(b.cross(c))
+        });
+        assert!((six as f32 / 6.0 / moved.volume - 1.0).abs() < 1e-4);
+    }
+    assert!(hull.scaled(Vec3::splat(f32::MAX), &Pose::IDENTITY).is_err());
+    assert!(hull.scaled(Vec3::X, &Pose::IDENTITY).is_err());
 }
 
 /// More corners than numbers for them: what is left out is next to nothing.

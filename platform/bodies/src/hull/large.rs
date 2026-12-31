@@ -131,6 +131,10 @@ impl Large {
     fn from_faces(corners: Vec<Vec3>, faces: &[Vec<usize>]) -> Result<Self, ShapeError> {
         let at = |&i: &usize| corners[i];
         let (volume, centre, inertia) = weigh(corners[0], faces.iter().map(|f| f.iter().map(at)))?;
+        // Too large for the numbers that it is weighed with.
+        if !volume.is_finite() || !inertia.cols.iter().all(|c| c.is_finite()) {
+            return Err(ShapeError::NotFinite);
+        }
         let planes = faces.iter().map(|face| plane(face.iter().map(at)));
         let planes = planes.collect::<Result<Vec<Plane>, _>>()?;
         let sides = Lists::new(faces.iter().enumerate().map(|(f, around)| {
@@ -185,6 +189,29 @@ impl Large {
             large.near[place] = last as u16;
         }
         Ok(large)
+    }
+
+    /// The same hull stretched by `scale` along its axes, where negative numbers mirror it, and then put
+    /// into `pose`. It keeps all its corners and faces.
+    pub fn scaled(&self, scale: Vec3, pose: &Pose) -> Result<Self, ShapeError> {
+        let corners: Vec<Vec3> = self
+            .corners
+            .iter()
+            .map(|&p| pose.point(p * scale))
+            .collect();
+        if corners.iter().any(|p| !p.is_finite()) {
+            return Err(ShapeError::NotFinite);
+        }
+        let mirrored = scale.x * scale.y * scale.z < 0.0;
+        let faces = (0..self.planes.len()).map(|face| {
+            let mut around: Vec<usize> =
+                self.sides.of(face).iter().map(|s| s.from.into()).collect();
+            if mirrored {
+                around.reverse();
+            }
+            around
+        });
+        Self::from_faces(corners, &faces.collect::<Vec<_>>())
     }
 
     /// Of however few corners, to compare it with a small one.
@@ -274,6 +301,18 @@ impl Large {
         } else {
             other
         }
+    }
+
+    /// Its outside as triangles, by the numbers of their corners, against the clock seen from outside.
+    pub fn triangles(&self) -> Vec<[u32; 3]> {
+        let faces = (0..self.planes.len()).map(|face| self.sides.of(face));
+        let fan = |around: &[Side]| {
+            let of = |i: usize| u32::from(around[i].from);
+            (2..around.len())
+                .map(|i| [of(0), of(i - 1), of(i)])
+                .collect::<Vec<_>>()
+        };
+        faces.flat_map(fan).collect()
     }
 
     /// The corners of a face in order, but at most [`MOST_SIDES`] of them.
