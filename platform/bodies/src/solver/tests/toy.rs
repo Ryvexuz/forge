@@ -257,7 +257,7 @@ impl Toy {
             colour: NONE,
             place: NONE,
             brief: 0,
-            spare: 0,
+            placed: 0.0,
             in_body: [NONE; 2],
             friction: self.friction,
             bounce: self.bounce,
