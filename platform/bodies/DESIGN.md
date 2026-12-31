@@ -172,27 +172,27 @@ smaller blocks gained nothing either.
 ## Under the games
 
 `game-physics` runs on this engine since 30 December 2026. The same scenes of its interface (`scene_bench`
-of `destruction-kit`) on Rapier before and on engine `29affbeb`, in turns, at least 5 runs each, on
+of `destruction-kit`) on Rapier before and on engine `829ec7b3`, in turns, at least 5 runs each, on
 the same laptop with other work going on. Milliseconds for a mean step: the best run, with the middle one in brackets,
 and ours as a part of Rapier's.
 
 | Scene | 6 threads: Rapier | ours | | 1 thread: Rapier | ours | | MB, 6 threads: Rapier | ours |
 |---|---|---|---|---|---|---|---|---|
-| Balls that roll | 0.29 (0.41) | 0.17 (0.18) | ×0.56 | 0.32 (0.33) | 0.11 (0.12) | ×0.34 | 10 | 7 |
-| Cars that drive | 0.40 (0.49) | 0.23 (0.35) | ×0.56 | 0.30 (0.31) | 0.22 (0.23) | ×0.74 | 34 | 29 |
-| Characters that walk | 0.75 (0.98) | 0.40 (0.50) | ×0.53 | 1.95 (2.04) | 0.59 (0.60) | ×0.30 | 5 | 4 |
-| 64 ragdolls fall on a heap | 1.13 (1.85) | 0.80 (0.97) | ×0.71 | 1.48 (1.57) | 1.41 (1.45) | ×0.95 | 12 | 8 |
-| and lie there | 1.00 (1.45) | 0.68 (0.93) | ×0.67 | 1.39 (1.47) | 1.38 (1.40) | ×0.99 |  |  |
-| One wall falls | 0.88 (1.38) | 0.43 (0.64) | ×0.48 | 1.39 (1.54) | 0.83 (0.88) | ×0.60 | 19 | 13 |
-| Five walls fall | 8.65 (9.48) | 3.27 (3.40) | ×0.38 | 27.0 (35.2) | 9.87 (11.9) | ×0.37 | 83 | 67 |
-| after another blow | 8.08 (9.15) | 1.20 (1.28) | ×0.15 | 26.8 (38.7) | 3.02 (3.77) | ×0.11 |  |  |
-| at rest | 0.13 (0.18) | 0.020 (0.022) | ×0.15 | 0.12 (0.20) | 0.021 (0.025) | ×0.17 |  |  |
-| Ten walls fall | 30.6 (34.2) | 7.68 (8.24) | ×0.25 | 67.4 (105.5) | 20.3 (25.5) | ×0.30 | 160 | 132 |
-| after another blow | 27.5 (35.6) | 2.33 (2.71) | ×0.08 | 70.2 (109.6) | 5.45 (6.74) | ×0.08 |  |  |
-| at rest | 0.43 (0.48) | 0.054 (0.065) | ×0.13 | 0.29 (0.75) | 0.029 (0.043) | ×0.10 |  |  |
+| Balls that roll | 0.26 (0.29) | 0.11 (0.12) | ×0.45 | 0.33 (0.33) | 0.11 (0.12) | ×0.35 | 9 | 6 |
+| Cars that drive | 0.32 (0.38) | 0.22 (0.23) | ×0.71 | 0.30 (0.32) | 0.22 (0.23) | ×0.75 | 34 | 20 |
+| Characters that walk | 0.66 (0.74) | 0.32 (0.38) | ×0.49 | 1.92 (1.98) | 0.60 (0.61) | ×0.31 | 5 | 4 |
+| 64 ragdolls fall on a heap | 0.96 (1.11) | 0.55 (0.64) | ×0.57 | 1.48 (1.54) | 1.00 (1.02) | ×0.67 | 12 | 8 |
+| and lie there | 0.87 (1.00) | 0.001 (0.001) | ×0.001 | 1.40 (1.44) | 0.001 (0.001) | ×0.001 |  |  |
+| One wall falls | 0.68 (0.86) | 0.34 (0.42) | ×0.50 | 1.38 (1.45) | 0.83 (0.85) | ×0.60 | 19 | 13 |
+| Five walls fall | 6.13 (6.30) | 2.37 (2.54) | ×0.39 | 18.3 (19.1) | 7.84 (8.28) | ×0.43 | 82 | 71 |
+| after another blow | 5.58 (5.78) | 0.76 (0.83) | ×0.14 | 18.8 (19.8) | 2.28 (2.35) | ×0.12 |  |  |
+| at rest | 0.066 (0.078) | 0.009 (0.009) | ×0.14 | 0.068 (0.077) | 0.009 (0.010) | ×0.14 |  |  |
+| Ten walls fall | 18.4 (18.8) | 5.69 (5.97) | ×0.31 | 52.7 (56.0) | 16.8 (18.5) | ×0.32 | 158 | 134 |
+| after another blow | 17.4 (17.8) | 1.87 (1.95) | ×0.11 | 55.2 (61.1) | 5.13 (5.76) | ×0.09 |  |  |
+| at rest | 0.17 (0.20) | 0.019 (0.019) | ×0.11 | 0.16 (0.18) | 0.018 (0.019) | ×0.11 |  |  |
 
-With one thread a heap of ragdolls costs as much as before: it hardly ever comes to rest, in neither
-engine. All else is faster, most of all what has come to rest and heaps of shards that are hit again.
+A heap of ragdolls comes to rest: after five seconds all 704 limbs sleep, on Rapier none does after fifteen. All
+is faster, most of all what has come to rest and heaps of shards that are hit again.
 
 **What players feel.** The same on both engines, to the third digit: slopes, platforms, a turntable, jumps,
 bounces, sliding, how fast a car gets to 20 m/s (5.28 s), how it jumps. The rest, with the truth where there is one:
@@ -201,10 +201,10 @@ bounces, sliding, how fast a car gets to 20 m/s (5.28 s), how it jumps. The rest
 |---|---|---|---|
 | Walks up stairs at 3 m/s for 4.5 m | stuck after 0.56 m | 4.5 m | ours |
 | Pressed by others, of 112: sink into the floor | 44 | 0 | ours |
-| A figure falls down stairs, 24 times: joints open by | 51 mm | 12 mm | ours |
-| where it ends (3.0 to 3.6 m in steps of 1/960 s) | 4.35 m | 3.41 m | ours |
-| asleep after | 8.7 s | 4.0 s | |
-| Limbs as thin as a finger strike the ground: energy won | up to 960 J | up to 36 J | ours |
+| A figure falls down stairs, 24 times: joints open by | 51 mm | 11 mm | ours |
+| where it ends (3.0 to 3.6 m in steps of 1/960 s) | 4.35 m | 3.67 m | ours |
+| asleep after | 8.7 s | 3.8 s | |
+| Limbs as thin as a finger strike the ground: energy won | up to 960 J | up to 26 J | ours |
 | A car brakes from 30 m/s (41.7 m at best) | 53.3 m | 53.3 m | |
 | Bend at 18 m/s: radius, drift | 30.1 m, 7.0° | 30.7 m, 7.6° | not known |
 | Bend at 25 m/s: radius, drift | 65.0 m, 5.2° | 66.0 m, 5.8° | not known |
@@ -213,7 +213,7 @@ bounces, sliding, how fast a car gets to 20 m/s (5.28 s), how it jumps. The rest
 
 **Shards that fit exactly.** A blast in a wall, eight times, engine `49773c6e`: how much of it still lies in the way. Finer steps
 leave more in ours and in Box3D, so shards that jam by friction are right. Rapier lets go of
-them, and what players could walk through after one blast may need a second one.
+them. A player gets through after one blast in 12 of 12 cases with ours, in 11 of 12 with Rapier.
 
 | | Rapier | ours | Box3D |
 |---|---|---|---|
