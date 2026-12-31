@@ -283,6 +283,10 @@ impl SwingTwist {
                 &mut w_b,
             );
 
+            if self.max_motor_torque > 0.0 {
+                self.let_go();
+            }
+
             // 6. Passive socket + cone-wall dry Coulomb friction (before point constraint so
             // anchors always stay tight; uses post-relax load so Baumgarte impact spikes on
             // linear or swing limits do not inflate friction).
@@ -644,6 +648,33 @@ impl SwingTwist {
         }
 
         unit(q_swing * q_twist)
+    }
+
+    /// Takes away what the motor and the limits and locks push against each other, which moves nothing. Kept, it would grow
+    /// from round to round, and an endless motor would get through.
+    fn let_go(&mut self) {
+        let against = |motor: Vec3, axis: Vec3, limit: f32| {
+            let part = motor.dot(axis) / axis.length_sq().max(f32::MIN_POSITIVE);
+            part.clamp(0.0, limit)
+        };
+        let limits = [
+            (self.swing_axis, &mut self.swing_impulse),
+            (self.twist_axis, &mut self.twist_upper_impulse),
+            (-self.twist_axis, &mut self.twist_lower_impulse),
+        ];
+        for (axis, limit) in limits {
+            let part = against(self.motor_impulse, axis, *limit);
+            self.motor_impulse -= axis * part;
+            *limit -= part;
+        }
+        let swings = self.swing_lock_axes.into_iter();
+        let locks = swings.zip(&mut self.swing_lock_impulse);
+        for (axis, lock) in locks.chain([(self.twist_axis, &mut self.twist_lock_impulse)]) {
+            let way = axis * -lock.signum();
+            let part = against(self.motor_impulse, way, lock.abs());
+            self.motor_impulse -= way * part;
+            *lock -= lock.signum() * part;
+        }
     }
 
     fn total_angular_impulse(&self) -> Vec3 {

@@ -27,6 +27,14 @@ pub enum AxisMotion {
 }
 
 impl AxisMotion {
+    /// How far it is from `at` to the lower and to the upper limit.
+    fn room(&self, at: f32) -> [f32; 2] {
+        match *self {
+            AxisMotion::Limited { lower, upper } => [at - lower, upper - at],
+            _ => [f32::INFINITY; 2],
+        }
+    }
+
     fn check(&self, angular: bool) -> Result<(), JointError> {
         if let AxisMotion::Limited { lower, upper } = *self {
             if !lower.is_finite() || !upper.is_finite() || lower > upper {
@@ -339,6 +347,8 @@ impl Free {
                         let cdot = (w_b - w_a).dot(axis);
                         let delta = match drive {
                             Drive::Motor { speed, max_force } => {
+                                let room = self.angular[i].room(angles[i]);
+                                let speed = common.wanted(step, push, speed, room);
                                 let old = self.ang_drive_impulse[i];
                                 let max_imp = max_force * step.h;
                                 let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);
@@ -488,6 +498,8 @@ impl Free {
                 let cdot = v_rel.dot(axis);
                 let delta = match drive {
                     Drive::Motor { speed, max_force } => {
+                        let room = self.linear[i].room(disp);
+                        let speed = common.wanted(step, push, speed, room);
                         let old = self.lin_drive_impulse[i];
                         let max_imp = max_force * step.h;
                         let next = (old - eff * (cdot - speed)).clamp(-max_imp, max_imp);

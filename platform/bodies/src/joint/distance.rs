@@ -303,6 +303,30 @@ impl Distance {
                 sum += delta;
             }
 
+            if rows & ROW_MOTOR != 0
+                && let Some((speed, max_force)) = self.motor
+            {
+                let far = f32::INFINITY;
+                let low = if rows & ROW_LIMIT_LOW != 0 {
+                    length - self.min_len
+                } else {
+                    far
+                };
+                let high = if rows & ROW_LIMIT_HIGH != 0 {
+                    self.max_len - length
+                } else {
+                    far
+                };
+                let speed = common.wanted(step, push, speed, [low, high]);
+                let old = self.motor_impulse;
+                let max_imp = max_force * step.h;
+                let next = (old + axial_mass * (speed - cdot)).clamp(-max_imp, max_imp);
+                let delta = next - old;
+                self.motor_impulse = next;
+                cdot += k * delta;
+                sum += delta;
+            }
+
             if rows & ROW_LIMIT_LOW != 0 {
                 let c = length - self.min_len;
                 let old = self.lower_impulse;
@@ -319,19 +343,7 @@ impl Distance {
                 let delta = common.stop(step, push, axial_mass, c, -cdot + common.gives * old, old);
                 let next = old + delta;
                 self.upper_impulse = next;
-                cdot -= k * delta;
                 sum -= delta;
-            }
-
-            if rows & ROW_MOTOR != 0
-                && let Some((speed, max_force)) = self.motor
-            {
-                let old = self.motor_impulse;
-                let max_imp = max_force * step.h;
-                let next = (old + axial_mass * (speed - cdot)).clamp(-max_imp, max_imp);
-                let delta = next - old;
-                self.motor_impulse = next;
-                sum += delta;
             }
             sum
         };

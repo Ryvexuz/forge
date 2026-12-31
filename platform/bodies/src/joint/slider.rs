@@ -259,6 +259,18 @@ impl Slider {
             } else if rows & ROW_MOTOR != 0
                 && let Some(Drive::Motor { speed, max_force }) = self.drive
             {
+                let far = f32::INFINITY;
+                let low = if rows & ROW_LIMIT_LOW != 0 {
+                    translation - self.lower
+                } else {
+                    far
+                };
+                let high = if rows & ROW_LIMIT_HIGH != 0 {
+                    self.upper - translation
+                } else {
+                    far
+                };
+                let speed = common.wanted(step, push, speed, [low, high]);
                 let old = self.drive_impulse;
                 let max_imp = max_force * step.h;
                 let next = (old - axial_mass * (cdot - speed)).clamp(-max_imp, max_imp);

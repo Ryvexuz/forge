@@ -795,6 +795,18 @@ impl Common {
         (-share * mass * (speed + bias) - back * given).max(-given)
     }
 
+    /// The speed that a motor wants, but no faster towards a limit than `room` to the lower and to the upper one
+    /// lets it, and back out of one as fast as [`Self::stop`] pushes. A motor that wants to go on against its limit
+    /// makes both push harder from round to round, and an endless one got through.
+    pub(crate) fn wanted(&self, step: &Step, push: bool, speed: f32, room: [f32; 2]) -> f32 {
+        let [down, up] = room.map(|room| match room > 0.0 {
+            true => room * step.per_h,
+            false if push => room * self.soft.bias,
+            false => 0.0,
+        });
+        speed.min(up).max(-down)
+    }
+
     /// How much heavier it is to turn the two about `axis` with their ends held together, and no
     /// other turn left to them, than each about its own centre.
     pub(crate) fn times_to_turn(&self, axis: Vec3) -> f32 {

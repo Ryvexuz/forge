@@ -17,6 +17,7 @@ mod heaps;
 mod joints;
 mod jumps;
 mod limbs;
+mod motors;
 mod rolling;
 mod scenes;
 mod sinking;
