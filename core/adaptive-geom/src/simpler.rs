@@ -35,6 +35,14 @@ const HOLD: f32 = 0.0003;
 const PART: f32 = 0.6;
 const LAID: f32 = 0.2;
 const LEAVES: f32 = 1.5;
+/// What stands free and is narrower than this part of its size costs less, as it covers less, but still more than what lies on
+/// something.
+const THICK: f32 = 0.6;
+const LEAST: f32 = 0.25;
+/// Leaves cover at least this part of a square as long as they are. A twig that has become flat is none.
+const WIDE: f32 = 0.05;
+/// How much of wrong light and paint shows, against being off by as much.
+const PAINT: f32 = 0.5;
 /// What it costs that a long bar ends as one triangle, a spike, in parts of losing it.
 const SPIKE: f32 = 0.12;
 /// A new sharp edge shows less than this times the width of what went there, in parts of the size of the face beside it. None
@@ -914,7 +922,8 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             (island.before, island.after) = (NONE, NONE);
             (island.thick, island.bar) = solid[i];
             // A sheet faces one way and back, and a twig every way.
-            let sheet = dot3(*faces, *faces).sqrt() > 0.75 * island.area;
+            let sheet = dot3(*faces, *faces).sqrt() > 0.75 * island.area
+                && island.area > WIDE * 4.0 * island.reach.powi(2);
             if self.of.moving && sheet && island.triangles.len() <= LEAF && !island.held {
                 let first = island.triangles[0];
                 let part = self.part(self.corners[first as usize * 3]);
@@ -987,7 +996,14 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         });
         for (island, free) in self.islands.iter_mut().zip(free) {
             if !island.leaf {
-                island.off = (island.reach * (LAID + (PART - LAID) * free)).powi(2);
+                // What is thin covers less than its length says. A tube is this wide.
+                let part = if island.thick > 0.0 {
+                    let wide = island.area / (std::f32::consts::TAU * island.reach);
+                    (PART * (THICK * wide / island.reach).min(1.0).sqrt()).max(LEAST)
+                } else {
+                    PART
+                };
+                island.off = (island.reach * (LAID + (part - LAID) * free)).powi(2);
             }
         }
     }
@@ -1004,7 +1020,13 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         self.islands[i].thinned = self.islands[i].leaf;
         self.islands[i].gone = true;
         let own = &self.islands[i];
-        self.shows = self.shows.max(shown(own.off, 3.0 * own.area));
+        // A twig is only as wide as it is on average over its length, and a leaf shows all of its face.
+        let area = if own.thick > 0.0 {
+            (own.area / (2.0 * own.reach)).powi(2)
+        } else {
+            3.0 * own.area
+        };
+        self.shows = self.shows.max(shown(own.off, area));
         let Island {
             leaf,
             before,
@@ -1615,15 +1637,32 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             } else {
                 self.look_around(id);
             }
-            let (off, area) = (self.best[id as usize].off, self.planes[id as usize].area);
-            self.shows = self.shows.max(shown(off, area));
-            self.join(id, to);
+            self.join_and_see(id, to);
             self.around(to);
             let leaf = self.island[id as usize];
             if self.islands[leaf as usize].leaf {
                 self.grow(leaf, 0.0);
             }
         }
+    }
+
+    /// Joins a place with another, and keeps in mind how much of that can be seen: how far the surface is from where each of
+    /// both was, or a part of how wrong it is lit and painted if that is more. What the step has cost says less, because
+    /// where they have gone fits better.
+    fn join_and_see(&mut self, a: u32, b: u32) {
+        let (i, j) = (a as usize, b as usize);
+        let before = [i, j].map(|i| (self.planes[i], self.at[i]));
+        let (off, there) = (self.best[i].off, self.at[j]);
+        self.join(a, b);
+        let from = |(planes, at): &(Planes, V3), to: V3| {
+            planes.at(sub3(to, *at)) / planes.w.max(f32::MIN_POSITIVE)
+        };
+        let light = off - from(&before[0], there);
+        let far = before
+            .iter()
+            .map(|b| from(b, self.at[j]))
+            .fold(0.0, f32::max);
+        self.shows = (self.shows).max(shown(far.max(PAINT * light), before[0].0.area));
     }
 
     /// Looks again at a place that has just taken in another. Those around it are looked at when it is their turn.

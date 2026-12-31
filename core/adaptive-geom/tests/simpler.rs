@@ -470,6 +470,12 @@ fn a_flat_bar_keeps_its_width() {
 /// With three or four sides a tube lies inside of what it was, and must not look thinner for that, seen from all around.
 #[test]
 fn a_tube_with_fewer_sides_looks_as_wide() {
+    for open in [false, true] {
+        a_tube(open);
+    }
+}
+
+fn a_tube(open: bool) {
     const SIDES: u32 = 24;
     let mut tube = Mesh::default();
     for ring in 0..=20 {
@@ -486,12 +492,12 @@ fn a_tube_with_fewer_sides_looks_as_wide() {
             let [a, b] = [side, next].map(|s| ring + s);
             (tube.indices).extend([a, b, b + SIDES, a, b + SIDES, a + SIDES]);
         }
-        if side > 0 && next > 0 {
+        if side > 0 && next > 0 && !open {
             let end = 20 * SIDES;
             (tube.indices).extend([0, next, side, end, end + side, end + next]);
         }
     }
-    assert_eq!(gaps(&tube.own()), 0);
+    assert_eq!(gaps(&tube.own()) > 0, open);
     let seen = |all: &[[V3; 3]]| -> f32 {
         let from = |turn: usize| {
             let (sin, cos) = (turn as f32 / 12.0 * std::f32::consts::PI).sin_cos();

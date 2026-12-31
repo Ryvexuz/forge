@@ -6,6 +6,8 @@ use crate::quant::{FxHashMap, cross3, dot3, sub3};
 
 /// A bar has at most so many times its thickness times its length as surface, also if it goes round. Above that it is hollow.
 const HOLLOW: f32 = 30.0;
+/// How much of its surface it would take at most to close the holes at its ends.
+const HOLES: f32 = 0.25;
 /// How many times as long as thick a bar is at least.
 const LONG: f32 = 10.0;
 /// How much of what is missing comes back. With all of it, what goes out in one place shows more than what is missing in the
@@ -71,26 +73,73 @@ impl<const L: usize, const D: usize> Work<'_, L, D> {
         let Some([start, ..]) = island.triangles.first().map(at) else {
             return (0.0, false);
         };
-        let mut open = 0_u64;
-        let mut far = 0.0_f32;
-        for t in &island.triangles {
-            let [a, b, c] = self.places(*t);
-            for (a, b) in [(a, b), (b, c), (c, a)] {
-                open = open.wrapping_add(way(a, b));
-            }
-            let d = sub3(self.at[a as usize], start);
-            far = far.max(dot3(d, d));
-        }
-        if open != 0 {
+        // A leaf is no body.
+        if island.triangles.len() < 4 {
             return (0.0, false);
         }
-        let thick = 4.0 * holds(island.triangles.iter().map(at), start) / island.area;
+        let (lids, more) = self.lids(island.triangles.iter().map(|t| self.places(*t)), start);
+        if lids > HOLES * island.area {
+            return (0.0, false);
+        }
+        let far = |t: &u32| {
+            let d = sub3(self.at[self.places(*t)[0] as usize], start);
+            dot3(d, d)
+        };
+        let far = island.triangles.iter().map(far).fold(0.0, f32::max);
+        let thick = 4.0 * (holds(island.triangles.iter().map(at), start) + more) / island.area;
         let long = far.sqrt();
         if thick > 0.0 && island.area < HOLLOW * thick * long {
             (thick, long > LONG * thick)
         } else {
             (0.0, false)
         }
+    }
+
+    /// What it would take to close all holes: how much surface, and how much more it would hold then.
+    fn lids(&self, triangles: impl Iterator<Item = [u32; 3]> + Clone, start: V3) -> (f32, f32) {
+        let edges = |[a, b, c]: [u32; 3]| [(a, b), (b, c), (c, a)];
+        // Each edge is there once each way where nothing is open.
+        let ways = triangles.clone().flat_map(edges).map(|(a, b)| way(a, b));
+        if ways.fold(0, u64::wrapping_add) == 0 {
+            return (0.0, 0.0);
+        }
+        let mut open = FxHashMap::<(u32, u32), i32>::default();
+        for (a, b) in triangles.flat_map(edges) {
+            *open.entry((a.min(b), a.max(b))).or_default() += if a < b { 1 } else { -1 };
+        }
+        let mut edges: Vec<(u32, u32)> = (open.into_iter())
+            .filter(|(_, count)| *count != 0)
+            .map(|((a, b), count)| if count > 0 { (b, a) } else { (a, b) })
+            .collect();
+        edges.sort_unstable();
+        let (mut area, mut volume) = (0.0, 0.0);
+        // Around each hole, from a corner to the next.
+        let mut known = vec![false; edges.len()];
+        for i in 0..edges.len() {
+            if known[i] {
+                continue;
+            }
+            let (first, mut next) = edges[i];
+            let from = self.at[first as usize];
+            let mut across = [0.0; 3];
+            while next != first {
+                let at = edges.partition_point(|edge| *edge < (next, 0));
+                let same = edges[at..].iter().take_while(|edge| edge.0 == next);
+                let Some(j) = (at..).zip(same).map(|(j, _)| j).find(|j| !known[*j]) else {
+                    // It does not end where it began.
+                    return (f32::INFINITY, 0.0);
+                };
+                known[j] = true;
+                let (a, b) = edges[j];
+                let [p, q] = [a, b].map(|a| self.at[a as usize]);
+                let two = cross3(sub3(p, from), sub3(q, from));
+                across = std::array::from_fn(|k| across[k] + 0.5 * two[k]);
+                volume += holds(std::iter::once([from, p, q]), start);
+                next = b;
+            }
+            area += dot3(across, across).sqrt();
+        }
+        (area, volume)
     }
 
     /// Makes bodies as wide as they were where they have become thinner, and says where all of it was before.
@@ -128,7 +177,8 @@ impl<const L: usize, const D: usize> Work<'_, L, D> {
             (across, dot3(across, across).sqrt())
         };
         let area: f32 = left.iter().map(|t| 0.5 * twice(t).1).sum();
-        let held = holds(left.iter().map(at), start).max(0.0);
+        let (_, more) = self.lids(left.iter().copied(), start);
+        let held = (holds(left.iter().map(at), start) + more).max(0.0);
         let held = held / (0.25 * island.thick * island.area);
         let thinner = (1.0 / held.sqrt()).min(island.area / area) - 1.0;
         if thinner.is_nan() || thinner < 0.01 {
