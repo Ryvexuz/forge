@@ -30,7 +30,6 @@ fn capability_registry_v1_covers_all_domains_and_roundtrips_json() {
         ("geometry.mesh_ops", "spatial_tree"),
         ("geometry.mesh_ops", "robust"),
         ("geometry.mesh_ops", "meshopt"),
-        ("rendering.invoke_headless", "embree4"),
         ("rendering.invoke_headless", "studio_bvh"),
         ("code_intel.analyze", "tree_sitter_cst"),
         ("code_intel.analyze", "tree_sitter_index"),

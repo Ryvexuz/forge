@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `99` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `100` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -584,6 +584,43 @@ The MIT licence of the first two:
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
+`domains/render/path-tracer/src/tree.rs` and `tree_build.rs`, our own tree for tracing rays, are written in Rust and follow in some places [Embree](https://github.com/RenderKit/embree), 4.5.0, Apache-2.0 (section 5), Copyright 2009-2021 Intel Corporation. The files say in which.
+
+`platform/mediaio/src/clean_net.rs`, our own net that cleans noise out of film pictures, follows papers and no code: Bako and others 2017 and Vogels and others 2018 for what the net says, Lavin and Gray 2016 for how `clean_sums.rs` adds it up. It learned from pictures of our own tracer alone, with [PyTorch](https://github.com/pytorch/pytorch) (BSD-3-Clause), which is no part of Forge.
+
+`domains/render/path-tracer/tests/film/judge.rs`, which says how different two pictures look, is `src/cpp/FLIP.h` of [FLIP](https://github.com/NVlabs/flip) written again in Rust. Only tests and measurements use it:
+
+```text
+BSD 3-Clause License
+
+Copyright (c) 2020-2025, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+this list of conditions and the following disclaimer in the documentation
+and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its
+contributors may be used to endorse or promote products derived from
+this software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 ---
 
 ## 2. Native C/C++ SDK & Runtime Dependencies (`shared/native/`)
@@ -603,7 +640,6 @@ All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL l
 | `openusd-fixtures` | `Kitchen_set` | `TOST-1.0` | `header-only` | `shared/native/openusd-fixtures` | `5ebb2de6bce973af9ab96da362ad2e7732337062acf3a4b8e782d076aec1625f` | `LICENSE.txt` |
 | `openusd-native` | `26.08-py313` | `TOST-1.0 AND Apache-2.0 AND MIT AND BSD-2-Clause AND BSD-3-Clause AND JSON AND BSL-1.0` | `dynamic-permissive` | `shared/native/openusd-26.08` | `72ba0c0f2999cb8a09cfd9990dd837e1126db84e985e8be51b2ed07616d9cea9 (8 components)` | `licenses/openusd/LICENSE.txt`, `licenses/tbb/LICENSE.txt`, `licenses/tbb/third-party-programs.txt`, `licenses/tbb-devel/LICENSE.txt`, `licenses/libmaterialx/LICENSE.txt`, `licenses/libmaterialx/THIRD-PARTY.md`, `info/licenses/LICENSE.txt`, `licenses/libhwloc/COPYING`, `licenses/python/LICENSE`, `licenses/libzlib/LICENSE` |
 | `oidn` | `2.5.1` | `Apache-2.0` | `dynamic-permissive` | `shared/native/oidn-2.5.1` | `f11f91bc072a5e3a564515724cb72ab8fcfbc445c84a84c197ff9b16cc01396f` | `doc/LICENSE.txt`, `doc/third-party-programs.txt` |
-| `embree` | `4.5.0` | `Apache-2.0` | `dynamic-permissive` | `shared/native/embree-4.5.0` | `06771c1463008e2fac2c9ae165902de302946f70b1b0fd21f91c55a4c88683f6` | `share/doc/Embree_superbuild/LICENSE.txt`, `share/doc/Embree_superbuild/third-party-programs.txt`, `share/doc/Embree_superbuild/third-party-programs-TBB.txt` |
 
 ### Vendored C++ Sources
 
@@ -825,7 +861,7 @@ SPDX-License-Identifier: Unicode-3.0
 
 ## 5. Apache License, Version 2.0 (Full Text)
 
-The following full Apache License 2.0 text applies to all Apache-2.0 licensed crates, native components (`oidn`, `embree`, `opencolorio` OpenSSL, `openusd` TBB/MaterialX, `proj-gdal` lerc/xerces-c), and embedded NeDO weights (`zhojyu/nedo`, `jethac/nedo-strix`):
+The following full Apache License 2.0 text applies to all Apache-2.0 licensed crates, native components (`oidn`, `opencolorio` OpenSSL, `openusd` TBB/MaterialX, `proj-gdal` lerc/xerces-c), and embedded NeDO weights (`zhojyu/nedo`, `jethac/nedo-strix`):
 
 ```text
 Apache License

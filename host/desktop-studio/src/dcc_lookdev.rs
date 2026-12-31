@@ -18,7 +18,6 @@ use mediaio::image::{ColorTag, Image, SampleFormat};
 use mediaio::limits::DecodeLimits;
 use mediaio::png::{decode_png, encode_png};
 use path_tracer::color_pipeline::ColorPipeline;
-use path_tracer::embree_rt::CpuRtBackend;
 use path_tracer::studio::ToneMapOp;
 use path_tracer::usd_rt::{DenoiserMode, RenderBackend};
 use scene::character::{
@@ -1240,7 +1239,6 @@ fn make_dcc_rt_config(
         white_balance_tint: 0.0,
         backend,
         rt_backend: RayTracingBackend::Auto,
-        cpu_rt_backend: CpuRtBackend::Auto,
         // Pure-Rust Khronos PBR Neutral display transform requires no external OCIO runtime.
         color_pipeline: ColorPipeline::Khronos,
         denoise: config.denoise,

@@ -1,8 +1,8 @@
-//! `rendering.invoke_headless/embree4` with `denoise_mode`: real Intel Embree 4.5.0 tracing plus
-//! Intel OIDN 2.5.1 CPU denoising on Linux.
+//! `rendering.invoke_headless/studio_bvh` with `denoise_mode`: our own tracing plus Intel OIDN 2.5.1 CPU
+//! denoising on Linux.
 //!
-//! The OIDN/Embree E2E fails closed: it only skips when neither SDK is configured or staged
-//! (no `FORGE_NATIVE_ROOT` / `FORGE_*_DIR` and nothing under `shared/native`). Once either SDK
+//! The OIDN E2E fails closed: it only skips when the SDK is neither configured nor staged
+//! (no `FORGE_NATIVE_ROOT` / `FORGE_OIDN_DIR` and nothing under `shared/native`). Once it
 //! resolves, any load or execution failure is a test failure.
 #![cfg(target_os = "linux")]
 
@@ -151,47 +151,34 @@ fn sdk_staged(lib: NativeLib, env_names: &[&str]) -> bool {
 }
 
 #[test]
-fn embree4_oidn_cpu_denoise_reduces_variance_of_2spp_beauty() {
-    let embree = sdk_staged(
-        NativeLib::Embree,
-        &[
-            "FORGE_NATIVE_ROOT",
-            "FORGE_EMBREE_DIR",
-            "BROADSWORD_EMBREE_DIR",
-        ],
-    );
-    let oidn = sdk_staged(
+fn oidn_cpu_denoise_reduces_variance_of_2spp_beauty() {
+    if !sdk_staged(
         NativeLib::Oidn,
         &["FORGE_NATIVE_ROOT", "FORGE_OIDN_DIR", "BROADSWORD_OIDN_DIR"],
-    );
-    if !embree && !oidn {
+    ) {
         return;
     }
-    assert!(
-        embree && oidn,
-        "partial native staging: embree={embree} oidn={oidn}; stage both SDKs"
-    );
 
     let pipe = CapabilityPipeline::new();
     let mut sess = scene_session(&pipe);
 
     let (raw_rep, raw) =
-        render(&pipe, &mut sess, "embree4", 2, None, "renders/raw2.hdr").expect("raw 2-spp");
+        render(&pipe, &mut sess, "studio_bvh", 2, None, "renders/raw2.hdr").expect("raw 2-spp");
     let (den_rep, den) = render(
         &pipe,
         &mut sess,
-        "embree4",
+        "studio_bvh",
         2,
         Some("oidn_cpu"),
         "renders/oidn2.hdr",
     )
     .expect("oidn_cpu 2-spp");
-    let (_, reference) = render(&pipe, &mut sess, "embree4", 64, None, "renders/ref64.hdr")
+    let (_, reference) = render(&pipe, &mut sess, "studio_bvh", 64, None, "renders/ref64.hdr")
         .expect("64-spp reference");
 
     for rep in [&raw_rep, &den_rep] {
-        assert_eq!(rep.backend_id, "embree4");
-        assert_eq!(rep.details["active_backend"], "Intel Embree 4.5.0 CPU");
+        assert_eq!(rep.backend_id, "studio_bvh");
+        assert_eq!(rep.details["active_backend"], "Forge tree CPU");
     }
     assert_eq!(raw_rep.details["denoiser"], "none");
     assert_eq!(den_rep.details["denoiser"], "oidn_cpu");
@@ -228,7 +215,7 @@ fn embree4_oidn_cpu_denoise_reduces_variance_of_2spp_beauty() {
     let (none_rep, none_px) = render(
         &pipe,
         &mut sess,
-        "embree4",
+        "studio_bvh",
         2,
         Some("none"),
         "renders/none2.hdr",

@@ -40,14 +40,17 @@ fn intersect_sphere_cap(
         return None;
     }
     let oc = origin - center;
+    // A direction that is off by the last bit of an `f32` would make a hair four times as thick from
+    // half a metre away, so its length counts.
+    let a = dir.dot(dir);
     let b = oc.dot(dir);
     let c = oc.dot(oc) - radius * radius;
-    let disc = b * b - c;
-    if disc < 0.0 {
+    let disc = b * b - a * c;
+    if disc < 0.0 || a <= 0.0 {
         return None;
     }
     let sd = disc.sqrt();
-    for t in [-b - sd, -b + sd] {
+    for t in [(-b - sd) / a, (-b + sd) / a] {
         if t >= t_min && t <= t_max && t.is_finite() {
             let pos = origin + dir * t;
             let n = (pos - center).normalize_checked()?;

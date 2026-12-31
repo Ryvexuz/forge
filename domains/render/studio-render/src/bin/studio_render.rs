@@ -26,7 +26,6 @@ fn print_usage() {
          \x20 --usd <path>                     OpenUSD stage (.usd, .usda, .usdc, .usdz)\n\
          \x20 --backend gpu|cpu                Path-tracing execution backend (default: gpu for --usd)\n\
          \x20 --rt-backend auto|hw|bvh         GPU RT backend: Auto (HW ray query w/ BVH fallback), hw, or bvh\n\
-         \x20 --cpu-rt auto|embree|bvh         CPU RT acceleration backend (default: auto)\n\
          \x20 --turnaround-rt                  Render 4-panel BSCHAR01 turnaround via unified GPU/CPU RT\n\
          \x20 --compare-ref <ref.png>          Score output against reference PNG via mediaio::visual_eval\n\
          \x20 --sheet-out <sheet.png>          Write side-by-side comparison sheet PNG\n\
@@ -46,9 +45,9 @@ fn print_usage() {
          \x20 --panels 0,1,2,3                 Comma-separated panel indices (default: all)\n\
          \x20 --tile-dir <dir>                 Resumable panel tile cache directory\n\
          \x20 --resume                         Skip tiles already marked done in --tile-dir\n\
-         \x20 --denoise                        Enable denoiser (auto-selects OIDN CUDA/CPU or JointATrous)\n\
+         \x20 --denoise                        Enable denoiser (auto-selects OIDN CUDA/CPU or our own net)\n\
          \x20 --no-denoise                     Disable denoiser\n\
-         \x20 --denoiser auto|oidn-cuda|oidn-cpu|atrous|none  Explicit denoiser mode\n\
+         \x20 --denoiser auto|oidn-cuda|oidn-cpu|own|atrous|none  Explicit denoiser mode\n\
          \x20 --tonemap <mode>                 khronos (default) | aces | agx | linear\n\
          \x20 --crop x,y,w,h                   1:1 sub-rectangle crop in full-canvas pixels\n\
          \x20 --tile-size <N>                  Interior tile size in pixels (default: 256)\n\
@@ -144,7 +143,6 @@ fn run(args: &[String]) -> Result<(), String> {
 
     let mut backend_flag: Option<RenderBackend> = None;
     let mut rt_backend_flag: Option<RayTracingBackend> = None;
-    let mut cpu_rt_backend_flag: Option<path_tracer::embree_rt::CpuRtBackend> = None;
     let mut turnaround_rt = false;
     let mut compare_ref_path: Option<PathBuf> = None;
     let mut sheet_out_path: Option<PathBuf> = None;
@@ -214,10 +212,6 @@ fn run(args: &[String]) -> Result<(), String> {
                     "bvh" | "compute" | "compute-bvh" => RayTracingBackend::ComputeBvh,
                     other => return Err(format!("unknown --rt-backend `{other}` (expected auto|hw|bvh)")),
                 });
-            }
-            "--cpu-rt" => {
-                let raw = next_arg(args, &mut i, flag)?;
-                cpu_rt_backend_flag = Some(path_tracer::embree_rt::CpuRtBackend::parse(raw)?);
             }
             "--turnaround-rt" => {
                 turnaround_rt = true;
@@ -446,7 +440,6 @@ fn run(args: &[String]) -> Result<(), String> {
         || turnaround_rt
         || backend_flag.is_some()
         || rt_backend_flag.is_some()
-        || cpu_rt_backend_flag.is_some()
         || color_pipeline_flag.is_some()
         || exr_path.is_some()
         || json_report_path.is_some()
@@ -471,7 +464,6 @@ fn run(args: &[String]) -> Result<(), String> {
             exposure_scale,
             backend: backend_flag.unwrap_or(RenderBackend::Gpu),
             rt_backend: rt_backend_flag.unwrap_or(RayTracingBackend::Auto),
-            cpu_rt_backend: cpu_rt_backend_flag.unwrap_or(path_tracer::embree_rt::CpuRtBackend::Auto),
             color_pipeline: color_pipeline_flag.unwrap_or(ColorPipeline::OcioAces2),
             denoise: config.denoise,
             denoiser_mode: denoiser_mode.unwrap_or(if config.denoise {
@@ -573,7 +565,6 @@ fn run(args: &[String]) -> Result<(), String> {
                     white_balance_tint: dcc_cfg.white_balance_tint,
                     backend: dcc_cfg.backend,
                     rt_backend: dcc_cfg.rt_backend,
-                    cpu_rt_backend: dcc_cfg.cpu_rt_backend,
                     color_pipeline: dcc_cfg.color_pipeline,
                     denoise: dcc_cfg.denoise,
                     denoiser_mode: dcc_cfg.denoiser_mode,

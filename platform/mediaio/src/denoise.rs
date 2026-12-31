@@ -1083,12 +1083,14 @@ fn pack_rgb32f_from_aov_into(aov: AovBuffer<'_>, pixels: usize, out: &mut Vec<f3
     }
 }
 
-impl ImageDenoiser for OidnDenoiser {
-    fn name(&self) -> &'static str {
-        "OidnDenoiser"
-    }
-
-    fn denoise(&self, input: &DenoiseInput<'_>) -> Result<DenoiseOutput, DenoiseError> {
+impl OidnDenoiser {
+    /// Cleans one picture whose albedo and normals have no noise (`clean_aux`) or do, whatever
+    /// [`OidnConfig::clean_aux`] says for the others.
+    pub fn denoise_with_aux(
+        &self,
+        input: &DenoiseInput<'_>,
+        clean_aux: bool,
+    ) -> Result<DenoiseOutput, DenoiseError> {
         let pixels = input.validate()?;
         let w = input.width as usize;
         let h = input.height as usize;
@@ -1098,7 +1100,7 @@ impl ImageDenoiser for OidnDenoiser {
             height: input.height,
             has_albedo: input.albedo.is_some(),
             has_normal: input.normal.is_some(),
-            clean_aux: self.config.clean_aux,
+            clean_aux,
             quality: self.config.quality,
         };
 
@@ -1221,7 +1223,7 @@ impl ImageDenoiser for OidnDenoiser {
                     );
                 }
                 (self.api.set_filter_bool)(filter.ptr, c_hdr.as_ptr(), true);
-                (self.api.set_filter_bool)(filter.ptr, c_clean_aux.as_ptr(), self.config.clean_aux);
+                (self.api.set_filter_bool)(filter.ptr, c_clean_aux.as_ptr(), clean_aux);
                 (self.api.set_filter_int)(filter.ptr, c_quality.as_ptr(), quality_val);
                 (self.api.commit_filter)(filter.ptr);
             }
@@ -1318,6 +1320,16 @@ impl ImageDenoiser for OidnDenoiser {
             rgba32f,
             variance,
         })
+    }
+}
+
+impl ImageDenoiser for OidnDenoiser {
+    fn name(&self) -> &'static str {
+        "OidnDenoiser"
+    }
+
+    fn denoise(&self, input: &DenoiseInput<'_>) -> Result<DenoiseOutput, DenoiseError> {
+        self.denoise_with_aux(input, self.config.clean_aux)
     }
 }
 

@@ -3186,6 +3186,7 @@ dependencies = [
  "color 0.1.0",
  "foundation",
  "gpu",
+ "libc",
  "mediaio",
  "picture-blocks",
  "scene",

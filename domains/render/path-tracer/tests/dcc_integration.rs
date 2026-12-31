@@ -622,6 +622,30 @@ def Xform "World" {
     assert!(atrous.denoised);
     assert_eq!(atrous.denoiser_used, "joint-atrous");
 
+    let own = session
+        .render(
+            &mut prepared,
+            &RtJobParams {
+                width: w,
+                height: h,
+                spp: 4,
+                max_bounces: 4,
+                seed: 9,
+                backend: RenderBackend::Gpu,
+                rt_backend: RayTracingBackend::ComputeBvh,
+                denoiser_mode: DenoiserMode::Own,
+                ..RtJobParams::default()
+            },
+        )
+        .expect("a picture cleaned by our own net");
+    assert!(own.denoised);
+    assert_eq!(own.denoiser_used, "own");
+    // Traced in two halves, and still the same picture before it was cleaned, but for how sums are rounded.
+    let noisy = own.noisy_hdr_rgba32f.as_deref().expect("as it was before");
+    let (noisy, whole) = (noisy.as_flattened(), raw.hdr_rgba32f.as_flattened());
+    assert_eq!(noisy.len(), whole.len());
+    assert!(noisy.iter().zip(whole).all(|(a, b)| (a - b).abs() <= 1e-5 * b.abs()));
+
     let auto_out = session
         .render(
             &mut prepared,
@@ -642,6 +666,10 @@ def Xform "World" {
     assert!(auto_out.denoised);
 
     let caps = DenoiserSelector::probe_runtime().capabilities();
+    if !caps.oidn_cuda_supported && !caps.oidn_cpu_supported {
+        assert_eq!(auto_out.denoiser_used, "own");
+        assert_eq!(auto_out.output_sha256, own.output_sha256);
+    }
     if caps.oidn_cuda_supported {
         assert_eq!(auto_out.denoiser_used, "oidn-detail-cuda");
         let oidn_cuda = session

@@ -178,17 +178,6 @@ fn exercise(p: &CapabilityPipeline, c: &CapabilityContract, action: &str, scope:
     let wire_dry = rpc(&mut server, TOOL_INVOKE, request(true));
     assert_eq!(asset_count(&mut server), 0.0);
     let wire_live = rpc(&mut server, TOOL_INVOKE, request(false));
-    if backend == "embree4" && path_tracer::embree_rt::EmbreeApi::load_default().is_err() {
-        assert_eq!(dry.error.unwrap().code, "unsupported_capability");
-        assert!(matches!(live, Err(AgentError::UnsupportedCapability(_))));
-        for reply in [&wire_dry, &wire_live] {
-            refused(reply, INTERNAL_ERROR, "unsupported_capability");
-        }
-        assert_eq!(session.doc.db.asset_count(), 0);
-        assert_eq!(asset_count(&mut server), 0.0);
-        eprintln!("{cap}/{backend} explicitly unsupported, Embree unavailable");
-        return;
-    }
     let Some(ResponsePayload::BackendCompleted(typed_dry)) = dry.payload else {
         panic!("{cap}/{backend}: {:?}", dry.error)
     };

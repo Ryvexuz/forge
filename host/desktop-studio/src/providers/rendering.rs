@@ -1,4 +1,4 @@
-//! `rendering.invoke_headless` providers (`embree4`, `studio_bvh`, `bvh_reference`) + scene/HDR helpers.
+//! `rendering.invoke_headless` providers (`studio_bvh`, `bvh_reference`) + scene/HDR helpers.
 
 use std::collections::BTreeMap;
 
@@ -20,21 +20,21 @@ use mediaio::denoise::{
 };
 use mediaio::{limits::DecodeLimits, png::decode_png_raw, visual_eval::srgb_to_linear};
 use path_tracer::bvh::{Bvh, Triangle};
-use path_tracer::cpu_rt::cpu_trace_with_accel;
-use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
+use path_tracer::cpu_rt::{cpu_trace_with_accel, rays_expected};
+use path_tracer::accel::CpuRtAccel;
 use path_tracer::integrator::{RenderParams, render_candidate};
 use path_tracer::material::PbrMaterial;
 use path_tracer::math::{Vec3 as PtVec3, Vec3Ext};
 use path_tracer::scene::{Camera, DirectionalLight, Scene as PtScene};
+use path_tracer::tree::Use;
+use path_tracer::tree_accel::TreeAccel;
 
 use super::contract_from_registry;
 
 pub const HDR_FRAME_MAGIC: &[u8; 8] = b"BSHDRF32";
 
 pub fn register(reg: &mut ProviderRegistry) {
-    reg.register(Box::new(CpuRtProvider::new("embree4")))
-        .expect("register rendering.invoke_headless/embree4");
-    reg.register(Box::new(CpuRtProvider::new("studio_bvh")))
+    reg.register(Box::new(CpuRtProvider::new()))
         .expect("register rendering.invoke_headless/studio_bvh");
     reg.register(Box::new(BvhReferenceProvider::new()))
         .expect("register rendering.invoke_headless/bvh_reference");
@@ -174,15 +174,14 @@ fn flatten_rgba(pixels: Option<&[[f32; 4]]>) -> Vec<f32> {
 }
 
 pub struct CpuRtProvider {
-    backend_id: &'static str,
     contract: CapabilityContract,
 }
 
 impl CpuRtProvider {
-    pub fn new(backend_id: &'static str) -> Self {
+    pub fn new() -> Self {
         let contract = contract_from_registry(
             "rendering.invoke_headless",
-            backend_id,
+            "studio_bvh",
             &["trace_rt_scene"],
             cpu_rt_params(),
             OutputShapeSpec::backend_report(
@@ -207,10 +206,13 @@ impl CpuRtProvider {
             ),
             &["reject_unknown_keys", "reject_wrong_types", "headless_only"],
         );
-        Self {
-            backend_id,
-            contract,
-        }
+        Self { contract }
+    }
+}
+
+impl Default for CpuRtProvider {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -220,7 +222,7 @@ impl CapabilityProvider for CpuRtProvider {
     }
 
     fn backend_id(&self) -> &'static str {
-        self.backend_id
+        "studio_bvh"
     }
 
     fn contract(&self) -> &CapabilityContract {
@@ -246,19 +248,12 @@ impl CapabilityProvider for CpuRtProvider {
         check_render_target(session, out_uri)?;
         let denoise_mode = params.req_str("denoise_mode")?.to_ascii_lowercase();
 
-        let requested = if self.backend_id == "embree4" {
-            CpuRtBackend::Embree4
-        } else {
-            CpuRtBackend::BuiltinBvh
-        };
         let (rt_scene, cam, mut env) =
             build_agent_rt_scene(session).map_err(AgentError::ValidationFailed)?;
         if params.req_bool("sky_lighting")? {
             env.enabled = true;
             env.sun_enabled = true;
         }
-        let accel = build_cpu_rt_accel(&rt_scene, requested)
-            .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
         let opts = RtRenderOptions {
             params: RtRenderParams {
                 width,
@@ -273,8 +268,10 @@ impl CapabilityProvider for CpuRtProvider {
             readback_display: true,
             ..RtRenderOptions::default()
         };
+        let accel = TreeAccel::for_use(&rt_scene, Use::Rays(rays_expected(&opts.params)))
+            .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
         let rt_out =
-            cpu_trace_with_accel(&rt_scene, accel.as_ref(), &cam, &env, None, None, &opts)
+            cpu_trace_with_accel(&rt_scene, &accel, &cam, &env, None, None, &opts)
                 .map_err(AgentError::ValidationFailed)?;
         let mut hdr_flat = flatten_rgba(rt_out.hdr_rgba32f.as_deref());
         let mut denoiser_label = "none";
@@ -982,7 +979,7 @@ mod denoise_mode_tests {
         seed: u32,
     ) -> Vec<u8> {
         let (rt_scene, cam, env) = build_agent_rt_scene(session).expect("legacy scene");
-        let accel = build_cpu_rt_accel(&rt_scene, CpuRtBackend::BuiltinBvh).expect("StudioBvh");
+        let accel = TreeAccel::from_rt_scene(&rt_scene).expect("our tree");
         let opts = RtRenderOptions {
             params: RtRenderParams {
                 width,
@@ -998,7 +995,7 @@ mod denoise_mode_tests {
             ..RtRenderOptions::default()
         };
         let rt_out =
-            cpu_trace_with_accel(&rt_scene, accel.as_ref(), &cam, &env, None, None, &opts).unwrap();
+            cpu_trace_with_accel(&rt_scene, &accel, &cam, &env, None, None, &opts).unwrap();
         let hdr_flat: Vec<f32> = rt_out
             .hdr_rgba32f
             .as_deref()
@@ -1011,7 +1008,7 @@ mod denoise_mode_tests {
 
     #[test]
     fn default_denoise_mode_is_none_and_byte_identical_to_legacy_trace() {
-        let provider = CpuRtProvider::new("studio_bvh");
+        let provider = CpuRtProvider::new();
         let defaulted = params(&provider, None);
         assert_eq!(
             defaulted.get("denoise_mode"),
@@ -1046,7 +1043,7 @@ mod denoise_mode_tests {
 
     #[test]
     fn denoise_mode_rejects_unknown_values_at_validation() {
-        let provider = CpuRtProvider::new("studio_bvh");
+        let provider = CpuRtProvider::new();
         let mut raw = BTreeMap::new();
         raw.insert(
             "denoise_mode".to_string(),

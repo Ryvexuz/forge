@@ -612,15 +612,13 @@ impl CapabilityRegistry {
         reg.register(CapabilityDescriptor {
             id: "rendering.invoke_headless".into(),
             domain: CapabilityDomain::Rendering,
-            summary: "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs via Embree4 or StudioBvh.".into(),
+            summary: "Invoke deterministic headless rendering with beauty and auxiliary AOV outputs on the processor.".into(),
             supported_formats: vec_str(&["exr", "png", "raw_rgba32f"]),
             supported_features: vec_str(&[
                 "headless_render",
                 "aov_export",
                 "locked_seed",
                 "deterministic_frame",
-                "embree4_cpu_rt",
-                "studio_bvh_fallback",
             ]),
             parameters: vec![
                 param("output_uri", "string", true, "Destination AssetDb URI", &[], None, None),
@@ -632,21 +630,12 @@ impl CapabilityRegistry {
             ],
             backends: vec![
                 backend(
-                    "embree4",
-                    "Intel Embree v4.5.0",
-                    "Apache-2.0",
-                    "domains/render/path-tracer::embree_rt::Embree4Accel",
-                    BackendMaturity::Integrated,
-                    "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend",
-                    false,
-                ),
-                backend(
                     "studio_bvh",
-                    "Broadsword StudioBvh",
+                    "Forge tree",
                     "FirstParty",
-                    "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+                    "domains/render/path-tracer::tree_accel::TreeAccel",
                     BackendMaturity::Integrated,
-                    "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback",
+                    "Our own tree of eight boxes a node for tracing on the processor",
                     false,
                 ),
                 backend(

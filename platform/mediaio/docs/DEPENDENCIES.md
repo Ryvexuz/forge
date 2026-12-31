@@ -15,6 +15,7 @@ All Rust dependencies are pinned to exact versions in `Cargo.toml` and resolved 
 - `play.rs` — Real-time playback pacing & nearest-rank percentile budget evaluator
 - `capi.rs` — `extern "C"` panic-caught ABI boundary
 - `denoise.rs` — Feature-guided Joint À-Trous + temporal variance denoiser (`JointATrousDenoiser`) and dynamic `OidnDenoiser` loader
+- `clean_net.rs`, `clean_sums.rs` — our own net that cleans noise out of film pictures, with its weights in `clean_net.bin` (see `path-tracer/docs/CLEANING.md`)
 - `upscale.rs` — Lanczos-3, Mitchell-Netravali, and structure-tensor Edge-Directed super-resolution
 - `tiled.rs` — Out-of-core adaptive tiled streaming PNG & binary raw slab engine with feather-blended halos and checkpoint resume
 - `enhance.rs` — Unified `EnhancementEngine` with `FidelityMode::FaithfulReconstruction` hallucination guard and `NeuralUpscalerBackend` trait

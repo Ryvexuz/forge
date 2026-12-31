@@ -1,9 +1,9 @@
 //! Direct triangles and shared prototypes must survive either insertion order,
 //! repeated expansion, BVH sorting and subsequent edits.
 use gpu::compute_rt::{GpuRtMaterial, MAT_EMISSIVE, RtInstance, RtScene};
-use path_tracer::embree_rt::{
-    CpuRtAccel, CpuRtBackend, EmbreeError, build_cpu_rt_accel_with_dir, resolve_hit_triangle,
-};
+use path_tracer::accel::{AccelError, CpuRtAccel, resolve_hit_triangle};
+use path_tracer::tree::Use;
+use path_tracer::tree_accel::TreeAccel;
 
 fn direct(s: &mut RtScene, x: f32, mat: u32) {
     s.add_triangle(
@@ -32,47 +32,15 @@ fn instance(s: &mut RtScene, x: f32) {
     s.add_instance(i);
 }
 
-fn check_accels(s: &RtScene, check: impl Fn(CpuRtBackend, &dyn CpuRtAccel)) {
-    let missing = std::env::temp_dir().join("mixed-scene-no-embree");
-    assert!(!missing.exists());
-    let mut automatic = CpuRtBackend::Embree4;
-    for (backend, dir) in [
-        (CpuRtBackend::BuiltinBvh, None),
-        (CpuRtBackend::Auto, Some(missing.as_path())),
-        (CpuRtBackend::Embree4, None),
-        (CpuRtBackend::Auto, None),
-    ] {
-        let accel = match build_cpu_rt_accel_with_dir(s, backend, dir) {
-            Err(e @ EmbreeError::MissingDirectory { .. }) if backend == CpuRtBackend::Embree4 => {
-                for var in [
-                    "FORGE_NATIVE_ROOT",
-                    "FORGE_EMBREE_DIR",
-                    "BROADSWORD_EMBREE_DIR",
-                ] {
-                    assert!(
-                        std::env::var_os(var).is_none(),
-                        "{var} set but Embree unavailable: {e}"
-                    );
-                }
-                eprintln!("SKIP explicit Embree4 coverage: {e}");
-                automatic = CpuRtBackend::BuiltinBvh;
-                continue;
-            }
-            result => result.unwrap(),
-        };
-        let required = match (backend, dir) {
-            (CpuRtBackend::Auto, Some(_)) => CpuRtBackend::BuiltinBvh,
-            (CpuRtBackend::Auto, None) => automatic,
-            _ => backend,
-        };
-        assert_eq!(accel.backend(), required);
-        check(backend, accel.as_ref());
+fn check_accels(s: &RtScene, check: impl Fn(Use, &TreeAccel)) {
+    for to in [Use::MANY_RAYS, Use::Rays(0)] {
+        check(to, &TreeAccel::for_use(s, to).unwrap());
     }
 }
 
 // Geometry is analytically disjoint, even for hits sharing a material.
 fn verify(s: &RtScene, expected: &[(f32, u32)]) {
-    check_accels(s, |backend, accel| {
+    check_accels(s, |to, accel| {
         let dir = [0.0, 0.0, -1.0];
         for &(x, material) in expected {
             let eye = [x, 0.0, 2.0];
@@ -81,14 +49,14 @@ fn verify(s: &RtScene, expected: &[(f32, u32)]) {
                 .intersect_closest(eye, dir, 0.01, 2.01)
                 .unwrap_or_else(|| panic!("{} lost x={x}", accel.backend_label()));
             assert!((hit.t - 2.0).abs() < 1e-5);
-            let (tri, _) = resolve_hit_triangle(s, accel, hit);
-            assert_eq!(tri.p0, [x - 0.4, -0.5, 0.0], "{backend:?} x={x}");
+            let (tri, _) = resolve_hit_triangle(s, hit);
+            assert_eq!(tri.p0, [x - 0.4, -0.5, 0.0], "{to:?} x={x}");
             assert_eq!(tri.material_id, material);
         }
         assert!(!accel.occluded([0.0, 0.0, 2.0], dir, 0.01, 5.0));
         assert_eq!(accel.triangle_count(), expected.len());
         println!(
-            "{backend:?} -> {} hits={} logical={}",
+            "{to:?} -> {} hits={} logical={}",
             accel.backend_label(),
             expected.len(),
             s.logical_triangle_count()
@@ -199,16 +167,16 @@ fn shared_emitter_has_a_distinct_light_for_each_instance() {
         direct(&mut s, x as f32, 0);
     }
     s.ensure_lights_ready().unwrap();
-    check_accels(&s, |backend, accel| {
+    check_accels(&s, |to, accel| {
         for (id, x) in [4.0, -4.0].into_iter().enumerate() {
             let hit = accel
                 .intersect_closest([x, 0., 2.], [0., 0., -1.], 0.01, 2.01)
                 .unwrap();
-            let (tri, _) = resolve_hit_triangle(&s, accel, hit);
+            let (tri, _) = resolve_hit_triangle(&s, hit);
             assert_eq!(tri.light_id, id as u32);
             assert_eq!(tri.p0, s.lights[id].p0);
         }
-        println!("{backend:?} -> {} emitter hits=2", accel.backend_label());
+        println!("{to:?} -> {} emitter hits=2", accel.backend_label());
     });
     let check_lights = |s: &RtScene| {
         assert_eq!(s.lights.len(), 2);
@@ -239,7 +207,7 @@ fn cached_geometry_cannot_hide_invalid_instance() {
     assert!(s.materialize_world_triangles().is_err());
     assert!(s.build_bvh().is_err());
     assert!(matches!(
-        build_cpu_rt_accel_with_dir(&s, CpuRtBackend::BuiltinBvh, None),
-        Err(EmbreeError::InvalidInput(_))
+        TreeAccel::from_rt_scene(&s),
+        Err(AccelError::InvalidInput(_))
     ));
 }

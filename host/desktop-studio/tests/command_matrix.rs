@@ -257,22 +257,12 @@ fn api01_descriptors_are_distinct_from_live_provider_results() {
             let resp = pipe.execute_agent_request(&mut s, decoded);
             println!("API01_RESULT={} {}", c.backend_id, resp.to_json().unwrap());
             assert_eq!(resp.request_id, "api01");
-            if c.backend_id == "embree4"
-                && path_tracer::embree_rt::EmbreeApi::load_default().is_err()
-            {
-                assert_eq!(resp.error.unwrap().code, "unsupported_capability");
-                assert_eq!(s.doc.db.asset_count(), 0);
-                continue;
-            }
             let Some(ResponsePayload::BackendCompleted(r)) = resp.payload else {
                 panic!("{action}: {:?}", resp.error)
             };
             assert_eq!(r.capability_id, c.capability_id);
             assert_eq!(r.backend_id, c.backend_id);
             assert_eq!(&r.action, action);
-            if c.backend_id == "embree4" {
-                assert!(r.details["active_backend"].contains("Embree"));
-            }
             if let Some(uri) = r.output_uri {
                 let record = s.doc.db.get_by_uri(&uri).expect("reported URI must exist");
                 assert_eq!(r.details["sha256"], asset_db::sha256_hex(&record.payload));

@@ -3,7 +3,7 @@
 //! Mirrors `platform/gpu/shaders/hw_ray_query.wgsl` 1:1 (including instanced scene
 //! transforms, dielectric Beer-Lambert absorption without artificial density scaling,
 //! unbiased rough dielectric NEE, and MIS direct lighting) while running across CPU
-//! worker threads on top of either Intel Embree 4 (`Embree4Accel`) or `StudioBvhAccel`.
+//! worker threads on top of our own `TreeAccel`.
 
 use std::cell::UnsafeCell;
 use std::f32::consts::PI;
@@ -19,7 +19,7 @@ use gpu::compute_rt::{
     RtRenderOutput, RtScene, RtToneMapMode, white_balance_rgb,
 };
 
-use crate::embree_rt::{CpuRtAccel, resolve_hit_triangle};
+use crate::accel::{CpuRtAccel, resolve_hit_triangle};
 
 const INV_PI: f32 = std::f32::consts::FRAC_1_PI;
 const EPS_HIT: f32 = 1e-4;
@@ -388,7 +388,7 @@ fn trace_closest(
     if !has_cutout_mats {
         *rays += 1;
         let hit = accel.intersect_closest(orig, dir, 1e-5, T_MAX_INF)?;
-        let (tri, det_sign) = resolve_hit_triangle(scene, accel, hit);
+        let (tri, det_sign) = resolve_hit_triangle(scene, hit);
         return Some(AccelHitResolved {
             t: hit.t,
             u: hit.u,
@@ -403,7 +403,7 @@ fn trace_closest(
     for _ in 0..16 {
         *rays += 1;
         let hit = accel.intersect_closest(cur_orig, dir, 1e-5, T_MAX_INF)?;
-        let (tri, det_sign) = resolve_hit_triangle(scene, accel, hit);
+        let (tri, det_sign) = resolve_hit_triangle(scene, hit);
         let mat = &scene.materials[tri.material_id as usize];
         if hit_is_opaque(scene, &tri, mat, hit.u, hit.v, cone_radius, rng) {
             return Some(AccelHitResolved {
@@ -456,7 +456,7 @@ fn trace_shadow_transmittance(
         let Some(hit) = accel.intersect_closest(cur_orig, dir, 1e-5, rem_t) else {
             return tr;
         };
-        let (tri, det_sign) = resolve_hit_triangle(scene, accel, hit);
+        let (tri, det_sign) = resolve_hit_triangle(scene, hit);
         let mid = tri.material_id;
         let mat = &scene.materials[mid as usize];
         traveled += hit.t;
@@ -1189,7 +1189,14 @@ struct RowSlice<'a> {
     display: Option<&'a mut [u8]>,
 }
 
-/// Multi-threaded CPU path tracer using any [`CpuRtAccel`] (Embree 4 or [`StudioBvhAccel`]).
+/// About how many rays a picture takes. Most paths end after a few steps, each with a ray to a light.
+#[must_use]
+pub fn rays_expected(params: &gpu::compute_rt::RtRenderParams) -> u64 {
+    let paths = u64::from(params.width) * u64::from(params.height) * u64::from(params.samples_per_dispatch);
+    paths.saturating_mul(1 + 2 * u64::from(params.max_bounces.min(3)))
+}
+
+/// Multi-threaded CPU path tracer using any [`CpuRtAccel`], as our own [`TreeAccel`](crate::tree_accel::TreeAccel).
 pub fn cpu_trace_with_accel(
     scene: &RtScene,
     accel: &dyn CpuRtAccel,

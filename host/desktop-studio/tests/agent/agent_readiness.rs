@@ -276,10 +276,9 @@ fn registered_backends_are_not_sdk_probes() {
     let info = report(&mut server);
     let render = at(&info, &["capabilities", "rendering.invoke_headless"]);
     assert_eq!(render.get("state"), Some(&s("authorized")));
-    let embree = at(render, &["provider_details", "embree4"]);
-    assert_eq!(at(embree, &["sdk", "embree4"]), &s("unknown"));
-    assert_eq!(at(embree, &["sdk", "oidn_cpu"]), &s("unknown"));
-    assert_eq!(embree.get("input"), Some(&s("capability_scene")));
+    let tree = at(render, &["provider_details", "studio_bvh"]);
+    assert_eq!(at(tree, &["sdk", "oidn_cpu"]), &s("unknown"));
+    assert_eq!(tree.get("input"), Some(&s("capability_scene")));
     assert_eq!(
         at(
             &info,
@@ -405,7 +404,6 @@ fn unavailable_sdk_cannot_make_discovery_fail_or_claim_the_backend_works() {
                 "--nocapture",
             ])
             .env(CHILD, "1")
-            .env("FORGE_EMBREE_DIR", root.0.join("missing-embree"))
             .env("FORGE_OCCT_DIR", root.0.join("missing-occt"))
             .env("FORGE_OCCT_BRIDGE_DIR", root.0.join("missing-occt-bridge"))
             .output()
@@ -426,36 +424,13 @@ fn unavailable_sdk_cannot_make_discovery_fail_or_claim_the_backend_works() {
             .contains("OCCT availability unknown")
     );
     let info = report(&mut server);
-    let render = at(&info, &["capabilities", "rendering.invoke_headless"]);
-    assert_eq!(
-        at(render, &["provider_details", "embree4", "sdk", "embree4"]),
-        &s("unknown")
-    );
     assert_eq!(
         at(&info, &["readiness", "studio", "document"]),
         &s("not_initialized")
     );
     assert!(!root.0.join("out").exists());
 
-    // Only explicit execution should attempt to load either missing library.
-    let failed = rpc(
-        &mut server,
-        TOOL_INVOKE,
-        json_obj(vec![
-            ("capability_id", s("rendering.invoke_headless")),
-            ("backend_id", s("embree4")),
-            ("action", s("trace_rt_scene")),
-        ]),
-    )
-    .unwrap_err();
-    assert!(
-        at(&failed, &["message"])
-            .as_str()
-            .unwrap()
-            .contains("Embree"),
-        "{failed:?}"
-    );
-    assert_eq!(server.commands_used(), 0);
+    // Only explicit execution should attempt to load the missing library.
     let failed = rpc(
         &mut server,
         TOOL_RUN_VERB,

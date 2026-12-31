@@ -81,7 +81,7 @@ required_paths = ["sound.dll"]
         self.assertIn("sound", self.packages("windows-x86_64"))
         linux = self.packages("linux-x86_64")
         self.assertNotIn("sound", linux)
-        self.assertIn("embree", linux)
+        self.assertIn("oidn", linux)
 
     def test_a_required_package_must_cover_every_platform(self):
         with self.assertRaisesRegex(native.NativeDepsError, "does not match"):

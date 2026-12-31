@@ -1008,9 +1008,6 @@ fn provider_info(contract: &CapabilityContract, scope: PermissionScope) -> JsonV
         _ => "unknown",
     };
     let mut sdk = Vec::new();
-    if backend == "embree4" {
-        sdk.push(("embree4", label("unknown")));
-    }
     if contract
         .parameters
         .iter()

@@ -107,6 +107,10 @@ opt-level = 2
 
 # What games and their tests spend their time in: 72 tests of worlds take 189 s of processor time with
 # these at opt-level = 1, and 463 s at 0. Assertions and overflow checks stay on.
+[profile.dev.package.path-tracer]
+# Its tests try every triangle for thousands of rays: minutes at opt-level = 0.
+opt-level = 2
+
 [profile.dev.package.numerics]
 opt-level = 1
 [profile.dev.package.foundation]

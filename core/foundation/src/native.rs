@@ -50,12 +50,10 @@ pub enum NativeLib {
     OpenUsd,
     /// Optional Intel Open Image Denoise SDK (`FORGE_OIDN_DIR` / `native_oidn_dir`).
     Oidn,
-    /// Optional Intel Embree ray-tracing SDK (`FORGE_EMBREE_DIR` / `native_embree_dir`).
-    Embree,
 }
 
 impl NativeLib {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 10] = [
         Self::Base,
         Self::Ffmpeg,
         Self::Ocio,
@@ -66,7 +64,6 @@ impl NativeLib {
         Self::UsdFixtures,
         Self::OpenUsd,
         Self::Oidn,
-        Self::Embree,
     ];
 
     #[inline]
@@ -82,7 +79,6 @@ impl NativeLib {
             Self::UsdFixtures => "FORGE_USD_FIXTURES_DIR",
             Self::OpenUsd => "FORGE_OPENUSD_DIR",
             Self::Oidn => "FORGE_OIDN_DIR",
-            Self::Embree => "FORGE_EMBREE_DIR",
         }
     }
 
@@ -99,7 +95,6 @@ impl NativeLib {
             Self::UsdFixtures => "BROADSWORD_USD_FIXTURES_DIR",
             Self::OpenUsd => "BROADSWORD_OPENUSD_DIR",
             Self::Oidn => "BROADSWORD_OIDN_DIR",
-            Self::Embree => "BROADSWORD_EMBREE_DIR",
         }
     }
 
@@ -116,7 +111,6 @@ impl NativeLib {
             Self::UsdFixtures => "native_usd_fixtures_dir",
             Self::OpenUsd => "native_openusd_dir",
             Self::Oidn => "native_oidn_dir",
-            Self::Embree => "native_embree_dir",
         }
     }
 
@@ -134,7 +128,6 @@ impl NativeLib {
             Self::UsdFixtures => "openusd-fixtures",
             Self::OpenUsd => "openusd-26.08",
             Self::Oidn => "oidn-2.5.1",
-            Self::Embree => "embree-4.5.0",
         }
     }
 
@@ -152,7 +145,6 @@ impl NativeLib {
             Self::UsdFixtures => "shared/native/openusd-fixtures",
             Self::OpenUsd => "shared/native/openusd-26.08",
             Self::Oidn => "shared/native/oidn-2.5.1",
-            Self::Embree => "shared/native/embree-4.5.0",
         }
     }
 
@@ -180,7 +172,6 @@ impl NativeLib {
                     "openusd-26.08-linux-x86_64",
                 ],
                 Self::Oidn => &["oidn-2.5.1-linux-x86_64"],
-                Self::Embree => &["embree-4.5.0-linux-x86_64"],
             }
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
