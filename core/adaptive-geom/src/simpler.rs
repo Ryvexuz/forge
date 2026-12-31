@@ -14,17 +14,6 @@ use std::collections::BinaryHeap;
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
-fn tick(name: &str) {
-    use std::cell::Cell;
-    thread_local! {static T: Cell<Option<std::time::Instant>> = const { Cell::new(None) };}
-    let now = std::time::Instant::now();
-    T.with(|t| {
-        if let Some(b) = t.get() {
-            eprint!("{name} {:.1} ", (now - b).as_secs_f64() * 1e3);
-        }
-        t.set(Some(now));
-    });
-}
 
 /// What each thing weighs against how far a surface is from where it was. Found by trying on seventeen models of all kinds,
 /// see `examples/simplify_yardstick`.
@@ -576,7 +565,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             around: Around::default(),
             stuck: Vec::new(),
         };
-        tick("other");
         // Vertices and their places, numbered as the triangles come to them.
         let mut known = vec![NONE; of.positions.len()];
         let mut places: FxHashMap<[u32; 3], u32> =
@@ -609,20 +597,15 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             };
             out.vertex.len()
         ];
-        tick("verts");
         out.fill();
-        tick("fill");
         out.borders();
-        tick("borders");
         out.find_islands();
-        tick("islands");
         let best = in_pieces(count, |range, around, best: &mut Vec<Best>| {
             for a in range {
                 out.see(a, around);
                 best.push(out.find_best(a, around));
             }
         });
-        tick("judge");
         out.best = best.concat();
         let first = (0..).zip(&out.best).filter(|(_, best)| best.to != NONE);
         out.queue.extend(first.map(|(a, best)| key(best.cost, a)));
@@ -1605,7 +1588,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     }
 
     fn version(&mut self) -> Simpler {
-        tick("loop");
         // From here on every place knows at once where it went.
         for a in 0..self.gone.len() {
             if self.gone[a] != NONE {
@@ -1613,7 +1595,6 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             }
         }
         self.strays = self.strays(self.strays);
-        tick("strays");
         let left = self
             .corners
             .as_chunks::<3>()
