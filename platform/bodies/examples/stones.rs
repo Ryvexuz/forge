@@ -1,4 +1,4 @@
-//! `stones [HOW MANY]`: what stones of many corners cost as pieces that are the whole shape, against one
+//! `stones [HOW MANY] [CORNERS …]`: what stones of many corners cost as pieces that are the whole shape, against one
 //! hull that keeps the corners that matter most. A heap of them falls into a yard.
 
 #[path = "../tests/common/mod.rs"]
@@ -18,7 +18,9 @@ use common::{DT, Dice, at, dynamic, heap, v, world};
 fn main() -> Result<(), Box<dyn Error>> {
     let many = std::env::args().nth(1).map_or(Ok(100), |n| n.parse())?;
     println!("corners  as         pieces  to cut, ms   a step, us: best  middle  sinks, mm");
-    for corners in [40, 200, 1000, 4096] {
+    let corners: Result<Vec<usize>, _> = std::env::args().skip(2).map(|n| n.parse()).collect();
+    let corners = Some(corners?).filter(|all| !all.is_empty());
+    for corners in corners.unwrap_or(vec![40, 200, 1000, 4096]) {
         let mut dice = Dice(corners as u64);
         let points: Vec<Vec3> = (0..corners)
             .map(|_| dice.turn().rotate_vec(Vec3::X) * v(0.35, 0.25, 0.3))

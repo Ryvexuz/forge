@@ -55,6 +55,8 @@ struct Build<'a> {
     points: &'a [DVec3],
     edges: Vec<Edge>,
     faces: Vec<Face>,
+    /// Every face that has points outside, and some that had.
+    waiting: Vec<usize>,
     /// A point well inside.
     inside: DVec3,
     /// Less than this above a plane is on it.
@@ -146,6 +148,7 @@ impl<'a> Build<'a> {
             points,
             edges: Vec::new(),
             faces: Vec::new(),
+            waiting: Vec::new(),
             inside: [a, b, c, d].iter().fold(DVec3::ZERO, |m, &i| m + points[i]) * 0.25,
             flat,
             near: 2.0 * flat,
@@ -227,6 +230,9 @@ impl<'a> Build<'a> {
             }
         }
         if best != NOTHING {
+            if self.faces[best].outside.is_empty() {
+                self.waiting.push(best);
+            }
             self.faces[best].outside.push(point);
         }
     }
@@ -238,18 +244,9 @@ impl<'a> Build<'a> {
         let every = if self.most > MOST_HULL { 64 } else { 1 };
         let (mut before, mut since) = (self.clone(), 0);
         loop {
-            let (mut face, mut place, mut far) = (NOTHING, 0, self.near);
-            for (f, one) in self.faces.iter().enumerate() {
-                for (i, &p) in one.outside.iter().enumerate() {
-                    let d = one.distance(self.points[p]);
-                    if d > far {
-                        (face, place, far) = (f, i, d);
-                    }
-                }
-            }
-            if face == NOTHING {
+            let Some((face, place)) = self.next() else {
                 return;
-            }
+            };
             let point = self.faces[face].outside.swap_remove(place);
             if since % every == 0 {
                 before = self.clone();
@@ -266,6 +263,29 @@ impl<'a> Build<'a> {
                 return;
             }
         }
+    }
+
+    /// The face with the point to add next, and its place there: the one farthest outside of all. If all get
+    /// in anyway, it is the farthest of any one face.
+    fn next(&mut self) -> Option<(usize, usize)> {
+        while self.faces[*self.waiting.last()?].outside.is_empty() {
+            self.waiting.pop();
+        }
+        let faces = match self.most {
+            usize::MAX => &self.waiting[self.waiting.len() - 1..],
+            _ => &self.waiting,
+        };
+        let (mut best, mut far) = (None, self.near);
+        for &f in faces {
+            let one = &self.faces[f];
+            for (i, &p) in one.outside.iter().enumerate() {
+                let d = one.distance(self.points[p]);
+                if d > far {
+                    (best, far) = (Some((f, i)), d);
+                }
+            }
+        }
+        best
     }
 
     fn fits(&self) -> bool {

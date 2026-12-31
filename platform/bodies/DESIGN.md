@@ -306,8 +306,11 @@ hull stands in for a barrel or cone, with a corner line where it is lowest: one 
 the slopes under it look.
 
 A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
-that fill it, by planes through its middle, for one body: its outside stays exact, and it costs a step
-more than one hull. Give the mass of the whole to one collider and `Weight::Density(0.0)` to the others.
+that fill it, by planes through its middle, for one body: its outside stays exact. A heap of such
+stones costs far more than one of single hulls: nearly every piece has several of the other stone near
+it. 100 stones of 1,000 corners in 64 pieces each take 14 ms a step, and 0.14 ms as one hull each, which
+then lie up to 25 mm in each other. Give the mass of the whole to one collider and
+`Weight::Density(0.0)` to the others.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 
