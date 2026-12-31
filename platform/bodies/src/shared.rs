@@ -135,13 +135,16 @@ const GRAIN: usize = 32;
 
 /// Does `work` with those of `all` that `which` names, side by side, and `beside` meanwhile. What it says about each goes to `out`, in the order of `which`, whose numbers must rise.
 ///
-/// They lie scattered in memory, so each is asked for some time before its turn. A little later `soon` gets it, to ask for whatever else `work` will look at.
+/// They lie scattered in memory, so the first `lines` of 64 bytes of each are asked for some time before
+/// its turn. A little later `soon` gets it, to ask for whatever else `work` will look at.
+#[allow(clippy::too_many_arguments)]
 pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
     team: &mut Team,
     all: &mut [T],
     which: &[u32],
     out: &mut Vec<R>,
     beside: Option<&mut (dyn FnMut() + Send)>,
+    lines: usize,
     soon: impl Fn(&T) + Sync,
     work: impl Fn(&mut T) -> R + Sync,
 ) {
@@ -149,7 +152,6 @@ pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
     out.resize(which.len(), R::default());
     assert!(which.is_sorted_by(|a, b| a < b), "a number comes twice");
     assert!(which.last().is_none_or(|&i| (i as usize) < all.len()));
-    let lines = size_of::<T>().div_ceil(64);
     let (all, results) = (Shared::new(all), Shared::new(out));
     team.ranges(which.len(), GRAIN, beside, |range| {
         let end = range.end;
@@ -189,6 +191,7 @@ mod tests {
                     &which,
                     &mut out,
                     None,
+                    1,
                     |_| {},
                     |one| {
                         *one += 5000;
@@ -212,6 +215,7 @@ mod tests {
             &[1, 1],
             &mut out,
             None,
+            1,
             |_| {},
             |_| 0,
         );

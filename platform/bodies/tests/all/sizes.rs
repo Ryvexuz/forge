@@ -1,9 +1,14 @@
 //! Grains, dice, coins and ships: what a turn weighs goes with the fifth power of the size, so these
 //! numbers are very small and very large.
 
+use std::sync::Arc;
+
 use crate::common::*;
 use bodies::joint::{Ball, Fixed, Free, Hinge, JointKind, Slider, SwingTwist};
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
+use bodies::shape::Shape;
+use bodies::surface::{Height, Mesh};
+use bodies::tuning::SURFACE_REST;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 
 /// Edge in metres and mass in kilograms.
@@ -19,7 +24,7 @@ const THINGS: [(f32, f32); 9] = [
     (200.0, 1e11),
 ];
 
-fn weighing(shape: bodies::shape::Shape, mass: f32) -> NewCollider {
+fn weighing(shape: Shape, mass: f32) -> NewCollider {
     NewCollider {
         weight: Weight::Mass(mass),
         ..NewCollider::new(shape)
@@ -144,4 +149,124 @@ fn joints_hold_things_of_any_size() {
             }
         }
     }
+}
+
+/// Under a tower or a heap of dice, with its top at zero.
+fn table(world: &mut World, kind: usize) {
+    const CELLS: usize = 20;
+    let (at_y, shape) = match kind {
+        0 => (-0.5, cube(v(1.0, 0.5, 1.0))),
+        1 => {
+            let corner = |i: usize| {
+                let (x, z) = (i % (CELLS + 1), i / (CELLS + 1));
+                v(0.1 * x as f32 - 1.0, 0.0, 0.1 * z as f32 - 1.0)
+            };
+            let corners: Vec<Vec3> = (0..(CELLS + 1) * (CELLS + 1)).map(corner).collect();
+            let triangles: Vec<[u32; 3]> = (0..CELLS * CELLS)
+                .flat_map(|i| {
+                    let a = (i / CELLS * (CELLS + 1) + i % CELLS) as u32;
+                    let c = a + CELLS as u32 + 1;
+                    [[a, c, a + 1], [c + 1, a + 1, c]]
+                })
+                .collect();
+            let mesh = Arc::new(Mesh::new(&corners, &triangles).unwrap());
+            let scale = Vec3::ONE;
+            (0.0, Shape::Mesh { mesh, scale })
+        }
+        _ => {
+            let heights = [0.0; (CELLS + 1) * (CELLS + 1)];
+            let flat = Height::new(&heights, CELLS + 1, v(2.0, 1.0, 2.0)).unwrap();
+            (0.0, Shape::Height(Arc::new(flat)))
+        }
+    };
+    let stands = NewBody {
+        pose: at(0.0, at_y, 0.0),
+        ..NewBody::default()
+    };
+    add(world, &stands, shape);
+}
+
+/// Ten dice on each other, none quite above the next. Box3D and Rapier drop all up to 20 mm, with four substeps
+/// and, but for some of 20 mm in Rapier, with eight. Ours of 5 and 10 mm fall with four too: contacts can only
+/// be as firm as the substeps are short.
+#[test]
+fn towers_of_dice_stand() {
+    for (size, substeps) in [(0.005, 8), (0.01, 8), (0.016, 4), (0.02, 4), (0.05, 4)] {
+        for (mass, kind, start) in each_table() {
+            let config = Config {
+                substeps,
+                ..Config::default()
+            };
+            let mut world = World::new(config).unwrap();
+            table(&mut world, kind);
+            let mut dice = Dice(start);
+            // Things rest a little above triangles.
+            let up = if kind == 0 { 0.0 } else { SURFACE_REST };
+            let foot = v(0.03 * dice.side(), up, 0.03 * dice.side());
+            let shape = cube(Vec3::splat(0.5 * size));
+            let all: Vec<_> = (0..10)
+                .map(|i| {
+                    let off = v(
+                        0.03 * dice.side(),
+                        0.5 + 1.01 * i as f32,
+                        0.03 * dice.side(),
+                    );
+                    let turn = quat_from_axis_angle(Vec3::Y, 0.04 * dice.side());
+                    let pose = Pose::new(foot + off * size, turn);
+                    let body = world.add_body(&dynamic(pose)).unwrap();
+                    world
+                        .add_collider(body, &weighing(shape.clone(), mass))
+                        .unwrap();
+                    (body, pose.at)
+                })
+                .collect();
+            steps(&mut world, 120);
+            let name = format!("{size} m, {mass} kg, table {kind}, start {start}");
+            assert!(world.awake().next().is_none(), "{name} never rests");
+            for (body, was) in all {
+                let off = world.body(body).unwrap().pose.at.distance(was) / size;
+                assert!(off < 0.8, "{name}: moved {off} of its width");
+            }
+        }
+    }
+}
+
+#[test]
+fn heaps_of_dice_rest_on_what_they_fall_on() {
+    for size in [0.005, 0.01, 0.016, 0.02, 0.05] {
+        for (mass, kind, start) in each_table() {
+            let mut world = world();
+            table(&mut world, kind);
+            let mut dice = Dice(start);
+            let shape = cube(Vec3::splat(0.5 * size));
+            let all: Vec<_> = (0..30)
+                .map(|i| {
+                    let (x, z) = ((i % 3) as f32 - 1.0, (i / 3 % 3) as f32 - 1.0);
+                    let (x, z) = (1.6 * x + 0.2 * dice.side(), 1.6 * z + 0.2 * dice.side());
+                    let place = v(x, 1.0 + 1.7 * (i / 9) as f32, z) * size;
+                    let body = world
+                        .add_body(&dynamic(Pose::new(place, dice.turn())))
+                        .unwrap();
+                    world
+                        .add_collider(body, &weighing(shape.clone(), mass))
+                        .unwrap();
+                    body
+                })
+                .collect();
+            steps(&mut world, 300);
+            let name = format!("{size} m, {mass} kg, table {kind}, start {start}");
+            assert!(world.awake().next().is_none(), "{name} never rests");
+            for body in all {
+                let up = height(&world, body) / size;
+                assert!(up > 0.4, "{name}: {up} of its width above the table");
+            }
+        }
+    }
+}
+
+/// Masses, tables and starts.
+fn each_table() -> impl Iterator<Item = (f32, usize, u64)> {
+    let masses = [0.001, 0.1].into_iter();
+    masses
+        .flat_map(|mass| (0..3).flat_map(move |kind| (1..3).map(move |start| (mass, kind, start))))
 }

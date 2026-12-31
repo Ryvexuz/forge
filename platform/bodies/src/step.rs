@@ -56,6 +56,8 @@ pub struct Step {
     /// Contacts between two that can be pushed, and with something that cannot.
     pub contact: Soft,
     pub fixed: Soft,
+    /// Contacts of something [`crate::tuning::SMALL`]: as stiff as the substeps can follow.
+    pub small: Soft,
     /// What keeps the ends of a joint together.
     pub joint: Soft,
     /// Fastest that an overlap is pushed apart, in metres per second.
@@ -82,6 +84,7 @@ impl Step {
             gravity,
             contact: Soft::new(hertz, 10.0, h),
             fixed: Soft::new(2.0 * hertz, 5.0, h),
+            small: Soft::new(0.25 * per_h, 5.0, h),
             joint: Soft::new(joint_hertz, 3.0, h),
             part_speed: 3.0,
             most_speed: MOST_SPEED,

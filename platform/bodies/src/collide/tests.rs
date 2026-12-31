@@ -466,6 +466,49 @@ fn a_capsule_lies_on_two_points_and_stands_on_one() {
     assert!(out.normal.approx_eq(Vec3::Y, 1e-6));
 }
 
+/// With only the closest place the point jumped from one end to the other as two shins in a heap tipped by
+/// a degree, and they never came to rest.
+#[test]
+fn capsules_side_by_side_are_held_at_both_ends() {
+    let one = capsule(0.15, 0.05);
+    let ends = |out: &LocalManifold| {
+        let mut along: Vec<f32> = out.points().iter().map(|p| p.at.x).collect();
+        along.sort_by(f32::total_cmp);
+        along
+    };
+    for degrees in [-6.0, -4.0, -1.0, 0.0, 1.0, 4.0, 6.0f32] {
+        // One end comes nearer and the other one goes away.
+        let tips = Pose::new(Vec3::Y * 0.098, about(Vec3::Z, degrees));
+        let out = touch(&one, &one, &tips);
+        assert_eq!(out.count, 2, "{degrees}");
+        assert!(ends(&out)[0] < -0.14 && ends(&out)[1] > 0.14, "{degrees}");
+        // They cross over each other, so they are closest in the middle.
+        let crosses = Pose::new(Vec3::Y * 0.098, about(Vec3::Y, degrees));
+        let out = touch(&one, &one, &crosses);
+        assert!(out.normal.y > 0.999, "{degrees}");
+        assert!(
+            (best_gap(&one, &one, &crosses) - least(&out)).abs() < 6e-4,
+            "{degrees}"
+        );
+        assert!(
+            ends(&out)[0] < -0.14 && *ends(&out).last().unwrap() > 0.14,
+            "{degrees}"
+        );
+    }
+    let cross = touch(
+        &one,
+        &one,
+        &Pose::new(Vec3::Y * 0.098, about(Vec3::Y, 30.0)),
+    );
+    assert_eq!(cross.count, 1);
+}
+
+fn least(out: &LocalManifold) -> f32 {
+    out.points()
+        .iter()
+        .fold(f32::MAX, |least, p| least.min(p.gap))
+}
+
 /// The cached way must give what the whole search gives, or something as good.
 #[test]
 fn what_is_remembered_does_not_change_the_answer_much() {
@@ -619,6 +662,7 @@ fn features_stay_while_a_box_slides_and_turns_over_another() {
                     a: 0,
                     b: 2,
                     gap: -0.001,
+                    lowest: 0.0,
                 };
             }
             convex(&ground, &b, &pose, &mut cache, &mut out);

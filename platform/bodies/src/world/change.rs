@@ -552,6 +552,8 @@ impl World {
         }
         let shapes = weighed.iter().map(|&c| &self.colliders[c as usize].shape);
         body.axle = Axle::of(shapes, body.local_centre);
+        body.flags &= !(flag::HAS_AXLE | flag::LEANS);
+        body.flags |= body.axle.flags();
         let may_turn = body.flags & TURNS != TURNS;
         body.local_inverse_inertia = if may_turn {
             invert_or_zero(&body.local_inertia)
@@ -562,6 +564,8 @@ impl World {
         let turns = body.local_inverse_inertia != Mat3::ZERO;
         let tumbles = turns && uneven(&body.local_inertia);
         set(&mut body.flags, flag::GYROSCOPIC, tumbles);
+        let small = body.outer > 0.0 && body.outer <= crate::tuning::SMALL;
+        set(&mut body.flags, flag::SMALL, small);
         let old = std::mem::replace(&mut body.centre, body.pose.point(body.local_centre));
         body.last_centre = body.centre;
         if had_mass {

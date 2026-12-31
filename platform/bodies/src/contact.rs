@@ -17,7 +17,8 @@ pub mod flag {
     pub const SURFACE: u32 = 1 << 5;
     /// `then` and `turns` say where the bodies were when the points were found.
     pub const KNOWN: u32 = 1 << 6;
-    /// This step uses the points of an earlier one, so only their gaps are new.
+    /// This step uses the points of an earlier one, so only their gaps are new: see
+    /// [`crate::refresh::follow`]. With several threads the solver finds those, and until then the old ones are there.
     pub const RECYCLED: u32 = 1 << 7;
     /// One of the bodies cannot be pushed.
     pub const FIXED: u32 = 1 << 8;
@@ -28,9 +29,9 @@ pub mod flag {
 }
 
 /// Contacts are many and lie scattered, so what is needed together shares lines of the cache: the
-/// first has what the solver reads once, the second where the bodies were, the third what is needed
-/// when points are found anew, and the last three are the [`Manifold`]. The order below is the one in
-/// memory.
+/// first two have what the solver reads once and where the bodies were, the third what is needed when points are
+/// found anew, and the last three are the [`Manifold`]. The order below is the one in memory. As long as a contact is
+/// kept, nobody but the solver looks at more than the first two, and it writes only the last two.
 #[derive(Debug, Clone, PartialEq)]
 #[repr(C, align(64))]
 pub struct Contact {
@@ -48,14 +49,18 @@ pub struct Contact {
     /// Instead of `manifold` and `cache`, if the first shape is a surface.
     pub surface: Option<Box<SurfaceContact>>,
     pub place: u32,
+    /// What [`crate::solver::brief`] says of it.
+    pub brief: u32,
     /// The second body in the first when the points were found, and how both were turned.
     pub then: Pose,
     pub turns: [Quat; 2],
-    /// Its place in the `contacts` of its bodies.
-    pub in_body: [u32; 2],
+    /// So that the next line begins with what comes next.
+    pub spare: u32,
     pub cache: Cache,
     /// See [`flag::RESTED`]. Newton seconds of a step, on the second body.
     pub rested: Vec3,
+    /// Its place in the `contacts` of its bodies.
+    pub in_body: [u32; 2],
     /// Of two convex shapes. `count` is zero when they do not touch.
     pub manifold: Manifold,
 }

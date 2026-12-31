@@ -8,7 +8,7 @@ use super::*;
 use crate::axle::Axle;
 use crate::contact::flag as contact;
 use crate::hidden::{self, Around};
-use crate::refresh::refresh;
+use crate::refresh::{follow, refresh};
 use crate::shared::{each_of, fetch};
 use crate::solver::{self, Solving};
 use crate::step::Step;
@@ -115,6 +115,13 @@ impl Clock {
     }
 }
 
+/// Whether the solver finds the new gaps of the contacts that are kept, and not [`World::collide`]. What one
+/// thread writes another has to fetch, so with several it is quicker if only the one that needs them does. One
+/// alone would only read the same contact twice.
+fn solver_follows(team: &Team) -> bool {
+    team.size() > 1
+}
+
 impl World {
     /// The same for the parts of `solve`.
     pub fn solver_times(&self) -> &solver::Times {
@@ -159,6 +166,7 @@ impl World {
         let briefs = scratch.changed.iter().map(|seen| seen.brief);
         let briefs = scratch.contacts.iter().copied().zip(briefs);
         scratch.solver.tell(self.contacts.len(), briefs);
+        let gaps_are_old = solver_follows(team);
         solver::solve(Solving {
             step: &step,
             team,
@@ -168,6 +176,7 @@ impl World {
             contacts: &mut self.contacts,
             joints: &mut self.joints,
             graph: &self.graph,
+            gaps_are_old,
             scratch: &mut scratch.solver,
         });
         self.arrive();
@@ -196,6 +205,7 @@ impl World {
         scratch.contacts.extend(self.awake_contacts.iter());
         let (colliders, bodies) = (&self.colliders, &self.bodies);
         let substeps = self.config.substeps;
+        let follow_now = !solver_follows(team);
         // Nobody looks at the trees before the step is nearly over.
         self.broad.renew(|build| {
             each_of(
@@ -204,7 +214,12 @@ impl World {
                 &scratch.contacts,
                 &mut scratch.changed,
                 Some(build),
+                2,
                 |one| {
+                    if one.flags & contact::RECYCLED == 0 {
+                        // It moves, so most likely its points are looked for again.
+                        fetch(one, 2..5);
+                    }
                     for body in one.bodies {
                         fetch(&bodies[body as usize], 0..1);
                     }
@@ -214,6 +229,12 @@ impl World {
                     let owners = one.bodies.map(|b| &bodies[b as usize]);
                     let mut changed = roused(one, owners, substeps);
                     refresh(one, pair, owners, dt);
+                    if follow_now && one.flags & contact::RECYCLED != 0 {
+                        follow(one, owners);
+                    }
+                    if one.flags & contact::RECYCLED == 0 {
+                        one.brief = solver::brief(one);
+                    }
                     if one.flags & (contact::BEGAN | contact::ENDED | contact::APART) != 0 {
                         changed |= NEWS;
                     }
@@ -222,7 +243,7 @@ impl World {
                         changed |= HOLDS;
                     }
                     Seen {
-                        brief: solver::brief(one),
+                        brief: one.brief,
                         changed,
                     }
                 },
@@ -285,6 +306,7 @@ impl World {
             &self.awake,
             &mut scratch.bodies,
             None,
+            size_of::<Body>() / 64,
             |_| {},
             |body| {
                 (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
@@ -404,6 +426,7 @@ impl World {
             &scratch.left,
             &mut scratch.boxes,
             None,
+            size_of::<Collider>().div_ceil(64),
             |collider| {
                 fetch(&bodies[collider.body as usize], 0..1);
             },

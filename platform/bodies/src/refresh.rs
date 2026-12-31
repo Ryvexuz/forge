@@ -36,30 +36,33 @@ const STUCK: f32 = 0.1;
 /// contacts can be done at once.
 pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2], dt: f32) {
     let was_touching = contact.is_touching();
-    contact.flags &= !(flag::BEGAN | flag::ENDED | flag::APART | flag::RECYCLED);
+    let known = contact.flags;
+    let old = known & !(flag::BEGAN | flag::ENDED | flag::APART | flag::RECYCLED);
 
     // They overlap for as long as nobody gives one of them another box.
     if (bodies[0].flags | bodies[1].flags) & body_flag::NEW_BOX != 0
         && !colliders[0].fat.overlaps(colliders[1].fat)
     {
-        contact.flags &= !(flag::TOUCHING | flag::KNOWN);
+        contact.flags = old & !(flag::TOUCHING | flag::KNOWN);
         contact.flags |= flag::APART | if was_touching { flag::ENDED } else { 0 };
         clear(contact);
         return;
     }
     let poses = bodies.map(|b| b.pose);
     let b_in_a = poses[0].seen(&poses[1]);
-    // Most contacts are kept, and those should need no more memory than they must.
-    if contact.flags & flag::KNOWN == 0 {
+    // Most contacts are kept, and those should need no more memory than they must: two lines of the
+    // contact and one of each body. What is written here has to be fetched by whoever solves it.
+    let rocks = if old & flag::KNOWN == 0 {
         // The solver knows where a ball touches as its body leans, and with points from later it would
         // stop swinging too soon.
-        let rocks = (0..2).any(|i| colliders[i].shape.rocks() && bodies[i].axle != Axle::OnBalls);
-        contact.flags &= !flag::ROCKS;
-        contact.flags |= if rocks { flag::ROCKS } else { 0 };
-    }
+        (0..2).any(|i| colliders[i].shape.rocks() && bodies[i].axle != Axle::OnBalls)
+    } else {
+        old & flag::ROCKS != 0
+    };
+    let old = old & !flag::ROCKS | if rocks { flag::ROCKS } else { 0 };
     // Where a limb goes is up to its joints as well.
     let free = || bodies.iter().all(|b| b.joints.is_empty());
-    let rocks = contact.flags & flag::ROCKS != 0 && free();
+    let rocks = rocks && free();
     let pressed = if rocks {
         pressed(contact, bodies, dt)
     } else {
@@ -70,12 +73,14 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     } else {
         leans(bodies) && free()
     } && speed(bodies) > ROLLS;
-    if contact.flags & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
-        contact.flags |= flag::RECYCLED;
-        follow(contact, bodies);
+    if old & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
+        if known != old | flag::RECYCLED {
+            contact.flags = old | flag::RECYCLED;
+        }
         return;
     }
 
+    contact.flags = old;
     contact.then = b_in_a;
     contact.turns = poses.map(|p| p.turn);
     contact.flags |= flag::KNOWN;
@@ -218,9 +223,13 @@ fn dot(a: Quat, b: Quat) -> f32 {
     a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z
 }
 
-/// The points stay where they are on both bodies, and only how far apart they are is new. That is
-/// what the solver does within a step too, so a pile that has come to rest gets no news to react to.
-fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
+/// The new gaps of a contact with [`flag::RECYCLED`]. The points stay where they are on both bodies, and only
+/// how far apart they are is new. That is what the solver does within a step too, so a pile that has come
+/// to rest gets no news to react to.
+///
+/// With several threads the solver does this as it reads the points. Done twice it changes nothing.
+/// As Box3D's `b3PrepareRecycledContact` (MIT, © Erin Catto).
+pub(crate) fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
     if contact.manifolds().is_empty() {
         return;
     }
@@ -259,9 +268,7 @@ fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
 /// weight goes to the side of where it touches. With points from some steps ago the ground pushes it back
 /// too late, and it swings higher and higher however short the steps are.
 fn leans(bodies: [&Body; 2]) -> bool {
-    bodies
-        .iter()
-        .any(|b| matches!(b.axle, Axle::Balls(_) | Axle::OnBalls))
+    bodies.iter().any(|b| b.flags & body_flag::LEANS != 0)
 }
 
 /// The fastest that any place of one can run past the other.
@@ -276,6 +283,9 @@ fn speed(bodies: [&Body; 2]) -> f32 {
 /// What `turn` does to the places where a body touches that was turned like `was` before. What is round
 /// touches right below its axle however it turns about that, so for it only what turns the axle counts.
 fn takes(body: &Body, was: Quat, turn: Quat) -> Quat {
+    if body.kind != Kind::Static && body.flags & body_flag::HAS_AXLE == 0 {
+        return turn;
+    }
     match (body.kind, body.axle) {
         (Kind::Static, _) | (_, Axle::Ball) => Quat::IDENTITY,
         (_, Axle::Round(_) | Axle::Balls(_)) => {

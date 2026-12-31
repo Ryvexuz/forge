@@ -67,6 +67,10 @@ pub const SLOW: f32 = 8.0;
 pub const REST_LOAD: f32 = 0.5;
 /// How many contacts away from what is hit or pushed others get up in the same step.
 pub const REST_REACH: usize = 8;
+/// What reaches no farther than this from its centre is held as firmly as the substeps can follow. Gravity
+/// presses a contact in by the same length whatever lies on it, and a tower of ten dice that are pressed
+/// into each other by a tenth of their size bends and falls like a column that is too thin.
+pub const SMALL: f32 = 0.05;
 /// Two edges count as parallel below this part of their lengths' product.
 pub const PARALLEL_EDGES: f32 = 0.005;
 /// Points between two shapes that touch face to face.
