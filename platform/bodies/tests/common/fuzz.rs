@@ -22,6 +22,16 @@ use bodies::round::Round;
 use bodies::shape::{Capsule, Shape, Sphere};
 use bodies::surface::{Height, Mesh};
 use bodies::world::{Config, JointId, NewBody, NewCollider, NewJoint, Weight, World};
+use threads::Pool;
+
+/// What became of a world.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Played {
+    /// In metres per second.
+    pub fastest: f32,
+    /// Every bit of where all bodies were after each step and how they moved, in one number.
+    pub sum: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -358,7 +368,7 @@ struct Play {
 ///
 /// # Panics
 /// If something is wrong with it.
-pub fn play(seed: u64, steps: usize, mode: Mode) -> f32 {
+pub fn play(seed: u64, steps: usize, mode: Mode, pool: Pool) -> Played {
     let mut any = Any {
         state: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
         odd: None,
@@ -373,6 +383,7 @@ pub fn play(seed: u64, steps: usize, mode: Mode) -> f32 {
         sleep: !any.once_in(6),
         rest_alone: !any.once_in(4),
         sweep: !any.once_in(6),
+        pool,
         ..Config::default()
     };
     let middle = match mode {
@@ -400,7 +411,10 @@ pub fn play(seed: u64, steps: usize, mode: Mode) -> f32 {
         colliders: Vec::new(),
         told: BTreeSet::new(),
     };
-    let mut fastest = 0.0f32;
+    let mut played = Played {
+        fastest: 0.0,
+        sum: 0,
+    };
     for step in 0..steps {
         for _ in 0..play.any.below(5) {
             play.do_something(step);
@@ -413,9 +427,17 @@ pub fn play(seed: u64, steps: usize, mode: Mode) -> f32 {
             }
         }
         play.world.step(dt).unwrap();
-        fastest = fastest.max(play.look());
+        played.fastest = played.fastest.max(play.look());
+        for (_, body) in play.world.bodies() {
+            let turn = body.pose.turn.to_xyzw();
+            let all = [body.pose.at, body.velocity, body.spin].map(Vec3::to_array);
+            for number in all.iter().flatten().chain(&turn) {
+                played.sum =
+                    (played.sum ^ u64::from(number.to_bits())).wrapping_mul(0x0100_0000_01b3);
+            }
+        }
     }
-    fastest
+    played
 }
 
 impl Play {

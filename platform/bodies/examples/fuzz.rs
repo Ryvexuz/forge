@@ -23,10 +23,13 @@ fn main() {
         }
         let all = pool.each(worlds, |i| {
             let seed = (first + i) as u64;
-            catch_unwind(|| play(seed, steps, mode)).map_err(|_| seed)
+            catch_unwind(|| play(seed, steps, mode, Pool::one())).map_err(|_| seed)
         });
         let bad: Vec<u64> = all.iter().filter_map(|one| one.err()).collect();
-        let fastest = all.iter().flatten().fold(0.0f32, |most, &v| most.max(v));
+        let fastest = all
+            .iter()
+            .flatten()
+            .fold(0.0f32, |most, one| most.max(one.fastest));
         println!("{name}: {worlds} worlds, wrong with seeds {bad:?}, fastest {fastest} m/s");
         wrong += bad.len();
     }
