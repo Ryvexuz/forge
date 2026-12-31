@@ -243,8 +243,10 @@ clock of this computer jumps between two speeds, which changes all of them alike
 | Many rays, each, 1 thread (µs) | 0.60, 0.60 | | |
 | Many rays, each, 6 threads (µs) | 0.13, 0.13 | | |
 | Ray onto a mesh (µs) | 0.57, 0.68 | 0.78, 0.80 | 1.36, 1.38 |
-| New pairs of 10,000 that move, 1 thread (ms) | 1.51, 1.74 | 1.36, 1.61 | 3.82, 4.71 |
-| New pairs, 6 threads (ms) | 0.54, 0.69 | 0.94, 1.05 | 1.76, 2.47 |
+| New pairs of 10,000 that move, 1 thread (ms) | 0.95, 1.25 | 0.82, 1.19 | |
+| New pairs, 6 threads (ms) | 0.37, 0.51 | 0.21, 0.28 | |
+| Trees after that, on one thread beside the contacts (ms) | 0.49, 0.51 | 0.55, 0.59 | |
+| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.56, 1.80 | 1.36, 1.61 | 3.80, 4.71 |
 | Distance of two shapes, again (ns) | 83, 84 | 101, 101 | 340, 340 |
 | Distance, never asked before (ns) | 156, 157 | 159, 159 | |
 | Two boxes, again and new (ns) | 93, 93 and 191, 193 | 135, 136 and 243, 247 | 256, 261 |
