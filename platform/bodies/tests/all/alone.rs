@@ -2,8 +2,9 @@
 
 use crate::common::*;
 use bodies::body::{BodyId, Kind};
+use bodies::joint::{Fixed, JointKind};
 use bodies::math::Vec3;
-use bodies::world::{Config, World};
+use bodies::world::{Config, NewJoint, World};
 
 fn world_of(rest_alone: bool) -> World {
     let config = Config {
@@ -160,5 +161,46 @@ fn a_hit_goes_through_a_sleeping_row() {
             (a - b).abs() < 0.3,
             "{alone:.2?} alone, {together:.2?} together"
         );
+    }
+}
+
+/// The first took the second along over their new joint, but not the island of the second.
+#[test]
+fn two_that_sleep_can_be_joined() {
+    for start in 0..12 {
+        let (alone, turned, heap) = (start % 2 == 0, start / 2 % 2 == 0, start / 4);
+        let mut world = world_of(alone);
+        floor(&mut world);
+        let mut tower = |x: f32, count: usize| {
+            let box_ = |i| dynamic(at(x, 0.5 + i as f32, 0.013 * start as f32));
+            let tower = (0..count).map(|i| add(&mut world, &box_(i), cube(Vec3::splat(0.5))).0);
+            tower.collect::<Vec<_>>()
+        };
+        let mut two = [tower(-1.0, 1 + heap), tower(1.0, 3 - heap)];
+        steps(&mut world, 240);
+        let all: Vec<_> = two.iter().flatten().copied().collect();
+        assert!(all.iter().all(|&id| !awake(&world, id)), "start {start}");
+        if turned {
+            two.reverse();
+        }
+        let [a, b] = [two[0][0], two[1][0]];
+        let side = if turned { -1.0 } else { 1.0 };
+        let frames = [at(side, 0.0, 0.0), at(-side, 0.0, 0.0)];
+        let kind = JointKind::Fixed(Fixed::new());
+        let joint = world.add_joint(&NewJoint::new(Some(a), b, frames, kind));
+        joint.expect("a joint");
+        world.check();
+        assert!(awake(&world, a) && awake(&world, b), "start {start}");
+        for _ in 0..240 {
+            steps(&mut world, 1);
+            world.check();
+        }
+        assert!(all.iter().all(|&id| !awake(&world, id)), "start {start}");
+        // The joint holds.
+        world.set_velocity(a, v(0.0, 3.0, 2.0), Vec3::ZERO).unwrap();
+        steps(&mut world, 30);
+        let [one, other] = [a, b].map(|id| world.body(id).expect("a body").pose);
+        let off = one.point(v(side, 0.0, 0.0)) - other.point(v(-side, 0.0, 0.0));
+        assert!(off.length() < 0.01, "start {start}: {off:?}");
     }
 }

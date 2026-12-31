@@ -80,7 +80,7 @@ impl std::fmt::Debug for ReadyShape {
         let kind = match self.0.0[0].solid {
             Solid::Sphere(_) => "ball",
             Solid::Capsule(_) => "capsule",
-            Solid::Hull(_) => "hull",
+            Solid::Hull(_) | Solid::Large(_) => "hull",
             Solid::Round(_) => "cylinder",
             Solid::Mesh { .. } | Solid::Height(_) => "surface",
         };
@@ -260,6 +260,10 @@ pub(crate) fn moved(solid: &Solid, to: &Pose) -> Result<Solid, Error> {
             let hull = hull.scaled(Vec3::ONE, to).map_err(unusable)?;
             Solid::Hull(hull.into())
         }
+        Solid::Large(hull) => {
+            let hull = hull.scaled(Vec3::ONE, to).map_err(unusable)?;
+            Solid::Large(hull.into())
+        }
         Solid::Round(round) => {
             let pose = to.then(&round.pose);
             let round = Round::new(round.bottom, round.top, round.half_height, pose);
@@ -338,5 +342,28 @@ mod tests {
         assert!(halves.centre.approx_eq(Vec3::new(3.0, 1.0, 0.0), 1e-5));
         let turned = bodies::math::outside(turn, &whole.inertia);
         assert!(halves.inertia.approx_eq(turned, 1e-5));
+    }
+
+    /// A hull of many corners that is put somewhere else keeps them all.
+    #[test]
+    fn a_large_hull_stays_large_where_it_is_put() {
+        let corners: Vec<Vec3> = (0..1000)
+            .map(|i| {
+                let (up, around) = (1.0 - (i as f32 + 0.5) / 500.0, 2.399_963 * i as f32);
+                let wide = (1.0 - up * up).sqrt();
+                Vec3::new(wide * around.cos(), up, wide * around.sin())
+            })
+            .collect();
+        let solid = Solid::hull(&corners).unwrap();
+        let turn = bodies::math::quat_from_axis_angle(Vec3::Z, 0.7);
+        let to = Pose::new(Vec3::new(3.0, 1.0, -2.0), turn);
+        let (Solid::Large(before), Solid::Large(after)) = (&solid, &moved(&solid, &to).unwrap())
+        else {
+            panic!("both are large");
+        };
+        assert_eq!(before.corners.len(), 1000);
+        assert_eq!(before.planes.len(), after.planes.len());
+        let there: Vec<Vec3> = before.corners.iter().map(|&p| to.point(p)).collect();
+        assert_eq!(there, after.corners);
     }
 }

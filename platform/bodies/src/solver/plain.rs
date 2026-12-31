@@ -63,7 +63,7 @@ struct Touch {
 struct Pair {
     /// Of what is round, where its axle was when the step began: then its arms do not turn about that.
     axles: [Option<Vec3>; 2],
-    /// How much of an arm stays upright then, see [`super::many::Tumble::core`]: along the normal, so it is
+    /// How much of an arm stays upright however they turn, see [`super::many::Tumble::core`]: along the normal, so it is
     /// less than zero for the second.
     cores: [f32; 2],
     dt: f32,
@@ -150,12 +150,10 @@ impl Both {
     /// Where the two bodies have taken the ends of these arms, from where each centre was.
     fn went(&self, pair: &Pair, normal: Vec3, arms: [Vec3; 2]) -> [Vec3; 2] {
         let went = |i: usize, state: &State, arm: Vec3| {
+            let arm = arm - normal * pair.cores[i];
             let turned = match pair.axles[i] {
                 None => state.turn().rotate_vec(arm) - arm,
-                Some(axle) => {
-                    let arm = arm - normal * pair.cores[i];
-                    swung(axle, state.turn().rotate_vec(axle) - axle, arm)
-                }
+                Some(axle) => swung(axle, state.turn().rotate_vec(axle) - axle, arm),
             };
             state.moved + turned
         };
@@ -177,6 +175,12 @@ pub(super) fn swung(axle: Vec3, by: Vec3, arm: Vec3) -> Vec3 {
     let sq = by.length_sq();
     let bent = (along + more) * (sq / (4.0 - sq).max(LEAST_TURNED));
     by * (along - more) - axle * (2.0 * more) - (axle * 2.0 + by) * bent
+}
+
+/// How an arm changes with a turn by so much, which is little.
+fn turned_by(by: Vec3, arm: Vec3) -> Vec3 {
+    let there = arm + by.cross(arm);
+    there * (arm.length_sq() * one_over(there.length_sq())).sqrt() - arm
 }
 
 fn one_over(v: f32) -> f32 {
@@ -206,7 +210,10 @@ impl Plain {
                 let round = weights[i].flags & flag::ROUND != 0;
                 round.then(|| bodies.tumbles[states[i] as usize].axle)
             });
-            let core = |i: usize| axles[i].map_or(0.0, |_| bodies.tumbles[states[i] as usize].core);
+            let core = |i: usize| match weights[i].flags & (flag::ROUND | flag::ON_BALLS) {
+                0 => 0.0,
+                _ => bodies.tumbles[states[i] as usize].core,
+            };
             let mut pair = Pair {
                 axles,
                 cores: [core(0), -core(1)],
@@ -653,13 +660,19 @@ fn shorter(v: Vec3, most: f32) -> Vec3 {
 fn halfway(pair: &Pair, both: &Both, normal: Vec3, arms: [Vec3; 2]) -> Vec3 {
     let mut far = Vec3::ZERO;
     for (i, state) in [&both.a, &both.b].into_iter().enumerate() {
-        if let Some(axle) = pair.axles[i]
-            && pair.masses[1 - i] == 0.0
-            && state.flags & flag::JOINTED == 0
-        {
-            let there = axle + state.spin.cross(axle) * (0.5 * pair.dt);
+        if pair.masses[1 - i] != 0.0 || state.flags & flag::JOINTED != 0 {
+            continue;
+        }
+        let (by, arm) = (
+            state.spin * (0.5 * pair.dt),
+            arms[i] - normal * pair.cores[i],
+        );
+        if let Some(axle) = pair.axles[i] {
+            let there = axle + by.cross(axle);
             let there = there * one_over(there.length());
-            far += swung(axle, there - axle, arms[i] - normal * pair.cores[i]);
+            far += swung(axle, there - axle, arm);
+        } else if state.flags & flag::ON_BALLS != 0 {
+            far += turned_by(by, arm);
         }
     }
     far

@@ -2,7 +2,7 @@
 //! balls, wheels and barrels may spin as fast as they like: it is no way that somebody has to sweep,
 //! and the point on which they roll stays right below them.
 
-use crate::hull::Hull;
+use crate::hull::Plane;
 use crate::math::{Quat, Vec3};
 use crate::shape::Shape;
 
@@ -18,6 +18,9 @@ pub enum Axle {
     /// not in the middle. What is between the line and the ground stays upright however the line
     /// swings, while a barrel leans over an edge.
     Balls(Way),
+    /// Round about nothing, but it touches the ground with balls, as a capsule does whose weight is not on its
+    /// line. What is between the middle of a ball and the ground stays upright however the body turns.
+    OnBalls,
     /// A hull with so many sides that it is nearly round. While it turns slowly it still has sides to
     /// lie on.
     Sides(Way),
@@ -84,7 +87,14 @@ enum Of {
 impl Axle {
     /// What all of these shapes are round about, if they have one line in common and it goes through
     /// `centre`.
-    pub fn of<'a>(shapes: impl Iterator<Item = &'a Shape>, centre: Vec3) -> Self {
+    pub fn of<'a>(shapes: impl Iterator<Item = &'a Shape> + Clone, centre: Vec3) -> Self {
+        match Self::round(shapes.clone(), centre) {
+            Self::None if on_balls(shapes) => Self::OnBalls,
+            axle => axle,
+        }
+    }
+
+    fn round<'a>(shapes: impl Iterator<Item = &'a Shape>, centre: Vec3) -> Self {
         let (mut all, mut balls) = (None, true);
         for shape in shapes {
             balls &= matches!(shape, Shape::Sphere(_) | Shape::Capsule(_));
@@ -122,7 +132,7 @@ impl Axle {
     /// Its direction in the space of the body, zero for a ball.
     pub fn way(self) -> Option<Vec3> {
         match self {
-            Self::None => None,
+            Self::None | Self::OnBalls => None,
             Self::Ball => Some(Vec3::ZERO),
             Self::Round(way) | Self::Balls(way) | Self::Sides(way) => Some(way.get()),
         }
@@ -141,6 +151,18 @@ impl Axle {
 /// `v` without what goes along `way`, which has length one.
 pub fn across(v: Vec3, way: Vec3) -> Vec3 {
     v - way * way.dot(v)
+}
+
+/// Whether all of them are balls and capsules of one radius.
+fn on_balls<'a>(shapes: impl Iterator<Item = &'a Shape>) -> bool {
+    let mut one = None;
+    let mut radii = shapes.map(|shape| match shape {
+        Shape::Sphere(s) => Some(s.radius),
+        Shape::Capsule(c) => Some(c.radius),
+        _ => None,
+    });
+    radii.all(|radius| radius.is_some_and(|radius| *one.get_or_insert(radius) == radius))
+        && one.is_some()
 }
 
 fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
@@ -175,7 +197,17 @@ fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
             let ends = (h.faces.iter().zip(&h.planes))
                 .filter(|(first, _)| h.around(**first).count() >= FEW)
                 .map(|(_, plane)| plane.normal);
-            let way = ends.into_iter().find(|&way| is_round(h, centre, way))?;
+            let is_round = |way: &Vec3| is_round(&h.corners, &h.planes, centre, *way);
+            let way = ends.into_iter().find(is_round)?;
+            Some(Of::Line { way, sides: true })
+        }
+        Shape::Large(h) => {
+            let ends =
+                (h.planes.iter().enumerate()).filter(|(face, _)| h.outline(*face).len() >= FEW);
+            let way = ends.map(|(_, plane)| plane.normal).find(|&way| {
+                let corners = outermost(&h.corners, centre, way);
+                is_round(&corners, &h.planes, centre, way)
+            })?;
             Some(Of::Line { way, sides: true })
         }
         Shape::Mesh { .. } | Shape::Height(_) => None,
@@ -183,22 +215,44 @@ fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
 }
 
 /// Whether no corner sticks out much, however the hull is turned about this line.
-fn is_round(hull: &Hull, centre: Vec3, way: Vec3) -> bool {
+fn is_round(corners: &[Vec3], planes: &[Plane], centre: Vec3, way: Vec3) -> bool {
     let seen = |v: Vec3| (way.dot(v), across(v, way).length());
-    let widest = (hull.corners.iter()).fold(0f32, |most, &c| most.max(seen(c - centre).1));
-    hull.planes.iter().all(|plane| {
+    let widest = corners
+        .iter()
+        .fold(0f32, |most, &c| most.max(seen(c - centre).1));
+    planes.iter().all(|plane| {
         let (up, wide) = seen(plane.normal);
         let most = plane.offset - plane.normal.dot(centre) + ROUGH * widest;
-        hull.corners.iter().all(|&corner| {
+        corners.iter().all(|&corner| {
             let (high, far) = seen(corner - centre);
             up * high + wide * far <= most
         })
     })
 }
 
+/// The corners on the outline of what a turn about this line would make of all: the others do not matter to
+/// [`is_round`], and a large hull has too many to try each with every face.
+fn outermost(corners: &[Vec3], centre: Vec3, way: Vec3) -> Vec<Vec3> {
+    let seen = |p: Vec3| (way.dot(p - centre), across(p - centre, way).length());
+    let mut all: Vec<(f32, f32, Vec3)> =
+        corners.iter().map(|&p| (seen(p).0, seen(p).1, p)).collect();
+    all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut kept: Vec<(f32, f32, Vec3)> = Vec::new();
+    for next in all {
+        while let [.., a, b] = kept[..]
+            && (b.0 - a.0) * (next.1 - a.1) >= (b.1 - a.1) * (next.0 - a.0)
+        {
+            kept.pop();
+        }
+        kept.push(next);
+    }
+    kept.into_iter().map(|(_, _, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hull::Hull;
     use crate::math::{Pose, quat_from_axis_angle};
     use crate::round::Round;
     use crate::shape::{Capsule, Sphere};
@@ -267,7 +321,7 @@ mod tests {
         let cube = hull(Hull::cube(Vec3::splat(0.5)).unwrap());
         assert_eq!(Axle::of([&cube].into_iter(), Vec3::ZERO), Axle::None);
         assert_eq!(of(&[&wheel(8)]), Axle::None);
-        assert_eq!(of(&[&pill(Vec3::X * 0.1)]), Axle::None);
+        assert_eq!(of(&[&pill(Vec3::X * 0.1)]), Axle::OnBalls);
         assert_eq!(of(&[&drum, &cube]), Axle::None);
         assert_eq!(of(&[]), Axle::None);
     }

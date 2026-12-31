@@ -2152,7 +2152,7 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
         ("head", 160.0, 15.0, -40.0),
     ];
 
-    let run_all = |sweep: bool| -> (Vec<f32>, f32) {
+    let run_all = |sweep: bool, start: f32| -> (Vec<f32>, f32) {
         let mut w = World::new(Config {
             gravity: Vec3::new(0.0, -G, 0.0),
             pool: threads::Pool::one(),
@@ -2204,8 +2204,8 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
                 let fi = hi * 6 + oi;
                 let gx = (fi % 6) as f32 * 14.0 - 35.0;
                 let gz = (fi / 6) as f32 * 14.0 - 21.0;
-                let pelvis_pos = Vec3::new(gx, h, gz);
-                let q = q_euler(pitch, roll, yaw);
+                let pelvis_pos = Vec3::new(gx, h + 0.013 * start, gz);
+                let q = q_euler(pitch + 0.9 * start, roll, yaw + 0.7 * start);
                 let v0 = Vec3::new(
                     [1.0, -1.5, 2.2, 0.0, 2.8, -2.0][oi] * (0.6 + 0.2 * hi as f32),
                     0.0,
@@ -2317,20 +2317,31 @@ fn ragdoll_floor_impact_does_not_stretch_joints() {
         (peaks, min_y)
     };
 
-    let (mut p_sw, min_y_sw) = run_all(true);
-    let (mut p_no, _) = run_all(false);
-    p_sw.sort_by(f32::total_cmp);
-    p_no.sort_by(f32::total_cmp);
-    let med_sw = 0.5 * (p_sw[11] + p_sw[12]);
-    let worst_sw = p_sw[23];
-    let med_no = 0.5 * (p_no[11] + p_no[12]);
-    let worst_no = p_no[23];
+    // Means over several starts: which of 24 falls is the worst is luck.
+    const STARTS: usize = 8;
+    let (mut med_sw, mut worst_sw, mut med_no, mut worst_no) = (0.0, 0.0, 0.0, 0.0);
+    let mut min_y_sw = f32::INFINITY;
+    for start in 0..STARTS {
+        let mut one = |sweep: bool, med: &mut f32, worst: &mut f32| {
+            let (mut peaks, min_y) = run_all(sweep, start as f32);
+            peaks.sort_by(f32::total_cmp);
+            *med += 0.5 * (peaks[11] + peaks[12]) / STARTS as f32;
+            *worst += peaks[23] / STARTS as f32;
+            if sweep {
+                min_y_sw = min_y_sw.min(min_y);
+            }
+        };
+        one(true, &mut med_sw, &mut worst_sw);
+        one(false, &mut med_no, &mut worst_no);
+    }
 
     // Exact same 24 falls (heights 1.6..4.2 m, 6 orientations, velocities + spins, 4 substeps):
     //   Box3D (`box3d_bench`, 120 steps): median = 72.94 mm, worst = 147.48 mm
     //   Ours before (a94169d5):           median = 38.39 mm, worst = 138.30 mm (nosweep 26.12 / 49.40 mm)
     //   Ours after (sweep group rewind + HIT-filtered extra joint pushes + damping 3):
     //                                     median = 15.74 mm, worst =  27.00 mm (nosweep 15.66 / 27.32 mm)
+    // Means of 20 such sets, limbs held to 47 rad/s: 13.66 and 27.95 mm (nosweep 14.91 / 29.96 mm)
+    // As fast as all else:                           13.55 and 27.12 mm (nosweep 14.52 / 28.45 mm)
     assert!(
         min_y_sw > 0.0,
         "a ragdoll bone dipped below floor surface: min_y={min_y_sw:.4}"

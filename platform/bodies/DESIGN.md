@@ -25,10 +25,16 @@ are in `THIRD_PARTY_NOTICES.md`.
 
 ## A step
 
+One team of threads (`team.rs`) goes through the whole step together. They are started once, wait for
+each stage without going to sleep, and take blocks of it with one counter. So a stage of a few
+microseconds is still worth sharing, and nothing in a step may use the `Pool` itself.
+
 1. **Pairs**: colliders whose fat boxes left their place in the tree look for new neighbours. New
-   pairs become contacts, pairs whose boxes parted go.
+   pairs become contacts, with room made once for as many as were found.
 2. **Collide**: each awake contact is kept if its bodies barely moved against each other, and worked
-   out anew otherwise. Contacts that begin or end to touch enter or leave the constraint graph and
+   out anew otherwise: after five centimetres, or after one if both are slow and have sides, as they may
+   soon lie down with what they know then. Pairs whose boxes parted go. The next trees are built
+   beside this by whoever comes first. Contacts that begin or end to touch enter or leave the constraint graph and
    join islands, in the order of their index.
 3. **Solve**: awake bodies' velocities go into dense `State`s. For each substep: gravity and damping,
    warm start, push (corrects overlap), move, relax (takes the correction's speed away again).
@@ -39,6 +45,13 @@ are in `THIRD_PARTY_NOTICES.md`.
    left, and only contacts of such bodies (`NEW_BOX`) compare boxes in the next step. What stayed
    still long enough sleeps.
 5. **Events**: began, ended, sensors, broken joints.
+
+## Pairs that pass, shapes that change
+
+`World::set_passing(a, b, true)` lets two bodies through each other without a joint between them, and
+wakes both. `World::set_shape(collider, shape, weight)` changes a collider where it is. If the new shape
+is of the same kind its contacts stay and are only worked out anew, so whoever stands on it notices
+nothing but the new size; otherwise they end and begin again.
 
 ## Sleep
 
@@ -59,69 +72,82 @@ An island is split only when a part of it could sleep, those that waited longest
 
 ## How fast and how good it is
 
-30 December 2026, engine of commit `587ba967`, on the six-core laptop with four sub-steps like Box3D.
-Milliseconds for a step: the best of three runs (of two for Jolt and Rapier), with the middle one in
-brackets. Builds and a game were running too, so what counts is the best run, and engines next to each
-other, which took turns. "Worst" is the slowest step, in the run where that was fastest. The scenes
-and the judge are in `../game-physics/bench`; `compare.py` there makes such a table.
+30 December 2026, engine of commit `55bbae7d`, on the six-core laptop with four sub-steps like Box3D.
+Milliseconds for a step: the best run, with the middle one in brackets. Ours and Box3D ran nine or ten
+times in turns, Jolt and Rapier two or three times and partly some hours earlier. The computer was busy
+with other work all the time (load 6 to 23), so all of these are higher than on an idle one, and
+differences below a tenth say nothing. "Worst" is the slowest step, in the run where that was fastest. The scenes and the judge are in
+`../game-physics/bench`; `compare.py` there makes such a table.
 
 | Scene | Engine | 6 threads: median | p99 | worst | 1 thread: median | p99 | worst | MB |
 |---|---|---|---|---|---|---|---|---|
-| column | ours | 0.27 (0.27) | 0.50 (0.51) | 1.7 | 0.45 (0.48) | 0.75 (1.40) | 1.8 | 6 |
-| column | Box3D | 0.26 (0.26) | 0.33 (0.35) | 1.4 | 0.38 (0.42) | 0.67 (0.80) | 1.9 | 4 |
-| column | Jolt | 0.74 (1.31) | 0.90 (2.56) | 2.6 | 1.68 (1.89) | 2.10 (2.75) | 3.7 | 4 |
-| column | Rapier | 0.54 (0.59) | 0.73 (2.17) | 3.5 | 0.88 (1.08) | 1.17 (1.70) | 5.9 | 10 |
-| pyramid | ours | 0.54 (0.60) | 0.64 (1.79) | 6.4 | 1.12 (2.07) | 1.83 (4.36) | 9.2 | 9 |
-| pyramid | Box3D | 0.62 (0.76) | 0.81 (0.94) | 5.3 | 1.23 (1.93) | 3.83 (4.91) | 11.5 | 8 |
-| pyramid | Jolt | 2.10 (3.05) | 2.33 (6.15) | 4.1 | 5.09 (6.14) | 8.20 (12.42) | 10.6 | 7 |
-| pyramid | Rapier | 1.46 (3.78) | 2.00 (13.31) | 13.3 | 4.49 (5.12) | 7.00 (14.74) | 26.1 | 22 |
-| rain | ours | 3.09 (4.28) | 5.56 (6.24) | 11.4 | 6.33 (6.36) | 10.40 (11.97) | 16.8 | 51 |
-| rain | Box3D | 1.92 (2.38) | 3.68 (5.19) | 6.3 | 6.25 (7.15) | 10.18 (12.06) | 10.9 | 37 |
-| rain | Jolt | 16.86 (17.85) | 24.17 (26.93) | 24.3 | 79.56 (80.23) | 169.32 (174.45) | 172.5 | 35 |
-| rain | Rapier | 5.91 (7.19) | 7.48 (17.95) | 14.0 | 20.93 (29.47) | 24.52 (43.36) | 26.4 | 66 |
-| hulls | ours | 0.40 (0.43) | 1.80 (1.84) | 2.3 | 1.02 (1.47) | 3.66 (5.45) | 4.3 | 12 |
-| hulls | Box3D | 0.50 (0.58) | 1.21 (1.34) | 1.8 | 1.03 (1.64) | 3.76 (6.64) | 4.1 | 10 |
-| hulls | Jolt | 1.47 (1.52) | 2.51 (2.70) | 2.6 | 3.75 (3.87) | 10.04 (11.76) | 13.7 | 7 |
-| hulls | Rapier | 1.27 (1.28) | 2.93 (3.05) | 4.0 | 5.15 (5.35) | 12.99 (14.01) | 14.2 | 29 |
-| ragdolls | ours | 0.43 (0.44) | 0.76 (0.81) | 1.9 | 0.91 (0.92) | 1.31 (1.35) | 1.6 | 7 |
-| ragdolls | Box3D | 0.46 (0.46) | 0.61 (0.62) | 1.1 | 1.24 (1.24) | 1.62 (1.64) | 1.7 | 5 |
-| ragdolls | Jolt | 0.46 (0.50) | 0.51 (0.57) | 0.5 | 1.50 (1.93) | 1.82 (2.31) | 2.2 | 4 |
-| ragdolls | Rapier | 0.75 (0.84) | 1.51 (2.15) | 4.9 | 1.61 (2.13) | 2.65 (3.48) | 4.9 | 11 |
-| pile | ours | mean 0.21 (0.22) | 1.41 (1.43) | 9.0 | mean 0.37 (0.67) | 2.88 (4.66) | 10.9 | 13 |
-| pile | Box3D | mean 0.23 (0.23) | 1.07 (1.08) | 5.9 | mean 0.53 (0.70) | 3.47 (4.89) | 13.4 | 10 |
-| pile | Jolt | mean 0.49 (0.50) | 1.95 (2.19) | 3.6 | mean 0.91 (1.21) | 4.46 (5.67) | 6.1 | 6 |
-| pile | Rapier | mean 0.52 (0.55) | 2.37 (2.64) | 10.7 | mean 0.85 (1.62) | 4.11 (10.75) | 16.0 | 21 |
+| column | ours | 0.29 (0.32) | 0.44 (1.23) | 2.1 | 0.45 (0.58) | 1.03 (1.44) | 2.8 | 6 |
+| column | Box3D | 0.27 (0.30) | 0.45 (0.71) | 2.4 | 0.45 (0.54) | 0.82 (1.64) | 2.9 | 4 |
+| column | Jolt | 0.85 (0.85) | 1.11 (1.94) | 4.0 | 2.04 (2.60) | 3.65 (5.10) | 4.6 | 4 |
+| column | Rapier | 0.65 (1.15) | 1.82 (3.60) | 5.4 | 0.87 (1.70) | 1.33 (3.72) | 4.6 | 10 |
+| pyramid | ours | 0.49 (0.65) | 1.10 (2.47) | 5.2 | 1.16 (1.42) | 2.39 (3.48) | 5.8 | 10 |
+| pyramid | Box3D | 0.65 (0.76) | 1.16 (2.00) | 5.6 | 1.49 (2.24) | 3.55 (5.42) | 8.2 | 8 |
+| pyramid | Jolt | 2.07 (2.92) | 2.66 (5.73) | 4.7 | 5.04 (7.72) | 6.44 (16.33) | 10.3 | 7 |
+| pyramid | Rapier | 1.50 (2.10) | 2.35 (5.49) | 14.1 | 4.52 (7.73) | 6.41 (19.58) | 27.5 | 22 |
+| rain | ours | 2.72 (3.07) | 4.66 (6.03) | 7.7 | 7.11 (8.11) | 11.68 (15.41) | 13.7 | 40 |
+| rain | Box3D | 2.81 (3.30) | 5.50 (6.18) | 7.3 | 7.71 (9.48) | 14.46 (17.29) | 15.4 | 37 |
+| rain | Jolt | 21.36 (30.32) | 36.22 (69.77) | 40.3 | 84.69 (99.29) | 186.23 (206.12) | 194.2 | 34 |
+| rain | Rapier | 8.14 (11.16) | 11.65 (21.40) | 20.5 | 17.55 (33.18) | 33.96 (58.19) | 42.2 | 65 |
+| hulls | ours | 0.47 (0.55) | 1.58 (2.07) | 2.9 | 1.07 (1.34) | 4.53 (5.47) | 6.4 | 12 |
+| hulls | Box3D | 0.60 (0.70) | 2.07 (2.54) | 2.8 | 1.30 (1.80) | 4.90 (6.05) | 5.2 | 9 |
+| hulls | Jolt | 1.65 (6.14) | 2.86 (18.41) | 4.2 | 3.91 (4.32) | 10.78 (11.37) | 11.2 | 6 |
+| hulls | Rapier | 1.76 (4.21) | 3.93 (12.25) | 4.2 | 4.67 (5.50) | 11.66 (14.78) | 14.3 | 28 |
+| ragdolls | ours | 0.72 (0.82) | 1.59 (2.53) | 2.3 | 1.58 (2.01) | 3.79 (4.48) | 4.4 | 6 |
+| ragdolls | Box3D | 0.58 (0.62) | 1.29 (1.97) | 1.7 | 1.47 (2.02) | 3.39 (4.32) | 3.6 | 4 |
+| ragdolls | Jolt | 0.56 (0.57) | 0.91 (1.01) | 0.9 | 1.81 (1.95) | 3.29 (3.66) | 3.4 | 4 |
+| ragdolls | Rapier | 1.18 (1.21) | 2.71 (2.88) | 4.1 | 2.43 (2.52) | 4.40 (4.88) | 5.8 | 11 |
+| pile | ours | mean 0.19 (0.23) | 1.27 (1.59) | 6.9 | mean 0.41 (0.51) | 3.75 (4.57) | 10.4 | 13 |
+| pile | Box3D | mean 0.30 (0.33) | 1.42 (1.61) | 7.9 | mean 0.78 (0.93) | 3.90 (5.31) | 9.4 | 9 |
+| pile | Jolt | mean 0.47 (0.48) | 2.07 (2.16) | 3.8 | mean 1.29 (1.56) | 7.18 (8.04) | 9.7 | 5 |
+| pile | Rapier | mean 0.62 (0.84) | 3.23 (4.64) | 14.2 | mean 1.53 (2.13) | 7.74 (11.21) | 26.4 | 20 |
 
-The pile is asleep for most of its time, so its mean says more than its median. Nothing leaves the world in
-other scenes than the column, a stack of 1 km that falls over in every engine.
+The pile is asleep for most of its time, so its mean says more than its median. Its worst step, and that of
+the pyramid, is the first one, in which all contacts are new and most memory is touched for the first
+time. Ragdolls are the scene in which ours have slower steps than Box3D: while they land their joints are
+gone through three times more, so that a hard landing pulls them less apart. Nothing leaves the world in other
+scenes than the column, a stack of 1 km that falls over in every engine.
 
 | Scene | Measured | ours | Box3D | Jolt | Rapier |
 |---|---|---|---|---|---|
-| column | overlap, most / at the end, mm | 926 / 3 | 829 / 21 | 841 / 20 | 564 / 1 |
-| column | bodies that left the world | 24 | 87 | 9 | 78 |
-| pyramid | overlap | 0.8 / 0.8 | 0.8 / 0.8 | 2.6 / 2.6 | 0.8 / 0.8 |
+| column | overlap, most / at the end, mm | 708 / 1 | 829 / 21 | 841 / 20 | 564 / 1 |
+| column | bodies that left the world | 47 | 87 | 9 | 78 |
+| pyramid | overlap | 0.9 / 0.9 | 0.8 / 0.8 | 2.6 / 2.6 | 0.8 / 0.8 |
 | pyramid | drift in 10 s, mm | 6.4 | 5.8 | 9.0 | 6.8 |
-| rain | overlap | 218 / 23 | 212 / 20 | 210 / 67 | 273 / 21 |
-| hulls | overlap | 257 / 154 | 192 / 95 | 267 / 70 | 230 / 44 |
-| pile | overlap | 124 / 74 | 124 / 87 | 124 / 84 | 124 / 61 |
-| ragdolls | overlap | 74 / 10 | 61 / 7 | 86 / 22 | 70 / 11 |
-| ragdolls | widest joint gap, mm | 30.9 | 55.6 | 55.0 | 79.9 |
+| rain | overlap | 220 / 27 | 212 / 20 | 210 / 67 | 273 / 21 |
+| hulls | overlap | 270 / 8 | 192 / 95 | 267 / 70 | 230 / 44 |
+| pile | overlap | 124 / 65 | 124 / 87 | 124 / 84 | 124 / 61 |
+| ragdolls | overlap | 71 / 7 | 61 / 7 | 86 / 22 | 70 / 11 |
+| ragdolls | widest joint gap, mm | 19.6 | 55.6 | 55.0 | 79.9 |
 
-The widest overlap and the widest gap of one run are luck. In 16 copies of the scene in which everything
-starts up to a centimetre elsewhere, the widest overlap of hulls is 284 mm on average, for a moment while
-they fall, and 113 mm at the end. Box3D has 232 and 110: ours are pressed deeper into each other when they
-land, and in both engines a few stay stuck in each other, more than in Jolt and Rapier. The widest joint
-gap of ragdolls is 48 mm on average (Box3D: 62).
+The widest overlap and the widest gap of one run are luck. So here is the mean of 16 copies of a scene in
+which everything starts up to a centimetre elsewhere, ours and Box3D's: hulls 272 and 232 mm at most, for a
+moment while they fall, and 9 and 110 at the end; the pile 125 and 123 at most, 89 and 80 at the end;
+the widest joint gap of ragdolls 26 and 62. Ours are pressed deeper into each other when they land. That none
+stay so is because what is slow is looked at again after a centimetre (`RECYCLE_SLOW`).
 
-**Many threads.** With one thread the 10,000 boxes of `rain` cost as much as in Box3D. With six ours
-are 2.0 times as fast and Box3D's 3.3 times. Where a mean step goes, in ms:
+**Many threads.** Where a mean step of the 10,000 boxes of `rain` goes, in ms, both engines in the same two
+minutes (load 23). In Box3D `solve` has the new poses and boxes in it, which are `finish` in ours.
 
-| Threads | pairs | collide | solve | finish | boxes | settle | sweep | sleep |
-|---|---|---|---|---|---|---|---|---|
-| 1 | 1.09 | 1.68 | 2.86 | 0.32 | 0.10 | 0.04 | 0.08 | 0.01 |
-| 6 | 0.73 | 0.83 | 0.99 | 0.09 | 0.10 | 0.04 | 0.05 | 0.01 |
+| Threads | Engine | all | pairs | collide | settle | solve | finish | boxes | sweep |
+|---|---|---|---|---|---|---|---|---|---|
+| 1 | ours | 7.11 | 0.67 | 2.41 | 0.03 | 3.43 | 0.35 | 0.12 | 0.06 |
+| 1 | Box3D | 7.19 | 0.44 | 1.70 | | 5.02 | | 0.04 | |
+| 2 | ours | 4.07 | 0.40 | 1.34 | 0.03 | 1.88 | 0.20 | 0.11 | 0.05 |
+| 2 | Box3D | 4.48 | 0.32 | 1.01 | | 3.11 | | 0.04 | |
+| 4 | ours | 2.82 | 0.26 | 0.97 | 0.03 | 1.26 | 0.11 | 0.10 | 0.03 |
+| 4 | Box3D | 2.76 | 0.21 | 0.61 | | 1.93 | | 0.04 | |
+| 6 | ours | 2.68 | 0.24 | 0.93 | 0.04 | 1.17 | 0.10 | 0.11 | 0.03 |
+| 6 | Box3D | 2.56 | 0.20 | 0.57 | | 1.78 | | 0.04 | |
 
-Of `pairs` with six threads two thirds are the search through the trees. That and `collide` gain least.
+In the quietest minutes of that day six threads took 2.05 ms, and Box3D's 1.86. What is left is `collide`. A
+contact that is kept costs about twice as much there with six threads as with one, since its bodies were
+last written by other cores. Going through the contacts in the order of their colours or of their bodies,
+asking for memory earlier or later, and smaller blocks were tried and gained nothing.
 
 **Single bodies that rest.** 10,000 boxes in a yard, ten of which are shaken all the time
 (`examples/stirred.rs`, six threads): 0.30 ms for a step and 272 bodies awake, instead of 4.13 ms and
@@ -190,6 +216,12 @@ them, and what players could walk through after one blast may need a second one.
 - `unsafe` only in `simd.rs`, `shared.rs` and the solver, each with its reason.
 - Normals point from the first body or shape to the second. Impulses push the second along the
   normal and the first against it.
+- Inertia is scaled to numbers near one before it is inverted (`math::near_one`): a turn weighs with the
+  fifth power of the size, 1e-11 for a grain and 1e13 for a ship, and a determinant of three of them
+  leaves what `f32` can hold.
+- A joint closes at 15 m/s at most, and more slowly if that turns one of the two by more than a tenth of a
+  radian in a substep: what it pushes over a long way is not all taken back, and what is left is energy from
+  nowhere. So what hangs on something that is put elsewhere is put there with it (`world/jumps.rs`).
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
@@ -199,16 +231,19 @@ them, and what players could walk through after one blast may need a second one.
   So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
   that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
   with fixed things always do.
-- **Blows on what has joints.** A body with joints that contacts push hard in a substep is `HIT`, and
-  its joints are gone through three times more. That is also so for a limb at rest that carries more than eight
-  times its weight. Without it a thin arm under a heavy trunk creeps away.
+- **Blows on what has joints.** Where contacts push a body with joints hard in a substep, its joints and
+  those at most three joints away are gone through three times more (`solver/struck.rs`). That is also so for a
+  limb at rest that carries more than eight times its weight. Without it a thin arm under a heavy trunk
+  creeps away. These joints are copied into eights of their own, colour by colour, so that nobody else
+  pays: all joints that share an eight or a colour with one that was hit once went along, which was a
+  third of the time of a heap of ragdolls.
 
 ## Things that turn fast
 
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
 hulls of twelve sides or more about one line. Turning about that goes nowhere, so nothing limits it but
 the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quarter turn in a substep
-(`MOST_TURN`), 377 radians per second as games step, and an eighth in a step for what has joints.
+(`MOST_TURN`), 377 radians per second as games step.
 
 - The arms of a contact stay as they were when the step began, which is right for all that turns
   little. What turns more than `FAR_TURN` in a substep gets its inertia and its arms worked out anew in
@@ -224,8 +259,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   so its whole arm swings.
 - A ball with its weight not in the middle gets its points anew in each step while it moves
   (`refresh::leans`). With kept ones the ground pushes it back too late, and it swings higher and higher
-  with steps of any length. A capsule whose weight is off its line has no axle yet: its whole arm swings,
-  and it comes to rest too soon.
+  with steps of any length. A capsule whose weight is off its line is round about nothing, but keeps the
+  part of its arm below the line all the same (`Axle::OnBalls`). Its points are not looked for two steps
+  ahead as those of other capsules (`refresh::Soon`), which would take its swing away.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
   spins along itself has a hundred times the energy if the same spin comes to go across it.
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a
@@ -337,9 +373,9 @@ a commit of its own.
 | Part | Files | Offers |
 |---|---|---|
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
-| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
+| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Shape::hull`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
-| search | `tree.rs eights.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
+| search | `tree.rs eights.rs broad.rs distance.rs depth.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
 | joints | `joint/*.rs` | `Joint`, with `prepare`, `warm`, `solve`, `load` |
 | world | `world.rs island.rs events.rs`, `game-physics/bench`, `examples/` | `World`: bodies, colliders, joints, `step`, events, sleep; the benchmark |
@@ -358,12 +394,13 @@ energy, with later ones it loses some and comes to rest. On straight ways neithe
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
 the slopes under it look.
 
-A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
-that fill it, by planes through its middle, for one body: its outside stays exact. A heap of such
-stones costs far more than one of single hulls: nearly every piece has several of the other stone near
-it. 100 stones of 1,000 corners in 64 pieces each take 14 ms a step, and 0.14 ms as one hull each, which
-then lie up to 25 mm in each other. Give the mass of the whole to one collider and
-`Weight::Density(0.0)` to the others.
+A `Hull` has at most 128 corners, faces and edges, and its kernels try all of them at once in wide
+registers. `Shape::hull` makes one if there is room for all corners, and otherwise a `Large`, with numbers
+of 16 bits and up to 65,535 edges, over 20,000 corners. That one is never searched as a whole. The farthest
+corner is found from neighbour to neighbour (`hull/large.rs`), the way that parts two of them with GJK from
+the way of the last step, and with EPA once they overlap (`depth.rs`). Then the two faces that look along
+it are cut to each other, and at most four points stay as with small ones (`collide/large.rs`,
+`surface/large.rs`). It works against everything, also where the other is small.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 
@@ -373,9 +410,9 @@ A joint is solved with two `State`s and what it stored in `prepare` (where the b
 
 The solver takes what it needs and owns the threads while it runs:
 
-    pub struct Solving<'a> {
+    pub struct Solving<'a, 't> {
         pub step: &'a Step,
-        pub pool: &'a Pool,
+        pub team: &'a mut Team<'t>,
         pub bodies: &'a mut [Body],
         pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
         pub resting: &'a [u32],        // asleep by themselves: they weigh, but do not move

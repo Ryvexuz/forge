@@ -11,8 +11,8 @@ use foundation::vec::DVec3;
 
 use crate::NONE;
 use crate::collide;
-use crate::distance::{Apart, Cloud, Cores, Place, cores};
-use crate::hull::Hull;
+use crate::distance::{Apart, Cloud, Cores, Ends, Place, cores};
+use crate::hull::Plane;
 use crate::manifold::{Cache, LocalManifold};
 use crate::math::{Aabb, Pose, Vec3, boxed};
 use crate::shape::{Capsule, Shape, Sphere};
@@ -95,7 +95,8 @@ impl Shape {
         let (part, normal) = match self {
             Self::Sphere(s) => ray_sphere(s, start, along)?,
             Self::Capsule(c) => ray_capsule(c, start, along)?,
-            Self::Hull(h) => ray_hull(h, start, along)?,
+            Self::Hull(h) => ray_planes(&h.planes, start, along)?,
+            Self::Large(h) => ray_planes(&h.planes, start, along)?,
             Self::Round(r) => r.ray(start, along)?,
             Self::Mesh { .. } | Self::Height(_) => {
                 let hit = Surface::of(self)?.ray(from, way, most)?;
@@ -202,10 +203,13 @@ impl Shape {
 
     /// Its point closest to `to`, if that is not farther away than `most`.
     pub fn closest(&self, to: Vec3, most: f32) -> Option<Near> {
-        if let Self::Hull(hull) = self
-            && let Some(near) = inside_hull(hull, to)
-        {
-            return Some(near);
+        let near = match self {
+            Self::Hull(hull) => inside(&hull.planes, to),
+            Self::Large(hull) => inside(&hull.planes, to),
+            _ => None,
+        };
+        if near.is_some() {
+            return near;
         }
         let point = Self::Sphere(Sphere {
             centre: to,
@@ -261,7 +265,7 @@ fn clipped(surface: &Surface, area: Aabb) -> Aabb {
 
 fn within(a: &Cloud, b: &Cloud, place: &Place, most: f32) -> Option<Apart> {
     let radii = f64::from(a.radius) + f64::from(b.radius);
-    let found = cores(a, b, place, &mut Cache::Nothing, f64::from(most) + radii);
+    let found = cores(a, b, place, &mut Ends::default(), f64::from(most) + radii);
     let gap = found.gap - radii;
     (gap <= f64::from(most)).then(|| Apart::of(&found, a, b))
 }
@@ -283,14 +287,14 @@ fn go(
     let (way, most) = (DVec3::from(cast.way), f64::from(cast.most));
     let (own_radius, radius) = (f64::from(own.radius), f64::from(moving.radius));
     let target = own_radius + radius + f64::from(cast.gap);
-    let mut cache = Cache::Nothing;
+    let mut ends = Ends::default();
     let mut place = begin;
     let mut part = 0.0;
     let mut last: Option<Cores> = None;
     for round in 0..MOST_ROUNDS {
         // Farther than it can go in what is left, it cannot meet it.
         let reach = target + CLOSE + way.length() * (most - part);
-        let now = cores(own, moving, &place, &mut cache, reach);
+        let now = cores(own, moving, &place, &mut ends, reach);
         if now.gap > reach {
             return None;
         }
@@ -385,10 +389,11 @@ fn ray_capsule(c: &Capsule, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
     best
 }
 
-pub(crate) fn ray_hull(hull: &Hull, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
+/// Where a line enters a convex shape with these faces, and through which.
+pub(crate) fn ray_planes(planes: &[Plane], from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
     let (mut enter, mut leave) = (0.0, f64::INFINITY);
     let mut face = DVec3::ZERO;
-    for plane in &hull.planes {
+    for plane in planes {
         let normal = DVec3::from(plane.normal);
         let left = f64::from(plane.offset) - normal.dot(from);
         let speed = normal.dot(way);
@@ -411,9 +416,9 @@ pub(crate) fn ray_hull(hull: &Hull, from: DVec3, way: DVec3) -> Option<(f64, DVe
 }
 
 /// The way out of a hull for a point in it: through the nearest face.
-fn inside_hull(hull: &Hull, to: Vec3) -> Option<Near> {
+fn inside(planes: &[Plane], to: Vec3) -> Option<Near> {
     let mut best = (f32::NEG_INFINITY, Vec3::ZERO);
-    for plane in &hull.planes {
+    for plane in planes {
         let gap = plane.distance(to);
         if gap > 0.0 {
             return None;
@@ -435,6 +440,7 @@ fn inside_hull(hull: &Hull, to: Vec3) -> Option<Near> {
 pub(crate) mod tests {
     use super::*;
     use crate::distance::tests::turn;
+    use crate::hull::Hull;
     use crate::surface::{Height, Mesh};
     use crate::tree::tests::Dice;
 

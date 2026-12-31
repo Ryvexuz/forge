@@ -1,6 +1,6 @@
 //! Symmetric matrices: a turned inertia needs six numbers, not nine.
 
-use crate::math::{Mat3, Vec3};
+use crate::math::{Mat3, SINGULAR, Vec3, near_one};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
@@ -60,27 +60,36 @@ impl Sym {
     /// Zero if there is none.
     #[inline]
     pub fn inverse(&self) -> Self {
-        let xx = self.yy * self.zz - self.yz * self.yz;
-        let xy = self.xz * self.yz - self.xy * self.zz;
-        let xz = self.xy * self.yz - self.xz * self.yy;
-        let det = self.xx * xx + self.xy * xy + self.xz * xz;
+        let near = near_one(self.xx + self.yy + self.zz);
+        let m = Self {
+            xx: self.xx * near,
+            xy: self.xy * near,
+            xz: self.xz * near,
+            yy: self.yy * near,
+            yz: self.yz * near,
+            zz: self.zz * near,
+        };
+        let xx = m.yy * m.zz - m.yz * m.yz;
+        let xy = m.xz * m.yz - m.xy * m.zz;
+        let xz = m.xy * m.yz - m.xz * m.yy;
+        let det = m.xx * xx + m.xy * xy + m.xz * xz;
         if det.abs() <= SMALLEST {
             return Self::default();
         }
-        let s = 1.0 / det;
+        let s = near * (1.0 / det);
         Self {
             xx: s * xx,
             xy: s * xy,
             xz: s * xz,
-            yy: s * (self.xx * self.zz - self.xz * self.xz),
-            yz: s * (self.xy * self.xz - self.xx * self.yz),
-            zz: s * (self.xx * self.yy - self.xy * self.xy),
+            yy: s * (m.xx * m.zz - m.xz * m.xz),
+            yz: s * (m.xy * m.xz - m.xx * m.yz),
+            zz: s * (m.xx * m.yy - m.xy * m.xy),
         }
     }
 }
 
-/// Determinants up to this are zero.
-pub const SMALLEST: f32 = 1000.0 * f32::MIN_POSITIVE;
+/// Determinants up to this are zero, of a matrix whose diagonal is about one.
+pub const SMALLEST: f32 = SINGULAR;
 
 #[cfg(test)]
 mod tests {

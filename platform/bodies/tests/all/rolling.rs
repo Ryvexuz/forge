@@ -136,11 +136,24 @@ fn what_stands_upright_stays_and_sleeps() {
 
 /// Like a toy that rights itself: it swings as a pendulum, and nothing makes it swing farther. What is
 /// between the middle of the ball and the ground stays upright as it leans. When that leant along, and
-/// the points of some steps ago were good enough, it swung three times as far after twenty seconds.
+/// the points of some steps ago were good enough, it swung three times as far after twenty seconds. A
+/// capsule does the same across its line. With its points from two steps later it came to rest
+/// long before.
 #[test]
-fn a_ball_with_a_low_weight_swings_like_a_pendulum() {
+fn balls_and_capsules_with_a_low_weight_swing_like_a_pendulum() {
     let (radius, low, inertia, lean) = (1.0f32, 0.6f32, 0.4f32, 0.3f32);
-    for (on, ground) in [("box", floor as fn(&mut World) -> BodyId), ("tiles", tiles)] {
+    let capsule = Shape::Capsule(Capsule {
+        a: Vec3::X * -0.5,
+        b: Vec3::X * 0.5,
+        radius,
+    });
+    type Ground = fn(&mut World) -> BodyId;
+    for (on, ground, shape) in [
+        ("ball on box", floor as Ground, ball(radius)),
+        ("ball on tiles", tiles, ball(radius)),
+        ("capsule on box", floor, capsule.clone()),
+        ("capsule on tiles", tiles, capsule),
+    ] {
         let mut world = world();
         ground(&mut world);
         let turn = quat_from_axis_angle(Vec3::X, lean);
@@ -158,7 +171,7 @@ fn a_ball_with_a_low_weight_swings_like_a_pendulum() {
         };
         let collider = NewCollider {
             weight: Weight::Exact(weight),
-            ..NewCollider::new(ball(radius))
+            ..NewCollider::new(shape)
         };
         world.add_collider(body, &collider).unwrap();
         let leans = |world: &World| world.body(body).unwrap().pose.way(Vec3::Y).z;

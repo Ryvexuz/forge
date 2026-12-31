@@ -51,7 +51,9 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     let b_in_a = poses[0].seen(&poses[1]);
     // Most contacts are kept, and those should need no more memory than they must.
     if contact.flags & flag::KNOWN == 0 {
-        let rocks = colliders.iter().any(|c| c.shape.rocks());
+        // The solver knows where a ball touches as its body leans, and with points from later it would
+        // stop swinging too soon.
+        let rocks = (0..2).any(|i| colliders[i].shape.rocks() && bodies[i].axle != Axle::OnBalls);
         contact.flags &= !flag::ROCKS;
         contact.flags |= if rocks { flag::ROCKS } else { 0 };
     }
@@ -253,11 +255,13 @@ fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
     push * a.max(b) * dt
 }
 
-/// Whether one of them is a ball with its weight not in the middle. As it leans, its weight goes to the
-/// side of where it touches. With points from some steps ago the ground pushes it back too late, and it
-/// swings higher and higher however short the steps are.
+/// Whether one of them touches with a ball, and has its weight not in the middle of that. As it leans, its
+/// weight goes to the side of where it touches. With points from some steps ago the ground pushes it back
+/// too late, and it swings higher and higher however short the steps are.
 fn leans(bodies: [&Body; 2]) -> bool {
-    bodies.iter().any(|b| matches!(b.axle, Axle::Balls(_)))
+    bodies
+        .iter()
+        .any(|b| matches!(b.axle, Axle::Balls(_) | Axle::OnBalls))
 }
 
 /// The fastest that any place of one can run past the other.
@@ -284,7 +288,7 @@ fn takes(body: &Body, was: Quat, turn: Quat) -> Quat {
 
 /// Where the two of a contact are when their points are looked for.
 ///
-/// For barrels and capsules that is a little later. The solver keeps the normal and the levers for a whole
+/// For barrels and capsules that are round about their weight that is a little later. The solver keeps the normal and the levers for a whole
 /// step, but where a round thing touches runs on as it rolls. With those from the beginning a barrel
 /// that rocks between two others sinks into them a little in each step, is pushed out again for
 /// nothing and swings higher and higher. With those from the middle its swing stays the same, and with
@@ -420,6 +424,7 @@ fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
             Shape::Round(r) => r.bottom.max(r.top),
             // They roll little by themselves.
             Shape::Hull(h) => 0.25 * h.inner,
+            Shape::Large(h) => 0.25 * h.inner,
             Shape::Mesh { .. } | Shape::Height(_) => 0.0,
         };
         rolling * radius(colliders[0]).max(radius(colliders[1]))

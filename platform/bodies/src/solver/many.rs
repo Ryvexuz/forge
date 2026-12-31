@@ -1,7 +1,7 @@
 //! What bodies do by themselves in a substep, for many of them at once. What is worked out is what
 //! [`super::moves`] says for one body, which stays as the measure.
 
-use super::moves::{free, less_than_a_turn, limit, most_spins, turns};
+use super::moves::{free, less_than_a_turn, limit, most_spin, turns};
 use super::sym::Sym;
 use super::wide::{LANES, Sym8};
 use super::{Before, Drive};
@@ -32,7 +32,7 @@ impl Tumble {
             turn: body.pose.turn.to_xyzw(),
             inertia: Sym::of(&body.local_inertia),
             axle: (body.axle.way()).map_or(Vec3::ZERO, |way| body.pose.turn.rotate_vec(way)),
-            core: if matches!(body.axle, Axle::Balls(_)) {
+            core: if matches!(body.axle, Axle::Balls(_) | Axle::OnBalls) {
                 body.inner
             } else {
                 0.0
@@ -279,8 +279,7 @@ fn advance_wide<W: Wide>(
     in_heap: &dyn Fn(usize) -> bool,
 ) -> bool {
     let (h, half) = (W::all(step.h), W::all(0.5));
-    let spins = most_spins(step);
-    let most = [step.most_speed, spins[0].min(spins[1])].map(|v| W::all(v * v));
+    let most = [step.most_speed, most_spin(step)].map(|v| W::all(v * v));
     let far = W::all(FAR_TURN * FAR_TURN);
     let mut turn_far = 0;
     let all = states.chunks_mut(LANES).zip(before.chunks_mut(LANES));

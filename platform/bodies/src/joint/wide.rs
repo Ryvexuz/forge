@@ -8,11 +8,10 @@ use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::joint::{Ball, Common, Hinge, Joint, JointKind, world_body};
-use crate::math::{Mat3, Quat, Vec3, sin};
-use crate::simd::{Wide, Wide3, on_widest};
+use crate::math::{Mat3, Quat, SINGULAR, Vec3, sin};
+use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
 
-const SINGULAR: f32 = 1000.0 * f32::MIN_POSITIVE;
 const FREE_ANGLE: f32 = PI - 0.008_726_65;
 
 /// Symmetric 3×3 matrix across eight lanes.
@@ -256,6 +255,15 @@ fn twist_angle_x_w<W: Wide>(q: QuatW<W>) -> W {
 
 #[inline(always)]
 fn solve_sym3_w<W: Wide>(m: SymW<W>, rhs: Wide3<W>) -> Wide3<W> {
+    let near = near_one(m.xx.add(m.yy).add(m.zz));
+    let m = SymW {
+        xx: m.xx.mul(near),
+        yy: m.yy.mul(near),
+        zz: m.zz.mul(near),
+        xy: m.xy.mul(near),
+        xz: m.xz.mul(near),
+        yz: m.yz.mul(near),
+    };
     let cxx = m.yy.mul(m.zz).sub(m.yz.mul(m.yz));
     let cyy = m.xx.mul(m.zz).sub(m.xz.mul(m.xz));
     let czz = m.xx.mul(m.yy).sub(m.xy.mul(m.xy));
@@ -263,8 +271,8 @@ fn solve_sym3_w<W: Wide>(m: SymW<W>, rhs: Wide3<W>) -> Wide3<W> {
     let cxz = m.xy.mul(m.yz).sub(m.yy.mul(m.xz));
     let cyz = m.xy.mul(m.xz).sub(m.xx.mul(m.yz));
     let det = m.xx.mul(cxx).add(m.xy.mul(cxy)).add(m.xz.mul(cxz));
-    let ok = W::all(1000.0 * f32::MIN_POSITIVE).less(det.abs());
-    let inv = ok.pick(W::all(1.0).div(ok.pick(det, W::all(1.0))), W::zero());
+    let ok = W::all(SINGULAR).less(det.abs());
+    let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
     Wide3::new(
         inv.mul(cxx.mul(rhs.x).add(cxy.mul(rhs.y)).add(cxz.mul(rhs.z))),
         inv.mul(cxy.mul(rhs.x).add(cyy.mul(rhs.y)).add(cyz.mul(rhs.z))),
@@ -327,6 +335,8 @@ fn solve_point_w<W: Wide>(
         .sub(az_x.mul(r_a.z))
         .add(bz_z.mul(r_b.x).sub(bz_x.mul(r_b.z)));
 
+    let near = near_one(kxx.add(kyy).add(kzz));
+    let [kxx, kyy, kzz, kxy, kxz, kyz] = [kxx, kyy, kzz, kxy, kxz, kyz].map(|k| k.mul(near));
     let cxx = kyy.mul(kzz).sub(kyz.mul(kyz));
     let cyy = kxx.mul(kzz).sub(kxz.mul(kxz));
     let czz = kxx.mul(kyy).sub(kxy.mul(kxy));
@@ -336,7 +346,7 @@ fn solve_point_w<W: Wide>(
 
     let det = kxx.mul(cxx).add(kxy.mul(cxy)).add(kxz.mul(cxz));
     let ok = W::all(SINGULAR).less(det.abs());
-    let inv = ok.pick(W::all(1.0).div(ok.pick(det, W::all(1.0))), W::zero());
+    let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
 
     Wide3::new(
         inv.mul(cxx.mul(rhs.x).add(cxy.mul(rhs.y)).add(cxz.mul(rhs.z))),
@@ -347,9 +357,11 @@ fn solve_point_w<W: Wide>(
 
 #[inline(always)]
 fn solve2_w<W: Wide>(k00: W, k01: W, k11: W, b0: W, b1: W) -> (W, W) {
+    let near = near_one(k00.add(k11));
+    let (k00, k01, k11) = (k00.mul(near), k01.mul(near), k11.mul(near));
     let det = k00.mul(k11).sub(k01.mul(k01));
     let ok = W::all(SINGULAR).less(det);
-    let inv = ok.pick(W::all(1.0).div(ok.pick(det, W::all(1.0))), W::zero());
+    let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
     (
         inv.mul(k11.mul(b0).sub(k01.mul(b1))),
         inv.mul(k00.mul(b1).sub(k01.mul(b0))),
@@ -612,7 +624,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -736,7 +748,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -943,7 +955,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -1338,7 +1350,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -1621,7 +1633,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -2077,7 +2089,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;

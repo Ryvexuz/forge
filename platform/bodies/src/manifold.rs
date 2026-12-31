@@ -126,14 +126,18 @@ pub enum Cache {
     /// The middle of a hull was this far above a triangle, or below it if negative, and so there
     /// was nothing to do.
     Behind { gap: f32 },
-    /// The corners that the closest points lay between.
-    Simplex {
-        metric: f32,
-        count: u8,
-        a: [u8; 4],
-        b: [u8; 4],
+    /// Which way kept a large hull and another shape apart, as parts of 32767, and which face of which of
+    /// the two has it for a normal. Of [`AxisKind::Edges`] neither. See `collide/large.rs`.
+    Large {
+        kind: AxisKind,
+        way: [i16; 3],
+        a: u16,
+        b: u16,
+        gap: f32,
     },
 }
+
+const _: () = assert!(size_of::<Cache>() == 16);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AxisKind {

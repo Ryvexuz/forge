@@ -136,13 +136,14 @@ impl Tangle {
     fn stir(mut self, seed: u64) -> Self {
         let mut chance = Chance(seed);
         for body in self.bodies.iter_mut().filter(|b| b.kind == Kind::Dynamic) {
-            body.axle = match chance.below(6) {
+            body.axle = match chance.below(7) {
                 0 => Axle::Ball,
                 1 => Axle::about(chance.way()),
                 2 => Axle::balls_about(chance.way()),
+                3 => Axle::OnBalls,
                 _ => Axle::None,
             };
-            if matches!(body.axle, Axle::Balls(_)) {
+            if matches!(body.axle, Axle::Balls(_) | Axle::OnBalls) {
                 body.inner = 0.3;
             }
             let about = body.axle.way().map(|way| body.pose.turn.rotate_vec(way));
