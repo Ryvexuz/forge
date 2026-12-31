@@ -1,5 +1,6 @@
 //! What bodies do by themselves in a substep, for many of them at once. What is worked out is what
-//! [`super::moves`] says for one body, which stays as the measure.
+//! [`super::moves`] says for one body, which stays as the measure
+//! and follows Box3D's `solver.c` (MIT, © Erin Catto).
 
 use super::moves::{free, less_than_a_turn, limit, most_spin, turns};
 use super::sym::Sym;

@@ -111,10 +111,16 @@ impl<'a, T> Shared<'a, T> {
 /// Asks for some lines, of 64 bytes, of what is needed soon.
 #[inline(always)]
 pub(crate) fn fetch<T>(thing: &T, lines: std::ops::Range<usize>) {
+    fetch_at(thing, lines);
+}
+
+/// [`fetch`] for something that somebody else may be changing: a reference to it would promise that nobody does.
+#[inline(always)]
+pub(crate) fn fetch_at<T>(thing: *const T, lines: std::ops::Range<usize>) {
     #[cfg(target_arch = "x86_64")]
     {
         use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        let start: *const i8 = std::ptr::from_ref(thing).cast();
+        let start: *const i8 = thing.cast();
         for line in lines {
             // SAFETY: SSE belongs to x86-64, and asking for memory in advance does nothing else.
             unsafe { _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(64 * line)) };

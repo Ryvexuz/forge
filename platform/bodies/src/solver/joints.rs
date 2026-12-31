@@ -1,5 +1,8 @@
 //! Eight-at-once Ball, Hinge, and SwingTwist joints in the solver.
 //!
+//! The colours are those of Box3D's `constraint_graph.c` (MIT, © Erin Catto), which solves the joints of one
+//! after the other. What an eight solves is in `joint/wide.rs`, with whom that follows.
+//!
 //! Joints of the same kind within a colour are grouped into full eights whenever the constraint
 //! graph changes (not on every step). Leftover joints (< 8), joints with drives/muscles/locks not
 //! covered by the wide form, other joint kinds, and the overflow colour stay one at a time.
@@ -256,14 +259,13 @@ fn split_range(work: &Work<'_>, range: Range<usize>) -> (Range<usize>, Range<usi
 }
 
 #[inline(always)]
-fn resolve_meta(ids: &[u32; 8], joints: &[Joint], places: &[u32], states: &[State]) -> Meta {
+fn resolve_meta(joints: [&Joint; 8], places: &[u32], states: &[State]) -> Meta {
     let still = (states.len() - 1) as u32;
     let mut meta = Meta {
         places: [[still; 8]; 2],
         pushed: [0; 2],
     };
-    for (lane, &idx) in ids.iter().enumerate() {
-        let j = &joints[idx as usize];
+    for (lane, j) in joints.into_iter().enumerate() {
         for side in 0..2 {
             let body = j.bodies[side];
             let place = if body == NONE {
@@ -284,13 +286,13 @@ fn resolve_meta(ids: &[u32; 8], joints: &[Joint], places: &[u32], states: &[Stat
 /// Prepares the wide joint packs in `range` from the step's bodies and joints.
 ///
 /// # Safety
-/// Nobody else writes to the packs in `range`, and nobody writes to `bodies`, `joints`, `places`,
+/// Nobody else writes to the packs in `range` or to their joints, and nobody writes to `bodies`, `places`
 /// or `states`.
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn prepare(
     work: Work<'_>,
     range: Range<usize>,
-    joints: &[Joint],
+    joints: Shared<'_, Joint>,
     bodies: &[Body],
     world: &Body,
     places: &[u32],
@@ -299,33 +301,33 @@ pub(super) unsafe fn prepare(
 ) {
     let (balls, hinges, swings) = split_range(&work, range);
     for i in balls {
-        let ids = &work.ball_ids[i];
-        // SAFETY: caller guarantees exclusive access to pack `i`.
+        // SAFETY: the caller promises that nobody else has pack `i` or its joints.
         unsafe {
+            let eight = work.ball_ids[i].map(|id| joints.get(id as usize));
             work.balls
                 .get_mut(i)
-                .prepare_from_ids(ids, joints, bodies, world, step);
-            *work.ball_meta.get_mut(i) = resolve_meta(ids, joints, places, states);
+                .prepare_eight(eight, bodies, world, step);
+            *work.ball_meta.get_mut(i) = resolve_meta(eight, places, states);
         }
     }
     for i in hinges {
-        let ids = &work.hinge_ids[i];
-        // SAFETY: caller guarantees exclusive access to pack `i`.
+        // SAFETY: the caller promises that nobody else has pack `i` or its joints.
         unsafe {
+            let eight = work.hinge_ids[i].map(|id| joints.get(id as usize));
             work.hinges
                 .get_mut(i)
-                .prepare_from_ids(ids, joints, bodies, world, step);
-            *work.hinge_meta.get_mut(i) = resolve_meta(ids, joints, places, states);
+                .prepare_eight(eight, bodies, world, step);
+            *work.hinge_meta.get_mut(i) = resolve_meta(eight, places, states);
         }
     }
     for i in swings {
-        let ids = &work.swing_twist_ids[i];
-        // SAFETY: caller guarantees exclusive access to pack `i`.
+        // SAFETY: the caller promises that nobody else has pack `i` or its joints.
         unsafe {
+            let eight = work.swing_twist_ids[i].map(|id| joints.get(id as usize));
             work.swing_twists
                 .get_mut(i)
-                .prepare_from_ids(ids, joints, bodies, world, step);
-            *work.swing_twist_meta.get_mut(i) = resolve_meta(ids, joints, places, states);
+                .prepare_eight(eight, bodies, world, step);
+            *work.swing_twist_meta.get_mut(i) = resolve_meta(eight, places, states);
         }
     }
 }

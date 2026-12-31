@@ -17,7 +17,7 @@ use super::plain::Plain;
 use super::sym::Sym;
 use super::{
     ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
-    fetch,
+    fetch_at,
 };
 use std::ops::Range;
 
@@ -526,11 +526,11 @@ impl Colour {
     }
 }
 
-/// Asks for what the solver needs of a contact.
+/// Asks for what the solver needs of a contact, which another thread may be changing.
 #[inline(always)]
-fn fetch_contact(contact: &Contact) {
-    fetch(contact, 0..2);
-    fetch(contact, 3..6);
+fn fetch_contact(contact: *const Contact) {
+    fetch_at(contact, 0..2);
+    fetch_at(contact, 3..6);
 }
 
 /// How many eights [`Colour::arrange`] makes of two lists.
@@ -1554,7 +1554,7 @@ unsafe fn prepare_wide<W: Wide>(
             let order = &work.order[i];
             if let Some(later) = work.order.get(i + 2) {
                 for &c in later.iter().filter(|&&c| c != NONE) {
-                    fetch_contact(contacts.get(c as usize));
+                    fetch_contact(contacts.place(c as usize));
                 }
             }
             for &c in order.iter().filter(|&&c| c != NONE) {
@@ -2161,7 +2161,8 @@ unsafe fn store_wide<W: Wide>(work: Work, which: Range<usize>, contacts: Shared<
                     5..6
                 };
                 for &c in later.iter().filter(|&&c| c != NONE) {
-                    fetch(contacts.get(c as usize), lines.clone());
+                    // Another thread may be changing it.
+                    fetch_at(contacts.place(c as usize), lines.clone());
                 }
             }
             let head = work.heads.get(i);

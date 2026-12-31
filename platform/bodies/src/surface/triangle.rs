@@ -2,7 +2,8 @@
 //!
 //! Follows Box3D's `triangle_manifold.c` (MIT, © Erin Catto), which goes back to Dirk Gregorius.
 //! Unlike there the plane of a triangle comes from the space of the surface with `f64`, so that
-//! slivers and floors of a kilometre have exact ones.
+//! slivers and floors of a kilometre have exact ones. What is closest on a triangle and between two
+//! lines is found as in Christer Ericson's book "Real-Time Collision Detection".
 
 use foundation::vec::DVec3;
 

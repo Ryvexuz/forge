@@ -27,7 +27,7 @@ use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
 use crate::refresh::follow;
-use crate::shared::{Shared, fetch};
+use crate::shared::{Shared, fetch_at};
 use crate::step::Step;
 use crate::team::Team;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
@@ -398,7 +398,7 @@ impl Run<'_> {
                             joints::prepare(
                                 work,
                                 range,
-                                self.joints.all(),
+                                self.joints,
                                 self.bodies.all(),
                                 &self.world,
                                 self.places.all(),
@@ -529,8 +529,8 @@ impl Run<'_> {
     #[inline(always)]
     fn fetch_body(&self, place: usize) {
         if let Some(&index) = self.awake.get(place) {
-            // SAFETY: the awake are bodies. Of this one only the address is used.
-            fetch(unsafe { self.bodies.get(index as usize) }, 0..BODY_LINES);
+            // SAFETY: the awake are bodies. Another thread may be changing this one, so it is not looked at.
+            fetch_at(unsafe { self.bodies.place(index as usize) }, 0..BODY_LINES);
         }
     }
 

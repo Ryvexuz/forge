@@ -1,5 +1,9 @@
 //! Eight-at-once SIMD batch solvers for Ball, Hinge, and SwingTwist joints using [`crate::simd`].
 //!
+//! They solve what the files of these joints beside this one solve, in the same order, and so follow the same:
+//! Box3D's `spherical_joint.c` and `revolute_joint.c` (MIT, © Erin Catto) and Jolt's `SwingTwistConstraintPart`
+//! (MIT, © Jorrit Rouwe). Both solve one joint at a time; eight at a time is our own.
+//!
 //! Uses only [`Wide`] operations (`on_widest!`), with zero `unsafe`, producing the exact same bits
 //! across Plain, SSE2, and AVX2.
 
@@ -658,17 +662,15 @@ impl BallWide8 {
         Self::prepare(&refs[..count], bodies, step)
     }
 
-    /// Prepares a full 8-lane pack in place from `u32` joint indices.
-    pub(crate) fn prepare_from_ids(
+    /// Prepares a full 8-lane pack in place.
+    pub(crate) fn prepare_eight(
         &mut self,
-        ids: &[u32; 8],
-        joints: &[Joint],
+        joints: [&Joint; 8],
         bodies: &[Body],
         world: &Body,
         step: &Step,
     ) {
-        for (lane, &idx) in ids.iter().enumerate() {
-            let joint = &joints[idx as usize];
+        for (lane, joint) in joints.into_iter().enumerate() {
             let a = if joint.bodies[0] == NONE {
                 world
             } else {
@@ -991,18 +993,16 @@ impl HingeWide8 {
         Self::prepare(&refs[..count], bodies, step)
     }
 
-    /// Prepares a full 8-lane pack in place from `u32` joint indices.
-    pub(crate) fn prepare_from_ids(
+    /// Prepares a full 8-lane pack in place.
+    pub(crate) fn prepare_eight(
         &mut self,
-        ids: &[u32; 8],
-        joints: &[Joint],
+        joints: [&Joint; 8],
         bodies: &[Body],
         world: &Body,
         step: &Step,
     ) {
         let cap = 0.99 * PI;
-        for (lane, &idx) in ids.iter().enumerate() {
-            let joint = &joints[idx as usize];
+        for (lane, joint) in joints.into_iter().enumerate() {
             let a = if joint.bodies[0] == NONE {
                 world
             } else {
@@ -1676,17 +1676,15 @@ impl SwingTwistWide8 {
         Self::prepare(&refs[..count], bodies, step)
     }
 
-    /// Prepares a full 8-lane pack in place from `u32` joint indices.
-    pub(crate) fn prepare_from_ids(
+    /// Prepares a full 8-lane pack in place.
+    pub(crate) fn prepare_eight(
         &mut self,
-        ids: &[u32; 8],
-        joints: &[Joint],
+        joints: [&Joint; 8],
         bodies: &[Body],
         world: &Body,
         step: &Step,
     ) {
-        for (lane, &idx) in ids.iter().enumerate() {
-            let joint = &joints[idx as usize];
+        for (lane, joint) in joints.into_iter().enumerate() {
             let a = if joint.bodies[0] == NONE {
                 world
             } else {
@@ -2625,7 +2623,12 @@ mod tests {
         let mut many = one.clone();
         let mut wide = SwingTwistWide8::default();
         let ids = std::array::from_fn(|i| i as u32);
-        wide.prepare_from_ids(&ids, &joints, &bodies, &world_body(), &step);
+        wide.prepare_eight(
+            ids.map(|id| &joints[id as usize]),
+            &bodies,
+            &world_body(),
+            &step,
+        );
         warm_swing_twists_wide(&[wide], &mut many);
         for (joint, pair) in joints.iter_mut().zip(one.as_chunks_mut::<2>().0) {
             let [a, b] = joint.bodies.map(|b| &bodies[b as usize]);
