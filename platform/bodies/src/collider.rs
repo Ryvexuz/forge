@@ -21,7 +21,7 @@ pub struct Material {
     pub friction: f32,
     /// From 0 to 1. Two that touch use the average of theirs.
     pub bounce: f32,
-    /// How much spheres and capsules are slowed when they roll, as a part of their radius.
+    /// How much what is round is slowed when it rolls, as a part of its radius.
     pub rolling: f32,
     /// How fast its surface runs, in its own space: a conveyor belt.
     pub belt: Vec3,

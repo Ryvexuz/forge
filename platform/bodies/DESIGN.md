@@ -246,6 +246,21 @@ them, and what players could walk through after one blast may need a second one.
   little (`Common::gives`), so that no short lever has to be infinitely strong.
 - A slider and a rigid joint stop at once what their pull turns (the reaction of the twist is part of the matrix).
   One after the other, they threw a light body between heavy ones about: 399 m/s for sliders.
+- Limits win over motors, for every kind of joint: a motor wants no more speed towards a limit than the room up to it
+  allows (`Common::wanted`), and what a motor and a limit push against each other is taken from both. Before, a
+  slider with an endless motor stood at 119 m instead of 2 m.
+- An angle is pushed along what changes it, and measured where that is. The free joint measured one way and pushed
+  another, which is the same only as long as nothing else is turned; a rope was weighed where it was when the step
+  began, and a rack measured its way along an axis that had turned meanwhile. Each of them made energy.
+- A joint that would make one of its two faster than 100,000 m/s (`tuning::MOST_CARRIED`) forgets what it carries:
+  that is no load but two joints that want opposite things. No body leaves a step faster than `Config::most_speed`
+  or `tuning::MOST_SPIN`, and what is not a number by then stands still.
+- Every number from outside is checked where it comes in, against bounds within which the engine can reckon
+  (`tuning::{MOST_GIVEN, MOST_FORCE, MASSES, STEPS}`), and refused by name. Questions have no errors: one with a
+  number that is none is answered with nothing.
+- `examples/fuzz.rs` plays with worlds at random for as long as one likes, with sensible things, far away, in any
+  size and with absurd numbers (`fuzz all 1000`); a short run is in the tests. A new kind of joint, shape or change
+  belongs in `tests/common/fuzz.rs` as well.
 - What sleeps keeps what `World::press` gave it last (`pressed`), and has it if something wakes it within a
   step. Else a parked car that is hit fell for a step without its springs, sank by a centimetre and came
   down hard on its tyres, and a crate that floats dropped.
@@ -462,7 +477,13 @@ Barrels, cones and capsules without joints are looked at two steps ahead, and an
 they roll. The solver keeps normals and levers for a whole step; with old ones a barrel that rocks gains
 energy, with later ones it loses some and comes to rest. On straight ways neither is so. On a surface a
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
-the slopes under it look.
+the slopes under it look. Of what all of these find, the best eight patches stay.
+
+Grains need lengths of their own size: how near two points count as one and how far ahead something that rolls
+is looked at follow the size of the body. Down to 3 mm, and sticks of 0.3 mm, everything lies on boxes, meshes and
+heights; at 2 mm one in four of the thinnest sticks sinks into a surface, at 1 mm most things do. A round cone or barrel
+on its side rolls on nearly for ever, as a capsule does; a hull of 32 sides rests, as in Box3D, which has no round
+ones. `Material::rolling` stops both.
 
 A `Hull` has at most 128 corners, faces and edges, and its kernels try all of them at once in wide
 registers. `Shape::hull` makes one if there is room for all corners, and otherwise a `Large`, with numbers
