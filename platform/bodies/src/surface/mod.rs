@@ -21,7 +21,7 @@ pub(crate) mod tests;
 mod touch_tests;
 mod triangle;
 
-pub use collide::{collide, material};
+pub use collide::{collide, keep_the_best_of, material};
 pub use height::Height;
 pub use mesh::Mesh;
 pub use ray::RayHit;
@@ -99,10 +99,7 @@ impl<'a> Surface<'a> {
             Self::Height(height) => height.materials(triangle, at),
         };
         for (number, part) in found.into_iter().filter(|(_, part)| *part > 0.0) {
-            match sum.iter_mut().find(|(known, _)| *known == number) {
-                Some((_, parts)) => *parts += part,
-                None => sum.push((number, part)),
-            }
+            add_material(sum, number, part);
         }
     }
 
@@ -204,4 +201,12 @@ fn scaled(area: Aabb, scale: Vec3) -> Aabb {
 #[inline]
 pub(crate) fn normal(corners: &[Vec3; 3]) -> Vec3 {
     triangle::exact_normal(corners).into()
+}
+
+/// Adds so much of a material to a list of them.
+pub fn add_material(sum: &mut Vec<(u16, f32)>, number: u16, part: f32) {
+    match sum.iter_mut().find(|(known, _)| *known == number) {
+        Some((_, parts)) => *parts += part,
+        None => sum.push((number, part)),
+    }
 }

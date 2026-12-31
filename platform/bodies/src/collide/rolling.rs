@@ -783,6 +783,9 @@ pub fn round_sphere(round: &Round, centre: Vec3, radius: f32, out: &mut LocalMan
 /// So many ways to turn the hull are tried on one surface. More places are looked at as the nearest of them.
 const MOST_WAYS: usize = 4;
 
+/// What all looks found: the manifolds, and the materials with their parts.
+type Together = (Vec<LocalManifold>, Vec<(u16, f32)>);
+
 /// See [`surface::collide`]; `turn` is how the surface lies in the world. A hull has its line right for one
 /// slope only, so in a trough each side gets a hull of its own. With one for both, the place on the other
 /// side would jump from corner to corner, and a barrel would rock between them for ever.
@@ -797,7 +800,7 @@ pub fn on_surface(
     out: &mut Vec<LocalManifold>,
 ) {
     thread_local! {
-        static KEPT: RefCell<Vec<LocalManifold>> = RefCell::default();
+        static KEPT: RefCell<Together> = RefCell::default();
     }
     let look_at = |normal: Vec3| on_a_face(round.pose.way_in(b_in_a.way_in(-normal)));
     let mut looks = Looks::default();
@@ -805,7 +808,7 @@ pub fn on_surface(
     for old in &seen.manifolds {
         looks.add(look_at(back.rotate_vec(old.normal)));
     }
-    let mut find = |look: Look, out: &mut Vec<LocalManifold>| {
+    let find = |look: Look, out: &mut Vec<LocalManifold>, seen: &mut SurfaceContact| {
         let hull = match look.hulls {
             Hulls::Inner => &round.inner,
             Hulls::Outer => &round.outer,
@@ -815,19 +818,23 @@ pub fn on_surface(
         surface::collide(surface, &shape, &b_in_a.then(&place), seen, out);
     };
     if looks.count == 0 {
-        find(Look::FIRST, out);
+        find(Look::FIRST, out, seen);
         out.sort_by(|a, b| least_gap(a).total_cmp(&least_gap(b)));
         for one in out.iter() {
             looks.add(look_at(one.normal));
         }
     }
     let a_in_b = b_in_a.seen(&Pose::IDENTITY);
-    KEPT.with_borrow_mut(|kept| {
+    KEPT.with_borrow_mut(|(kept, materials)| {
         kept.clear();
+        materials.clear();
         let mut i = 0;
         while i < looks.count {
             let look = looks.all[i];
-            find(look, out);
+            find(look, out, seen);
+            for &(number, part) in &seen.materials {
+                surface::add_material(materials, number, part);
+            }
             for one in out.iter_mut() {
                 // What is right for another look is left to that, which may be one to come.
                 if looks.add(look_at(one.normal)) == i {
@@ -838,6 +845,8 @@ pub fn on_surface(
             i += 1;
         }
         std::mem::swap(kept, out);
+        std::mem::swap(materials, &mut seen.materials);
+        surface::keep_the_best_of(out);
     });
 }
 
