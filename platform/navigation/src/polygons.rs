@@ -8,7 +8,7 @@
 
 use foundation::vec::Vec3;
 
-use crate::field::Field;
+use crate::field::{Field, SIDES};
 use crate::net::{AROUND, Hit, NONE, Net, turn};
 use crate::outline::{Corner, Fixed, Frame, Outlines, UNIT};
 use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
@@ -337,7 +337,16 @@ type Point = ([i32; 2], f32);
 struct Sample {
     at: [i32; 2],
     y: f32,
+    /// From where to where the surface can be there: next to a step also half way over it,
+    /// so that it needs no row of points along each side.
+    range: [f32; 2],
     off: f32,
+}
+
+impl Sample {
+    fn off(&self, y: f32) -> f32 {
+        (self.range[0] - y).max(y - self.range[1]).max(0.0)
+    }
 }
 
 /// The ground of one region.
@@ -448,9 +457,7 @@ impl<'a> Ground<'a> {
         self.samples.iter().all(|sample| {
             let over = |(of, _): &&([Point; 3], Plane)| turn(of[0].0, of[2].0, sample.at) <= 0;
             let found = planes.iter().find(over).or(planes.last());
-            found.is_none_or(|(_, plane)| {
-                (plane.at(sample.at) - sample.y).abs() <= self.relief.error
-            })
+            found.is_none_or(|(_, plane)| sample.off(plane.at(sample.at)) <= self.relief.error)
         })
     }
 
@@ -479,6 +486,28 @@ impl<'a> Ground<'a> {
             points.push(middle);
             self.split(middle, b, depth + 1, points);
         }
+    }
+
+    /// The height of a place, and half the way to those around it to which there is a step.
+    fn steps_at(&self, spot: u32) -> [f32; 2] {
+        let spots = &self.field.spots;
+        let from = &spots[spot as usize];
+        let half = 0.5 * self.field.cell;
+        let mut range = [from.y; 2];
+        for (side, link) in from.links.into_iter().enumerate() {
+            if link == NONE {
+                continue;
+            }
+            let to = &spots[link as usize];
+            let (dx, dz) = SIDES[side];
+            let slope = (from.rise[0] + to.rise[0]) * dx as f32 * half
+                + (from.rise[1] + to.rise[1]) * dz as f32 * half;
+            if (to.y - from.y - slope).abs() > 0.5 * self.relief.error {
+                let middle = 0.5 * (from.y + to.y);
+                range = [range[0].min(middle), range[1].max(middle)];
+            }
+        }
+        range
     }
 
     /// Takes the middle of every column in the polygon.
@@ -517,9 +546,11 @@ impl<'a> Ground<'a> {
             for column in first_from(left)..=last_to(right) {
                 let spot = self.spots[(row * self.cells as i32 + column) as usize];
                 if spot != NONE {
+                    let y = self.field.spots[spot as usize].y;
                     self.samples.push(Sample {
                         at: [column * UNIT + half, z],
-                        y: self.field.spots[spot as usize].y,
+                        y,
+                        range: self.steps_at(spot),
                         off: 0.0,
                     });
                 }
@@ -589,7 +620,7 @@ impl<'a> Ground<'a> {
                         continue;
                     }
                     let mut sample = samples.swap_remove(i);
-                    sample.off = (plane.at(sample.at) - sample.y).abs();
+                    sample.off = sample.off(plane.at(sample.at));
                     *worst = worst.max(sample.off);
                     within.push(sample);
                 }

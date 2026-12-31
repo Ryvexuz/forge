@@ -33,6 +33,29 @@ impl PolyRef {
     }
 }
 
+/// Spreads the numbers of polygons over a hash map. They are not chosen by anyone who would want
+/// them to collide, so one multiplication is enough.
+#[derive(Default, Clone, Copy)]
+pub(crate) struct Spread(u64);
+
+impl std::hash::Hasher for Spread {
+    fn finish(&self) -> u64 {
+        // The map takes the lowest bits for the place and the highest to compare.
+        self.0 ^ self.0 >> 32
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.write_u64(u64::from(byte));
+        }
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+}
+
+pub(crate) type ByPoly<T> =
+    std::collections::HashMap<PolyRef, T, std::hash::BuildHasherDefault<Spread>>;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Poly {
     /// Indices into the tile's vertices, counter-clockwise on the ground plane.
@@ -61,6 +84,8 @@ pub(crate) struct Detail {
 pub(crate) struct Portal {
     pub to: PolyRef,
     pub edge: u8,
+    /// Area type of the polygon that it leads to, so that a search need not look there for it.
+    pub area: u8,
     /// The end that is on the right of someone who leaves through it.
     pub right: Vec3,
     pub left: Vec3,
@@ -192,9 +217,21 @@ impl Tile {
     /// The point of the polygon's ground closest to `point`, and whether
     /// `point` is above or below the polygon.
     pub(crate) fn closest(&self, poly: usize, point: Vec3) -> (Vec3, bool) {
+        self.closest_within(poly, point, f32::MAX)
+            .unwrap_or((point, false))
+    }
+
+    /// The same, or `None` if it is further away than the root of `most`, seen from above. That
+    /// is known before the height is.
+    pub(crate) fn closest_within(
+        &self,
+        poly: usize,
+        point: Vec3,
+        most: f32,
+    ) -> Option<(Vec3, bool)> {
         let over = flat(point);
         if self.covers(poly, over) {
-            return (Vec3::new(point.x, self.height(poly, over), point.z), true);
+            return Some((Vec3::new(point.x, self.height(poly, over), point.z), true));
         }
         let count = self.data.polys[poly].count();
         let mut nearest = (f32::MAX, over);
@@ -208,6 +245,9 @@ impl Tile {
             }
         }
         let at = nearest.1;
-        (Vec3::new(at.x, self.height(poly, at), at.y), false)
+        if (at - over).length_sq() > most {
+            return None;
+        }
+        Some((Vec3::new(at.x, self.height(poly, at), at.y), false))
     }
 }

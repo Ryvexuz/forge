@@ -19,6 +19,8 @@ use crate::room::{PARTS, Room};
 pub(crate) const UNIT: i32 = PARTS;
 /// The region of places beyond the border of the tile, plus the side.
 const OUTSIDE: u32 = u32::MAX - 8;
+/// A place that has no region yet.
+const WAITS: u32 = u32::MAX - 1;
 /// What is on the other side of a point where three or more regions meet.
 const JOINT: u32 = u32::MAX;
 /// How far from its border a tile keeps what does not cross it.
@@ -83,35 +85,144 @@ impl Outlines {
             count: 0,
             loops: Vec::new(),
         };
-        all.gather(field, room, frame);
+        all.find_ground(field, room, frame);
+        if field.stacked || frame.radius < field.cell {
+            all.gather(field, frame);
+        } else {
+            all.gather_flat(field, frame);
+        }
         all.part_corners(field, frame);
         all.follow(field, room, frame);
         all
     }
 
-    /// Finds the regions.
-    fn gather(&mut self, field: &Field, room: &Room, frame: &Frame) {
-        const WAITS: u32 = u32::MAX - 1;
+    /// Marks where an agent can stand: what is in the tile waits for a region.
+    fn find_ground(&mut self, field: &Field, room: &Room, frame: &Frame) {
         let (first, end) = (frame.border, frame.border + frame.cells);
-        for z in 0..field.width {
-            for x in 0..field.width {
-                let side = match (x < first, x >= end, z < first, z >= end) {
-                    (false, false, false, false) => None,
-                    (true, _, false, false) => Some(0),
-                    (_, true, false, false) => Some(2),
-                    (false, false, true, _) => Some(3),
-                    (false, false, _, true) => Some(1),
-                    _ => Some(4),
+        // More than this the places next to the tile are not asked for.
+        for z in first - 1..=end {
+            for x in first - 1..=end {
+                let mark = match (x < first, x >= end, z < first, z >= end) {
+                    (false, false, false, false) => WAITS,
+                    (true, _, false, false) => OUTSIDE,
+                    (_, true, false, false) => OUTSIDE + 2,
+                    (false, false, true, _) => OUTSIDE + 3,
+                    (false, false, _, true) => OUTSIDE + 1,
+                    _ => OUTSIDE + 4,
                 };
                 for index in field.column(x, z) {
-                    let stands =
-                        field.spots[index].area != 0 && room.away[index] >= frame.radius - 1.0e-3;
-                    if stands {
-                        self.region[index] = side.map_or(WAITS, |side| OUTSIDE + side);
+                    if field.spots[index].area != 0 && room.away[index] >= frame.radius - 1.0e-3 {
+                        self.region[index] = mark;
                     }
                 }
             }
         }
+    }
+
+    /// Finds the regions where no floor is over another: then all that hangs together and is of
+    /// one area is one. Row by row, each place takes the region of the one before it or below it,
+    /// and regions that turn out to be one are joined (Rosenfeld and Pfaltz 1966).
+    fn gather_flat(&mut self, field: &Field, frame: &Frame) {
+        fn root(of: &mut [u32], mut at: u32) -> u32 {
+            while of[at as usize] != at {
+                of[at as usize] = of[of[at as usize] as usize];
+                at = of[at as usize];
+            }
+            at
+        }
+        fn unite(of: &mut [u32], a: u32, b: u32) {
+            let (a, b) = (root(of, a), root(of, b));
+            of[a.max(b) as usize] = a.min(b);
+        }
+        let (first, end) = (frame.border, frame.border + frame.cells);
+        // Which region each is part of, and the same for what hangs together over all areas.
+        let (mut regions, mut groups) = (vec![0u32], vec![0u32]);
+        let mut sizes = vec![0u32];
+        let mut leads_out = vec![false];
+        for z in first..end {
+            for x in first..end {
+                for index in field.column(x, z) {
+                    if self.region[index] != WAITS {
+                        continue;
+                    }
+                    let spot = &field.spots[index];
+                    let mut own = 0;
+                    for side in [0, 3] {
+                        let link = spot.links[side];
+                        let name = self.label(link);
+                        if name == 0 || name >= OUTSIDE {
+                            continue;
+                        }
+                        if own != 0 && name != own {
+                            unite(&mut groups, own, name);
+                        }
+                        if field.spots[link as usize].area == spot.area {
+                            if own != 0 && name != own {
+                                unite(&mut regions, own, name);
+                            }
+                            own = if own == 0 { name } else { own };
+                        }
+                    }
+                    if own == 0 {
+                        own = regions.len() as u32;
+                        regions.push(own);
+                        groups.push(own);
+                        sizes.push(0);
+                        leads_out.push(false);
+                        for side in [0, 3] {
+                            let name = self.label(spot.links[side]);
+                            if name != 0 && name < OUTSIDE {
+                                unite(&mut groups, own, name);
+                            }
+                        }
+                    }
+                    self.region[index] = own;
+                    sizes[own as usize] += 1;
+                    if x == first || z == first || x + 1 == end || z + 1 == end {
+                        let mut links = spot.links.iter();
+                        leads_out[own as usize] |= links.any(|&link| {
+                            let name = self.label(link);
+                            (OUTSIDE..WAITS).contains(&name)
+                        });
+                    }
+                }
+            }
+        }
+        for name in 1..regions.len() {
+            let group = root(&mut groups, name as u32) as usize;
+            if group != name {
+                sizes[group] += sizes[name];
+                leads_out[group] |= leads_out[name];
+            }
+        }
+        let mut names = vec![0u32; regions.len()];
+        for name in 1..regions.len() {
+            let group = root(&mut groups, name as u32) as usize;
+            if leads_out[group] || sizes[group] as usize >= frame.least {
+                let root = root(&mut regions, name as u32) as usize;
+                if root == name {
+                    self.count += 1;
+                    names[name] = self.count;
+                }
+                names[name] = names[root];
+            }
+        }
+        for z in first..end {
+            for x in first..end {
+                for index in field.column(x, z) {
+                    let region = &mut self.region[index];
+                    if *region < OUTSIDE {
+                        *region = names[*region as usize];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Finds the regions where there are several floors: no two places of one are over each
+    /// other.
+    fn gather(&mut self, field: &Field, frame: &Frame) {
+        let (first, end) = (frame.border, frame.border + frame.cells);
         // By column of the tile: the last place there that got into a region.
         let mut taken = vec![NONE; frame.cells * frame.cells];
         let mut queue: Vec<(u32, u32)> = Vec::new();

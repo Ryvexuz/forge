@@ -181,7 +181,7 @@ fn tell_times(scenes: &[Scene]) {
             }
         }
         let most = changes.iter().copied().fold(0.0, f64::max);
-        let ways = way_time(&mesh, &mut rng);
+        let ways = way_time(scene, &mesh, &mut rng);
         println!(
             "{:<18}| {tiles:5} | {one:14.1} {:7.3} | {four:9.1} | {:13.3} {most:6.3} | {ways:7.1} us | {:9.2} {:9.2} {peak:9.1} | {same}",
             scene.name,
@@ -193,19 +193,29 @@ fn tell_times(scenes: &[Scene]) {
     }
 }
 
-/// Microseconds for a way to somewhere within 30 m.
-fn way_time(mesh: &NavMesh, rng: &mut Rng) -> f64 {
+/// Microseconds for a way to somewhere within 30 m. The places are those that Recast's surface
+/// connects, so that every surface is asked for the same ways and none gets the harder ones for
+/// having more of them.
+fn way_time(scene: &Scene, mesh: &NavMesh, rng: &mut Rng) -> f64 {
     let filter = Filter::default();
+    let mut settings = scene.settings.clone();
+    settings.method = Method::Recast;
+    let mut chooser = scene.mesh_with(settings, Pool::new(4));
+    chooser.rebuild();
     let pairs: Vec<_> = (0..1000)
         .filter_map(|_| {
-            let from = mesh.random_point(rng, &filter)?;
-            let to = mesh.random_reachable_point(from, 30.0, rng, &filter)?;
+            let from = chooser.random_point(rng, &filter)?;
+            let to = chooser.random_reachable_point(from, 30.0, rng, &filter)?;
             Some((from.position, to.position))
         })
         .collect();
-    let started = Instant::now();
-    for &(from, to) in &pairs {
-        std::hint::black_box(mesh.find_path(from, to, &filter).unwrap());
+    let mut best = f64::MAX;
+    for _ in 0..5 {
+        let started = Instant::now();
+        for &(from, to) in &pairs {
+            std::hint::black_box(mesh.find_path(from, to, &filter).unwrap());
+        }
+        best = best.min(started.elapsed().as_secs_f64());
     }
-    started.elapsed().as_secs_f64() * 1.0e6 / pairs.len().max(1) as f64
+    best * 1.0e6 / pairs.len().max(1) as f64
 }

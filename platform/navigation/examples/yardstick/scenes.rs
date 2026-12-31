@@ -34,10 +34,11 @@ impl Scene {
     }
 
     pub fn mesh_in(&self, pool: Pool) -> NavMesh {
-        let settings = BuildSettings {
-            pool,
-            ..self.settings.clone()
-        };
+        self.mesh_with(self.settings.clone(), pool)
+    }
+
+    pub fn mesh_with(&self, settings: BuildSettings, pool: Pool) -> NavMesh {
+        let settings = BuildSettings { pool, ..settings };
         let mut mesh = NavMesh::new(self.shape, settings).unwrap();
         for (id, geometry) in &self.sources {
             mesh.set_source(*id, geometry.clone()).unwrap();

@@ -1,7 +1,7 @@
 //! Questions about the surface.
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, HashSet, VecDeque};
 
 use foundation::rng::Rng;
 use foundation::vec::{Vec2, Vec3};
@@ -10,7 +10,7 @@ use crate::geom::{closest_on_segment, cross, crossing_on_portal, flat, side};
 use crate::mesh::NavMesh;
 use crate::path::{Hop, NavPoint, Path, PathError, PathPoint, Step, Wall};
 use crate::regions::{Patch, area_of};
-use crate::tile::{PolyRef, Portal, Tile};
+use crate::tile::{ByPoly, PolyRef, Portal, Tile};
 use crate::types::{Filter, usable_point};
 
 /// Polygons a search looks at before it settles for the closest one found.
@@ -62,7 +62,7 @@ impl Ord for Open {
 pub(crate) struct Search {
     nodes: Vec<Node>,
     /// Looked up, never walked through.
-    index: HashMap<PolyRef, u32>,
+    index: ByPoly<u32>,
     open: BinaryHeap<Open>,
     goal: Option<NavPoint>,
     order: u32,
@@ -161,7 +161,10 @@ impl NavMesh {
                 {
                     continue;
                 }
-                let (at, over) = tile.closest(index, point);
+                let most = best.as_ref().map_or(f32::MAX, |(held, _)| held.0);
+                let Some((at, over)) = tile.closest_within(index, point, most) else {
+                    continue;
+                };
                 let off = at - point;
                 if off.x.abs() > extent.x || off.y.abs() > extent.y || off.z.abs() > extent.z {
                     continue;
@@ -371,69 +374,64 @@ impl NavMesh {
             let came_from = (parent != u32::MAX && nodes[at].hop.is_none())
                 .then(|| nodes[parent as usize].poly);
 
-            let mut offer = |to: PolyRef, position: Vec3, step_cost: f32, hop: Option<Hop>| {
-                let Some((to_tile, to_number)) = self.poly(to) else {
-                    return;
-                };
-                let area = to_tile.data.polys[to_number].area;
-                if !filter.allows(area) {
-                    return;
-                }
-                let mut total_cost = cost + step_cost;
-                let mut left = remaining(position);
-                if to == goal.poly {
-                    total_cost += left * filter.cost(area);
-                    left = 0.0;
-                }
-                let known = index.get(&to).copied();
-                let node = match known {
-                    Some(node) => {
-                        if total_cost >= nodes[node as usize].cost - 1.0e-4 {
-                            return;
-                        }
-                        let entry = &mut nodes[node as usize];
-                        entry.parent = next.node;
-                        entry.hop = hop;
-                        entry.position = position;
-                        entry.cost = total_cost;
-                        node
+            let mut offer =
+                |to: PolyRef, area: u8, position: Vec3, step_cost: f32, hop: Option<Hop>| {
+                    let mut total_cost = cost + step_cost;
+                    let mut left = remaining(position);
+                    if to == goal.poly {
+                        total_cost += left * filter.cost(area);
+                        left = 0.0;
                     }
-                    None => {
-                        if nodes.len() >= SEARCH_LIMIT {
-                            return;
+                    let known = index.get(&to).copied();
+                    let node = match known {
+                        Some(node) => {
+                            if total_cost >= nodes[node as usize].cost - 1.0e-4 {
+                                return;
+                            }
+                            let entry = &mut nodes[node as usize];
+                            entry.parent = next.node;
+                            entry.hop = hop;
+                            entry.position = position;
+                            entry.cost = total_cost;
+                            node
                         }
-                        let node = nodes.len() as u32;
-                        nodes.push(Node {
-                            poly: to,
-                            parent: next.node,
-                            hop,
-                            position,
-                            cost: total_cost,
-                        });
-                        index.insert(to, node);
-                        node
+                        None => {
+                            if nodes.len() >= SEARCH_LIMIT {
+                                return;
+                            }
+                            let node = nodes.len() as u32;
+                            nodes.push(Node {
+                                poly: to,
+                                parent: next.node,
+                                hop,
+                                position,
+                                cost: total_cost,
+                            });
+                            index.insert(to, node);
+                            node
+                        }
+                    };
+                    if left < closest.0 {
+                        *closest = (left, node);
                     }
+                    *order += 1;
+                    open.push(Open {
+                        total: total_cost + left * cheapest,
+                        remaining: left,
+                        order: *order,
+                        node,
+                        cost: total_cost,
+                    });
                 };
-                if left < closest.0 {
-                    *closest = (left, node);
-                }
-                *order += 1;
-                open.push(Open {
-                    total: total_cost + left * cheapest,
-                    remaining: left,
-                    order: *order,
-                    node,
-                    cost: total_cost,
-                });
-            };
 
             for portal in tile.portals(number) {
-                if Some(portal.to) == came_from {
+                if Some(portal.to) == came_from || !filter.allows(portal.area) {
                     continue;
                 }
                 let t = crossing_on_portal(portal.right, portal.left, from, goal.position);
                 let entry = portal.right.lerp(portal.left, t);
-                offer(portal.to, entry, from.distance(entry) * here, None);
+                let step_cost = from.distance(entry) * here;
+                offer(portal.to, portal.area, entry, step_cost, None);
             }
             for end in self.poly_links.get(&poly).into_iter().flatten() {
                 let Some(state) = self.links.get(&end.id) else {
@@ -458,7 +456,12 @@ impl NavMesh {
                     from: near.1,
                     to: far.1,
                 };
-                offer(far.0, far.1, step_cost, Some(hop));
+                if let Some((to_tile, to_number)) = self.poly(far.0) {
+                    let area = to_tile.data.polys[to_number].area;
+                    if filter.allows(area) {
+                        offer(far.0, area, far.1, step_cost, Some(hop));
+                    }
+                }
             }
         }
 
@@ -568,16 +571,22 @@ impl NavMesh {
         let detail = tile.data.details[number];
         let start = flat(from);
         let way = flat(to) - start;
+        const SLACK: f32 = 1.0e-3;
         for &[a, b, c] in
             &tile.data.detail_triangles[detail.first as usize..][..detail.count as usize]
         {
             for (p, q) in [(a, b), (b, c), (c, a)] {
                 let edge = flat(q) - flat(p);
+                let offset = flat(p) - start;
+                // Most edges are on one side of the way as a whole.
+                let (one, two) = (cross(way, offset), cross(way, offset + edge));
+                if (one > SLACK && two > SLACK) || (one < -SLACK && two < -SLACK) {
+                    continue;
+                }
                 let denominator = cross(way, edge);
                 if denominator.abs() < 1.0e-9 {
                     continue;
                 }
-                let offset = flat(p) - start;
                 let t = cross(offset, edge) / denominator;
                 let u = cross(offset, way) / denominator;
                 if (0.0..=1.0).contains(&u) && t > 1.0e-3 && t < 0.999 {

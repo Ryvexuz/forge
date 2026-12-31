@@ -1,6 +1,6 @@
 //! A surface: its inputs, its tiles, and the ways between them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use foundation::hash::Fnv1a64Hasher;
@@ -10,7 +10,7 @@ use crate::build::{Grid, Triangle, build_tile};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
 use crate::survey::Surveyor;
-use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
+use crate::tile::{BORDER, ByPoly, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
     Volume, usable_point,
@@ -322,7 +322,7 @@ pub struct NavMesh {
     free: Vec<u32>,
     pub(crate) links: BTreeMap<u64, LinkState>,
     /// Looked up, never walked through: its order is not fixed.
-    pub(crate) poly_links: HashMap<PolyRef, Vec<LinkEnd>>,
+    pub(crate) poly_links: ByPoly<Vec<LinkEnd>>,
     revision: u64,
     pub(crate) regions: crate::regions::Cache,
 }
@@ -346,7 +346,7 @@ impl NavMesh {
             coords: BTreeMap::new(),
             free: Vec::new(),
             links: BTreeMap::new(),
-            poly_links: HashMap::new(),
+            poly_links: ByPoly::default(),
             revision: 0,
             regions: Default::default(),
         })
@@ -807,6 +807,7 @@ impl NavMesh {
                     portals.push(Portal {
                         to: self.reference(slot, usize::from(behind)),
                         edge: edge as u8,
+                        area: tile.data.polys[usize::from(behind)].area,
                         right: a,
                         left: b,
                     });
@@ -872,6 +873,7 @@ impl NavMesh {
                 portals.push(Portal {
                     to: self.reference(slot, index),
                     edge: edge as u8,
+                    area: poly.area,
                     right: at_point(a, b, first),
                     left: at_point(a, b, second),
                 });
