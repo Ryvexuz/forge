@@ -21,6 +21,7 @@ mod joints;
 mod jumps;
 mod limbs;
 mod motors;
+mod placed;
 mod pulled;
 mod rolling;
 mod scenes;

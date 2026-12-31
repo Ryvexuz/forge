@@ -446,7 +446,7 @@ fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Conta
         colour: NONE,
         place: NONE,
         brief: 0,
-        spare: 0,
+        placed: 0.0,
         in_body: [NONE; 2],
         friction: 0.0,
         bounce: 0.0,

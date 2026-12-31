@@ -194,7 +194,7 @@ pub(crate) fn contact(pair: [u32; 2]) -> Contact {
         colour: NONE,
         place: NONE,
         brief: 0,
-        spare: 0,
+        placed: 0.0,
         in_body: [NONE; 2],
         friction: 0.0,
         bounce: 0.0,

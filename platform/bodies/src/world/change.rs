@@ -450,7 +450,8 @@ impl World {
     /// the same collider. As long as one hull follows another, one capsule another or one ball another it
     /// goes on touching what it touched; else those contacts end, and begin again where they still are.
     ///
-    /// What the new shape is inside of now pushes it out, as fast as any other overlap.
+    /// What the new shape is inside of now pushes it out: as fast as any other overlap if it goes on touching
+    /// that, and slowly if it did not touch it before.
     pub fn set_shape(&mut self, id: ColliderId, shape: Shape, weight: Weight) -> Result<(), Error> {
         let index = self.find_collider(id)?;
         let owner = self.colliders[index as usize].body;

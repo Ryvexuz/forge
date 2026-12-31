@@ -56,8 +56,8 @@ pub struct Contact {
     /// The second body in the first when the points were found, and how both were turned.
     pub then: Pose,
     pub turns: [Quat; 2],
-    /// So that the next line begins with what comes next.
-    pub spare: u32,
+    /// How much of its overlap it was put in with and has not left yet, in metres: see [`crate::refresh`].
+    pub placed: f32,
     pub cache: Cache,
     /// See [`flag::RESTED`]. Newton seconds of a step, on the second body.
     pub rested: Vec3,
