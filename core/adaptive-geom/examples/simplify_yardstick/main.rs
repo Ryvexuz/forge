@@ -259,6 +259,41 @@ fn sheet(
         );
     }
     image.save(format!("{folder}/{}.png", shape.name))?;
+    outlines(shape, all, methods, folder)
+}
+
+/// What each version covers from two sides: red where only the model does, blue where only the version does.
+fn outlines(
+    shape: &Shape,
+    all: &[Judged],
+    methods: usize,
+    folder: &str,
+) -> Result<(), Box<dyn Error>> {
+    const WIDE: usize = 640;
+    const SIDES: usize = 2;
+    let own = threads::each(SIDES, |v| {
+        draw(shape, &shape.vertices, &shape.indices, VIEWS[v], WIDE)
+    });
+    let cells = methods * SIDES;
+    let mut image = image::RgbImage::new((cells * WIDE) as u32, (SHARES.len() * WIDE) as u32);
+    let drawn = threads::each(all.len() * SIDES, |i| {
+        let version = &all[i / SIDES].version;
+        let vertices = vertices(shape, version);
+        draw(shape, vertices, &version.indices, VIEWS[i % SIDES], WIDE)
+    });
+    for (i, picture) in drawn.iter().enumerate() {
+        for (at, there) in picture.pixels.iter().enumerate() {
+            let (was, is) = (own[i % SIDES].pixels[at][3], there[3]);
+            let both = 0.45 * was.min(is);
+            let light = [both + (was - is).max(0.0), both, both + (is - was).max(0.0)];
+            image.put_pixel(
+                (i % cells * WIDE + at % WIDE) as u32,
+                (i / cells * WIDE + at / WIDE) as u32,
+                image::Rgb(light.map(|v| (v * 255.0) as u8)),
+            );
+        }
+    }
+    image.save(format!("{folder}/{}-outline.png", shape.name))?;
     Ok(())
 }
 

@@ -12,6 +12,8 @@ use crate::quant::{FxHashMap, cross3, dot3, sub3};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
+mod wider;
+
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
 
@@ -21,7 +23,7 @@ const NONE: u32 = u32::MAX;
 /// Where a surface ends, where two materials meet, and where only a picture or a crease does.
 const OPEN: f32 = 10.0;
 const LINE: f32 = 3.0;
-const SEAM: f32 = 0.5;
+const SEAM: f32 = 0.15;
 /// Normals and colours, by which `Whole::lit` should be multiplied beforehand.
 pub const TURN: f32 = 0.2;
 pub const TINT: f32 = 0.5;
@@ -33,6 +35,8 @@ const HOLD: f32 = 0.0003;
 const PART: f32 = 0.6;
 const LAID: f32 = 0.2;
 const LEAVES: f32 = 1.5;
+/// What it costs that a long bar ends as one triangle, a spike, in parts of losing it.
+const SPIKE: f32 = 0.12;
 /// A new sharp edge shows less than this times the width of what went there, in parts of the size of the face beside it. None
 /// comes where normals would turn by less than about 18 degrees.
 const CREASE: f32 = 2.0;
@@ -432,6 +436,10 @@ struct Island {
     thinned: bool,
     /// Whether it is gone as a whole.
     gone: bool,
+    /// How thick it is if it is a closed body without hollows, or else nothing, see `wider`.
+    thick: f32,
+    /// Whether it is much longer than thick.
+    bar: bool,
 }
 
 /// So many small sheets of one material are leaves, and no sheet with more triangles is one.
@@ -890,6 +898,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         }
         let all: f64 = self.planes.iter().map(|p| f64::from(p.area)).sum();
         self.usual = ((all / self.at.len().max(1) as f64) as f32).max(f32::MIN_POSITIVE);
+        let solid = if self.of.moving {
+            threads::each(self.islands.len(), |i| self.thickness(i))
+        } else {
+            vec![(0.0, false); self.islands.len()]
+        };
         let mut crowds: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         for (i, (lo, hi, faces)) in boxes.iter().enumerate() {
             let across = sub3(*hi, *lo);
@@ -899,6 +912,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             island.much = (3.0 * island.area / self.usual).sqrt();
             island.off = (island.reach * PART).powi(2);
             (island.before, island.after) = (NONE, NONE);
+            (island.thick, island.bar) = solid[i];
             // A sheet faces one way and back, and a twig every way.
             let sheet = dot3(*faces, *faces).sqrt() > 0.75 * island.area;
             if self.of.moving && sheet && island.triangles.len() <= LEAF && !island.held {
@@ -1305,6 +1319,12 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let all = &mut all[..count];
         all.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
         let (mut least, mut best) = (f32::INFINITY, NEVER);
+        let island = &self.islands[self.island[a as usize] as usize];
+        let floor = if island.bar && island.left <= 4 {
+            SPIKE * island.off
+        } else {
+            0.0
+        };
         for (planes, i) in all {
             if *planes >= least {
                 break;
@@ -1322,6 +1342,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                     to: near.place,
                 };
             }
+        }
+        if best.to != NONE && best.off < floor {
+            best.off = floor;
+            best.cost = floor * self.much(a);
         }
         best
     }
@@ -1639,6 +1663,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     }
 
     fn version(&mut self, measure: bool) -> Simpler {
+        let before = if self.of.moving {
+            self.widen()
+        } else {
+            Vec::new()
+        };
         // From here on every place knows at once where it went.
         for a in 0..self.gone.len() {
             if self.gone[a] != NONE {
@@ -1701,6 +1730,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 }
                 *v = new[i];
             }
+        }
+        for (a, at) in before {
+            self.at[a as usize] = at;
         }
         let thinned = self.islands.iter().filter(|i| i.thinned).map(|i| i.reach);
         Simpler {

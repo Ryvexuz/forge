@@ -467,6 +467,54 @@ fn a_flat_bar_keeps_its_width() {
     assert!(wide(0) > 0.95 && wide(1) > 0.09, "{} {}", wide(0), wide(1));
 }
 
+/// With three or four sides a tube lies inside of what it was, and must not look thinner for that, seen from all around.
+#[test]
+fn a_tube_with_fewer_sides_looks_as_wide() {
+    const SIDES: u32 = 24;
+    let mut tube = Mesh::default();
+    for ring in 0..=20 {
+        for side in 0..SIDES {
+            let turn = side as f32 / SIDES as f32 * std::f32::consts::TAU;
+            let n = [0.0, turn.cos(), turn.sin()];
+            let p = [ring as f32 / 20.0, 0.5 + 0.06 * n[1], 0.5 + 0.06 * n[2]];
+            tube.vertex(p, n, [0.0; 2]);
+        }
+    }
+    for side in 0..SIDES {
+        let next = (side + 1) % SIDES;
+        for ring in (0..20).map(|r| r * SIDES) {
+            let [a, b] = [side, next].map(|s| ring + s);
+            (tube.indices).extend([a, b, b + SIDES, a, b + SIDES, a + SIDES]);
+        }
+        if side > 0 && next > 0 {
+            let end = 20 * SIDES;
+            (tube.indices).extend([0, next, side, end, end + side, end + next]);
+        }
+    }
+    assert_eq!(gaps(&tube.own()), 0);
+    let seen = |all: &[[V3; 3]]| -> f32 {
+        let from = |turn: usize| {
+            let (sin, cos) = (turn as f32 / 12.0 * std::f32::consts::PI).sin_cos();
+            let turned = all.iter().map(|t| {
+                t.map(|[x, y, z]| {
+                    let (y, z) = (y - 0.5, z - 0.5);
+                    [x, 0.5 + y * cos - z * sin, 0.5 + y * sin + z * cos]
+                })
+            });
+            covered(&turned.collect::<Vec<_>>())
+        };
+        (0..12).map(from).sum()
+    };
+    let whole = seen(&tube.own());
+    for most in [16, 8] {
+        let made = &tube.simpler(true, &[count(most)])[0];
+        assert!(made.indices.len() / 3 <= most && !made.indices.is_empty());
+        let left = seen(&tube.triangles(made)) / whole;
+        println!("{} triangles: {left}", made.indices.len() / 3);
+        assert!((0.92..1.08).contains(&left), "{left}");
+    }
+}
+
 #[test]
 fn a_pane_half_in_a_wall_stays_in_front_of_it() {
     let mut house = Mesh::default();
