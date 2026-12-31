@@ -1,6 +1,6 @@
 // Box3D's column of the engine comparison. See README.md.
 //
-//   box3d_bench <scene-file> <threads> <sub-steps> <poses-file>
+//   box3d_bench <scene-file> <threads> <sub-steps> <poses-file> [<steps-file>]
 //
 // It reads the same scenes as the Jolt harness and writes the same poses, which
 // `parity_bench judge` reads. Box3D has no ray-cast vehicle, so the vehicle scene
@@ -108,8 +108,8 @@ static void phase(const char *name, const double *times, size_t from, size_t to)
 }
 
 int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: box3d_bench <scene> <threads> <sub-steps> <poses>\n");
+    if (argc != 5 && argc != 6) {
+        fprintf(stderr, "usage: box3d_bench <scene> <threads> <sub-steps> <poses> [<file for the time of each step>]\n");
         return 2;
     }
     const int threads = atoi(argv[2]);
@@ -319,6 +319,12 @@ int main(int argc, char **argv) {
     }
 
     double *times = malloc((size_t)steps * sizeof(double));
+    // Where each step's time went: a line for each if a file is asked for, and the mean of all.
+    static const char *const names[] = {"pairs",  "collide", "solve",  "setup",     "constraints", "transforms",
+                                        "refit",  "bullets", "islands", "asleep"};
+    enum { PARTS = sizeof(names) / sizeof(names[0]) };
+    double sums[PARTS] = {0};
+    FILE *each = argc > 5 ? fopen(argv[5], "w") : NULL;
     size_t done = 0;
     WRITE_POSES();
     const double budget = now_ms();
@@ -343,10 +349,23 @@ int main(int argc, char **argv) {
         const double start = now_ms();
         b3World_Step(world, dt, substeps);
         times[done++] = now_ms() - start;
+        const b3Profile p = b3World_GetProfile(world);
+        const float parts[PARTS] = {p.pairs,      p.collide, p.solve,   p.solverSetup,  p.constraints,
+                                    p.transforms, p.refit,   p.bullets, p.splitIslands, p.sleepIslands};
+        if (each != NULL) fprintf(each, "step=%d ms=%.3f", step, times[done - 1]);
+        for (int i = 0; i < PARTS; ++i) {
+            sums[i] += parts[i];
+            if (each != NULL) fprintf(each, " %s=%.3f", names[i], parts[i]);
+        }
+        if (each != NULL) fprintf(each, "\n");
         if (step % sample == 0) WRITE_POSES();
         if (now_ms() - budget >= 180e3) break;
     }
     fclose(out);
+    if (each != NULL) fclose(each);
+    printf("parts of the mean step in ms:");
+    for (int i = 0; i < PARTS; ++i) printf(" %s=%.3f", names[i], sums[i] / (double)done);
+    printf("\n");
     const long peak = memory_kb("VmHWM:");
     // Settling before the blow, the two seconds from it, and the last second.
     if (blows.count > 0 && done >= (size_t)((const BlowLine *)blows.data)->step + 179) {

@@ -1,9 +1,10 @@
 //! Our own engine on the scenes that Rapier, Jolt and Box3D are measured with. The scenes and the
 //! judge are those of `game-physics`, see its bench/README.md.
 //!
-//!   parity_bodies <scene> <threads> <substeps> <poses-file> [alone]
+//!   parity_bodies <scene> <threads> <substeps> <poses-file> [alone] [steps=<file>]
 //!
-//! With `alone` single bodies may rest in a heap that moves.
+//! With `alone` single bodies may rest in a heap that moves. The other file gets a line for each step,
+//! with how long each part of it took.
 
 #[path = "../tests/common/bench.rs"]
 mod bench;
@@ -64,13 +65,18 @@ fn memory(field: &str) -> f64 {
 
 fn main() -> Any<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (args, alone) = match args.as_slice() {
+    let (args, each) = match args.as_slice() {
+        [args @ .., last] if last.starts_with("steps=") => (args, last.get(6..)),
+        args => (args, None),
+    };
+    let (args, alone) = match args {
         [args @ .., last] if last == "alone" => (args, true),
         args => (args, false),
     };
     let [name, threads, substeps, poses_file] = args else {
         return Err(
-            "usage: parity_bodies <scene> <threads> <substeps> <poses-file> [alone]".into(),
+            "usage: parity_bodies <scene> <threads> <substeps> <poses-file> [alone] [steps=<file>]"
+                .into(),
         );
     };
     let threads: usize = threads.parse()?;
@@ -98,6 +104,7 @@ fn main() -> Any<()> {
 
     let mut times = Vec::with_capacity(scene.steps as usize);
     let (mut parts, mut inside) = ([0.0f64; 8], [0.0f64; 10]);
+    let mut each = each.map(std::fs::File::create).transpose()?;
     let mut awake_at_blow = 0;
     let budget = Instant::now();
     for step in 1..=scene.steps {
@@ -113,6 +120,16 @@ fn main() -> Any<()> {
         }
         for (sum, (_, ms)) in inside.iter_mut().zip(sim.world.solver_times().all()) {
             *sum += f64::from(ms);
+        }
+        if let Some(each) = &mut each {
+            let all = (sim.world.times().all().into_iter()).chain(sim.world.solver_times().all());
+            let all: Vec<_> = all.map(|(name, ms)| format!(" {name}={ms:.3}")).collect();
+            writeln!(
+                each,
+                "step={step} ms={:.3}{}",
+                times[times.len() - 1],
+                all.concat()
+            )?;
         }
         if step % scene.sample_every == 0 {
             write_poses(&mut out, &sim.poses())?;
