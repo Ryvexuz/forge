@@ -247,6 +247,11 @@ them, and what players could walk through after one blast may need a second one.
   So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
   that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
   with fixed things always do.
+- **Crashes.** After one pass the first points have pushed too much. Two cars that met a little askew then spun
+  by 0.52 or 0.88 radians per second, by which corner was listed first. So the points of loose bodies that
+  met faster than `HARD_LANDING` are gone through `PASSES` times more, to and fro, after which both orders
+  give the same within a tenth. Against fixed things it changes nothing for the better: as many things
+  sink into the ground, and one that tumbles against a sheet gets deeper into it.
 - **Blows on what has joints.** Where contacts push a body with joints hard in a substep, its joints and
   those at most three joints away are gone through three times more (`solver/struck.rs`). That is also so for a
   limb at rest that carries more than eight times its weight. Without it a thin arm under a heavy trunk
@@ -344,6 +349,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - A limb that meets something takes all that hangs together with it back to that moment, or the joints
   would open. If it lay there already it does not: one under a heavy trunk is stopped in every step, and
   the figure would stand still in time, weigh nothing and glide. It is lifted by what the limb went in.
+  But not by its own leg, and what is loose takes no speed from it: only the contact may do that, since it
+  gives the other body the same. Before, somebody who fell with a hand on their own trunk lost four fifths of
+  their momentum in one step.
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of

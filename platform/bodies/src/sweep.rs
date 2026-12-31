@@ -590,6 +590,8 @@ struct Group {
     /// The first moment at which any of it met something that it did not lie on.
     part: f32,
     lift: Vec3,
+    /// How much of that is by what does not give way.
+    firm: Vec3,
 }
 
 impl Groups {
@@ -630,6 +632,7 @@ impl Groups {
                 members: from..self.members.len(),
                 part: f32::INFINITY,
                 lift: Vec3::ZERO,
+                firm: Vec3::ZERO,
             });
         }
         &mut self.all[self.of[body as usize] as usize]
@@ -644,6 +647,8 @@ struct Lift {
     middle: Vec3,
     least: f32,
     normal: Vec3,
+    /// What it lies on does not give way.
+    firm: bool,
 }
 
 /// So many bodies go to a thread at once.
@@ -760,7 +765,13 @@ pub fn stop_fast<'s>(
     groups.clear(bodies.len());
     for stop in stops {
         let hangs = !bodies[stop.body as usize].joints.is_empty();
-        if lies_on(stop, bodies, contacts) {
+        if hangs && lies_on(stop, bodies, contacts) {
+            let other = colliders[stop.against as usize].body;
+            groups.with(stop.body, bodies, joints);
+            if groups.of[other as usize] == groups.of[stop.body as usize] {
+                // A figure cannot be lifted by its own leg. The two are held apart by their contact.
+                continue;
+            }
             let body = &bodies[stop.body as usize];
             let middle = middle_of(&colliders[stop.collider as usize].shape);
             lifts.push(Lift {
@@ -768,6 +779,7 @@ pub fn stop_fast<'s>(
                 middle,
                 least: Way::of(body).at(stop.part).point(middle).dot(stop.normal),
                 normal: stop.normal,
+                firm: bodies[other as usize].kind != Kind::Dynamic,
             });
             continue;
         }
@@ -799,14 +811,19 @@ pub fn stop_fast<'s>(
         let by = lift.least - (now + group.lift).dot(lift.normal);
         if by > 0.0 {
             group.lift += lift.normal * by;
+            if lift.firm {
+                group.firm += lift.normal * by;
+            }
         }
     }
     for group in &groups.all {
-        let len = group.lift.length();
-        let lifted = len > 0.0;
+        let lifted = group.lift != Vec3::ZERO;
         let members = &groups.members[group.members.clone()];
         if lifted {
-            let dir = group.lift * (1.0 / len);
+            // Something loose is pushed away by the contact, which leaves both together the momentum
+            // that they have.
+            let firm = group.firm.length();
+            let dir = group.firm * if firm > 0.0 { 1.0 / firm } else { 0.0 };
             for &body in members {
                 let body = &mut bodies[body as usize];
                 body.pose.at += group.lift;
@@ -837,12 +854,11 @@ pub fn stop_fast<'s>(
 fn lies_on(stop: &Stop, bodies: &[Body], contacts: &[Contact]) -> bool {
     let body = &bodies[stop.body as usize];
     let pair = [stop.collider, stop.against];
-    !body.joints.is_empty()
-        && body.contacts.iter().any(|&index| {
-            let contact = &contacts[index as usize];
-            contact.flags & contact::flag::TOUCHING != 0
-                && pair.iter().all(|one| contact.colliders.contains(one))
-        })
+    body.contacts.iter().any(|&index| {
+        let contact = &contacts[index as usize];
+        contact.flags & contact::flag::TOUCHING != 0
+            && pair.iter().all(|one| contact.colliders.contains(one))
+    })
 }
 
 fn put_back(body: &mut Body, part: f32, step: &Step) {

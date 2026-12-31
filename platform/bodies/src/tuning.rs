@@ -58,6 +58,11 @@ pub const CLOSING_TURN: f32 = 0.1;
 /// Joints of what was put somewhere are closed by moving if they are open further than this, or a tenth
 /// of what hangs on them.
 pub const JUMP_WAY: f32 = 0.1;
+/// How often the solver goes once more over the points of two loose bodies that met hard, to and fro. After
+/// one pass the first points have pushed too much: two cars that met a little askew turned by 0.22 or 0.43
+/// radians per second, by which corner was listed first, where 0.33 is right. After eight more both are
+/// within a thirtieth of that. What gives way to nothing needs none: there the points push alike.
+pub const PASSES: usize = 8;
 /// Slower impacts than this do not bounce. Heaps of bouncy things come to rest as soon with 0 as with 1 m/s,
 /// so it only keeps numbers that are too small to see from being worked on.
 pub const BOUNCE_SPEED: f32 = 0.01;

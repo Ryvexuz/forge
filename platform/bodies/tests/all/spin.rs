@@ -338,3 +338,35 @@ fn a_wheel_spins_in_its_fork() {
         assert!((body.spin.z - 500.0).abs() < 1.0, "{:?}", body.spin);
     }
 }
+
+/// A car runs into one that is parked aside of its way. Which corner is listed first depends on half a
+/// thousandth of a turn, and must not tell how much the two spin afterwards.
+#[test]
+fn a_crash_does_not_hang_on_the_order_of_the_corners() {
+    let shape = cube(v(0.9, 0.3, 2.0));
+    for (speed, aside) in [(20.0, 0.8), (20.0, 0.5), (14.0, 0.5), (8.0, 0.8)] {
+        let mut spins = Vec::new();
+        for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+            for turn in [-2.0, -1.0, -0.5, 0.5, 1.0, 2.0] {
+                let mut world = restless(Vec3::ZERO);
+                let turn = quat_from_axis_angle(axis, turn * 0.001);
+                let parked = dynamic(Pose::new(v(aside, 0.03, 0.0), turn));
+                add(&mut world, &parked, shape.clone());
+                let driven = NewBody {
+                    velocity: v(0.0, 0.0, -speed),
+                    ..dynamic(at(0.0, 0.0, 6.0))
+                };
+                let (driven, _) = add(&mut world, &driven, shape.clone());
+                steps(&mut world, 60);
+                spins.push(world.body(driven).expect("a car").spin.y.abs());
+            }
+        }
+        let least = spins.iter().copied().fold(f32::INFINITY, f32::min);
+        let most = spins.iter().copied().fold(0.0, f32::max);
+        assert!(least > 0.1, "{speed} m/s, {aside} m aside: spins {spins:?}");
+        assert!(
+            most < 1.15 * least,
+            "{speed} m/s, {aside} m aside: spins {spins:?}"
+        );
+    }
+}
