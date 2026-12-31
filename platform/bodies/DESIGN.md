@@ -193,8 +193,11 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - Every triangle finds its own way to push. `surface/seams.rs` then asks the triangles around it
   whether a body can come from there at all: an edge inside a flat floor says nothing, the edge of a
   step does. Where one may not, the front of the triangle speaks or a neighbour does.
-- What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept, those that
-  are deepest and farthest apart.
+- What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept: first those that
+  it lies on, then the deepest and those farthest apart. The lowest point of a plane is always among those
+  that stay, or a body sinks in at each edge between triangles.
+- A capsule that is nearest at an edge is held at its ends as well. Held at the edge alone it tips over
+  until an end is in the ground.
 - `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is
   going. As long as the shape stays inside, nothing is looked up again. The box in which triangles are
   looked up has to be larger still by `SPECULATIVE`, or a body sinks in before anyone tells.
@@ -203,6 +206,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   and with that also which way each triangle looks and what is beside it. `seams.rs` is the same for both.
   A test compares it with a mesh of the same triangles. Whatever is over more cells takes the way of
   meshes.
+- A ray over heights walks along the lines of the grid, first over blocks of 16 by 16 cells whose lowest
+  and highest point is known. Close to a corner or along a line rounding decides which cell it is in, so
+  there all of them are looked at.
 - `hidden.rs` does between bodies what the seams do inside a mesh, for tiles laid side by side. It only
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
@@ -223,7 +229,7 @@ half a metre):
 | One contact with a mesh, again (µs) | 5.9, 7.5, 2.7, 1.3 | | 9.3, 28.8, 7.0, 2.0 |
 | Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
 | Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
-| Ray onto heights, onto a mesh (ns) | 156, 315 | 112, 424 | 123, 611 |
+| Ray onto heights, onto a mesh (ns) | 108, 315 | 111, 424 | 122, 611 |
 
 ## Looking for things
 
