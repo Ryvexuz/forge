@@ -23,6 +23,7 @@ mod hidden;
 pub mod hull;
 pub mod island;
 pub mod joint;
+mod known;
 pub mod manifold;
 pub mod math;
 pub mod query;

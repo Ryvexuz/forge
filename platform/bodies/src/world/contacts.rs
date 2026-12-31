@@ -100,15 +100,16 @@ impl World {
 
     /// Makes contacts for the pairs that are new. Looks at boxes only.
     pub(super) fn find_pairs(&mut self) {
-        let (colliders, bodies, contacts) = (&self.colliders, &self.bodies, &self.contacts);
+        let (colliders, bodies) = (&self.colliders, &self.bodies);
         let joints = &self.joints;
         let pairs = self.broad.pairs(&self.config.pool, |a, b| {
             let owners = [a, b].map(|c| colliders[c as usize].body);
-            wanted(a, b, colliders, bodies)
-                && !known(a, b, colliders, bodies, contacts)
-                && !held_apart(owners[0], owners[1], bodies, joints)
+            wanted(a, b, colliders, bodies) && !held_apart(owners[0], owners[1], bodies, joints)
         });
-        for &(a, b) in pairs {
+        let pairs = pairs.len();
+        for i in 0..pairs {
+            let (a, b) = self.broad.found()[i];
+            self.broad.tie([a, b]);
             let mut contact = new_contact(a, b, &self.colliders, &self.bodies);
             if contact.flags & flag::SURFACE != 0 {
                 let mut lists = self.spare.pop().unwrap_or_default();
@@ -193,7 +194,8 @@ impl World {
         contact.flags = 0;
         self.spare.extend(contact.surface.take());
         let (bodies, places) = (contact.bodies, contact.in_body);
-        contact.colliders = [NONE; 2];
+        self.broad
+            .untie(std::mem::replace(&mut contact.colliders, [NONE; 2]));
         for (body, place) in bodies.into_iter().zip(places) {
             let list = &mut self.bodies[body as usize].contacts;
             list.swap_remove(place as usize);
@@ -348,16 +350,6 @@ fn wanted(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> bool {
         // Surfaces have no inside that another one could be in.
         && a.shape.rank().min(b.shape.rank()) < SURFACE
         && a.filter.lets(&b.filter)
-}
-
-/// Whether there is a contact between them already.
-fn known(a: u32, b: u32, colliders: &[Collider], bodies: &[Body], contacts: &[Contact]) -> bool {
-    let [one, two] = [a, b].map(|c| &bodies[colliders[c as usize].body as usize].contacts);
-    let fewer = if one.len() < two.len() { one } else { two };
-    fewer.iter().any(|&contact| {
-        let pair = contacts[contact as usize].colliders;
-        pair == [a, b] || pair == [b, a]
-    })
 }
 
 fn new_contact(a: u32, b: u32, colliders: &[Collider], bodies: &[Body]) -> Contact {

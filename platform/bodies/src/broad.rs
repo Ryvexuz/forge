@@ -9,6 +9,7 @@ use threads::Pool;
 
 use crate::body::Kind;
 use crate::eights::Eights;
+use crate::known::{Known, key};
 use crate::math::Aabb;
 use crate::tree::{Line, Node, Stack, Tree};
 
@@ -57,6 +58,7 @@ pub struct Broad {
     shares: Vec<Share>,
     keys: Vec<u64>,
     pairs: Vec<(u32, u32)>,
+    known: Known,
 }
 
 fn leaf(tree: usize, leaf: u32) -> u32 {
@@ -182,10 +184,26 @@ impl Broad {
         None
     }
 
+    /// From now on [`Broad::pairs`] leaves out these two, until [`Broad::untie`].
+    pub fn tie(&mut self, [a, b]: [u32; 2]) {
+        self.known.add(key(a, b));
+    }
+
+    pub fn untie(&mut self, [a, b]: [u32; 2]) {
+        self.known.remove(key(a, b));
+    }
+
+    pub fn tied(&self, [a, b]: [u32; 2]) -> bool {
+        self.known.has(key(a, b))
+    }
+
+    pub fn count_tied(&self) -> usize {
+        self.known.len()
+    }
+
     /// Every pair of colliders whose boxes overlap, of which at least one moved or was added since the
-    /// last time, and that `keep` wants: the lower number first, in ascending order, each once. `keep`
-    /// is asked from several threads, and says no to pairs that are known already. Two that stand are no
-    /// pair.
+    /// last time, that are not tied, and that `keep` wants: the lower number first, in ascending order, each
+    /// once. `keep` is asked from several threads. Two that stand are no pair.
     ///
     /// Makes the trees good again as well.
     pub fn pairs(&mut self, pool: &Pool, keep: impl Fn(u32, u32) -> bool + Sync) -> &[(u32, u32)] {
@@ -201,6 +219,7 @@ impl Broad {
             shares,
             keys,
             pairs,
+            known,
         } = self;
         let [stands, itself, pushed] = trees;
         let ((itself_now, itself_next), (pushed_now, pushed_next)) =
@@ -218,8 +237,9 @@ impl Broad {
                 share.found.clear();
                 for start in &starts[share.from..share.to] {
                     let [a, b] = start.trees.map(|tree| now[usize::from(tree)]);
-                    hold(a, b, start.nodes, &keep, &mut share.found);
+                    hold(a, b, start.nodes, &mut share.found);
                 }
+                sift(&mut share.found, known, &keep);
             });
         };
         pool.join(build, search);
@@ -229,8 +249,7 @@ impl Broad {
         }
         keys.sort_unstable();
         pairs.clear();
-        let both = |key: &u64| ((key >> 32) as u32, *key as u32);
-        pairs.extend(keys.iter().map(both));
+        pairs.extend(keys.iter().map(|&key| both(key)));
 
         stands.forget_moves();
         for (tree, renewed) in [itself, pushed].into_iter().zip(renewed) {
@@ -240,6 +259,11 @@ impl Broad {
         }
         eights.think(&trees[STANDS], all_threads);
         pairs
+    }
+
+    /// What [`Broad::pairs`] found last.
+    pub fn found(&self) -> &[(u32, u32)] {
+        &self.pairs
     }
 
     /// Finds out where to begin and who does what.
@@ -307,6 +331,29 @@ impl Broad {
     }
 }
 
+fn both(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, key as u32)
+}
+
+/// Leaves those that are not known and that `keep` wants.
+fn sift(found: &mut Vec<u64>, known: &Known, keep: impl Fn(u32, u32) -> bool) {
+    /// Far enough ahead for the memory to answer.
+    const AHEAD: usize = 12;
+    let mut kept = 0;
+    for i in 0..found.len() {
+        if let Some(&later) = found.get(i + AHEAD) {
+            known.soon(later);
+        }
+        let key = found[i];
+        let (a, b) = both(key);
+        if !known.has(key) && keep(a, b) {
+            found[kept] = key;
+            kept += 1;
+        }
+    }
+    found.truncate(kept);
+}
+
 /// Whether a pair may be found in there.
 #[inline(always)]
 fn meet(a: &Node, b: &Node) -> bool {
@@ -315,23 +362,12 @@ fn meet(a: &Node, b: &Node) -> bool {
 
 /// Finds all pairs of a leaf below one node and a leaf below the other. As every pair of leaves has one
 /// node above both where they part, none is found twice.
-fn hold(
-    a: &[Node],
-    b: &[Node],
-    [x, y]: [u32; 2],
-    keep: &(impl Fn(u32, u32) -> bool + Sync),
-    found: &mut Vec<u64>,
-) {
+fn hold(a: &[Node], b: &[Node], [x, y]: [u32; 2], found: &mut Vec<u64>) {
     let (one, two) = (&a[x as usize], &b[y as usize]);
     if !meet(one, two) {
         return;
     }
-    let mut leaves = |one: &Node, two: &Node| {
-        let (low, high) = (one.item().min(two.item()), one.item().max(two.item()));
-        if keep(low, high) {
-            found.push(u64::from(low) << 32 | u64::from(high));
-        }
-    };
+    let mut leaves = |one: &Node, two: &Node| found.push(key(one.item(), two.item()));
     let mut left = Stack::new([0; 2]);
     let mut visit = |one: &Node, two: &Node, left: &mut Stack<[u32; 2]>| {
         if !meet(one, two) {

@@ -100,13 +100,15 @@ impl World {
     }
 
     fn check_contacts(&self) {
-        let mut held = 0;
+        let (mut held, mut tied) = (0, 0);
         for (index, one) in self.contacts.iter().enumerate() {
             let index = index as u32;
             if one.colliders[0] == NONE {
                 assert!(!self.awake_contacts.has(index) && one.colour == NONE);
                 continue;
             }
+            assert!(self.broad.tied(one.colliders), "it would be found again");
+            tied += 1;
             for side in 0..2 {
                 let owner = &self.bodies[one.bodies[side] as usize];
                 assert_eq!(owner.contacts[one.in_body[side] as usize], index);
@@ -141,5 +143,6 @@ impl World {
         assert_eq!(all, held, "the graph has a contact that is not solved");
         let free = self.contacts.iter().filter(|c| c.colliders[0] == NONE);
         assert_eq!(free.count(), self.free_contacts.len());
+        assert_eq!(self.broad.count_tied(), tied, "a pair without a contact");
     }
 }
