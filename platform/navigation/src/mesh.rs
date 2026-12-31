@@ -807,6 +807,7 @@ impl NavMesh {
             }
         }
         for coord in stale {
+            self.regions.touch(coord);
             let Some(&slot) = self.coords.get(&coord) else {
                 continue;
             };

@@ -725,8 +725,7 @@ impl NavMesh {
     /// other. `None` if there is none that `filter` allows.
     pub fn random_point(&self, rng: &mut Rng, filter: &Filter) -> Option<NavPoint> {
         let regions = self.regions(filter);
-        let patches: Vec<&Patch> = regions.tiles.values().flatten().collect();
-        self.pick_among(&patches, rng, |_| true)
+        self.pick_among(&regions.patches(), rng, |_| true)
     }
 
     /// A point that can be walked to from `from`, at most `radius` metres from
@@ -757,21 +756,12 @@ impl NavMesh {
         }
         let near = |at: Vec3| flat(at).distance(flat(from.position)) <= radius;
         let regions = self.regions(filter);
-        let patches: Vec<&Patch> = regions.of(from.poly).map_or_else(Vec::new, |home| {
-            let reach = regions.reach(home);
-            let size = self.grid.tile_size();
-            // Saturates for a radius beyond any surface.
-            let tile = |x: f32| (x / size).floor() as i32;
-            let low = from.position - Vec3::splat(radius);
-            let high = from.position + Vec3::splat(radius);
-            regions
-                .tiles
-                .range((tile(low.x), i32::MIN)..=(tile(high.x), i32::MAX))
-                .filter(|((_, z), _)| (tile(low.z)..=tile(high.z)).contains(z))
-                .flat_map(|(_, patches)| patches)
-                .filter(|patch| reach.binary_search(&patch.region).is_ok())
-                .collect()
-        });
+        let size = self.grid.tile_size();
+        // Saturates for a radius beyond any surface.
+        let tile = |at: Vec3| ((at.x / size).floor() as i32, (at.z / size).floor() as i32);
+        let low = tile(from.position - Vec3::splat(radius));
+        let high = tile(from.position + Vec3::splat(radius));
+        let patches = regions.patches_from(self, from.poly, low, high);
         let mut found = Vec::with_capacity(count);
         while found.len() < count {
             match self.pick_among(&patches, rng, near) {
@@ -818,6 +808,7 @@ impl NavMesh {
             let Some(&(poly, _)) = patch.polys.get(index) else {
                 continue;
             };
+            let poly = self.reference(patch.slot(), usize::from(poly));
             let found = self.point_on(poly, rng)?;
             if wanted(found.position) {
                 return Some(found);

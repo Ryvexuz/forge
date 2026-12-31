@@ -858,3 +858,40 @@ fn what_waits_is_asked_for_a_part_of_the_surface() {
     mesh.install_built(built);
     assert!(!mesh.waits_between(all.0, all.1));
 }
+
+#[test]
+fn what_hangs_together_is_right_after_every_change() {
+    // Walls and floors come and go. What the mesh worked out a piece at a time has to be what one
+    // that never saw anything else works out.
+    let mut mesh = build(floor_only(48.0, 48.0));
+    let filter = Filter::default();
+    let mut rng = Rng::from_seed(3);
+    for round in 0..40u64 {
+        let id = 10 + round % 13;
+        if round % 5 == 4 {
+            mesh.remove_source(id);
+        } else {
+            let mut geometry = Geometry::default();
+            let along = (rng.next_f64_unit() * 40.0) as f32;
+            let (low, high) = match round % 3 {
+                0 => (v(along, 0.0, -1.0), v(along + 0.4, 3.0, 49.0)),
+                1 => (v(-1.0, 0.0, along), v(49.0, 3.0, along + 0.4)),
+                _ => (v(along, 0.0, along), v(along + 6.0, 2.5, along + 6.0)),
+            };
+            solid(&mut geometry, low, high);
+            mesh.set_source(id, Arc::new(geometry)).unwrap();
+        }
+        mesh.rebuild();
+        let fresh = NavMesh::from_bytes(&mesh.to_bytes(), Pool::one()).unwrap();
+        for at in [v(2.0, 0.0, 2.0), v(24.0, 0.0, 30.0), v(46.0, 0.0, 10.0)] {
+            let points = |mesh: &NavMesh| {
+                let mut rng = Rng::from_seed(round);
+                let from = mesh.nearest(at, v(9.0, 9.0, 9.0), &filter).unwrap();
+                let points = mesh.random_reachable_points(from, 60.0, 20, &mut rng, &filter);
+                let points: Vec<Vec3> = points.into_iter().map(|point| point.position).collect();
+                points
+            };
+            assert_eq!(points(&mesh), points(&fresh), "round {round}");
+        }
+    }
+}
