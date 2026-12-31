@@ -59,6 +59,25 @@ impl<W: Wide> SymW<W> {
             self.xz.mul(v.x).add(self.yz.mul(v.y)).add(self.zz.mul(v.z)),
         )
     }
+
+    /// `R(q) * self * R(q)^T`, matching `joint::ball::rotate_sym` bit-for-bit.
+    #[inline(always)]
+    fn rotate(self, q: QuatW<W>) -> Self {
+        let (zero, one) = (W::zero(), W::all(1.0));
+        let qc = q.conj();
+        let c0 = qc.rotate(Wide3::new(one, zero, zero));
+        let c1 = qc.rotate(Wide3::new(zero, one, zero));
+        let c2 = qc.rotate(Wide3::new(zero, zero, one));
+        let (m0, m1, m2) = (self.mul_vec(c0), self.mul_vec(c1), self.mul_vec(c2));
+        Self {
+            xx: c0.dot(m0),
+            yy: c1.dot(m1),
+            zz: c2.dot(m2),
+            xy: c0.dot(m1),
+            xz: c0.dot(m2),
+            yz: c1.dot(m2),
+        }
+    }
 }
 
 /// Quaternion across eight lanes (`x, y, z, w`).
@@ -553,8 +572,8 @@ impl BallWide8 {
                 friction,
                 ..
             }) if *max_motor_torque == 0.0 && *friction == 0.0
-        ) && (a.flags & 7 == 0)
-            && (b.flags & 7 == 0)
+        ) && (a.flags & flag::LOCKED == 0)
+            && (b.flags & flag::LOCKED == 0)
     }
 
     /// Prepares up to 8 ball joints by index (zero heap allocation).
@@ -617,15 +636,6 @@ impl BallWide8 {
         }
     }
 
-    /// See [`Joint::weigh`].
-    pub(crate) fn weigh(&mut self, lane: usize, inverses: [Option<Mat3>; 2]) {
-        for (inverse, to) in inverses.iter().zip([&mut self.inv_i_a, &mut self.inv_i_b]) {
-            if let Some(inverse) = inverse {
-                pack_sym(inverse, to, lane);
-            }
-        }
-    }
-
     /// Writes one lane's accumulated impulses back to `joint`.
     pub(crate) fn store_lane(&self, lane: usize, joint: &mut Joint) {
         if let JointKind::Ball(ball) = &mut joint.kind {
@@ -653,8 +663,8 @@ impl BallWide8 {
 
         let m_a = W::from_array(self.inv_m_a);
         let m_b = W::from_array(self.inv_m_b);
-        let i_a = SymW::<W>::load(&self.inv_i_a);
-        let i_b = SymW::<W>::load(&self.inv_i_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a).rotate(q_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b).rotate(q_b);
 
         (
             v_a - p * m_a,
@@ -683,8 +693,8 @@ impl BallWide8 {
 
         let m_a = W::from_array(self.inv_m_a);
         let m_b = W::from_array(self.inv_m_b);
-        let i_a = SymW::<W>::load(&self.inv_i_a);
-        let i_b = SymW::<W>::load(&self.inv_i_b);
+        let i_a = SymW::<W>::load(&self.inv_i_a).rotate(q_a);
+        let i_b = SymW::<W>::load(&self.inv_i_b).rotate(q_b);
 
         let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
         let (bias, mass_scale, imp_scale) = if push {

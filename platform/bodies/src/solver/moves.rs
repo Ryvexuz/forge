@@ -11,8 +11,7 @@ use crate::math::{Mat3, Vec3, outside, unit};
 use crate::math::{Quat, atan2, quat_between, turned};
 use crate::step::Step;
 use crate::tuning::{
-    FAR_TURN, FAR_TURN_IN_HEAP, MOST_JOINTED_TURN, MOST_SPEED, MOST_SPIN, MOST_TURN, ROLL_TURN,
-    SIDES_BLUR,
+    FAR_TURN, FAR_TURN_IN_HEAP, MOST_JOINTED_TURN, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR,
 };
 
 /// What changes how fast a body is in every substep, the same in all of them. Rows like the first
@@ -256,7 +255,7 @@ pub fn renew(
 /// Slows down what is too fast. What is round may spin freely about its axle, which was `axle` when
 /// the step began, but not turn that over faster than others turn.
 pub fn limit(state: &mut State, step: &Step, axle: Vec3) {
-    state.velocity = at_most(state.velocity, MOST_SPEED);
+    state.velocity = at_most(state.velocity, step.most_speed);
     let most = most_spins(step)[usize::from(state.flags & flag::JOINTED != 0)];
     state.spin = if state.flags & flag::ROUND == 0 {
         at_most(state.spin, most)

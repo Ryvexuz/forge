@@ -1,6 +1,7 @@
 //! What one step is told, the same for contacts and joints.
 
 use crate::math::Vec3;
+use crate::tuning::MOST_SPEED;
 
 /// A constraint that gives way like a damped spring, after Box2D's and Box3D's "soft step".
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -59,6 +60,8 @@ pub struct Step {
     pub joint: Soft,
     /// Fastest that an overlap is pushed apart, in metres per second.
     pub part_speed: f32,
+    /// Fastest that anything moves, in metres per second.
+    pub most_speed: f32,
 }
 
 impl Step {
@@ -81,6 +84,7 @@ impl Step {
             fixed: Soft::new(2.0 * hertz, 5.0, h),
             joint: Soft::new(joint_hertz, 3.0, h),
             part_speed: 3.0,
+            most_speed: MOST_SPEED,
         }
     }
 }

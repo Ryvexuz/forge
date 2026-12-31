@@ -3,7 +3,8 @@
 //!
 //! Who asks says which colliders count, with a function: `|_, collider| !collider.sensor` for all that
 //! holds things. Of two that are met at the same moment, or are equally close, the one with the lower
-//! number is given, so that the answer never depends on how the trees grew.
+//! number is given, so that the answer never depends on how the trees grew: not even its last bit, as
+//! what stands may be looked for in one of two trees, and when the second is ready is up to the threads.
 
 use threads::Pool;
 
@@ -20,6 +21,14 @@ use crate::tree::Line;
 
 /// Boxes are met this much earlier than what is in them, so that rounding hides nobody.
 const EARLIER: f32 = 1e-4;
+
+/// How far to ask when something was met at `now` already and `most` is the end: `slack` farther than that.
+/// What meets at the same moment would else be turned away by rounding or not, depending on who
+/// was asked first.
+#[inline]
+fn past(now: f32, most: f32, slack: f32) -> f32 {
+    (now + now.abs() * (8.0 * f32::EPSILON) + slack).min(most)
+}
 
 /// All colliders and where they are.
 #[derive(Clone, Copy)]
@@ -93,6 +102,7 @@ impl Space<'_> {
         if !wants(index, collider) {
             return None;
         }
+        let most = past(most, ray.most, 0.0);
         (collider.shape).ray_at(self.pose(collider), ray.from, ray.way, most)
     }
 
@@ -215,7 +225,10 @@ impl Space<'_> {
         cast: &Cast,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<Found> {
+        // As long as nothing goes anywhere the way has no length, and then only its end counts.
+        let slack = EARLIER / cast.way.length();
         self.first(&line_of(mover, pose, cast), cast.most, |index, most| {
+            let most = past(most, cast.most, slack);
             self.cast_at(mover, pose, &Cast { most, ..*cast }, index, &wants)
         })
     }
@@ -375,7 +388,7 @@ impl Space<'_> {
             let reach = best.map_or(most, |best| gap(&best.1)).max(0.0) + EARLIER;
             tree.near(area, reach, |index, reach| {
                 let limit = best.map_or(most, |best| gap(&best.1));
-                let Some(found) = ask(index, limit) else {
+                let Some(found) = ask(index, past(limit, most, 0.0)) else {
                     return reach;
                 };
                 let better = best.is_none_or(|(other, best)| {
@@ -469,13 +482,27 @@ mod tests {
         for i in 0..300 {
             let kind = [Kind::Static, Kind::Kinematic, Kind::Dynamic][i % 3];
             let pose = Pose::new(dice.vec(12.0), turn(&mut dice));
-            let at = scene.add(kind, any(&mut dice), pose);
+            let shape = any(&mut dice);
+            if i % 4 == 0 {
+                // Another in the same place: both are met at the same moment.
+                scene.add(kind, shape.clone(), pose);
+            }
+            let at = scene.add(kind, shape, pose);
             scene.colliders[at].sensor = i % 5 == 0;
         }
         let space = Space {
             colliders: &scene.colliders,
             bodies: &scene.bodies,
             broad: &scene.broad,
+        };
+        // Trees that grew another way ask in another order.
+        let mut turned = Broad::new();
+        for (i, c) in scene.colliders.iter().enumerate().rev() {
+            turned.insert(scene.bodies[c.body as usize].kind, c.fat, i as u32);
+        }
+        let turned = Space {
+            broad: &turned,
+            ..space
         };
         let pose = |c: &Collider| space.bodies[c.body as usize].pose;
         let mut rays = Vec::new();
@@ -502,6 +529,7 @@ mod tests {
             assert_eq!(found, expected);
             let first = space.ray(from, way, most, wants);
             assert_eq!(first, expected.first().copied());
+            assert_eq!(turned.ray(from, way, most, wants), first);
             assert_eq!(space.ray_meets(from, way, most, wants), first.is_some());
             if sensors {
                 let mut ray = Ray::new(from, way, most);
@@ -527,11 +555,9 @@ mod tests {
             in_order(&mut expected);
             space.cast_all(&mover, &start, &cast, wants, &mut found);
             assert_eq!(found, expected);
-            // Told of an earlier hit it stops looking earlier, so digits at the end may differ.
-            match (space.cast(&mover, &start, &cast, wants), expected.first()) {
-                (Some(a), Some(b)) => assert!((a.hit.part - b.hit.part).abs() < 1e-4),
-                (a, b) => assert!(a.is_none() && b.is_none()),
-            }
+            let first = space.cast(&mover, &start, &cast, wants);
+            assert_eq!(first, expected.first().copied());
+            assert_eq!(turned.cast(&mover, &start, &cast, wants), first);
 
             let mut found = Vec::new();
             let expected =
@@ -554,6 +580,7 @@ mod tests {
             });
             let expected = gaps.min_by(f32::total_cmp);
             let found = space.closest(from, most, wants);
+            assert_eq!(turned.closest(from, most, wants), found);
             assert_eq!(found.map(|(_, near)| near.gap), expected);
             if let Some((_, near)) = found {
                 assert!((near.point.distance(from) - near.gap.abs()).abs() < 1e-5);
@@ -564,6 +591,7 @@ mod tests {
             });
             let expected = gaps.min_by(f32::total_cmp);
             let found = space.closest_to(&mover, &start, most, wants);
+            assert_eq!(turned.closest_to(&mover, &start, most, wants), found);
             assert_eq!(found.is_some(), expected.is_some());
             if let (Some((_, apart)), Some(gap)) = (found, expected) {
                 assert!((apart.gap - gap).abs() < 1e-5);

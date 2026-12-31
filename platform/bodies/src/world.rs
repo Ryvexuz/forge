@@ -29,6 +29,7 @@ use crate::joint::{Joint, JointError};
 use crate::math::{Aabb, Mat3, Pose, Quat, Vec3};
 use crate::query::Space;
 use crate::shape::{Mass, Shape, ShapeError};
+use crate::step::Step;
 use crate::tuning;
 use passing::Passing;
 
@@ -53,6 +54,9 @@ pub struct Config {
     pub room: usize,
     /// Whether what is fast for its size is stopped at what stands in its way.
     pub sweep: bool,
+    /// Fastest that anything moves, in metres per second; what would be faster is slowed down to it.
+    /// At most 100,000.
+    pub most_speed: f32,
 }
 
 impl Default for Config {
@@ -65,6 +69,7 @@ impl Default for Config {
             rest_alone: true,
             room: 0,
             sweep: true,
+            most_speed: tuning::MOST_SPEED,
         }
     }
 }
@@ -235,6 +240,10 @@ impl World {
     pub fn new(config: Config) -> Result<Self, Error> {
         need(config.gravity.is_finite(), "gravity")?;
         need((1..=64).contains(&config.substeps), "number of substeps")?;
+        need(
+            config.most_speed > 0.0 && config.most_speed <= 1e5,
+            "top speed",
+        )?;
         let room = config.room;
         Ok(Self {
             config,
@@ -277,6 +286,20 @@ impl World {
     /// Others compute from now on. That changes nothing else.
     pub fn set_pool(&mut self, pool: Pool) {
         self.config.pool = pool;
+    }
+
+    /// Whether what is fast is stopped at what stands in its way, from the next step on.
+    pub fn set_sweep(&mut self, sweep: bool) {
+        self.config.sweep = sweep;
+    }
+
+    /// What a step of `dt` seconds is told.
+    fn told(&self, dt: f32) -> Step {
+        let config = &self.config;
+        Step {
+            most_speed: config.most_speed,
+            ..Step::new(dt, config.substeps, config.gravity)
+        }
     }
 
     /// Wakes everything, because everything falls another way.

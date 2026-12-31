@@ -344,12 +344,17 @@ impl Joint {
     /// of before, a push across a thin limb would be partly one along it, about which it turns a hundred
     /// times as easily, and energy would come from nowhere.
     pub(crate) fn weigh(&mut self, a: &State, b: &State, inverses: [Option<Mat3>; 2]) {
+        if matches!(self.kind, JointKind::Ball(_)) {
+            // `Ball` rotates its start-of-step inverse inertias by each body's incremental turn on
+            // every substep, so they stay aligned with the anchor arms even under small swings.
+            return;
+        }
         let common = &mut self.common;
         common.inv_i_a = inverses[0].unwrap_or(common.inv_i_a);
         common.inv_i_b = inverses[1].unwrap_or(common.inv_i_b);
         match &mut self.kind {
             JointKind::Fixed(j) => j.weigh(common),
-            JointKind::Ball(j) => j.weigh(common),
+            JointKind::Ball(_) => unreachable!(),
             JointKind::Hinge(j) => {
                 j.axis = quat_axis_x(common.rotations(a, b).0);
                 j.weigh(common);

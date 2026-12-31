@@ -2,17 +2,22 @@
 //!
 //! A line through a [`Tree`] of a hundred thousand boxes comes to forty pairs of nodes, and what takes the
 //! time is waiting for each of them to come out of memory. Here it comes to eight nodes of two lines of
-//! the cache. As such a tree is quick to search but not to change, it is made out of the other one, and
-//! only for as long as nothing in that changes. The answers are the same with and without it.
+//! the cache. The answers are the same with and without it.
+//!
+//! It takes a while to make, so that goes on beside the game. A step only copies some of the leaves;
+//! when it has them all, a thread that no step waits for puts them in order. What comes and goes
+//! meanwhile is written down and done to the new tree afterwards, again some of it in each step, and only
+//! then do lines go through it. Until then they have the one before, or the other tree.
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use threads::{Later, Pool};
 
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
 use crate::shared::fetch_whole;
 use crate::simd::{Wide, on_widest};
-use crate::team::Team;
 use crate::tree::{Line, Stack, Tree, within};
 
 /// Up to eight boxes in another one, rounded outwards to steps of a byte.
@@ -153,49 +158,172 @@ struct Search {
 /// See the top of the file. No two leaves may stand for the same.
 #[derive(Debug, Default)]
 pub(crate) struct Eights {
-    /// None as long as it does not pay.
-    nodes: Vec<Node>,
-    free: Vec<u32>,
-    /// Where the leaf for each item is.
-    spots: Vec<Spot>,
-    /// How many leaves came and went since it was made. It only gets worse by that.
-    changes: usize,
-    /// How many lines went through the tree because this was not there.
+    /// What lines go through. Nothing as long as it does not pay.
+    now: Nodes,
+    /// The one after it, while that is made.
+    next: Option<Next>,
+    /// What came, with its box, or went since that began, and is not done to it.
+    news: VecDeque<(u32, Option<Aabb>)>,
+    /// How much of that came since the last step.
+    fresh: usize,
+    /// How many lines went through the other tree because this was not there.
     asked: AtomicU32,
 }
 
+#[derive(Debug)]
+enum Next {
+    /// All leaves of the other tree up to this number.
+    Copying(u32, Vec<(u32, Aabb)>),
+    Building(Later<Nodes>),
+    Following(Nodes),
+}
+
+/// A copy makes the next one by itself.
 impl Clone for Eights {
     fn clone(&self) -> Self {
         Self {
-            nodes: self.nodes.clone(),
-            free: self.free.clone(),
-            spots: self.spots.clone(),
-            changes: self.changes,
+            now: self.now.clone(),
             asked: AtomicU32::new(self.asked.load(Ordering::Relaxed)),
+            ..Self::default()
         }
     }
 }
 
 /// So many boxes are put in order for each line that was asked for: about what it saves.
 const PAYS: usize = 64;
-/// More places than this are made by several threads.
-const SHARED: usize = 64;
+/// In each step so many leaves are copied at most, …
+const COPIED: u32 = 4096;
+/// … or so many that came or went done to the new tree, and two for each that comes meanwhile.
+const FOLLOWED: usize = 64;
 
-/// A part of the tree that becomes a node here, and where that hangs.
+impl Eights {
+    pub fn is_there(&self) -> bool {
+        self.now.is_there()
+    }
+
+    /// So many lines went through the other tree because this was not there.
+    pub fn missed(&self, lines: u32) {
+        // Beyond that nobody needs to know, and threads would only get in each other's way.
+        if self.asked.load(Ordering::Relaxed) < 1 << 20 {
+            self.asked.fetch_add(lines, Ordering::Relaxed);
+        }
+    }
+
+    /// Goes on for a step with what is to be made: the first one if enough lines were asked for, and
+    /// another if much has changed since.
+    pub fn think(&mut self, tree: &Tree) {
+        let fresh = std::mem::take(&mut self.fresh);
+        let pays = !self.is_there() && *self.asked.get_mut() as usize * PAYS > tree.len();
+        // It is quicker to begin again than to do all that to it.
+        let late = self.news.len() > tree.len() + FOLLOWED;
+        if (self.next.is_none() || late) && (pays || late || self.now.changes > tree.len()) {
+            self.news.clear();
+            let leaves = Vec::with_capacity(tree.len());
+            self.next = (!tree.is_empty()).then_some(Next::Copying(0, leaves));
+        }
+        self.next = match self.next.take() {
+            None => None,
+            Some(Next::Copying(from, mut leaves)) => {
+                let to = from + COPIED;
+                leaves.extend(tree.leaves(from..to));
+                Some(if to < tree.most_leaves() {
+                    Next::Copying(to, leaves)
+                } else {
+                    Next::Building(Pool::beside().later(move || Nodes::of(&leaves)))
+                })
+            }
+            Some(Next::Building(later)) if later.is_done() => Some(Next::Following(later.wait())),
+            Some(Next::Building(later)) => Some(Next::Building(later)),
+            Some(Next::Following(mut nodes)) => {
+                let some = (FOLLOWED + 2 * fresh).min(self.news.len());
+                for (item, area) in self.news.drain(..some) {
+                    nodes.change(item, area.as_ref());
+                }
+                if self.news.is_empty() {
+                    let old = std::mem::replace(&mut self.now, nodes);
+                    // Giving back so much memory takes a while too.
+                    drop(Pool::beside().later(move || drop(old)));
+                    None
+                } else {
+                    Some(Next::Following(nodes))
+                }
+            }
+        };
+    }
+
+    fn tell(&mut self, item: u32, area: Option<&Aabb>) {
+        if self.next.is_some() {
+            self.news.push_back((item, area.copied()));
+            self.fresh += 1;
+        }
+        if self.is_there() {
+            self.now.change(item, area);
+        }
+    }
+
+    /// The other tree has a new leaf, or one with another box.
+    pub fn insert(&mut self, item: u32, area: &Aabb) {
+        self.tell(item, Some(area));
+    }
+
+    /// The leaf went out of the other tree.
+    pub fn remove(&mut self, item: u32) {
+        self.tell(item, None);
+    }
+
+    /// [`Tree::along`].
+    #[inline]
+    pub fn along(&self, line: &Line, most: f32, mut each: impl FnMut(u32, f32) -> f32) {
+        let mut search = Search::new(most);
+        while let Some(item) = next(&self.now.nodes, line, &mut search) {
+            search.most = each(item, search.most);
+            if search.most < 0.0 {
+                return;
+            }
+        }
+    }
+}
+
+/// The tree itself.
+#[derive(Debug, Clone, Default)]
+struct Nodes {
+    nodes: Vec<Node>,
+    free: Vec<u32>,
+    /// Where the leaf for each item is.
+    spots: Vec<Spot>,
+    /// How many leaves came and went since it was made. It only gets worse by that.
+    changes: usize,
+}
+
+/// A part of the other tree that becomes a node here, and where that hangs.
 #[derive(Debug, Clone, Copy)]
 struct Task {
     from: u32,
     up: Spot,
 }
 
-/// The nodes that one thread makes. Their numbers begin at zero until all are put together.
-#[derive(Debug, Default)]
-struct Share {
-    task: Option<Task>,
-    nodes: Vec<Node>,
-}
+impl Nodes {
+    fn is_there(&self) -> bool {
+        !self.nodes.is_empty()
+    }
 
-impl Share {
+    fn of(leaves: &[(u32, Aabb)]) -> Self {
+        let mut all = Self::default();
+        if leaves.is_empty() {
+            return all;
+        }
+        let tree = Tree::of(leaves);
+        let first = Task {
+            from: 0,
+            up: Spot::NONE,
+        };
+        let mut left = vec![first];
+        while let Some(task) = left.pop() {
+            all.open(&tree, task, |task| left.push(task));
+        }
+        all
+    }
+
     /// Makes a node out of the largest eight parts of the tree there. `later` gets those that are
     /// branches themselves.
     fn open(&mut self, tree: &Tree, Task { from, up }: Task, mut later: impl FnMut(Task)) {
@@ -229,12 +357,14 @@ impl Share {
         let nodes = places.map(|place| &below[place as usize]);
         let mut links = [0; 8];
         for i in 0..count {
+            let spot = Spot::new(at, i);
             if nodes[i].is_leaf() {
                 links[i] = nodes[i].item() | LEAF;
+                self.settle(nodes[i].item(), spot);
             } else {
                 later(Task {
                     from: places[i],
-                    up: Spot::new(at, i),
+                    up: spot,
                 });
             }
         }
@@ -245,83 +375,15 @@ impl Share {
             up,
         });
     }
-}
 
-impl Eights {
-    pub fn is_there(&self) -> bool {
-        !self.nodes.is_empty()
-    }
-
-    /// So many lines went through the tree because this was not there.
-    pub fn missed(&self, lines: u32) {
-        // Beyond that nobody needs to know, and threads would only get in each other's way.
-        if self.asked.load(Ordering::Relaxed) < 1 << 20 {
-            self.asked.fetch_add(lines, Ordering::Relaxed);
+    /// The leaf has this box from now on, or is none any more. It may not have been there.
+    fn change(&mut self, item: u32, area: Option<&Aabb>) {
+        let there = self.spots.get(item as usize);
+        if there.is_some_and(|&spot| spot != Spot::NONE) {
+            self.remove(item);
         }
-    }
-
-    /// Makes it if enough lines were asked for, and again if much has changed since.
-    pub fn think(&mut self, tree: &Tree, team: &mut Team) {
-        let pays = !self.is_there() && *self.asked.get_mut() as usize * PAYS > tree.len();
-        if pays && !tree.is_empty() || self.changes > tree.len() {
-            self.make(tree, team);
-        }
-    }
-
-    fn make(&mut self, tree: &Tree, team: &mut Team) {
-        self.nodes.clear();
-        self.free.clear();
-        self.spots.clear();
-        self.changes = 0;
-        if tree.is_empty() {
-            return;
-        }
-        let first = Task {
-            from: 0,
-            up: Spot::NONE,
-        };
-        let mut top = Share::default();
-        let mut tasks = VecDeque::from([first]);
-        while tasks.len() < SHARED
-            && let Some(task) = tasks.pop_front()
-        {
-            top.open(tree, task, |task| tasks.push_back(task));
-        }
-        let mut shares: Vec<Share> = (tasks.into_iter())
-            .map(|task| Share {
-                task: Some(task),
-                ..Share::default()
-            })
-            .collect();
-        team.change(&mut shares, 1, |share| {
-            let mut left = Vec::from_iter(share.task);
-            while let Some(task) = left.pop() {
-                share.open(tree, task, |task| left.push(task));
-            }
-        });
-        self.nodes = top.nodes;
-        for share in shares {
-            let begin = self.nodes.len() as u32;
-            for (i, mut node) in share.nodes.into_iter().enumerate() {
-                for link in &mut node.links {
-                    *link += if *link & LEAF == 0 { begin } else { 0 };
-                }
-                if i > 0 {
-                    node.up.0 += begin << 3;
-                }
-                self.nodes.push(node);
-            }
-            if let Some(Task { up, .. }) = share.task {
-                self.nodes[up.node()].links[up.i()] = begin;
-            }
-        }
-        for at in 0..self.nodes.len() {
-            let node = self.nodes[at];
-            for (i, link) in node.links.into_iter().enumerate() {
-                if link & LEAF != 0 {
-                    self.settle(link & !LEAF, Spot::new(at, i));
-                }
-            }
+        if let Some(area) = area {
+            self.insert(item, area);
         }
     }
 
@@ -333,10 +395,14 @@ impl Eights {
         self.spots[item] = spot;
     }
 
-    /// The tree has a new leaf.
-    pub fn insert(&mut self, item: u32, area: &Aabb) {
-        if !self.is_there() {
-            return;
+    fn insert(&mut self, item: u32, area: &Aabb) {
+        if self.nodes.is_empty() {
+            self.nodes.push(Node {
+                boxes: Boxes::EMPTY,
+                links: [0; 8],
+                used: 0,
+                up: Spot::NONE,
+            });
         }
         self.changes += 1;
         let mut at = 0;
@@ -385,11 +451,7 @@ impl Eights {
         self.settle(item, spot);
     }
 
-    /// The leaf went out of the tree.
-    pub fn remove(&mut self, item: u32) {
-        if !self.is_there() {
-            return;
-        }
+    fn remove(&mut self, item: u32) {
         self.changes += 1;
         let mut spot = std::mem::replace(&mut self.spots[item as usize], Spot::NONE);
         loop {
@@ -411,18 +473,6 @@ impl Eights {
         }
         self.nodes.push(node);
         self.nodes.len() - 1
-    }
-
-    /// [`Tree::along`].
-    #[inline]
-    pub fn along(&self, line: &Line, most: f32, mut each: impl FnMut(u32, f32) -> f32) {
-        let mut search = Search::new(most);
-        while let Some(item) = next(&self.nodes, line, &mut search) {
-            search.most = each(item, search.most);
-            if search.most < 0.0 {
-                return;
-            }
-        }
     }
 }
 
@@ -464,7 +514,7 @@ impl Packet {
     /// Follows each line to the next leaf whose box it comes to. Gives the lines that came to one and
     /// what the leaves stand for; none if all lines are at their end.
     pub fn go(&mut self, eights: &Eights, lines: &[Line; PACKET]) -> ([(u8, u32); PACKET], usize) {
-        go(&eights.nodes, lines, self)
+        go(&eights.now.nodes, lines, self)
     }
 
     /// How far that line still goes from now on, negative if no further.
@@ -595,13 +645,11 @@ impl Search {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::team::with;
     use crate::tree::Sides;
     use crate::tree::tests::Dice;
-    use threads::Pool;
 
     /// What holds for every node, and that each leaf is there once and inside of all above it.
-    fn check(eights: &Eights, there: &[(u32, Aabb)]) {
+    fn check(eights: &Nodes, there: &[(u32, Aabb)]) {
         let mut found = 0;
         let mut left = vec![(0, Aabb::new(Vec3::splat(-1e9), Vec3::splat(1e9)))];
         while let Some((at, above)) = left.pop() {
@@ -638,73 +686,189 @@ mod tests {
         Aabb::new(at - half, at + half)
     }
 
-    /// While leaves come and go, a line meets all that it meets when each is asked.
+    /// The other tree, and what is in it.
+    #[derive(Clone, Default)]
+    struct Forest {
+        tree: Tree,
+        eights: Eights,
+        there: Vec<(u32, Aabb)>,
+        leaves: Vec<u32>,
+    }
+
+    impl Forest {
+        fn add(&mut self, area: Aabb) {
+            let item = (0..).find(|i| self.there.iter().all(|one| one.0 != *i));
+            let item = item.expect("a free number");
+            self.leaves.push(self.tree.insert(area, item, false));
+            self.eights.insert(item, &area);
+            self.there.push((item, area));
+        }
+
+        fn remove(&mut self, i: usize) {
+            self.tree.remove(self.leaves.swap_remove(i));
+            self.eights.remove(self.there.swap_remove(i).0);
+        }
+
+        fn shift(&mut self, i: usize, area: Aabb) {
+            self.there[i].1 = area;
+            self.tree.replace(self.leaves[i], area, false);
+            self.eights.insert(self.there[i].0, &area);
+        }
+
+        /// Somebody asks, and as many steps go by as it takes.
+        fn wait(&mut self) {
+            self.eights.missed(1 << 19);
+            self.eights.think(&self.tree);
+            while self.eights.next.is_some() {
+                self.eights.think(&self.tree);
+                std::thread::yield_now();
+            }
+            assert!(self.eights.is_there());
+        }
+
+        /// A line meets all that it meets when each is asked.
+        fn ask(&self, dice: &mut Dice) {
+            let (from, way) = (dice.vec(60.0), dice.vec(1.0));
+            let axis = [Vec3::X, Vec3::Y, Vec3::Z][dice.below(3)];
+            let way = [way, axis][dice.below(2)];
+            let line = Line::new(from, way, Vec3::splat(0.01));
+            let most = dice.range(0.0, 100.0);
+            let mut found = Vec::new();
+            self.eights.along(&line, most, |item, most| {
+                found.push(item);
+                most
+            });
+            found.sort_unstable();
+            let enters = |area: &Aabb| line.enters(&Sides::of(area), most).is_some();
+            let mut met: Vec<u32> = (self.there.iter())
+                .filter(|(_, area)| enters(area))
+                .map(|one| one.0)
+                .collect();
+            met.sort_unstable();
+            // Its boxes are a little larger, so it may ask for a few more.
+            assert!(met.iter().all(|item| found.binary_search(item).is_ok()));
+            let (many, few) = (found.len(), met.len());
+            assert!(many <= few + 6, "{many} for {few}");
+            found.dedup();
+            assert_eq!(found.len(), many, "each once");
+        }
+    }
+
     #[test]
     fn finds_what_asking_everybody_finds() {
-        for (seed, threads) in [(1, 1), (2, 6)] {
+        for seed in 1..3 {
             let mut dice = Dice::new(seed);
-            let pool = Pool::new(threads);
-            let (mut tree, mut eights) = (Tree::new(), Eights::default());
-            let mut there: Vec<(u32, Aabb)> = Vec::new();
-            let mut leaves = Vec::new();
+            let mut all = Forest::default();
             for round in 0..300 {
                 // It grows, shrinks to nothing, and grows again.
                 let shrinks = (150..200).contains(&round);
                 for _ in 0..if shrinks { 60 } else { 20 } {
-                    if there.is_empty() || !shrinks && dice.below(3) > 0 {
-                        let new = area(&mut dice);
-                        let item = (0..).find(|i| there.iter().all(|one| one.0 != *i));
-                        let item = item.expect("a free number");
-                        leaves.push(tree.insert(new, item, false));
-                        eights.insert(item, &new);
-                        there.push((item, new));
+                    if all.there.is_empty() || !shrinks && dice.below(3) > 0 {
+                        all.add(area(&mut dice));
+                    } else if shrinks || dice.below(2) == 0 {
+                        all.remove(dice.below(all.there.len()));
                     } else {
-                        let i = dice.below(there.len());
-                        tree.remove(leaves.swap_remove(i));
-                        eights.remove(there.swap_remove(i).0);
+                        all.shift(dice.below(all.there.len()), area(&mut dice));
                     }
                 }
-                with(&pool, |team| eights.think(&tree, team));
+                all.eights.think(&all.tree);
                 if round == 20 {
-                    assert!(!eights.is_there(), "nobody asked");
-                    eights.missed(1000);
-                    with(&pool, |team| eights.think(&tree, team));
-                    assert!(eights.is_there());
+                    assert!(!all.eights.is_there(), "nobody asked");
+                    all.wait();
                 }
-                if !eights.is_there() {
-                    continue;
-                }
-                check(&eights, &there);
-                for _ in 0..20 {
-                    let (from, way) = (dice.vec(60.0), dice.vec(1.0));
-                    let axis = [Vec3::X, Vec3::Y, Vec3::Z][dice.below(3)];
-                    let way = [way, axis][dice.below(2)];
-                    let line = Line::new(from, way, Vec3::splat(0.01));
-                    let most = dice.range(0.0, 100.0);
-                    let mut found = Vec::new();
-                    eights.along(&line, most, |item, most| {
-                        found.push(item);
-                        most
-                    });
-                    found.sort_unstable();
-                    let enters = |area: &Aabb| line.enters(&Sides::of(area), most).is_some();
-                    let mut met: Vec<u32> = (there.iter())
-                        .filter(|(_, area)| enters(area))
-                        .map(|one| one.0)
-                        .collect();
-                    met.sort_unstable();
-                    // Its boxes are a little larger, so it may ask for a few more.
-                    assert!(met.iter().all(|item| found.binary_search(item).is_ok()));
-                    assert!(
-                        found.len() <= met.len() + 6,
-                        "{} for {}",
-                        found.len(),
-                        met.len()
-                    );
-                    found.dedup();
-                    assert!(found.len() >= met.len());
+                if all.eights.is_there() {
+                    check(&all.eights.now, &all.there);
+                    (0..20).for_each(|_| all.ask(&mut dice));
                 }
             }
         }
+    }
+
+    /// It takes many steps until the next one is there. What comes, goes and moves in each of them is in
+    /// it then, and whoever is copied on the way gets there too.
+    #[test]
+    fn nothing_is_lost_while_it_is_made() {
+        let mut dice = Dice::new(5);
+        let mut all = Forest::default();
+        for i in 0..20_000 {
+            let area = area(&mut dice);
+            all.leaves.push(all.tree.insert(area, i, false));
+            all.there.push((i, area));
+        }
+        all.eights.missed(1000);
+        let (mut steps, mut copy) = (0, None);
+        while !all.eights.is_there() {
+            steps += 1;
+            assert!(steps < 1_000_000, "it never comes");
+            // Fewer once it is built, or it would take long to bring it up to date in a test.
+            let some = [40, 4][usize::from(steps > 20)];
+            for _ in 0..some {
+                let i = dice.below(all.there.len());
+                all.shift(i, area(&mut dice));
+                let new = 20_000 + all.there.len() as u32 + steps * 64;
+                if dice.below(2) == 0 && all.there.iter().all(|one| one.0 != new) {
+                    let area = area(&mut dice);
+                    all.leaves.push(all.tree.insert(area, new, false));
+                    all.eights.insert(new, &area);
+                    all.there.push((new, area));
+                }
+                all.remove(dice.below(all.there.len()));
+            }
+            all.eights.think(&all.tree);
+            if steps == 3 {
+                copy = Some(all.clone());
+            }
+            std::thread::yield_now();
+        }
+        assert!(steps > 20_000 / COPIED, "only {steps} steps");
+        let mut copy = copy.expect("it took longer");
+        copy.wait();
+        for all in [all, copy] {
+            check_many(&all);
+            (0..200).for_each(|_| all.ask(&mut dice));
+        }
+    }
+
+    /// [`check`], which looks through all for each, for many.
+    fn check_many(all: &Forest) {
+        let found: usize = (all.eights.now.spots.iter())
+            .filter(|&&spot| spot != Spot::NONE)
+            .count();
+        assert_eq!(found, all.there.len());
+        for (item, area) in &all.there {
+            let spot = all.eights.now.spots[*item as usize];
+            let node = &all.eights.now.nodes[spot.node()];
+            assert_eq!(node.links[spot.i()], item | LEAF);
+            assert!(node.used >> spot.i() & 1 != 0 && within(area, &node.boxes.at(spot.i())));
+        }
+    }
+
+    /// More comes and goes than there is, again and again: then it is begun anew instead of running after
+    /// all that for ever, and is right in the end.
+    #[test]
+    fn it_begins_again_when_too_much_has_changed() {
+        let mut dice = Dice::new(6);
+        let mut all = Forest::default();
+        (0..600).for_each(|_| all.add(area(&mut dice)));
+        all.eights.missed(1000);
+        for _ in 0..50 {
+            for _ in 0..1500 {
+                all.shift(dice.below(all.there.len()), area(&mut dice));
+            }
+            all.eights.think(&all.tree);
+            assert!(all.eights.news.len() < 4 * (600 + FOLLOWED));
+        }
+        all.wait();
+        check(&all.eights.now, &all.there);
+        // And when it is there but worn out, lines go on through it until the next one is.
+        for _ in 0..700 {
+            all.shift(dice.below(all.there.len()), area(&mut dice));
+        }
+        all.eights.think(&all.tree);
+        assert!(all.eights.next.is_some() && all.eights.is_there());
+        all.ask(&mut dice);
+        all.wait();
+        assert_eq!(all.eights.now.changes, 0);
+        check(&all.eights.now, &all.there);
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! After Box3D's `distance.c` (`b3TimeOfImpact`), `shape.c` and `solver.c` (MIT, © Erin Catto).
 
+use std::ops::Range;
+
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
@@ -561,13 +563,75 @@ pub struct Scratch {
     /// What moved together with a limb.
     moved: Vec<u32>,
     lifts: Vec<Lift>,
-    group: Vec<u32>,
+    groups: Groups,
 }
 
 impl Scratch {
     /// What the last [`stop_fast`] moved because something it hangs together with met something.
     pub fn moved(&self) -> &[u32] {
         &self.moved
+    }
+}
+
+/// Bodies that joints tie together, each found once however many of it met something.
+#[derive(Debug, Clone, Default)]
+struct Groups {
+    all: Vec<Group>,
+    /// One group after the other.
+    members: Vec<u32>,
+    /// For each body which group it is in, or [`NONE`].
+    of: Vec<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct Group {
+    members: Range<usize>,
+    /// The first moment at which any of it met something that it did not lie on.
+    part: f32,
+    lift: Vec3,
+}
+
+impl Groups {
+    fn clear(&mut self, bodies: usize) {
+        for body in self.members.drain(..) {
+            self.of[body as usize] = NONE;
+        }
+        self.all.clear();
+        if self.of.len() < bodies {
+            self.of.resize(bodies, NONE);
+        }
+    }
+
+    /// The one with this body: all that move and that joints tie to it.
+    fn with(&mut self, body: u32, bodies: &[Body], joints: &[Joint]) -> &mut Group {
+        if self.of[body as usize] == NONE {
+            let number = self.all.len() as u32;
+            let from = self.members.len();
+            self.of[body as usize] = number;
+            self.members.push(body);
+            let mut next = from;
+            while let Some(&one) = self.members.get(next) {
+                next += 1;
+                for &joint in &bodies[one as usize].joints {
+                    let [a, b] = joints[joint as usize].bodies;
+                    let other = if a == one { b } else { a };
+                    if other != NONE
+                        && self.of[other as usize] == NONE
+                        && bodies[other as usize].kind == Kind::Dynamic
+                        && bodies[other as usize].is_awake()
+                    {
+                        self.of[other as usize] = number;
+                        self.members.push(other);
+                    }
+                }
+            }
+            self.all.push(Group {
+                members: from..self.members.len(),
+                part: f32::INFINITY,
+                lift: Vec3::ZERO,
+            });
+        }
+        &mut self.all[self.of[body as usize] as usize]
     }
 }
 
@@ -686,11 +750,13 @@ pub fn stop_fast<'s>(
         stops,
         moved,
         lifts,
-        group,
+        groups,
         ..
     } = scratch;
     let stops = &*stops;
+    groups.clear(bodies.len());
     for stop in stops {
+        let hangs = !bodies[stop.body as usize].joints.is_empty();
         if lies_on(stop, bodies, contacts) {
             let body = &bodies[stop.body as usize];
             let middle = middle_of(&colliders[stop.collider as usize].shape);
@@ -700,47 +766,50 @@ pub fn stop_fast<'s>(
                 least: Way::of(body).at(stop.part).point(middle).dot(stop.normal),
                 normal: stop.normal,
             });
+            continue;
         }
-    }
-    for i in 0..stops.len() {
-        let stop = stops[i];
-        if bodies[stop.body as usize].joints.is_empty() {
+        if hangs {
+            let group = groups.with(stop.body, bodies, joints);
+            group.part = group.part.min(stop.part);
+        } else {
             put_back(&mut bodies[stop.body as usize], stop.part, step);
-            bodies[stop.body as usize].flags |= flag::STOPPED;
-            continue;
         }
-        let done = bodies[stop.body as usize].flags & flag::STOPPED != 0;
-        if done || lies_on(&stop, bodies, contacts) {
-            continue;
+        bodies[stop.body as usize].flags |= flag::STOPPED;
+    }
+    // All that hangs together goes back to the first moment at which any of it met something, or the
+    // joints between what is put back and what is not would open.
+    for group in groups.all.iter().filter(|group| group.part <= 1.0) {
+        for &body in &groups.members[group.members.clone()] {
+            put_back(&mut bodies[body as usize], group.part, step);
         }
-        // All that hangs together goes back to the first moment at which any of it met something, or
-        // the joints between what is put back and what is not would open.
-        hanging_together(stop.body, bodies, joints, group);
-        let mut part = stop.part;
-        for other in stops {
-            if group.contains(&other.body) && !lies_on(other, bodies, contacts) {
-                part = part.min(other.part);
-                bodies[other.body as usize].flags |= flag::STOPPED;
-            }
-        }
-        for &body in &*group {
-            put_back(&mut bodies[body as usize], part, step);
-        }
-        moved.extend_from_slice(group);
     }
     for lift in &*lifts {
         let now = bodies[lift.body as usize].pose.point(lift.middle);
-        let by = lift.least - now.dot(lift.normal);
-        if by <= 0.0 {
-            continue;
+        let group = groups.with(lift.body, bodies, joints);
+        let by = lift.least - (now + group.lift).dot(lift.normal);
+        if by > 0.0 {
+            group.lift += lift.normal * by;
         }
-        hanging_together(lift.body, bodies, joints, group);
-        for &body in &*group {
-            let body = &mut bodies[body as usize];
-            body.pose.at += lift.normal * by;
-            body.centre += lift.normal * by;
+    }
+    for group in &groups.all {
+        let len = group.lift.length();
+        let lifted = len > 0.0;
+        let members = &groups.members[group.members.clone()];
+        if lifted {
+            let dir = group.lift * (1.0 / len);
+            for &body in members {
+                let body = &mut bodies[body as usize];
+                body.pose.at += group.lift;
+                body.centre += group.lift;
+                let enters = body.velocity.dot(dir);
+                if enters < 0.0 {
+                    body.velocity -= dir * enters;
+                }
+            }
         }
-        moved.extend_from_slice(group);
+        if lifted || group.part <= 1.0 {
+            moved.extend_from_slice(members);
+        }
     }
     // What hangs on a joint never pokes, so each of these lies where it was when it struck.
     for stop in stops.iter().filter(|stop| stop.pokes) {
@@ -764,28 +833,6 @@ fn lies_on(stop: &Stop, bodies: &[Body], contacts: &[Contact]) -> bool {
             contact.flags & contact::flag::TOUCHING != 0
                 && pair.iter().all(|one| contact.colliders.contains(one))
         })
-}
-
-/// All bodies that move and that joints tie to this one, itself first.
-fn hanging_together(body: u32, bodies: &[Body], joints: &[Joint], group: &mut Vec<u32>) {
-    group.clear();
-    group.push(body);
-    let mut next = 0;
-    while next < group.len() {
-        let one = group[next];
-        next += 1;
-        for &joint in &bodies[one as usize].joints {
-            let [a, b] = joints[joint as usize].bodies;
-            let other = if a == one { b } else { a };
-            if other != NONE
-                && bodies[other as usize].kind == Kind::Dynamic
-                && bodies[other as usize].is_awake()
-                && !group.contains(&other)
-            {
-                group.push(other);
-            }
-        }
-    }
 }
 
 fn put_back(body: &mut Body, part: f32, step: &Step) {
@@ -1446,6 +1493,8 @@ pub(crate) mod tests {
         pub bodies: Vec<Body>,
         pub colliders: Vec<Collider>,
         pub broad: Broad,
+        contacts: Vec<Contact>,
+        joints: Vec<Joint>,
     }
 
     impl Scene {
@@ -1454,6 +1503,8 @@ pub(crate) mod tests {
                 bodies: Vec::new(),
                 colliders: Vec::new(),
                 broad: Broad::new(),
+                contacts: Vec::new(),
+                joints: Vec::new(),
             }
         }
 
@@ -1535,8 +1586,8 @@ pub(crate) mod tests {
                     bodies: &mut self.bodies,
                     fast,
                     colliders: &self.colliders,
-                    contacts: &[],
-                    joints: &[],
+                    contacts: &self.contacts,
+                    joints: &self.joints,
                     broad: &self.broad,
                 };
                 stop_fast(stopping, |_, _, _| true, &mut Scratch::default()).to_vec()
@@ -1784,6 +1835,60 @@ pub(crate) mod tests {
         // Without a joint nothing tears, and then it stays on top.
         scene.bodies[i].joints.clear();
         assert_eq!(scene.stop(&Pool::one(), &[i as u32]).len(), 1);
+    }
+
+    /// A chain that lies on the ground and is pushed into it everywhere. All of it is lifted, once, by what
+    /// the deepest link needs, and that takes as long as there are links and not as their number times
+    /// itself.
+    #[test]
+    fn a_long_chain_on_the_ground_is_lifted_as_one() {
+        let lift = |links: usize| {
+            let mut scene = Scene::new();
+            let ground = cube(Vec3::new(links as f32, 0.5, 9.0));
+            scene.add(Kind::Static, ground, at(0.0, -0.5, 0.0));
+            let mut falls = Vec::new();
+            for i in 0..links {
+                let x = i as f32 - 0.5 * links as f32;
+                let link = cube(Vec3::new(0.45, 0.05, 0.05));
+                let body = scene.add(Kind::Dynamic, link, at(x, 0.055, 0.0));
+                // Each deeper than the one before, so that each has something to lift.
+                falls.push(0.2 + 0.1 * i as f32 / links as f32);
+                scene.fly(body, Vec3::Y * -falls[i], Vec3::ZERO);
+                scene.contacts.push(Contact {
+                    flags: contact::flag::TOUCHING,
+                    ..crate::refresh::tests::contact([0, body as u32])
+                });
+                scene.bodies[body].contacts.push(i as u32);
+                if i > 0 {
+                    let pair = [body as u32 - 1, body as u32];
+                    let frames = [at(0.5, 0.0, 0.0), at(-0.5, 0.0, 0.0)];
+                    let kind = crate::joint::JointKind::Ball(Default::default());
+                    let joint = Joint::new(pair, frames, kind).expect("a joint");
+                    for body in pair {
+                        (scene.bodies[body as usize].joints).push(scene.joints.len() as u32);
+                    }
+                    scene.joints.push(joint);
+                }
+            }
+            let fast: Vec<u32> = (1..=links as u32).collect();
+            let begun = std::time::Instant::now();
+            assert_eq!(scene.stop(&Pool::one(), &fast).len(), links);
+            let took = begun.elapsed();
+            let deepest = falls.iter().copied().fold(0.0, f32::max);
+            for (body, fall) in scene.bodies[1..].iter().zip(&falls) {
+                // None is at an earlier moment than the others, and the deepest is held at its middle.
+                let y = body.pose.at.y + fall - deepest;
+                assert!((0.0..0.055).contains(&y), "{y} of {links}");
+                assert!((body.pose.at.y - body.centre.y).abs() < 1e-5);
+                assert_eq!(body.flags & flag::STOPPED, 0);
+            }
+            took
+        };
+        // The least of several, as other programs can only make it longer.
+        let least = |links| (0..3).map(|_| lift(links)).min().expect("three");
+        let (short, long) = (least(250), least(2000));
+        println!("{short:?} for 250 links, {long:?} for 2,000");
+        assert!(long < 24 * short, "{long:?} against {short:?}");
     }
 
     /// What slides over the ground is not held up by it, also when gravity pressed it in a little or it

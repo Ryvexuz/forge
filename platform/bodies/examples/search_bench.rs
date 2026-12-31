@@ -565,18 +565,28 @@ fn pairs(input: &Input) {
 fn rays(input: &Input) {
     let mut space = fill(input);
     find(&mut space.broad, &Pool::one(), false);
-    // As in a game that asks for so many in each step: from the second step on it is known.
-    for &(from, way) in &input.rays {
-        black_box(space.space().ray(from, way, 1.0, |_, _| true));
-    }
-    for threads in [1, 6] {
-        let (pool, mut broad) = (pool(threads), space.broad.clone());
+    // As in a game that asks for some in each step while a few of those that stand are moved.
+    let mut took = Vec::new();
+    while !space.broad.is_quick_for_rays() {
+        for &(from, way) in &input.rays[..1000] {
+            black_box(space.space().ray(from, way, 1.0, |_, _| true));
+        }
+        for i in 0..10 {
+            let collider = &mut space.colliders[(took.len() * 10 + i) * 7 % STANDING];
+            (space.broad).set(collider.leaf, collider.fat);
+        }
         let start = Instant::now();
-        find(&mut broad, &pool, false);
-        let ms = start.elapsed().as_secs_f64() * 1e3;
-        println!("getting ready for rays, {threads} threads: {ms:.3} ms");
+        find(&mut space.broad, &Pool::one(), false);
+        took.push(start.elapsed().as_secs_f64() * 1e3);
     }
-    find(&mut space.broad, &Pool::one(), false);
+    let steps = took.len();
+    took.sort_by(f64::total_cmp);
+    println!(
+        "getting ready for rays: {steps} steps, the longest {:.3} ms, then {:.3} and {:.3}",
+        took[steps - 1],
+        took[steps - 2],
+        took[steps - 3]
+    );
     let space = space.space();
     let mut hits = 0;
     let mut far = 0.0;
