@@ -434,4 +434,4 @@ fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

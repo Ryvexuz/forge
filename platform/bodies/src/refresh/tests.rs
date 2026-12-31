@@ -185,7 +185,7 @@ impl Small {
     }
 }
 
-fn contact(pair: [u32; 2]) -> Contact {
+pub(crate) fn contact(pair: [u32; 2]) -> Contact {
     Contact {
         colliders: pair,
         bodies: pair,
