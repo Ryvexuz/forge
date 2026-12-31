@@ -103,9 +103,7 @@ impl Broad {
         let (tree, leaf) = split(leaf);
         if tree == STANDS {
             // This tree is not built again, so the leaf has to find its place now.
-            let item = self.trees[tree].item(leaf);
-            self.eights.remove(item);
-            self.eights.insert(item, &area);
+            self.eights.insert(self.trees[tree].item(leaf), &area);
             self.trees[tree].replace(leaf, area, true);
         } else {
             self.trees[tree].enlarge(leaf, area);
@@ -183,6 +181,11 @@ impl Broad {
         None
     }
 
+    /// Whether lines have a tree of their own through what stands. Only their speed tells the difference.
+    pub fn is_quick_for_rays(&self) -> bool {
+        self.eights.is_there()
+    }
+
     /// From now on [`Broad::pairs`] leaves out these two, until [`Broad::untie`].
     pub fn tie(&mut self, [a, b]: [u32; 2]) {
         self.known.add(key(a, b));
@@ -237,7 +240,7 @@ impl Broad {
         pairs.extend(keys.iter().map(|&key| both(key)));
 
         trees[STANDS].forget_moves();
-        eights.think(&trees[STANDS], team);
+        eights.think(&trees[STANDS]);
         pairs
     }
 

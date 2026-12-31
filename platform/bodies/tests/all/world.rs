@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use crate::common::*;
 use bodies::body::{BodyId, Kind, flag};
+use bodies::cast::Cast;
 use bodies::collider::Filter;
 use bodies::events::Event;
 use bodies::hull::Hull;
 use bodies::math::{Pose, Vec3, quat_from_axis_angle};
+use bodies::query::Ray;
 use bodies::shape::Shape;
 use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
+use threads::Pool;
 
 fn asleep(world: &World, body: BodyId) -> bool {
     !world.body(body).expect("it is there").is_awake()
@@ -562,4 +565,85 @@ fn what_gets_another_shape_rests_on_that() {
     steps(&mut world, 60);
     assert!((height(&world, body) - 0.5).abs() < 0.006);
     world.check();
+}
+
+/// A second tree for rays is made while the game goes on, when it is ready is up to the threads, and
+/// meanwhile things come, go and move. Whoever asks notices nothing of that: a world that was never asked
+/// before, one that is asked all the time, and a copy of that one taken on the way give the same answers.
+#[test]
+fn rays_and_casts_find_the_same_whichever_tree_they_go_through() {
+    let mut dice = Dice(77);
+    let mut asked = world();
+    let shapes = [cube(v(0.6, 0.4, 0.5)), ball(0.5), capsule(0.4, 0.3)];
+    let mut stand = Vec::new();
+    let place = |dice: &mut Dice| v(dice.side(), dice.side(), dice.side()) * 20.0;
+    for i in 0..3000 {
+        let at = Pose::new(place(&mut dice), dice.turn());
+        let new = NewBody {
+            pose: at,
+            ..NewBody::default()
+        };
+        // Some stand twice in the same place, and then the first one is found.
+        for _ in 0..1 + usize::from(i % 5 == 0) {
+            stand.push(add(&mut asked, &new, shapes[i % 3].clone()).0);
+        }
+    }
+    let mut quiet = asked.clone();
+    let mut copy = None;
+    let mover = capsule(0.3, 0.2);
+    let (mut slow, mut quick) = (0, 0);
+    let mut step = 0;
+    // Until the second tree has been there for a while.
+    while quick < 20 {
+        step += 1;
+        assert!(step < 100_000, "it is never ready");
+        let mut worlds: Vec<&mut World> = vec![&mut asked, &mut quiet];
+        worlds.extend(&mut copy);
+        let (gone, new) = (dice.below(stand.len()), place(&mut dice));
+        let moved = dice.below(stand.len() - 1);
+        let gone = stand.swap_remove(gone);
+        let new = NewBody {
+            pose: Pose::new(new, dice.turn()),
+            ..NewBody::default()
+        };
+        let to = Pose::new(place(&mut dice), dice.turn());
+        let mut ids = Vec::new();
+        for world in &mut worlds {
+            world.remove_body(gone).unwrap();
+            ids.push(add(world, &new, shapes[step % 3].clone()).0);
+            world.set_pose(stand[moved], to).unwrap();
+            world.step(DT).unwrap();
+        }
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        stand.push(ids[0]);
+        if asked.space().broad.is_quick_for_rays() {
+            quick += 1;
+        } else {
+            slow += 1;
+        }
+        // Once a copy was asked, it is no longer one that never was.
+        let never = quiet.clone();
+        let mut rays = Vec::new();
+        for _ in 0..40 {
+            let (from, way) = (place(&mut dice) * 1.5, dice.way());
+            let ray = |world: &World| world.space().ray(from, way, 60.0, |_, _| true);
+            let start = Pose::new(from, dice.turn());
+            let cast = Cast::new(way, 60.0);
+            let cast = |world: &World| world.space().cast(&mover, &start, &cast, |_, _| true);
+            let expected = (ray(&never), cast(&never));
+            assert_eq!((ray(&asked), cast(&asked)), expected, "step {step}");
+            if let Some(copy) = &copy {
+                assert_eq!((ray(copy), cast(copy)), expected, "step {step}, the copy");
+            }
+            rays.push((Ray::new(from, way, 60.0), expected.0));
+        }
+        let mut many: Vec<Ray> = rays.iter().map(|one| one.0).collect();
+        (asked.space()).rays(&Pool::one(), &mut many, |_, _| true);
+        assert!(many.iter().zip(&rays).all(|(ray, one)| ray.found == one.1));
+        assert!(!never.space().broad.is_quick_for_rays());
+        if step == 2 {
+            copy = Some(asked.clone());
+        }
+    }
+    assert!(slow >= 2, "it was there at once");
 }
