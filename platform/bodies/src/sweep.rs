@@ -19,7 +19,7 @@ use crate::joint::Joint;
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle, unit};
 use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
-use crate::solver::{free, free_to_turn, short_way, swing};
+use crate::solver::{at_most, free, free_to_turn, short_way, swing};
 use crate::step::Step;
 use crate::surface::Surface;
 use crate::team::Team;
@@ -842,7 +842,7 @@ pub fn stop_fast<'s>(
     for stop in stops.iter().filter(|stop| stop.pokes) {
         let against = &bodies[colliders[stop.against as usize].body as usize];
         let speed = against.velocity + against.spin.cross(stop.point - against.centre);
-        hold_up(&mut bodies[stop.body as usize], stop, speed);
+        hold_up(&mut bodies[stop.body as usize], stop, speed, step);
     }
     stops
 }
@@ -874,7 +874,8 @@ fn put_back(body: &mut Body, part: f32, step: &Step) {
     let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
-    body.velocity -= step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+    let longer = step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+    body.velocity = at_most(body.velocity - longer, step.most_speed);
 }
 
 /// Turns it to where it would lie at the end of the step, about its centre.
@@ -893,7 +894,7 @@ fn turn_on(body: &mut Body, to: Quat) {
 /// nowhere. If its end is out again by then, they leave its spin as it was, and it would come round
 /// again and again. Here it lies as it does when it strikes, so the blow is right, and as it does not
 /// bounce it only ever takes energy.
-fn hold_up(body: &mut Body, stop: &Stop, speed: Vec3) {
+fn hold_up(body: &mut Body, stop: &Stop, speed: Vec3, step: &Step) {
     let arm = stop.point - body.centre;
     let enters = (speed - body.velocity - body.spin.cross(arm)).dot(stop.normal);
     if enters <= 0.0 {
@@ -905,7 +906,7 @@ fn hold_up(body: &mut Body, stop: &Stop, speed: Vec3) {
     let gives = moves.dot(stop.normal) + turns.dot(lever);
     if gives > 0.0 {
         let push = enters / gives;
-        body.velocity += moves * push;
+        body.velocity = at_most(body.velocity + moves * push, step.most_speed);
         body.spin += turns * push;
     }
 }

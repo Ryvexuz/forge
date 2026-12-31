@@ -3,8 +3,8 @@
 //! Follows Box3D's `distance_joint.c` (MIT, © Erin Catto).
 
 use crate::body::{Body, State};
-use crate::joint::{Common, JointError, write_back};
-use crate::math::Vec3;
+use crate::joint::{Common, JointError, held, is_force, write_back};
+use crate::math::{Vec3, some, usable};
 use crate::step::{Soft, Step};
 
 const ROW_RIGID: u8 = 1 << 0;
@@ -21,8 +21,6 @@ pub struct Distance {
     pub(crate) lower_impulse: f32,
     pub(crate) upper_impulse: f32,
     pub(crate) motor_impulse: f32,
-    axial_k: f32,
-    axial_mass: f32,
     min_len: f32,
     max_len: f32,
     rows: u8,
@@ -49,8 +47,6 @@ impl Distance {
             lower_impulse: 0.0,
             upper_impulse: 0.0,
             motor_impulse: 0.0,
-            axial_k: 0.0,
-            axial_mass: 0.0,
             min_len: 0.0,
             max_len: f32::INFINITY,
             rows: ROW_RIGID,
@@ -70,8 +66,6 @@ impl Distance {
             lower_impulse: 0.0,
             upper_impulse: 0.0,
             motor_impulse: 0.0,
-            axial_k: 0.0,
-            axial_mass: 0.0,
             min_len: 0.0,
             max_len: max_length,
             rows: ROW_LIMIT_HIGH,
@@ -91,8 +85,6 @@ impl Distance {
             lower_impulse: 0.0,
             upper_impulse: 0.0,
             motor_impulse: 0.0,
-            axial_k: 0.0,
-            axial_mass: 0.0,
             min_len: 0.0,
             max_len: f32::INFINITY,
             rows: ROW_SPRING,
@@ -106,21 +98,21 @@ impl Distance {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if !self.length.is_finite() || self.length < 0.0 {
+        if !some(self.length) {
             return Err(JointError::Invalid("distance length"));
         }
         if let Some([low, high]) = self.limits
-            && (!low.is_finite() || !high.is_finite() || low < 0.0 || low > high)
+            && (!some(low) || !some(high) || low > high)
         {
             return Err(JointError::Invalid("distance limits"));
         }
         if let Some((hertz, damping)) = self.spring
-            && (!hertz.is_finite() || hertz <= 0.0 || !damping.is_finite() || damping < 0.0)
+            && (!some(hertz) || hertz == 0.0 || !some(damping))
         {
             return Err(JointError::Invalid("distance spring"));
         }
         if let Some((speed, max_force)) = self.motor
-            && (!speed.is_finite() || !max_force.is_finite() || max_force < 0.0)
+            && (!usable(speed) || !is_force(max_force))
         {
             return Err(JointError::Invalid("distance motor"));
         }
@@ -140,8 +132,10 @@ impl Distance {
         self.spring.is_none() && self.limits.is_none() && self.motor.is_none()
     }
 
-    /// How hard the two are to push apart along `axis`, at the ends of their arms.
-    pub(crate) fn weigh(&mut self, common: &Common, arms: [Vec3; 2], axis: Vec3) {
+    /// How easily the two are pushed apart along `axis`, at the ends of their arms, and what that weighs.
+    /// That is another thing in each substep: a rope that pulled along an arm and now pulls across it moves
+    /// that end ten times as easily.
+    fn weigh(common: &Common, arms: [Vec3; 2], axis: Vec3) -> [f32; 2] {
         let [cr_a, cr_b] = arms.map(|arm| arm.cross(axis));
         let m_axis = if common.linear_locked {
             axis.dot((common.inv_m_a + common.inv_m_b) * axis)
@@ -149,12 +143,8 @@ impl Distance {
             common.inv_m_a.x + common.inv_m_b.x
         };
         let k = m_axis + cr_a.dot(common.inv_i_a * cr_a) + cr_b.dot(common.inv_i_b * cr_b);
-        self.axial_k = k;
-        self.axial_mass = if k > common.least_move {
-            1.0 / (k + common.gives)
-        } else {
-            0.0
-        };
+        let moves = k > common.least_move;
+        [k, if moves { 1.0 / (k + common.gives) } else { 0.0 }]
     }
 
     pub(crate) fn prepare(&mut self, common: &mut Common, a: &Body, b: &Body, step: &Step) {
@@ -170,9 +160,6 @@ impl Distance {
         if axis != Vec3::ZERO {
             self.last_axis = axis;
         }
-
-        // Once per step (as in Box3D's `distance_joint.c`), unless one turns far.
-        self.weigh(common, [common.r_a, common.r_b], axis);
 
         if self.is_rigid() {
             self.rows = ROW_RIGID;
@@ -276,7 +263,7 @@ impl Distance {
 
         let vr = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
         let mut cdot = axis.dot(vr);
-        let axial_mass = self.axial_mass;
+        let [k, axial_mass] = Self::weigh(common, [r_a, r_b], axis);
 
         let total_delta = if rows == ROW_RIGID {
             let c = length - self.length;
@@ -290,7 +277,6 @@ impl Distance {
             self.impulse += delta;
             delta
         } else {
-            let k = self.axial_k;
             let mut sum = 0.0;
 
             if rows & ROW_SPRING != 0 && push {
@@ -320,7 +306,7 @@ impl Distance {
                 let speed = common.wanted(step, push, speed, [low, high]);
                 let old = self.motor_impulse;
                 let max_imp = max_force * step.h;
-                let next = (old + axial_mass * (speed - cdot)).clamp(-max_imp, max_imp);
+                let next = held(old + axial_mass * (speed - cdot), max_imp);
                 let delta = next - old;
                 self.motor_impulse = next;
                 cdot += k * delta;

@@ -4,8 +4,10 @@
 
 use crate::body::State;
 use crate::joint::swing_twist::{SOCKET_BEARING_RADIUS, solve_sym3_scalar};
-use crate::joint::{Common, JointError, Muscle, add_mat3, hold_ends, solve_muscle_3d, write_back};
-use crate::math::{Mat3, Quat, Vec3, solve3};
+use crate::joint::{
+    Common, JointError, Muscle, add_mat3, hold_ends, is_force, solve_muscle_3d, write_back,
+};
+use crate::math::{Mat3, Quat, Vec3, solve3, some, usable_vec};
 use crate::solver::free_to_turn;
 use crate::step::Step;
 
@@ -85,16 +87,13 @@ impl Ball {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        if !self.friction.is_finite() || self.friction < 0.0 {
+        if !some(self.friction) {
             return Err(JointError::Invalid("ball joint friction"));
         }
         if let Some(m) = &self.muscle {
             m.check()?;
         }
-        if !self.motor_velocity.is_finite()
-            || !self.max_motor_torque.is_finite()
-            || self.max_motor_torque < 0.0
-        {
+        if !usable_vec(self.motor_velocity) || !is_force(self.max_motor_torque) {
             return Err(JointError::Invalid("ball joint motor"));
         }
         Ok(())

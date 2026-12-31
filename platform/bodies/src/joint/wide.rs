@@ -7,7 +7,7 @@ use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::joint::{Ball, Common, Hinge, Joint, JointKind, world_body};
+use crate::joint::{Ball, Common, Hinge, Joint, JointKind, TURN_GIVES, world_body};
 use crate::math::{Mat3, PLAIN, Quat, Vec3, sin, solve_what_moves};
 use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
@@ -1321,15 +1321,16 @@ impl HingeWide8 {
             let kzz = perp_z.dot(kz);
 
             let w_rel = w_b - w_a;
-            let (s0, s1) = solve2_w(
-                kyy,
-                kyz,
-                kzz,
-                w_rel.dot(perp_y).add(b0),
-                w_rel.dot(perp_z).add(b1),
-            );
             let old0 = W::from_array(self.perp_impulse[0]);
             let old1 = W::from_array(self.perp_impulse[1]);
+            let gives = W::from_array(self.least_turn).mul(W::all(TURN_GIVES));
+            let (s0, s1) = solve2_w(
+                kyy.add(gives),
+                kyz,
+                kzz.add(gives),
+                w_rel.dot(perp_y).add(b0).add(gives.mul(old0)),
+                w_rel.dot(perp_z).add(b1).add(gives.mul(old1)),
+            );
             let d0 = ms.neg().mul(s0).sub(is.mul(old0));
             let d1 = ms.neg().mul(s1).sub(is.mul(old1));
             self.perp_impulse[0] = old0.add(d0).to_array();
@@ -1437,9 +1438,8 @@ impl HingeWide8 {
                 let ax = crate::joint::quat_axis_x(c.q_a);
                 let ga = c.inv_i_a * ax;
                 let gb = c.inv_i_b * ax;
-                let k = ax.dot(ga + gb);
-                block.axial_k[lane] = k;
-                block.axial_mass[lane] = if k > c.least_turn { 1.0 / k } else { 0.0 };
+                (block.axial_k[lane], block.axial_mass[lane]) =
+                    crate::joint::hinge::axial(ax, [ga, gb], c.least_turn);
                 let mut q_b_pol = c.q_b;
                 if c.q_a.dot(q_b_pol) < 0.0 {
                     q_b_pol = -q_b_pol;
@@ -1921,8 +1921,10 @@ impl SwingTwistWide8 {
             let g_a = i_a.mul_vec(twist_axis);
             let g_b = i_b.mul_vec(twist_axis);
             let k = twist_axis.dot(g_a + g_b);
-            let k_ok = W::from_array(self.least_turn).less(k);
-            let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+            let least = W::from_array(self.least_turn);
+            let k_ok = least.less(k);
+            let gives = least.mul(W::all(TURN_GIVES));
+            let eff = k_ok.pick(one.div(k_ok.pick(k.add(gives), one)), zero);
             let twist_on = has_twist.and(k_ok);
 
             let twist_angle = twist_angle_x_w(q_twist);
@@ -2040,8 +2042,10 @@ impl SwingTwistWide8 {
                 let g_a = i_a.mul_vec(swing_axis);
                 let g_b = i_b.mul_vec(swing_axis);
                 let k = swing_axis.dot(g_a + g_b);
-                let k_ok = W::from_array(self.least_turn).less(k);
-                let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
+                let least = W::from_array(self.least_turn);
+                let k_ok = least.less(k);
+                let gives = least.mul(W::all(TURN_GIVES));
+                let eff = k_ok.pick(one.div(k_ok.pick(k.add(gives), one)), zero);
                 let apply_on = lane_on.and(k_ok);
 
                 let pos = zero.less(c);

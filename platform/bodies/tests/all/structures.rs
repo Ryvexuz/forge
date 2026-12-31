@@ -38,6 +38,7 @@ fn fixed(_: &mut Dice) -> JointKind {
 fn hinge(dice: &mut Dice) -> JointKind {
     let mut hinge = Hinge::new();
     hinge.limits = (dice.below(2) == 0).then_some([-0.5, 0.5]);
+    hinge.friction = within(dice, 0.0, 0.6);
     JointKind::Hinge(hinge)
 }
 

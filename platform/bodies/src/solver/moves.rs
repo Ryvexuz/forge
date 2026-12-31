@@ -10,7 +10,9 @@ use crate::body::{Body, Kind, State, flag};
 use crate::math::{Mat3, Vec3, outside, unit};
 use crate::math::{Quat, atan2, quat_between, turned};
 use crate::step::Step;
-use crate::tuning::{FAR_TURN, FAR_TURN_IN_HEAP, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR};
+use crate::tuning::{
+    FAR_TURN, FAR_TURN_IN_HEAP, MOST_GIVEN, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR,
+};
 
 /// What changes how fast a body is in every substep, the same in all of them. Rows like the first
 /// half of a [`State`].
@@ -94,8 +96,9 @@ pub fn begin(body: &Body, step: &Step) -> (State, Weight, Drive) {
         // Differential equation v' = -c v, solved so that no damping is ever too much.
         drive.keeps = Vec3::splat(1.0 / (1.0 + h * body.linear_damping));
         drive.spin_keeps = Vec3::splat(1.0 / (1.0 + h * body.angular_damping));
-        drive.velocity = body.force * (h * mass) + step.gravity * (h * body.gravity_scale);
-        drive.spin = inertia.times(body.torque) * h;
+        let force = at_most(body.force * (h * mass), MOST_GIVEN);
+        drive.velocity = force + step.gravity * (h * body.gravity_scale);
+        drive.spin = at_most(inertia.times(body.torque) * h, MOST_GIVEN);
         let locked = flags & flag::LOCKED;
         if locked != 0 {
             for v in [&mut drive.velocity, &mut drive.keeps] {
@@ -278,12 +281,27 @@ pub fn less_than_a_turn(by: Vec3) -> Vec3 {
     by * ((angle - TAU * (angle / TAU).round()) / angle)
 }
 
+/// `v`, or as much of it as `most` is long.
+///
+/// Joints that want opposite things of a body that can hardly move push it harder and harder against each other,
+/// within a single step to beyond all numbers. Such a push says nothing any more, not even which way, so the
+/// body stops. It would else take all that it touches along into places that are not a number.
 pub fn at_most(v: Vec3, most: f32) -> Vec3 {
     let sq = v.length_sq();
-    if sq > most * most {
+    if sq <= most * most {
+        v
+    } else if sq.is_finite() {
         v * (most / sq.sqrt())
     } else {
-        v
+        // Its square is too large, or it is itself.
+        let largest = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        let whole = v.is_finite() && largest > 0.0;
+        let way = if whole {
+            v * (1.0 / largest)
+        } else {
+            Vec3::ZERO
+        };
+        way * (most / way.length().max(1.0))
     }
 }
 
@@ -341,6 +359,9 @@ pub fn end(body: &mut Body, state: &State, step: &Step) {
     if body.kind == Kind::Dynamic {
         body.inverse_inertia =
             free_to_turn(outside(turn, &body.local_inverse_inertia), state.flags);
+        // The last pushes came after the last look at how fast it is.
+        body.velocity = at_most(body.velocity, step.most_speed);
+        body.spin = at_most(body.spin, MOST_SPIN);
     }
     body.force = Vec3::ZERO;
     body.torque = Vec3::ZERO;

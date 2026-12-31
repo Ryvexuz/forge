@@ -59,19 +59,16 @@ impl World {
 
     /// Joints whose ends found together are as any other from now on.
     pub(super) fn close_torn(&mut self, dt: f32) {
-        let (joints, bodies) = (&mut self.joints, &self.bodies);
-        self.torn.retain_mut(|(joint, time)| {
-            let joint = &mut joints[*joint as usize];
-            let ends = [0, 1].map(|i| {
-                let body = bodies.get(joint.bodies[i] as usize);
-                body.map_or(Pose::IDENTITY, |b| b.pose)
-                    .then(&joint.frames[i])
-            });
-            let open = joint.kind.open(ends[1].at - ends[0].at, ends[0].turn);
+        let mut torn = std::mem::take(&mut self.torn);
+        torn.retain_mut(|(index, time)| {
+            let ends = self.ends_of(*index);
+            let joint = &mut self.joints[*index as usize];
+            let open = joint.kind.open(ends.map(|end| end.at), ends[0].turn);
             *time -= dt;
             joint.torn = open.length() > 2.0 * SLOP && *time > 0.0;
             joint.torn
         });
+        self.torn = torn;
     }
 
     /// The body, or what hangs on it if it cannot be pushed.
@@ -181,7 +178,7 @@ impl World {
             poses[side].turn = (turn * poses[side].turn).normalize();
         }
         let ends = [0, 1].map(|i| poses[i].then(&joint.frames[i]));
-        let open = joint.kind.open(ends[1].at - ends[0].at, ends[0].turn);
+        let open = joint.kind.open(ends.map(|end| end.at), ends[0].turn);
         let arm = (joint.frames[side].at - self.bodies[moving as usize].local_centre).length();
         if turns || open.length() > JUMP_WAY.min(0.1 * arm.max(SLOP)) {
             poses[side].at += if side == 1 { -open } else { open };
@@ -215,7 +212,7 @@ impl World {
                     (end.at + shift, end.turn)
                 };
                 let ((a, turn), (b, _)) = (end(0), end(1));
-                let open = joint.kind.open(b - a, turn);
+                let open = joint.kind.open([a, b], turn);
                 most = most.max(open.length());
                 let share = if both { 0.5 } else { 1.0 };
                 for (body, by) in joint.bodies.into_iter().zip([open, -open]) {

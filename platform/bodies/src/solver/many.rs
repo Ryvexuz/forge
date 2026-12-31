@@ -305,10 +305,11 @@ fn advance_wide<W: Wide>(
         };
         let (mut velocity, spin) = (Wide3::new(vx, vy, vz), Wide3::new(sx, sy, sz));
         let mut by = spin * h;
-        let over = most[0]
-            .less(velocity.dot(velocity))
-            .or(most[1].less(spin.dot(spin)))
-            .bits();
+        // Also what is not a number is not within these.
+        let within = (velocity.dot(velocity))
+            .at_most(most[0])
+            .and(spin.dot(spin).at_most(most[1]));
+        let over = !within.bits() & 0xFF;
         if over != 0 {
             // Few are ever that fast, so these go one by one.
             let mut columns =
@@ -323,6 +324,9 @@ fn advance_wide<W: Wide>(
                     // Otherwise it goes on from there, see `moves::renew`.
                     before.velocity += state.velocity - velocity;
                     before.spin += state.spin - spin;
+                }
+                if !before.velocity.is_finite() || !before.spin.is_finite() {
+                    (before.velocity, before.spin) = (state.velocity, state.spin);
                 }
                 let (v, by) = (state.velocity, less_than_a_turn(state.spin * step.h));
                 for (to, v) in columns.iter_mut().zip([v.x, v.y, v.z, by.x, by.y, by.z]) {

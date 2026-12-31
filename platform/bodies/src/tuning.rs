@@ -2,6 +2,14 @@
 //! Box3D, which was tuned with them; change one only with the benchmark's judgement before and
 //! after.
 
+/// No length, speed, frequency or anything else that comes in may be larger than this, or two of them multiplied
+/// and squared are more than a number can hold. At so many metres places are a metre apart.
+pub const MOST_GIVEN: f32 = 1e7;
+/// The same for forces, pushes and twists, and how light and heavy a body can be, in kilograms.
+pub const MOST_FORCE: f32 = 1e25;
+pub const MASSES: [f32; 2] = [1e-15, 1e15];
+/// How long a step can be, in seconds.
+pub const STEPS: [f32; 2] = [1e-6, 1e3];
 /// Overlap that is left alone.
 pub const SLOP: f32 = 0.005;
 /// Contacts exist from this far apart, so that nothing arrives unseen between two steps.
@@ -92,6 +100,9 @@ pub const MOST_LARGE: usize = 65_535;
 /// Colours of the constraint graph. The last one takes what fits in no other and is solved by one
 /// thread.
 pub const COLOURS: usize = 24;
+/// What a joint carries in a substep would never make one of the two this fast, in metres or radians per second:
+/// a link of one kilogram that carries a hundred tons is at 4000.
+pub const MOST_CARRIED: f32 = 1e5;
 /// A joint whose ends were put apart has so many seconds to close them gently.
 pub const CLOSING_TIME: f32 = 2.0;
 /// A light link between heavy bodies whirls like a skipping rope if it hangs by balls alone, and faster than the

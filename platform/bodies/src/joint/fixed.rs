@@ -3,7 +3,7 @@
 
 use crate::body::State;
 use crate::joint::{Common, JointError, add_mat3, delta_quat_to_rotation, write_back};
-use crate::math::{Mat3, Quat, Vec3, invert, solve3};
+use crate::math::{Mat3, Quat, Vec3, invert, solve3, some};
 use crate::solver::HARD_HIT_SQ;
 use crate::step::{Soft, Step};
 
@@ -55,11 +55,10 @@ impl Fixed {
     }
 
     pub fn check(&self) -> Result<(), JointError> {
-        let ok = |v: f32| v.is_finite() && v >= 0.0;
-        if ok(self.linear_hertz)
-            && ok(self.linear_damping)
-            && ok(self.angular_hertz)
-            && ok(self.angular_damping)
+        if some(self.linear_hertz)
+            && some(self.linear_damping)
+            && some(self.angular_hertz)
+            && some(self.angular_damping)
         {
             Ok(())
         } else {

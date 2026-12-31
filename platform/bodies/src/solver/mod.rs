@@ -33,7 +33,7 @@ use crate::team::Team;
 use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
-pub(crate) use moves::{free, free_to_turn, short_way, swing};
+pub(crate) use moves::{at_most, free, free_to_turn, short_way, swing};
 use plain::Plain;
 use struck::Struck;
 use sym::Sym;
@@ -391,7 +391,7 @@ impl Run<'_> {
                     match stage {
                         Stage::Prepare => {
                             for joint in joints::ids(&work, range.clone()) {
-                                let joint = self.joints.get(joint as usize);
+                                let joint = self.joints.get_mut(joint as usize);
                                 let [a, b] = joint.bodies.map(|body| self.body(body));
                                 self.strain(joint, a, b);
                             }
@@ -549,8 +549,8 @@ impl Run<'_> {
     /// Marks the bodies of a joint that carries too much for them.
     ///
     /// # Safety
-    /// Nobody changes the joint or the bodies meanwhile.
-    unsafe fn strain(&self, joint: &Joint, a: &Body, b: &Body) {
+    /// Nobody changes the bodies meanwhile.
+    unsafe fn strain(&self, joint: &mut Joint, a: &Body, b: &Body) {
         if !joint.strains(a, b, self.step) {
             return;
         }

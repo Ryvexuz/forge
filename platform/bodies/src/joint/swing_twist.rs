@@ -8,10 +8,12 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, JointError, Muscle, add_mat3, hold_ends, solve_muscle_3d, twist_angle_x, write_back,
+    Common, JointError, Muscle, add_mat3, hold_ends, is_force, solve_muscle_3d, twist_angle_x,
+    write_back,
 };
 use crate::math::{
-    Mat3, PLAIN, Quat, Vec3, atan2, near_one, sin, sin_cos, solve_what_moves, solve3, unit,
+    Mat3, PLAIN, Quat, Vec3, atan2, near_one, sin, sin_cos, solve_what_moves, solve3, some, unit,
+    usable_vec,
 };
 use crate::step::Step;
 
@@ -115,16 +117,13 @@ impl SwingTwist {
         {
             return Err(JointError::Invalid("swing-twist limits"));
         }
-        if !self.friction.is_finite() || self.friction < 0.0 {
+        if !some(self.friction) {
             return Err(JointError::Invalid("swing-twist friction"));
         }
         if let Some(m) = &self.muscle {
             m.check()?;
         }
-        if !self.motor_velocity.is_finite()
-            || !self.max_motor_torque.is_finite()
-            || self.max_motor_torque < 0.0
-        {
+        if !usable_vec(self.motor_velocity) || !is_force(self.max_motor_torque) {
             return Err(JointError::Invalid("swing-twist motor"));
         }
         Ok(())
@@ -396,7 +395,7 @@ impl SwingTwist {
         if k <= common.least_turn {
             return;
         }
-        let eff = 1.0 / k;
+        let eff = common.turned(k);
         let twist_angle = twist_angle_x(q_twist);
 
         if twist_locked {
@@ -410,7 +409,9 @@ impl SwingTwist {
                 (0.0, 1.0, 0.0)
             };
             let cdot = (*w_b - *w_a).dot(axis);
-            let delta = -mass_scale * eff * (cdot + bias) - impulse_scale * self.twist_lock_impulse;
+            let given = self.twist_lock_impulse;
+            let off = cdot + bias + common.gives_turn() * given;
+            let delta = -mass_scale * eff * off - impulse_scale * given;
             self.twist_lock_impulse += delta;
             *w_a -= g_a * delta;
             *w_b += g_b * delta;
@@ -655,7 +656,7 @@ impl SwingTwist {
     fn let_go(&mut self) {
         let against = |motor: Vec3, axis: Vec3, limit: f32| {
             let part = motor.dot(axis) / axis.length_sq().max(f32::MIN_POSITIVE);
-            part.clamp(0.0, limit)
+            part.max(0.0).min(limit)
         };
         let limits = [
             (self.swing_axis, &mut self.swing_impulse),
@@ -759,7 +760,7 @@ fn solve_bilateral_angle(
     if k <= common.least_turn {
         return;
     }
-    let eff = 1.0 / k;
+    let eff = common.turned(k);
     let (bias, mass_scale, impulse_scale) = if push {
         (
             common.soft.bias * err,
@@ -770,7 +771,8 @@ fn solve_bilateral_angle(
         (0.0, 1.0, 0.0)
     };
     let cdot = (*w_b - *w_a).dot(axis);
-    let delta = -mass_scale * eff * (cdot + bias) - impulse_scale * *impulse;
+    let off = cdot + bias + common.gives_turn() * *impulse;
+    let delta = -mass_scale * eff * off - impulse_scale * *impulse;
     *impulse += delta;
     *w_a -= g_a * delta;
     *w_b += g_b * delta;
@@ -827,7 +829,7 @@ fn solve_unilateral_swing(
     if k <= common.least_turn {
         return;
     }
-    let eff = 1.0 / k;
+    let eff = common.turned(k);
     // Sign flipped on Cdot: positive (w_b - w_a) · axis increases swing violation.
     let cdot = -(*w_b - *w_a).dot(axis);
     let old = *impulse;
