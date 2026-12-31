@@ -567,9 +567,38 @@ fn characters_that_appear_in_the_same_place_step_apart() {
     }
     let [a, b] = [2, 3].map(|id| w.body(id).unwrap().transform.translation);
     let radii = 2.0 * CharacterSpec::default().radius;
+    // Each gets out by itself, as if the other stayed.
     let apart = (a - b).length();
-    assert!((radii - 0.01..radii + 0.1).contains(&apart), "{a:?} {b:?}");
+    assert!((radii - 0.01..2.0 * radii).contains(&apart), "{a:?} {b:?}");
     assert!((a + b).length() < 2.0, "{a:?} {b:?}");
+}
+
+/// Another one that comes to be in it from above, as when the way of a player is worked out anew over
+/// the net, pushes it aside and not into the floor.
+#[test]
+fn nobody_is_pressed_into_the_floor_by_another() {
+    for up in [0.2, 0.8, 1.1, 1.4, 1.7] {
+        for aside in [0.0, 0.05, 0.2, 0.4] {
+            let mut w = world();
+            floor(&mut w, 1);
+            w.add(2, &fixed(cube(v(1.0, 4.0, 40.0)), v(0.92, 2.0, 0.0)))
+                .unwrap();
+            hero(&mut w, v(0.0, 0.91, 0.0));
+            run(&mut w, 0.1);
+            let there = position(&w, HERO) + v(-aside, up, 0.0);
+            let spec = CharacterSpec::default();
+            w.add_character(HERO + 1, &spec, there).unwrap();
+            for step in 0..60 {
+                if step < 8 {
+                    w.teleport(HERO + 1, there, Quat::IDENTITY).unwrap();
+                }
+                w.walk(HERO, v(2.0, 0.0, 0.5)).unwrap();
+                w.step(DT).unwrap();
+                let at = position(&w, HERO);
+                assert!(at.y > 0.9, "{at:?} in step {step}, {up} up, {aside} aside");
+            }
+        }
+    }
 }
 
 #[test]

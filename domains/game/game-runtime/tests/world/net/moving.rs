@@ -46,7 +46,7 @@ fn wander(table: &mut Table, frames: usize) {
 
 /// Three players run into each other, a crate, and platforms that they see 0.6 s late. That the
 /// server has something else in the way than the player saw cannot be foreseen, but it has to be
-/// rare, no worse than a jump that did not happen, and over at once.
+/// rare, no worse than having gone the other way round it since then, and over at once.
 #[test]
 fn what_nobody_could_foresee_is_put_right_at_once() {
     let mut table = course("course", "delay=100,jitter=20,loss=5");
@@ -62,7 +62,9 @@ fn what_nobody_could_foresee_is_put_right_at_once() {
         println!("{report:?}");
         assert!(report.compared > 800, "{report:?}");
         assert!(report.corrections * 20 < report.compared, "{report:?}");
-        assert!(report.worst < 2.0, "{report:?}");
+        // One goes at 5 m/s to the left of somebody, the other to the right.
+        let round = 2.0 * 5.0 * report.ahead / 60.0;
+        assert!(report.worst < round, "{report:?}");
         let me = guest.world().local_player().unwrap();
         let hero = own(guest, me).unwrap();
         let steps = number(guest, hero, "steps");
