@@ -66,6 +66,13 @@ impl<T: Send + 'static> Later<T> {
         }
     }
 
+    /// Whether [`Self::wait`] has nothing left to do or to wait for. For those that look again later
+    /// instead of waiting.
+    pub fn is_done(&self) -> bool {
+        let state = self.0.state.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(*state, State::Done(_))
+    }
+
     /// The result. If nobody has begun yet, it is done here, so this never waits for a busy pool.
     pub fn wait(self) -> T {
         if let Some(work) = self.0.begin() {

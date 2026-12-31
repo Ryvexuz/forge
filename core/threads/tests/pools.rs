@@ -196,6 +196,22 @@ fn a_panic_comes_back_to_whoever_asked() {
     }
 }
 
+/// Somebody who must not wait asks from time to time.
+#[test]
+fn later_says_when_it_is_done() {
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let later = Pool::new(1).later(move || wait.recv().is_ok());
+    assert!(!later.is_done());
+    go.send(()).unwrap();
+    while !later.is_done() {
+        std::thread::yield_now();
+    }
+    assert!(later.wait());
+    let never = Pool::one().later(|| 3);
+    assert!(!never.is_done(), "nobody does it but who waits for it");
+    assert_eq!(never.wait(), 3);
+}
+
 #[test]
 fn work_that_nobody_waits_for_yet_goes_on_beside() {
     for pool in all_pools() {
