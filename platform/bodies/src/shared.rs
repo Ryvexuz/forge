@@ -124,6 +124,12 @@ pub(crate) fn fetch<T>(thing: &T, lines: std::ops::Range<usize>) {
     let _ = thing;
 }
 
+/// Asks for all of it.
+#[inline(always)]
+pub(crate) fn fetch_whole<T>(thing: &T) {
+    fetch(thing, 0..size_of::<T>().div_ceil(64));
+}
+
 /// So many go to a thread at once, or more.
 const GRAIN: usize = 32;
 

@@ -452,20 +452,6 @@ mod plain_four {
     }
 }
 
-/// Asks the memory for something that is soon to be read, and does not wait for it.
-#[inline(always)]
-pub fn fetch<T>(there: &T) {
-    #[cfg(target_arch = "x86_64")]
-    for line in (0..size_of::<T>()).step_by(64) {
-        use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
-        // SAFETY: SSE is part of x86-64, the place is inside of `there`, and nothing is read or
-        // written for the program.
-        unsafe { _mm_prefetch::<_MM_HINT_T0>((&raw const *there).cast::<i8>().add(line)) };
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = there;
-}
-
 /// Whether [`Avx2`] may be used.
 #[inline]
 pub fn has_avx2() -> bool {

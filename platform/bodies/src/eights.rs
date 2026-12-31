@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
-use crate::simd::{Wide, fetch, on_widest};
+use crate::shared::fetch_whole;
+use crate::simd::{Wide, on_widest};
 use crate::team::Team;
 use crate::tree::{Line, Stack, Tree, within};
 
@@ -511,7 +512,7 @@ fn go_wide<W: Wide>(
                     if let Some((_, link)) = search.left.last()
                         && link & LEAF == 0
                     {
-                        fetch(&nodes[link as usize]);
+                        fetch_whole(&nodes[link as usize]);
                     }
                 }
                 Step::Leaf(item) => {

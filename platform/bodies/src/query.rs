@@ -15,7 +15,7 @@ use crate::distance::Apart;
 use crate::eights::{Eights, PACKET, Packet};
 use crate::math::{Aabb, Pose, Vec3, boxed};
 use crate::shape::Shape;
-use crate::simd::fetch;
+use crate::shared::fetch_whole;
 use crate::tree::Line;
 
 /// Boxes are met this much earlier than what is in them, so that rounding hides nobody.
@@ -183,13 +183,13 @@ impl Space<'_> {
                 break;
             }
             for &(_, index) in found {
-                fetch(&self.colliders[index as usize]);
+                fetch_whole(&self.colliders[index as usize]);
             }
             for &(_, index) in found {
                 let collider = &self.colliders[index as usize];
-                fetch(self.pose(collider));
+                fetch_whole(self.pose(collider));
                 if let Shape::Hull(hull) = &collider.shape {
-                    fetch(&**hull);
+                    fetch_whole(&**hull);
                 }
             }
             for &(ray, index) in found {
