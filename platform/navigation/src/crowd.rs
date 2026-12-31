@@ -304,14 +304,26 @@ impl Neighborhood {
         found.clear();
         let low = Self::key(at - Vec3::new(range, 0.0, range), self.cell);
         let high = Self::key(at + Vec3::new(range, 0.0, range), self.cell);
-        for x in low.0..=high.0 {
-            for z in low.1..=high.1 {
-                for &index in self.cells.get(&(x, z)).into_iter().flatten() {
-                    let other = flat(self.bodies[index as usize].position);
-                    let distance = (other - flat(at)).length_sq();
-                    if distance <= range * range {
-                        found.push((distance, index));
-                    }
+        let mut look = |index: u32| {
+            let other = flat(self.bodies[index as usize].position);
+            let distance = (other - flat(at)).length_sq();
+            if distance <= range * range {
+                found.push((distance, index));
+            }
+        };
+        let across = |low: i32, high: i32| i64::from(high) - i64::from(low) + 1;
+        let cells = across(low.0, high.0).saturating_mul(across(low.1, high.1));
+        if cells > self.bodies.len() as i64 {
+            // Who is fast looks far, and most of that is empty.
+            (0..self.bodies.len() as u32).for_each(look);
+        } else {
+            for x in low.0..=high.0 {
+                for z in low.1..=high.1 {
+                    self.cells
+                        .get(&(x, z))
+                        .into_iter()
+                        .flatten()
+                        .for_each(|&index| look(index));
                 }
             }
         }

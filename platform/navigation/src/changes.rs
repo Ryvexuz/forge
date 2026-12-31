@@ -86,6 +86,15 @@ impl Changes {
     ) {
         let empty = TileData::default();
         let new = new.unwrap_or(&empty);
+        if old.polys.is_empty() {
+            // Nothing had a name, as where the ground comes in around somebody who travels.
+            let ground = new
+                .polys
+                .iter()
+                .flat_map(|poly| &poly.corners[..poly.count()]);
+            self.opened(revision, ground.map(|&at| new.vertices[usize::from(at)]));
+            return;
+        }
         let mut known: HashMap<u64, u16, std::hash::BuildHasherDefault<Spread>> =
             HashMap::with_capacity_and_hasher(new.polys.len(), Default::default());
         for index in 0..new.polys.len() {
