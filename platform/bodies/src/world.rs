@@ -58,6 +58,9 @@ pub struct Config {
     /// Fastest that anything moves, in metres per second; what would be faster is slowed down to it.
     /// At most 100,000.
     pub most_speed: f32,
+    /// Whether each step notes how long its parts take, for [`World::times`] and [`World::solver_times`].
+    /// To ask the clock that often takes half as long as all else in a step with a single body.
+    pub times: bool,
 }
 
 impl Default for Config {
@@ -71,6 +74,7 @@ impl Default for Config {
             room: 0,
             sweep: true,
             most_speed: tuning::MOST_SPEED,
+            times: false,
         }
     }
 }

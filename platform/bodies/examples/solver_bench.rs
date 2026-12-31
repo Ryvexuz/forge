@@ -28,6 +28,7 @@ fn build(scene: &Scene) -> Any<World> {
         // Only until it is measured.
         pool: Pool::new(6),
         sleep: false,
+        times: true,
         ..Config::default()
     })?;
     let material = Material {

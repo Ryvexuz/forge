@@ -108,8 +108,11 @@ differences below a tenth say nothing. "Worst" is the slowest step, in the run w
 
 The pile is asleep for most of its time, so its mean says more than its median. Its worst step, and that of
 the pyramid, is the first one, in which all contacts are new and most memory is touched for the first
-time. Ragdolls are the scene in which ours have slower steps than Box3D: while they land their joints are
-gone through three times more, so that a hard landing pulls them less apart. Nothing leaves the world in other
+time. Since 31 December only
+the figures that are hit have their joints gone through more often, not all: `ragdolls` takes 1.00 ms in the mean and
+1.45 at the 99th percentile with one thread, Box3D 1.30 and 1.65, and before it was 1.44 and 2.29. With six
+threads it is 0.56 and 0.91, Box3D 0.54 and 0.67, before 0.67 and 1.01: there our slowest steps are still slower.
+Nothing leaves the world in other
 scenes than the column, a stack of 1 km that falls over in every engine.
 
 | Scene | Measured | ours | Box3D | Jolt | Rapier |
@@ -145,10 +148,22 @@ minutes (load 23). In Box3D `solve` has the new poses and boxes in it, which are
 | 6 | ours | 2.68 | 0.24 | 0.93 | 0.04 | 1.17 | 0.10 | 0.11 | 0.03 |
 | 6 | Box3D | 2.56 | 0.20 | 0.57 | | 1.78 | | 0.04 | |
 
-In the quietest minutes of that day six threads took 2.05 ms, and Box3D's 1.86. What is left is `collide`. A
-contact that is kept costs about twice as much there with six threads as with one, since its bodies were
-last written by other cores. Going through the contacts in the order of their colours or of their bodies,
-asking for memory earlier or later, and smaller blocks were tried and gained nothing.
+That was before kept contacts were left to the solver. Such a contact only gets new gaps, and those were
+written by one thread and fetched by the next. With several threads the solver now finds them where it needs
+them (`solver_follows` in `world/step.rs`). On 31 December, six threads, for each step the least of 43 runs in
+turns, a mean step in ms:
+
+| | all | collide | prepare |
+|---|---|---|---|
+| gaps found with the points | 1.98 | 0.69 | 0.17 |
+| gaps found by the solver | 1.86 | 0.51 | 0.25 |
+| Box3D | 1.78 | 0.38 | |
+
+One thread alone would only read every contact twice (5.75 instead of 5.55 ms), so it does as before: 5.49, Box3D
+5.66. Finding eight gaps at once in `prepare` was no quicker with one thread and rounds otherwise, so it would
+have to be done so with any number of threads. Going through the contacts in the order of their colours or of
+their bodies, asking for memory earlier or later, for bodies in `prepare` and for colliders in `collide`, and
+smaller blocks gained nothing either.
 
 **Single bodies that rest.** 10,000 boxes in a yard, ten of which are shaken all the time
 (`examples/stirred.rs`, six threads): 0.30 ms for a step and 272 bodies awake, instead of 4.13 ms and
@@ -343,6 +358,11 @@ half a metre; the first two rows on a processor that was slowed down by other wo
 | Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
 | Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
 | Ray onto heights, onto a mesh (ns) | 108, 315 | 111, 424 | 122, 611 |
+
+Boxes on heights lost a part of that lead when corners beside a face began to be watched, without which 77 mm
+of overlap went unnoticed. Now only a corner that goes down makes the axis be searched again. By turns on 31 December, best
+and middle run: 9.14 and 9.82 ms before that watch, 10.25 and 10.65 with it, 9.58 and 10.64 now, Box3D
+11.36 and 12.10.
 
 ## Looking for things
 

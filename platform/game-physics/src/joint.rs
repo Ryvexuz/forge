@@ -233,6 +233,11 @@ impl World {
 
     /// Joins two bodies, or one to the world.
     pub fn join(&mut self, joining: &Joining) -> Result<JointId, Error> {
+        self.join_with(joining, 0.0)
+    }
+
+    /// The same, with so much friction in a hinge.
+    fn join_with(&mut self, joining: &Joining, friction: f32) -> Result<JointId, Error> {
         let Joining {
             a,
             b,
@@ -256,6 +261,9 @@ impl World {
             }),
         };
         let (mut kind, frames) = build(spec, &places);
+        if let JointKind::Hinge(hinge) = &mut kind {
+            hinge.friction = friction;
+        }
         match (&mut kind, &settings.drive) {
             (JointKind::Hinge(hinge), Some(change)) => hinge.drive = Some(drive(change)),
             (JointKind::Slider(slider), Some(change)) => slider.drive = Some(drive(change)),
@@ -557,7 +565,9 @@ impl World {
             if !joining.a.is_some_and(mine) || !mine(joining.b) {
                 return Err(Error::Invalid("ragdoll joint between other bodies"));
             }
-            joints.push(self.join(joining)?);
+            // Knees and elbows rub like hips and shoulders do. Without it a shin that hangs down
+            // from a heap swings for minutes and keeps everything it touches awake.
+            joints.push(self.join_with(joining, SwingTwist::DEFAULT_FRICTION)?);
         }
         for (a, b) in &ragdoll.through {
             self.let_through(*a, *b)?;

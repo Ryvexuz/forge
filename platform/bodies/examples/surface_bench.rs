@@ -254,6 +254,7 @@ fn slide(name: &str, ground: &Shape, at: Vec3, wants: &dyn Fn(&str) -> bool) {
         let mut world = World::new(Config {
             pool: Pool::one(),
             sleep: false,
+            times: true,
             ..Config::default()
         })
         .expect("a world");

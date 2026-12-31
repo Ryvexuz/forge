@@ -95,6 +95,7 @@ fn main() -> Any<()> {
         pool,
         substeps: substeps.parse()?,
         rest_alone: alone,
+        times: true,
         ..Config::default()
     };
     let (world, ids) = bench::build(&scene, config)?;
