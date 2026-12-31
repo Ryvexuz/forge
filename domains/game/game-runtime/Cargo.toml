@@ -18,6 +18,7 @@ sums = ["profiler/sums"]
 adaptive-geom = { path = "../../../core/adaptive-geom" }
 animation-core = { path = "../../../platform/animation-core" }
 asset-db = { path = "../../../core/asset-db" }
+bodies = { path = "../../../platform/bodies" }
 decals = { path = "../../../platform/decals" }
 materials = { path = "../../../platform/materials" }
 destruction-kit = { path = "../../../platform/destruction-kit" }
@@ -41,7 +42,6 @@ threads = { path = "../../../core/threads" }
 vfx = { path = "../../../platform/vfx" }
 window-input = { path = "../../../platform/window-input" }
 words = { path = "../../../platform/words" }
-rapier3d = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 audio-device = { path = "../../../platform/audio-device" }
