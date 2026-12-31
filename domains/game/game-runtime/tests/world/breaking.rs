@@ -1,7 +1,7 @@
 //! Walls, crates and panes that come apart, under real physics.
 
 use foundation::vec::Vec3;
-use game_runtime::world::{Game, GameOptions, Project, Saves, Show, SoundCommand};
+use game_runtime::world::{Game, GameOptions, Project, STEP, Saves, Show, SoundCommand};
 use game_script::{GameHost as _, NavHost as _, Ray, ScriptValue};
 use gpu::scene::SceneCapture;
 
@@ -574,4 +574,54 @@ fn scripts_hear_what_is_wrong_with_a_blow() {
     let (_folder, mut game) = game("wrong", &[("wrong", wrong)], &body);
     wait(&mut game, 5);
     assert_eq!(number(&game, "Other", "done"), 1.0);
+}
+
+#[test]
+fn a_broken_wall_is_a_way_in_the_next_step() {
+    let bomb = "function on_event() world.blast(vector.create(0, 0.8, 0.5), 2, 900, 9) end";
+    let body = "world\n  size 60 20 60\n  navigation radius 0.3 height 1.8 climb 0.35 slope 50\n\
+        entity 1 \"Wall\"\n  position 0 1.5 0\n  scale 5 3 0.06\n  model cube\n  \
+        collider box 1 1 1 static\n  breakable shards 60 strength 200 held top\n\
+        entity 2 \"Strip\"\n  position 0 0.01 0\n  collider box 5 0.02 30 static\n\
+        entity 3 \"Bomb\"\n  script bomb\n";
+    let folder = Folder::new("at-once");
+    folder.write("cube.glb", &cube(6));
+    folder.write("bomb.luau", bomb.as_bytes());
+    let assets = [("cube", "cube.glb"), ("bomb", "bomb.luau")];
+    let level = folder.level("at-once", &assets, body);
+    // Where the game waits for what it needs, and where most is built beside it.
+    for smooth in [false, true] {
+        let options = GameOptions {
+            smooth,
+            ..GameOptions::default()
+        };
+        let mut game = Game::new(Project::open(&level).unwrap(), options).unwrap();
+        let (from, to) = (Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -9.0));
+        let way = |game: &Game| game.world().path(from, to, None);
+        let begun = std::time::Instant::now();
+        while !way(&game).is_ok_and(|way| way.points.len() > 1) {
+            assert!(begun.elapsed().as_secs() < 60, "there is no ground");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let _ = game.frame(STEP).unwrap();
+        }
+        wait(&mut game, 5);
+        assert!(!way(&game).unwrap().complete);
+        let event = game_script::Event {
+            name: "now".to_owned(),
+            data: None,
+            sender: None,
+            everywhere: false,
+        };
+        game.send_event(Some(3), event);
+        let whole = |game: &Game| pieces(game, "Wall").is_none();
+        for _ in 0..5 {
+            if whole(&game) {
+                step(&mut game);
+            }
+        }
+        assert!(!whole(&game));
+        step(&mut game);
+        let through = way(&game).unwrap();
+        assert!(through.complete, "smooth {smooth}: {through:?}");
+    }
 }
