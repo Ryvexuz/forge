@@ -767,18 +767,27 @@ pub fn round_sphere(round: &Round, centre: Vec3, radius: f32, out: &mut LocalMan
 /// So many ways to turn the hull are tried on one surface. More places are looked at as the nearest of them.
 const MOST_WAYS: usize = 4;
 
-/// See [`surface::collide`]. A hull has its line right for one slope only, so in a trough each side gets a
-/// hull of its own. With one for both, the place on the other side would jump from corner to corner, and
-/// a barrel would rock between them for ever.
+/// See [`surface::collide`]; `turn` is how the surface lies in the world. A hull has its line right for one
+/// slope only, so in a trough each side gets a hull of its own. With one for both, the place on the other
+/// side would jump from corner to corner, and a barrel would rock between them for ever.
+///
+/// Which ways the slopes look is mostly known from the last step.
 pub fn on_surface(
     surface: &Surface,
     round: &Round,
     b_in_a: &Pose,
+    turn: Quat,
     seen: &mut SurfaceContact,
     out: &mut Vec<LocalManifold>,
 ) {
     thread_local! {
         static KEPT: RefCell<Vec<LocalManifold>> = RefCell::default();
+    }
+    let look_at = |normal: Vec3| on_a_face(round.pose.way_in(b_in_a.way_in(-normal)));
+    let mut looks = Looks::default();
+    let back = turn.conjugate();
+    for old in &seen.manifolds {
+        looks.add(look_at(back.rotate_vec(old.normal)));
     }
     let mut find = |look: Look, out: &mut Vec<LocalManifold>| {
         let hull = match look.hulls {
@@ -789,38 +798,82 @@ pub fn on_surface(
         let shape = Shape::Hull(hull.clone());
         surface::collide(surface, &shape, &b_in_a.then(&place), seen, out);
     };
-    let look_at = |normal: Vec3| on_a_face(round.pose.way_in(b_in_a.way_in(-normal)));
-    find(Look::FIRST, out);
-    out.sort_by(|a, b| least_gap(a).total_cmp(&least_gap(b)));
-    let (mut looks, mut count) = ([Look::NONE; MOST_WAYS], 0);
-    for one in out.iter() {
-        let look = look_at(one.normal);
-        if count < MOST_WAYS && looks[..count].iter().all(|l| l.like(&look) < FLAT) {
-            (looks[count], count) = (look, count + 1);
+    if looks.count == 0 {
+        find(Look::FIRST, out);
+        out.sort_by(|a, b| least_gap(a).total_cmp(&least_gap(b)));
+        for one in out.iter() {
+            looks.add(look_at(one.normal));
         }
     }
-    let looks = &looks[..count];
     let a_in_b = b_in_a.seen(&Pose::IDENTITY);
     KEPT.with_borrow_mut(|kept| {
         kept.clear();
-        for (i, &look) in looks.iter().enumerate() {
+        let mut i = 0;
+        while i < looks.count {
+            let look = looks.all[i];
             find(look, out);
             for one in out.iter_mut() {
-                // Whether none of the others is nearer to what this one wants.
-                let wanted = look_at(one.normal);
-                let mut best = (0, f32::MIN);
-                for (j, look) in looks.iter().enumerate() {
-                    let like = look.like(&wanted);
-                    if like > best.1 {
-                        best = (j, like);
-                    }
-                }
-                if best.0 == i {
+                // What is right for another look is left to that, which may be one to come.
+                if looks.add(look_at(one.normal)) == i {
                     only_the_line(round, look, &a_in_b, -1.0, one);
+                    out_to_the_rim(round, look, b_in_a, one);
                     kept.push(*one);
                 }
             }
+            i += 1;
         }
         std::mem::swap(kept, out);
     });
+}
+
+/// Moves points that are almost at an end of the line to that end. Where a rim has just come over the edge of
+/// a triangle there is a point at that edge as well, and that may be the one that was kept: a barrel would
+/// sink in by the difference, a millimetre, and be pushed out again at each edge that it rolls over.
+fn out_to_the_rim(round: &Round, look: Look, b_in_a: &Pose, out: &mut LocalManifold) {
+    let half = round.half_height;
+    let ends = [(round.bottom, -half), (round.top, half)].map(|(radius, up)| {
+        let on = Vec3::new(look.way[0] * radius, up, look.way[1] * radius);
+        b_in_a.point(round.pose.point(on))
+    });
+    for p in &mut out.points[..out.count] {
+        let on = p.at + out.normal * (0.5 * p.gap);
+        if let Some(&end) = ends.iter().find(|e| e.distance(on) < SLOP) {
+            p.gap += (end - on).dot(out.normal);
+            p.at = end - out.normal * (0.5 * p.gap);
+        }
+    }
+}
+
+/// Ways to turn the hull, no two the same.
+#[derive(Debug)]
+struct Looks {
+    all: [Look; MOST_WAYS],
+    count: usize,
+}
+
+impl Default for Looks {
+    fn default() -> Self {
+        Self {
+            all: [Look::NONE; MOST_WAYS],
+            count: 0,
+        }
+    }
+}
+
+impl Looks {
+    /// Adds a look unless there is one like it, or no room. Returns which one is the nearest to it now.
+    fn add(&mut self, look: Look) -> usize {
+        let mut best = (0, f32::MIN);
+        for (i, one) in self.all[..self.count].iter().enumerate() {
+            let like = one.like(&look);
+            if like > best.1 {
+                best = (i, like);
+            }
+        }
+        if best.1 < FLAT && self.count < MOST_WAYS {
+            (self.all[self.count], best.0) = (look, self.count);
+            self.count += 1;
+        }
+        best.0
+    }
 }

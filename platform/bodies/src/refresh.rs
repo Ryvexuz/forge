@@ -135,7 +135,10 @@ fn on_surface(
     let seen = contact.surface.get_or_insert_default();
     LISTS.with_borrow_mut(|(found, old)| {
         match shape {
-            Shape::Round(round) => rolling::on_surface(surface, round, b_in_a, seen, found),
+            Shape::Round(round) => {
+                let turn = soon.poses[0].turn;
+                rolling::on_surface(surface, round, b_in_a, turn, seen, found);
+            }
             _ => surface::collide(surface, shape, b_in_a, seen, found),
         }
         old.clear();

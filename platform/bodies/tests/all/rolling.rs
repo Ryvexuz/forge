@@ -409,7 +409,7 @@ fn what_rocks_in_a_trough_of_triangles_comes_to_rest() {
                     }
                 }
                 println!("{steep} {name} {lean} {aside}: rests {rests:?}, gained {gained:.4} J/kg");
-                wrong += usize::from(rests.is_none() || gained > 0.003);
+                wrong += usize::from(rests.is_none() || gained > 0.002);
             }
         }
     }
