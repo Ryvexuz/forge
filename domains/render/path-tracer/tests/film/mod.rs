@@ -302,7 +302,10 @@ pub fn copies() -> Option<Shot> {
     for i in 0..20_000 {
         let (x, z) = ((i % 200) as f32 - 100.0, (i / 200) as f32 * 2.0 - 100.0);
         let (x, z) = (x + rng.range_f32(-0.4, 0.4), z + rng.range_f32(-0.8, 0.8));
-        let (turn, size) = (rng.range_f32(0.0, std::f32::consts::TAU), rng.range_f32(0.3, 0.7));
+        let (turn, size) = (
+            rng.range_f32(0.0, std::f32::consts::TAU),
+            rng.range_f32(0.3, 0.7),
+        );
         let (sin, cos) = (turn.sin() * size, turn.cos() * size);
         let mut copy = RtInstance::identity(0);
         copy.transform = [
@@ -539,7 +542,7 @@ pub fn picture_rays(shot: &Shot, accel: &dyn CpuRtAccel, wide: u32, high: u32) -
             let Some(hit) = accel.intersect_closest(ray.from, ray.dir, 1e-5, ray.most) else {
                 break;
             };
-            let (tri, _) = resolve_hit_triangle(&shot.scene, accel, hit);
+            let (tri, _) = resolve_hit_triangle(&shot.scene, hit);
             let mut n = unit(cross(tri.e1, tri.e2));
             if dot(n, ray.dir) > 0.0 {
                 n = times(n, -1.0);
