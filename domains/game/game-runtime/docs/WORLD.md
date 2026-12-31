@@ -281,7 +281,8 @@ builds nothing and pays nothing.
   step, and the walker heads straight on until the first answer is there.
   - A gap that is hardly wider than a walker may be shut on the map, which looks at the ground half as
     finely as the surfaces do. A walker then takes another way if there is one.
-  - Nav links are not on the map. In a level with links no walker is told that there is no way.
+  - Nav links are on the map. Where one ends on ground that the map does not know, as in a part that is
+    not loaded, no walker that could take it is told that there is no way.
   - A search looks at 1,024 squares at most. The walker goes to the best place it found and looks on
     from there, and is told that there is no way when that leads no closer.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their

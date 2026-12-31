@@ -525,7 +525,7 @@ impl Walk {
                 });
                 routes.changed(*id, bounds);
             }
-            Change::Link(id, link) => routes.linked(*id, link.is_some()),
+            Change::Link(id, link) => routes.linked(*id, *link),
         }
     }
 
@@ -1441,7 +1441,7 @@ impl World {
             let climb = mesh.shape().max_climb;
             Some((mesh.surveyor(takes, walk.filter.clone()), cell, climb))
         };
-        routes.step(crew, surveyor)
+        routes.step(crew, surveyor, &walk.filter)
     }
 
     /// Tells the crowd about a walker: what it is like, where it is and where it should go.
