@@ -8,8 +8,45 @@ use crate::joint::{
     Common, JointError, Muscle, add_mat3, solve_angular_block, solve_muscle_3d,
     solve_point_constraint, write_back,
 };
-use crate::math::{Mat3, Vec3};
+use crate::math::{Mat3, Quat, Vec3};
+use crate::solver::free_to_turn;
 use crate::step::Step;
+
+/// Rotates a symmetric world-space inverse inertia matrix `m` by incremental turn `q`
+/// (`R(q) * m * R(q)^T`) using the exact same operation order as `SymW::rotate` in `joint/wide.rs`.
+#[inline]
+pub(crate) fn rotate_sym(q: Quat, m: &Mat3) -> Mat3 {
+    let qc = q.conjugate();
+    let c0 = qc.rotate_vec(Vec3::X);
+    let c1 = qc.rotate_vec(Vec3::Y);
+    let c2 = qc.rotate_vec(Vec3::Z);
+    let mul = |v: Vec3| {
+        Vec3::new(
+            m.cols[0].x * v.x + m.cols[0].y * v.y + m.cols[0].z * v.z,
+            m.cols[0].y * v.x + m.cols[1].y * v.y + m.cols[1].z * v.z,
+            m.cols[0].z * v.x + m.cols[1].z * v.y + m.cols[2].z * v.z,
+        )
+    };
+    let (m0, m1, m2) = (mul(c0), mul(c1), mul(c2));
+    let (xx, xy, xz) = (c0.dot(m0), c0.dot(m1), c0.dot(m2));
+    let (yy, yz, zz) = (c1.dot(m1), c1.dot(m2), c2.dot(m2));
+    Mat3::from_cols(
+        Vec3::new(xx, xy, xz),
+        Vec3::new(xy, yy, yz),
+        Vec3::new(xz, yz, zz),
+    )
+}
+
+#[inline]
+fn current_inv_i(state: &State, base: &Mat3) -> Mat3 {
+    let q = state.turn();
+    let rot = rotate_sym(q, base);
+    if state.flags & 0b11_1000 != 0 {
+        free_to_turn(rot, state.flags)
+    } else {
+        rot
+    }
+}
 
 /// Ball-and-socket joint with an optional pose [`Muscle`] and angular velocity motor.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -28,7 +65,6 @@ pub struct Ball {
     pub(crate) muscle_impulse: Vec3,
     pub(crate) motor_impulse: Vec3,
     pub(crate) friction_impulse: Vec3,
-    inv_i_sum: Mat3,
 }
 
 impl Default for Ball {
@@ -48,7 +84,6 @@ impl Ball {
             muscle_impulse: Vec3::ZERO,
             motor_impulse: Vec3::ZERO,
             friction_impulse: Vec3::ZERO,
-            inv_i_sum: Mat3::ZERO,
         }
     }
 
@@ -75,11 +110,6 @@ impl Ball {
         self.friction_impulse = Vec3::ZERO;
     }
 
-    /// What it needs of how hard the two are to turn, which changes when they turn far.
-    pub(crate) fn weigh(&mut self, common: &Common) {
-        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
-    }
-
     pub(crate) fn prepare(&mut self, common: &Common, _step: &Step) {
         if common.fixed_rotation {
             self.muscle_impulse = Vec3::ZERO;
@@ -97,9 +127,6 @@ impl Ball {
             if !has_fric {
                 self.friction_impulse = Vec3::ZERO;
             }
-            if self.max_motor_torque > 0.0 || has_fric {
-                self.weigh(common);
-            }
         }
     }
 
@@ -107,11 +134,13 @@ impl Ball {
         let (r_a, r_b) = common.anchors(a, b);
         let p = self.linear_impulse;
         let t = self.muscle_impulse + self.motor_impulse + self.friction_impulse;
+        let inv_i_a = current_inv_i(a, &common.inv_i_a);
+        let inv_i_b = current_inv_i(b, &common.inv_i_b);
 
         let v_a = a.velocity - common.inv_m_a * p;
-        let w_a = a.spin - common.inv_i_a * (r_a.cross(p) + t);
+        let w_a = a.spin - inv_i_a * (r_a.cross(p) + t);
         let v_b = b.velocity + common.inv_m_b * p;
-        let w_b = b.spin + common.inv_i_b * (r_b.cross(p) + t);
+        let w_b = b.spin + inv_i_b * (r_b.cross(p) + t);
 
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);
@@ -129,6 +158,8 @@ impl Ball {
         let mut w_a = a.spin;
         let mut v_b = b.velocity;
         let mut w_b = b.spin;
+        let inv_i_a = current_inv_i(a, &common.inv_i_a);
+        let inv_i_b = current_inv_i(b, &common.inv_i_b);
 
         if !common.fixed_rotation && (self.muscle.is_some() || self.max_motor_torque > 0.0) {
             let (quat_a, quat_b) = common.rotations(a, b);
@@ -136,9 +167,12 @@ impl Ball {
             if push && let Some(muscle) = &self.muscle {
                 let rel_q = quat_a.conjugate() * quat_b;
                 let mut w = [w_a, w_b];
+                let mut cur = *common;
+                cur.inv_i_a = inv_i_a;
+                cur.inv_i_b = inv_i_b;
                 solve_muscle_3d(
                     muscle,
-                    common,
+                    &cur,
                     quat_a,
                     rel_q,
                     step.h,
@@ -150,9 +184,10 @@ impl Ball {
             }
 
             if self.max_motor_torque > 0.0 {
+                let inv_i_sum = add_mat3(&inv_i_a, &inv_i_b);
                 let target_w = quat_a.rotate_vec(self.motor_velocity);
                 let cdot = (w_b - w_a) - target_w;
-                let lambda = -solve_angular_block(&self.inv_i_sum, cdot);
+                let lambda = -solve_angular_block(&inv_i_sum, cdot);
                 let old = self.motor_impulse;
                 let mut next = old + lambda;
                 let max_imp = self.max_motor_torque * step.h;
@@ -162,8 +197,8 @@ impl Ball {
                 }
                 let applied = next - old;
                 self.motor_impulse = next;
-                w_a -= common.inv_i_a * applied;
-                w_b += common.inv_i_b * applied;
+                w_a -= inv_i_a * applied;
+                w_b += inv_i_b * applied;
             }
         } else if !common.fixed_rotation && self.friction > 0.0 {
             // Passive socket bearing friction (before point constraint; active in push & relax).
@@ -171,7 +206,8 @@ impl Ball {
             let max_f = self.friction * SOCKET_BEARING_RADIUS * lin.dot(lin).sqrt();
             let old = self.friction_impulse;
             if max_f > 0.0 {
-                let d = -solve_sym3_scalar(&self.inv_i_sum, w_b - w_a);
+                let inv_i_sum = add_mat3(&inv_i_a, &inv_i_b);
+                let d = -solve_sym3_scalar(&inv_i_sum, w_b - w_a);
                 let mut new_f = old + d;
                 let len_sq = new_f.dot(new_f);
                 if len_sq > max_f * max_f {
@@ -179,12 +215,12 @@ impl Ball {
                 }
                 let delta = new_f - old;
                 self.friction_impulse = new_f;
-                w_a -= common.inv_i_a * delta;
-                w_b += common.inv_i_b * delta;
+                w_a -= inv_i_a * delta;
+                w_b += inv_i_b * delta;
             } else if old.dot(old) > 0.0 {
                 self.friction_impulse = Vec3::ZERO;
-                w_a += common.inv_i_a * old;
-                w_b -= common.inv_i_b * old;
+                w_a += inv_i_a * old;
+                w_b -= inv_i_b * old;
             }
         }
 
@@ -207,8 +243,8 @@ impl Ball {
             let sol = solve_point_constraint(
                 common.inv_m_a,
                 common.inv_m_b,
-                &common.inv_i_a,
-                &common.inv_i_b,
+                &inv_i_a,
+                &inv_i_b,
                 r_a,
                 r_b,
                 cdot + bias,
@@ -217,9 +253,9 @@ impl Ball {
             self.linear_impulse += impulse;
 
             v_a -= common.inv_m_a * impulse;
-            w_a -= common.inv_i_a * r_a.cross(impulse);
+            w_a -= inv_i_a * r_a.cross(impulse);
             v_b += common.inv_m_b * impulse;
-            w_b += common.inv_i_b * r_b.cross(impulse);
+            w_b += inv_i_b * r_b.cross(impulse);
         }
 
         write_back(a, v_a, w_a);
