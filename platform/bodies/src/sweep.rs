@@ -1137,8 +1137,9 @@ impl<'a> Mover<'a> {
                 let ends = [own.point(self.middle.into()), own.point(corner)];
                 behind(other, ends.map(|p| there.point_in(p)))
             };
-            let limit = (POKES - f64::from(self.cloud.radius)).max(0.0);
-            let limit = deep(0.0).map_or(limit, |deep| deep.0.max(limit));
+            let least = (POKES - f64::from(self.cloud.radius)).max(0.0);
+            // What is deep in already must not get deeper. Few are, so it is only asked when it matters.
+            let mut limit = None;
             let most = f64::from(first.map_or(most, |hit| hit.part));
             // What goes in through one triangle may be behind the next by the end, so with those somebody
             // looks on the way too. What only slides and sinks a little into the ground is for contacts,
@@ -1148,18 +1149,23 @@ impl<'a> Mover<'a> {
             let begins = self.path.at(0.0).point(corner);
             let too_deep = (1..=looks).find_map(|i| {
                 let part = most * f64::from(i) / f64::from(looks);
-                let (deep, normal) = deep(part).filter(|deep| deep.0 > limit)?;
+                let (now, normal) = deep(part).filter(|deep| deep.0 > least)?;
+                let limit =
+                    *limit.get_or_insert_with(|| deep(0.0).map_or(least, |deep| deep.0.max(least)));
+                if now <= limit {
+                    return None;
+                }
                 let (end, up) = (self.path.at(part).point(corner), there.way(normal));
-                let face = end + up * deep;
+                let face = end + up * now;
                 let counts = if sheet {
                     let way = end - begins;
                     (spins && i == looks) || -way.dot(up) > GRAZES * way.length()
                 } else {
-                    spins || deep > deepest(other, &there, face, up) + limit
+                    spins || now > deepest(other, &there, face, up) + limit
                 };
-                counts.then_some((part, face, up, normal))
+                counts.then_some((part, face, up, normal, limit))
             });
-            let Some((then, face, up, mut normal)) = too_deep else {
+            let Some((then, face, up, mut normal, limit)) = too_deep else {
                 continue;
             };
             // It may have gone in through the triangle next to this one, so the face counts as if it

@@ -160,6 +160,15 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   spins along itself has a hundred times the energy if the same spin comes to go across it.
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a
   step into parts of an eighth turn at most.
+- Contacts know where an end was when the step began. What spins fast has it through a thin wall before
+  they notice, so `sweep` also looks how deep each end is behind what lies between it and the middle of
+  the body (`Mover::pokes`). At two centimetres (`POKES`) the body stops, and the end loses the speed at
+  which it goes further in (`hold_up`). With triangles it looks at eight moments of the way, since an end
+  goes in through one and is behind its neighbour by the end. What runs along the ground is left to
+  contacts, and so is what hangs on a joint. `tests/spin.rs` asks that no end gets three centimetres
+  through a wall or a sheet and that nothing sticks in it. Of 9,000 other throws, at up to 370 rad/s or
+  400 m/s, half against a wall and half against a sheet, 5 had an end deeper than that: one of them for
+  four steps, the worst 13 cm.
 
 ## On meshes and ground from heights
 
@@ -198,6 +207,39 @@ half a metre):
 | Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
 | Ray onto heights, onto a mesh (ns) | 156, 315 | 112, 424 | 123, 611 |
 
+## Looking for things
+
+`Broad` has one tree for what stands and one for what moves. A ray has to wait for memory more than it
+has to calculate, so for what stands there is a second tree, only for rays (`eights.rs`): eight boxes in
+a node, each side in one byte, all of them compared at once, and the nearest child first. It is made in
+the step after somebody has asked for enough rays to pay for it (8 to 30 ms for 100,000 bodies), and then
+follows whatever is added or taken away. Many rays at once (`Space::rays`) go through it 32 together, and
+while one waits for memory the next one goes on. Both ways find the same, which a test compares with
+asking every body.
+
+The wide kernels must have no calls in them: a closure is not compiled for AVX2 with the function around
+it, and every call then moves all registers to memory and back. So they are plain loops and functions
+with `#[inline(always)]`.
+
+The same input for each engine, one thread unless it says otherwise, on a Ryzen 7 7445HS in turns on
+30 December 2026 (`examples/search_bench.rs`). First the best, then the middle of the calmest round. The
+clock of this computer jumps between two speeds, which changes all of them alike:
+
+| | ours | Box3D | Rapier, Parry |
+|---|---|---|---|
+| Nearest hit of a ray among 100,000 bodies (µs) | 0.67, 0.68 | 1.60, 1.66 | 1.86, 1.88 |
+| Any hit (µs) | 0.59, 0.60 | 1.40, 1.46 | |
+| Many rays, each, 1 thread (µs) | 0.60, 0.60 | | |
+| Many rays, each, 6 threads (µs) | 0.13, 0.13 | | |
+| Ray onto a mesh (µs) | 0.57, 0.68 | 0.78, 0.80 | 1.36, 1.38 |
+| New pairs of 10,000 that move, 1 thread (ms) | 1.51, 1.74 | 1.36, 1.61 | 3.82, 4.71 |
+| New pairs, 6 threads (ms) | 0.54, 0.69 | 0.94, 1.05 | 1.76, 2.47 |
+| Distance of two shapes, again (ns) | 83, 84 | 101, 101 | 340, 340 |
+| Distance, never asked before (ns) | 156, 157 | 159, 159 | |
+| Two boxes, again and new (ns) | 93, 93 and 191, 193 | 135, 136 and 243, 247 | 256, 261 |
+| Two hulls, again and new (ns) | 109, 109 and 247, 252 | 148, 149 and 266, 274 | 441, 448 |
+| When two shapes meet on their way (µs) | 1.12, 1.12 | 1.35, 1.35 | 9.84, 9.85 |
+
 ## Parts and what they offer each other
 
 Files belong to one part. Whoever needs something else from another's file asks for it, or adds it in
@@ -208,7 +250,7 @@ a commit of its own.
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
 | hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
-| search | `tree.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
+| search | `tree.rs eights.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
 | joints | `joint/*.rs` | `Joint`, with `prepare`, `warm`, `solve`, `load` |
 | world | `world.rs island.rs events.rs`, `game-physics/bench`, `examples/` | `World`: bodies, colliders, joints, `step`, events, sleep; the benchmark |
