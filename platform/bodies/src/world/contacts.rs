@@ -110,6 +110,18 @@ impl World {
         });
         let pairs = pairs.len();
         for i in 0..pairs {
+            // All they are made of lies scattered.
+            if let Some(&(a, b)) = self.broad.found().get(i + 8) {
+                for collider in [a, b] {
+                    fetch(&self.colliders[collider as usize], 0..4);
+                }
+            }
+            if let Some(&(a, b)) = self.broad.found().get(i + 4) {
+                for collider in [a, b] {
+                    let body = self.colliders[collider as usize].body;
+                    fetch(&self.bodies[body as usize], 0..6);
+                }
+            }
             let (a, b) = self.broad.found()[i];
             self.broad.tie([a, b]);
             let mut contact = new_contact(a, b, &self.colliders, &self.bodies);
@@ -124,6 +136,7 @@ impl World {
                     index
                 }
                 None => {
+                    self.make_room();
                     self.contacts.push(contact);
                     // Room for all to end, so that no later step has to ask for memory.
                     let all = self.contacts.capacity();
@@ -155,6 +168,16 @@ impl World {
             if self.contacts[index as usize].colliders[0] != NONE {
                 self.awake_contacts.add(index);
             }
+        }
+    }
+
+    /// Contacts are large, and copying them to a larger place takes longer than all else in a step. So when
+    /// the first bodies meet there is room for as many as there will be if all of them lie in a heap.
+    fn make_room(&mut self) {
+        let count = self.contacts.len();
+        if count == self.contacts.capacity() {
+            let more = (ROOM * self.awake.len()).max(2 * count).max(64) - count;
+            self.contacts.reserve_exact(more);
         }
     }
 
@@ -355,6 +378,10 @@ impl World {
 
 /// Lines of 64 bytes.
 const CONTACT_LINES: usize = size_of::<Contact>().div_ceil(64);
+
+/// Room for contacts is made for so many of each body that is awake. A heap has about four, and what is not
+/// used costs next to nothing: the system gives memory only once it is written to.
+const ROOM: usize = 6;
 
 /// Room for so many more contacts in the list of a body that has more than a few.
 const CROWD: usize = 28;

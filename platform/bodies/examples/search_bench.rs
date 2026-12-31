@@ -542,7 +542,7 @@ fn pairs(input: &Input) {
             }
             left += boxes.len();
             let begun = Instant::now();
-            (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
+            (space.broad).set_all(&boxes);
             let set = begun.elapsed();
             let (new, trees) = find(&mut space.broad, &pool, true);
             let all = begun.elapsed();
@@ -751,7 +751,7 @@ fn replay(scene: &str, poses: &str) -> Any<()> {
             }
             left += boxes.len();
             let begun = Instant::now();
-            (space.broad).set_all(Kind::Dynamic, boxes.iter().copied());
+            (space.broad).set_all(&boxes);
             found += find(&mut space.broad, &pool, true).0;
             times.push(begun.elapsed().as_secs_f64());
         }

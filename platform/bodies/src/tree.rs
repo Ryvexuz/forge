@@ -426,10 +426,10 @@ impl Tree {
         }
     }
 
-    /// [`Tree::enlarge`] for many at once.
-    pub fn enlarge_all(&mut self, all: impl ExactSizeIterator<Item = (u32, Aabb)>) {
+    /// [`Tree::enlarge`] for `count` at once.
+    pub fn enlarge_all(&mut self, count: usize, all: impl Iterator<Item = (u32, Aabb)>) {
         // One pass over the whole tree is cheaper than many ways up.
-        if !self.ordered || all.len() * 8 < self.count {
+        if !self.ordered || count * 8 < self.count {
             return all.for_each(|(leaf, area)| self.enlarge(leaf, area));
         }
         for (leaf, area) in all {
@@ -1082,7 +1082,7 @@ pub(crate) mod tests {
                         one.2 = Aabb::new(one.2.min + Vec3::X, one.2.max + Vec3::X);
                     }
                     let moved: Vec<_> = list.iter().step_by(some).map(|o| (o.0, o.2)).collect();
-                    tree.enlarge_all(moved.into_iter());
+                    tree.enlarge_all(moved.len(), moved.into_iter());
                 }
                 11 if dice.below(8) == 0 => tree.rebuild(dice.below(3) == 0),
                 _ => {}
@@ -1203,7 +1203,7 @@ pub(crate) mod tests {
             let moved: Vec<_> = (all.iter().skip(step % 3).step_by(3))
                 .map(|o| (o.0, o.1))
                 .collect();
-            tree.enlarge_all(moved.into_iter());
+            tree.enlarge_all(moved.len(), moved.into_iter());
             tree.rebuild(false);
         }
         tree.check();

@@ -112,17 +112,19 @@ impl Broad {
         }
     }
 
-    /// [`Broad::set`] for many of one kind, which is quicker than one by one.
-    pub fn set_all(&mut self, kind: Kind, all: impl ExactSizeIterator<Item = (u32, Aabb)>) {
-        let own = place(kind);
-        if own == STANDS {
-            return all.for_each(|(leaf, area)| self.set(leaf, area));
+    /// [`Broad::set`] for many, which is quicker than one by one.
+    pub fn set_all(&mut self, all: &[(u32, Aabb)]) {
+        let of = |leaf: u32| split(leaf).0;
+        // Most often all are of one tree.
+        for tree in [PUSHED, ITSELF, STANDS] {
+            let count = all.iter().filter(|&&(leaf, _)| of(leaf) == tree).count();
+            let own = (all.iter()).filter(|&&(leaf, _)| of(leaf) == tree);
+            if tree == STANDS {
+                own.for_each(|&(leaf, area)| self.set(leaf, area));
+            } else {
+                self.trees[tree].enlarge_all(count, own.map(|&(leaf, area)| (split(leaf).1, area)));
+            }
         }
-        self.trees[own].enlarge_all(all.map(|(leaf, area)| {
-            let (tree, leaf) = split(leaf);
-            debug_assert_eq!(tree, own, "all of them are of one kind");
-            (leaf, area)
-        }));
     }
 
     /// Finds the pairs of this collider again the next time, although it did not move: after its filter
@@ -302,7 +304,6 @@ impl Broad {
             return;
         }
         let first = self.starts.len();
-        let mut next = first;
         let add = |starts: &mut Vec<Start>, x: u32, y: u32| {
             if meet(&a[x as usize], &b[y as usize]) {
                 starts.push(Start {
@@ -312,15 +313,19 @@ impl Broad {
             }
         };
         add(&mut self.starts, 0, 0);
-        while next < self.starts.len() && self.starts.len() - first < DIVIDED {
-            let [x, y] = self.starts[next].nodes;
+        // How many were looked at since the last one that had parts.
+        let mut whole = 0;
+        while (whole + 1..DIVIDED).contains(&(self.starts.len() - first)) {
+            // The one that waits longest is the largest.
+            let start = self.starts.remove(first);
+            let [x, y] = start.nodes;
             let (one, two) = (&a[x as usize], &b[y as usize]);
             if one.is_leaf() || two.is_leaf() {
-                next += 1;
+                self.starts.push(start);
+                whole += 1;
                 continue;
             }
-            // Its four parts instead of it.
-            self.starts.swap_remove(next);
+            whole = 0;
             for i in 0..2 {
                 for j in 0..2 {
                     add(&mut self.starts, one.index() + i, two.index() + j);
@@ -517,7 +522,7 @@ mod tests {
                 }
             }
             for broad in &mut broads {
-                broad.set_all(Kind::Dynamic, moved.iter().copied());
+                broad.set_all(&moved);
             }
 
             let overlap = |a: u32, b: u32| {

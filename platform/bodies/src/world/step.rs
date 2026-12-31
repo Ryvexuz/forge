@@ -33,7 +33,6 @@ pub(super) struct Scratch {
     news: Vec<(u32, u8)>,
     bodies: Vec<Finished>,
     left: Vec<u32>,
-    done: Vec<()>,
     boxes: Vec<(u32, Aabb)>,
     islands: Vec<Resting>,
     could_split: Vec<(f32, u32)>,
@@ -58,10 +57,15 @@ struct Finished {
     /// For how long it was still, or below zero if not long enough to sleep.
     still: f32,
     island: u32,
+    /// Its collider if it has one, or [`NONE`] if it has several.
+    only: u32,
     /// It has joints, so it only rests together with all of its island.
     jointed: bool,
     /// One of its colliders left its box in the tree.
     left: bool,
+    /// It may have gone through something.
+    fast: bool,
+    bullet: bool,
 }
 
 /// What the bodies of an island say about sleeping.
@@ -315,7 +319,13 @@ impl World {
                     still: if enough { body.still } else { -1.0 },
                     island: body.island,
                     jointed: !body.joints.is_empty(),
-                    left: body.roam < 0.0,
+                    left: left_boxes(body),
+                    only: match body.colliders[..] {
+                        [only] => only,
+                        _ => NONE,
+                    },
+                    fast,
+                    bullet: body.flags & flag::BULLET != 0,
                 }
             },
         );
@@ -330,10 +340,11 @@ impl World {
         scratch: &mut Scratch,
     ) -> bool {
         scratch.fast.clear();
-        scratch.fast.extend(self.awake.iter().filter(|&&index| {
-            let flags = self.bodies[index as usize].flags;
-            flags & flag::FAST != 0 && (flags & flag::BULLET != 0) == bullets
-        }));
+        for (&index, body) in self.awake.iter().zip(&scratch.bodies) {
+            if body.fast && body.bullet == bullets {
+                scratch.fast.push(index);
+            }
+        }
         if scratch.fast.is_empty() {
             return false;
         }
@@ -357,12 +368,12 @@ impl World {
         for stop in stops {
             let body = &mut self.bodies[stop.body as usize];
             body.roam = room(body, colliders);
-            scratch.bodies[body.awake as usize].left = body.roam < 0.0;
+            scratch.bodies[body.awake as usize].left = left_boxes(body);
         }
         for &index in scratch.sweep.moved() {
             let body = &mut self.bodies[index as usize];
             body.roam = room(body, colliders);
-            scratch.bodies[body.awake as usize].left = body.roam < 0.0;
+            scratch.bodies[body.awake as usize].left = left_boxes(body);
         }
         any
     }
@@ -372,9 +383,10 @@ impl World {
         scratch.left.clear();
         for (&body, finished) in self.awake.iter().zip(&mut scratch.bodies) {
             if std::mem::take(&mut finished.left) {
-                let body = &mut self.bodies[body as usize];
-                body.boxes_changed();
-                scratch.left.extend(&body.colliders);
+                match finished.only {
+                    NONE => scratch.left.extend(&self.bodies[body as usize].colliders),
+                    only => scratch.left.push(only),
+                }
             }
         }
         scratch.left.sort_unstable();
@@ -383,23 +395,18 @@ impl World {
             team,
             &mut self.colliders,
             &scratch.left,
-            &mut scratch.done,
+            &mut scratch.boxes,
             None,
-            |collider| fetch(&bodies[collider.body as usize], 0..1),
+            |collider| {
+                fetch(&bodies[collider.body as usize], 0..1);
+            },
             |collider| {
                 let pose = &bodies[collider.body as usize].pose;
                 collider.fat = near(&collider.shape, pose).expand(collider.margin);
+                (collider.leaf, collider.fat)
             },
         );
-        scratch.boxes.clear();
-        for &index in &scratch.left {
-            let collider = &self.colliders[index as usize];
-            match self.bodies[collider.body as usize].kind {
-                Kind::Dynamic => scratch.boxes.push((collider.leaf, collider.fat)),
-                _ => self.broad.set(collider.leaf, collider.fat),
-            }
-        }
-        (self.broad).set_all(Kind::Dynamic, scratch.boxes.iter().copied());
+        self.broad.set_all(&scratch.boxes);
     }
 
     /// Puts islands to sleep in which everything was still for long enough.
@@ -533,6 +540,15 @@ impl World {
             keep(self.joints[joint as usize].bodies);
         }
     }
+}
+
+/// Whether one of its colliders may be outside of its box, so that it needs another one.
+fn left_boxes(body: &mut Body) -> bool {
+    let left = body.roam < 0.0;
+    if left {
+        body.boxes_changed();
+    }
+    left
 }
 
 /// How far the points of a body may move before one of its colliders can be outside of the box that the

@@ -135,8 +135,7 @@ const GRAIN: usize = 32;
 
 /// Does `work` with those of `all` that `which` names, side by side, and `beside` meanwhile. What it says about each goes to `out`, in the order of `which`, whose numbers must rise.
 ///
-/// They lie scattered in memory, so each is asked for some time before its turn. A little later `soon`
-/// gets it, to ask for whatever else `work` will look at.
+/// They lie scattered in memory, so each is asked for some time before its turn. A little later `soon` gets it, to ask for whatever else `work` will look at.
 pub fn each_of<T: Send + Sync, R: Copy + Default + Send + Sync>(
     team: &mut Team,
     all: &mut [T],
