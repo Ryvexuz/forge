@@ -161,10 +161,7 @@ fn thin_limbs_under_a_heavy_trunk_do_not_glide() {
                 assert!(mean3 < 0.003, "shift 0 {name}: {mean3} m in second 3");
             }
             let mean4 = went[3].iter().sum::<f32>() / FIGURES as f32;
-            assert!(
-                mean4 < 0.003,
-                "shift {shift} {name}: {mean4} m in second 4"
-            );
+            assert!(mean4 < 0.003, "shift {shift} {name}: {mean4} m in second 4");
             let most = went[3].iter().copied().fold(0.0, f32::max);
             assert!(
                 most < 0.01,
