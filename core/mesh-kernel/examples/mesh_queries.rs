@@ -14,7 +14,7 @@ use judge::Dice;
 use mesh_kernel::spatial::{
     ContactHit, MeshSpatialBackend, RayCulling, SpatialMeshQuery, gjk_epa_contact_convex_hulls,
 };
-use mesh_kernel::spatial_bvh::FoundationBvhSpatialBackend;
+use mesh_kernel::spatial_bvh::{self, FoundationBvhSpatialBackend};
 use mesh_kernel::vec3::Vec3;
 use std::collections::BTreeMap;
 use std::hint::black_box;
@@ -431,6 +431,14 @@ fn judge_mesh(
             right,
             scale,
         );
+        all.number(
+            case,
+            "contact with a ball",
+            "ours",
+            gap(both.ours.contact_with_sphere(p, radius, reach)),
+            right,
+            scale,
+        );
         if i >= 120 {
             continue;
         }
@@ -444,6 +452,14 @@ fn judge_mesh(
             right,
             scale,
         );
+        all.number(
+            case,
+            "contact with a box",
+            "ours",
+            gap(both.ours.contact_with_box(p, half, reach)),
+            right,
+            scale,
+        );
         let points: Vec<Vec3> = (0..10).map(|_| p + dice.way() * (0.2 * scale)).collect();
         let right = judge::mesh_gap(&points, v, t, reach);
         all.number(
@@ -451,6 +467,14 @@ fn judge_mesh(
             "contact with points",
             "Parry",
             gap(both.parry.contact_with_convex_points(&points, reach)),
+            right,
+            scale,
+        );
+        all.number(
+            case,
+            "contact with points",
+            "ours",
+            gap(both.ours.contact_with_convex_points(&points, reach)),
             right,
             scale,
         );
@@ -509,10 +533,28 @@ fn hull_cases() -> Vec<(&'static str, Vec<Vec3>, Vec<Vec3>)> {
 fn hulls(all: &mut Verdicts) {
     for (case, a, b) in hull_cases() {
         let right = judge::gap(&a, &b);
-        let said = gjk_epa_contact_convex_hulls(&a, &b)
-            .ok()
-            .map(|h| -h.penetration_depth);
-        all.number(case, "two hulls", "Parry", said, Some(right), 1.0);
+        let parry = gjk_epa_contact_convex_hulls(&a, &b);
+        let ours = spatial_bvh::gjk_epa_contact_convex_hulls(&a, &b);
+        for (who, said) in [("Parry", parry), ("ours", ours)] {
+            let hit = said.ok();
+            let said = hit.map(|h| -h.penetration_depth);
+            all.number(case, "two hulls", who, said, Some(right), 1.0);
+            // Moved along the normal by what it says they have to be just out of each other, and the
+            // two places have to be that far apart.
+            if let Some(h) = hit.filter(|h| h.penetration_depth > 0.0) {
+                let left = judge::overlap(&a, &b, h.normal_from_first) - h.penetration_depth;
+                all.number(case, "way out of a hull", who, Some(left), Some(0.0), 1.0);
+                let apart = (h.point_on_first - h.point_on_second).length();
+                all.number(
+                    case,
+                    "places on hulls",
+                    who,
+                    Some(apart),
+                    Some(h.penetration_depth),
+                    1.0,
+                );
+            }
+        }
     }
 }
 
@@ -672,9 +714,14 @@ fn time(shape: &Shape, what: &str) {
             "pairs with a second mesh",
             3,
             1,
-            &mut [("Parry", &mut || {
-                both.parry.bvh_overlap_pairs(&other.parry).len() as f64
-            })],
+            &mut [
+                ("Parry", &mut || {
+                    both.parry.bvh_overlap_pairs(&other.parry).len() as f64
+                }),
+                ("ours", &mut || {
+                    both.ours.bvh_overlap_pairs(&other.ours).len() as f64
+                }),
+            ],
         );
     }
     let few = &near[..200];
@@ -689,11 +736,18 @@ fn time(shape: &Shape, what: &str) {
             "contact with a ball",
             rounds,
             few.len(),
-            &mut [("Parry", &mut || {
-                few.iter()
-                    .map(|&p| depth(both.parry.contact_with_sphere(p, 0.05, 0.01)))
-                    .sum()
-            })],
+            &mut [
+                ("Parry", &mut || {
+                    few.iter()
+                        .map(|&p| depth(both.parry.contact_with_sphere(p, 0.05, 0.01)))
+                        .sum()
+                }),
+                ("ours", &mut || {
+                    few.iter()
+                        .map(|&p| depth(both.ours.contact_with_sphere(p, 0.05, 0.01)))
+                        .sum()
+                }),
+            ],
         );
     }
     if wants("contact with a box") {
@@ -701,11 +755,18 @@ fn time(shape: &Shape, what: &str) {
             "contact with a box",
             3,
             few.len(),
-            &mut [("Parry", &mut || {
-                few.iter()
-                    .map(|&p| depth(both.parry.contact_with_box(p, half, 0.01)))
-                    .sum()
-            })],
+            &mut [
+                ("Parry", &mut || {
+                    few.iter()
+                        .map(|&p| depth(both.parry.contact_with_box(p, half, 0.01)))
+                        .sum()
+                }),
+                ("ours", &mut || {
+                    few.iter()
+                        .map(|&p| depth(both.ours.contact_with_box(p, half, 0.01)))
+                        .sum()
+                }),
+            ],
         );
     }
     if wants("contact with points") {
@@ -713,12 +774,20 @@ fn time(shape: &Shape, what: &str) {
             "contact with points",
             3,
             few.len(),
-            &mut [("Parry", &mut || {
-                points
-                    .iter()
-                    .map(|p| depth(both.parry.contact_with_convex_points(p, 0.01)))
-                    .sum()
-            })],
+            &mut [
+                ("Parry", &mut || {
+                    points
+                        .iter()
+                        .map(|p| depth(both.parry.contact_with_convex_points(p, 0.01)))
+                        .sum()
+                }),
+                ("ours", &mut || {
+                    points
+                        .iter()
+                        .map(|p| depth(both.ours.contact_with_convex_points(p, 0.01)))
+                        .sum()
+                }),
+            ],
         );
     }
 }
@@ -741,14 +810,26 @@ fn time_hulls() {
                 &format!("{n} points, {name}"),
                 5,
                 pairs.len(),
-                &mut [("Parry", &mut || {
-                    pairs
-                        .iter()
-                        .map(|(a, b)| {
-                            gjk_epa_contact_convex_hulls(a, b).map_or(0.0, |h| h.penetration_depth)
-                        })
-                        .sum()
-                })],
+                &mut [
+                    ("Parry", &mut || {
+                        pairs
+                            .iter()
+                            .map(|(a, b)| {
+                                gjk_epa_contact_convex_hulls(a, b)
+                                    .map_or(0.0, |h| h.penetration_depth)
+                            })
+                            .sum()
+                    }),
+                    ("ours", &mut || {
+                        pairs
+                            .iter()
+                            .map(|(a, b)| {
+                                spatial_bvh::gjk_epa_contact_convex_hulls(a, b)
+                                    .map_or(0.0, |h| h.penetration_depth)
+                            })
+                            .sum()
+                    }),
+                ],
             );
         }
     }

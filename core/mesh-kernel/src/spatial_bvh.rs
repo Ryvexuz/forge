@@ -1,104 +1,165 @@
-//! Broadsword-owned [`MeshSpatialBackend`] over `foundation::bvh::DBvh`.
+//! Questions to a triangle mesh, answered by our own [`crate::tree`] and [`crate::convex`] with `f64`:
+//! the closest point, inside or outside, rays, boxes, pairs of triangles, and contact with a ball, a box
+//! or a convex shape.
 //!
-//! [`FoundationBvhSpatialBackend`] answers the same triangle-mesh queries as the
-//! `parry3d`-backed [`crate::spatial::SpatialMeshQuery`] in `f64`, with no third-party
-//! code: closest-point projection, angle-weighted pseudo-normal inside/outside
-//! classification for oriented meshes, culled raycasts and AABB overlap queries.
-//!
-//! All BVH traversal goes through `DBvh::query_aabb`, which uses a growable stack:
-//! * Point projection is branch-and-bound over growing cubes around the query
-//!   point. Once a candidate at distance `d <= r` is found inside a cube of
-//!   half-size `r`, every triangle closer than `d` must overlap that cube, so the
-//!   result is exact.
-//! * Raycasts march the ray (clipped to the mesh bounds) in segments in
-//!   increasing `t`. Every triangle that the ray hits inside a segment overlaps
-//!   that segment's box, so the first segment that holds the best hit ends the
-//!   search with the exact closest hit under the requested culling.
+//! Inside or outside goes by the normal of what is closest, a face, an edge or a corner, where those of an
+//! edge and a corner are the sum of the normals around, for corners weighted by the angle: Baerentzen and
+//! Aanaes, "Signed Distance Computation Using the Angle Weighted Pseudonormal" (2005).
 
+use crate::convex::{Convex, Cuboid, Meeting, Points, meet};
 use crate::halfedge::Mesh;
 use crate::spatial::{
-    MeshSpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit, SpatialBackendKind,
-    SpatialQueryError,
+    ContactHit, MeshSpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit,
+    SpatialBackendKind, SpatialQueryError,
 };
+use crate::tree::{Feature, Nearest, Sides, Tree};
 use crate::vec3::Vec3;
-use foundation::aabb::DAabb3;
-use foundation::bvh::DBvh;
-use foundation::intersect::{
-    DRay, DTriangle, TriFeature, dclosest_point_on_segment, dclosest_point_triangle_with_feature,
-    dray_triangle,
-};
-use foundation::vec::DVec3;
-use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
-/// Outward pseudo-normals used to classify points against an oriented mesh.
-#[derive(Clone, Debug)]
-struct PseudoNormals {
-    /// Angle-weighted sums of incident unit face normals, per vertex.
-    vertices: Vec<Vec3>,
-    /// Sums of incident unit face normals, per triangle edge `[ab, bc, ca]`.
-    edges: Vec<[Vec3; 3]>,
-}
-
-/// `foundation::bvh::DBvh`-backed triangle-mesh spatial queries.
+/// Questions to a triangle mesh.
 #[derive(Clone)]
 pub struct FoundationBvhSpatialBackend {
+    mesh: Arc<Triangles>,
+}
+
+struct Triangles {
     vertices: Vec<Vec3>,
     indices: Vec<[u32; 3]>,
-    bvh: std::sync::Arc<DBvh>,
-    bounds: DAabb3,
-    /// Initial search radius / ray-march step, about the size of a few triangles.
-    cell: f64,
-    pseudo_normals: Option<PseudoNormals>,
+    tree: Tree,
+    around: Option<Around>,
+}
+
+/// What is around each corner.
+struct Around {
+    /// The normals of the triangles there, weighted by their angle.
+    normals: Vec<Vec3>,
+    /// The triangles at corner `i` are `triangles[starts[i]..starts[i + 1]]`.
+    starts: Vec<u32>,
+    triangles: Vec<u32>,
 }
 
 impl std::fmt::Debug for FoundationBvhSpatialBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FoundationBvhSpatialBackend")
-            .field("vertices", &self.vertices.len())
-            .field("triangles", &self.indices.len())
-            .field("oriented", &self.pseudo_normals.is_some())
+            .field("vertices", &self.mesh.vertices.len())
+            .field("triangles", &self.mesh.indices.len())
+            .field("oriented", &self.is_oriented())
             .finish()
     }
 }
 
-/// On-surface tolerance, identical to `parry3d`'s `relative_eq!` with `f32::EPSILON`.
-fn relative_eq(a: f64, b: f64) -> bool {
-    let eps = f64::from(f32::EPSILON);
-    let diff = (a - b).abs();
-    diff <= eps || diff <= a.abs().max(b.abs()) * eps
+/// Whether two numbers are the same but for what `f32` rounds off.
+fn as_good_as_same(a: f64, b: f64) -> bool {
+    let least = f64::from(f32::EPSILON);
+    let away = (a - b).abs();
+    away <= least || away <= a.abs().max(b.abs()) * least
 }
 
-fn relative_eq_vec(a: Vec3, b: Vec3) -> bool {
-    relative_eq(a.x, b.x) && relative_eq(a.y, b.y) && relative_eq(a.z, b.z)
+fn finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
-fn angle_between(u: Vec3, v: Vec3) -> f64 {
-    u.cross(v).length().atan2(u.dot(v))
+/// The angle whose sine and cosine are as `y` to `x`, where `y` is not below zero. As good as 1e-8 and
+/// the same on every computer, which `f64::atan2` is not.
+fn angle(y: f64, x: f64) -> f64 {
+    let (small, large) = if y < x.abs() {
+        (y, x.abs())
+    } else {
+        (x.abs(), y)
+    };
+    if large == 0.0 {
+        return 0.0;
+    }
+    let mut t = small / large;
+    let mut turn = 0.0;
+    if t > 0.414_213_562 {
+        t = (t - 1.0) / (t + 1.0);
+        turn = std::f64::consts::FRAC_PI_4;
+    }
+    let s = t * t;
+    let mut sum = 0.0;
+    for n in (0..9).rev() {
+        let part = 1.0 / f64::from(2 * n + 1);
+        sum = part - s * sum;
+    }
+    turn += t * sum;
+    if y >= x.abs() {
+        turn = std::f64::consts::FRAC_PI_2 - turn;
+    }
+    if x < 0.0 {
+        std::f64::consts::PI - turn
+    } else {
+        turn
+    }
 }
 
-/// Closest-point feature in `parry3d` edge numbering: edge 0 = ab, 1 = bc, 2 = ca.
-#[derive(Clone, Copy, Debug)]
-enum Feature {
-    Vertex(usize),
-    Edge(usize),
-    Face,
-}
+impl Around {
+    fn new(vertices: &[Vec3], indices: &[[u32; 3]]) -> Self {
+        let mut starts = vec![0_u32; vertices.len() + 1];
+        for &corner in indices.iter().flatten() {
+            starts[corner as usize + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        let mut free = starts.clone();
+        let mut triangles = vec![0_u32; indices.len() * 3];
+        let mut normals = vec![Vec3::default(); vertices.len()];
+        for (id, corners) in indices.iter().enumerate() {
+            for &corner in corners {
+                let place = &mut free[corner as usize];
+                triangles[*place as usize] = id as u32;
+                *place += 1;
+            }
+            let p = corners.map(|i| vertices[i as usize]);
+            let n = (p[1] - p[0]).cross(p[2] - p[0]);
+            let area = n.length();
+            if !(area.is_finite() && area > 0.0) {
+                continue;
+            }
+            let n = n * (1.0 / area);
+            for k in 0..3 {
+                let (u, v) = (p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]);
+                let sum = &mut normals[corners[k] as usize];
+                // Twice the area is the length of all three cross products.
+                *sum = *sum + n * angle(area, u.dot(v));
+            }
+        }
+        Self {
+            normals,
+            starts,
+            triangles,
+        }
+    }
 
-#[derive(Clone, Copy, Debug)]
-struct Nearest {
-    triangle: u32,
-    point: Vec3,
-    distance: f64,
-    feature: Feature,
+    /// The sum of the normals on both sides of an edge.
+    fn edge(&self, a: u32, b: u32, vertices: &[Vec3], indices: &[[u32; 3]]) -> Vec3 {
+        let at = |i: u32| {
+            let i = i as usize;
+            &self.triangles[self.starts[i] as usize..self.starts[i + 1] as usize]
+        };
+        let (few, other) = if at(a).len() <= at(b).len() {
+            (at(a), b)
+        } else {
+            (at(b), a)
+        };
+        few.iter()
+            .map(|&id| indices[id as usize])
+            .filter(|corners| corners.contains(&other))
+            .fold(Vec3::default(), |sum, corners| {
+                let [a, b, c] = corners.map(|i| vertices[i as usize]);
+                sum + (b - a).cross(c - a).normalized()
+            })
+    }
 }
 
 impl FoundationBvhSpatialBackend {
-    /// Builds the backend from a `mesh_kernel::halfedge::Mesh` (non-oriented).
+    /// From a half-edge mesh, without inside and outside.
     pub fn from_mesh(mesh: &Mesh) -> Result<Self, SpatialQueryError> {
         Self::from_mesh_with_oriented(mesh, false)
     }
 
-    /// Builds an oriented backend with pseudo-normals for solid inside/outside tests.
+    /// From a half-edge mesh whose faces look outwards, so that it has an inside.
     pub fn from_mesh_oriented(mesh: &Mesh) -> Result<Self, SpatialQueryError> {
         Self::from_mesh_with_oriented(mesh, true)
     }
@@ -114,447 +175,135 @@ impl FoundationBvhSpatialBackend {
         Self::from_triangles_f64(&vertices, &triangles, oriented)
     }
 
-    /// Builds the backend from `f64` vertices and triangle indices.
-    ///
-    /// Validation order and errors match [`crate::spatial::SpatialMeshQuery::from_triangles_f64`]:
-    /// `EmptyMesh`, then `NonFiniteCoordinate`, then `InvalidIndex`. Unlike the `f32`
-    /// `parry3d` path, finite coordinates beyond the `f32` range are kept exactly.
+    /// From corners and three of them for each triangle. An error for a mesh without triangles, then for
+    /// a coordinate that is not finite, then for a corner that is not there.
     pub fn from_triangles_f64(
         vertices: &[Vec3],
         triangles: &[[usize; 3]],
         oriented: bool,
     ) -> Result<Self, SpatialQueryError> {
-        if triangles.is_empty() {
-            return Err(SpatialQueryError::EmptyMesh);
-        }
-        if vertices
+        let indices = triangles
             .iter()
-            .any(|v| !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite())
-        {
-            return Err(SpatialQueryError::NonFiniteCoordinate);
-        }
-        let mut indices = Vec::with_capacity(triangles.len());
-        for &[a, b, c] in triangles {
-            if a >= vertices.len() || b >= vertices.len() || c >= vertices.len() {
-                return Err(SpatialQueryError::InvalidIndex);
-            }
-            let id = |i: usize| u32::try_from(i).map_err(|_| SpatialQueryError::InvalidIndex);
-            indices.push([id(a)?, id(b)?, id(c)?]);
-        }
-        Ok(Self::build(vertices.to_vec(), indices, oriented))
+            .map(|t| t.map(|i| u32::try_from(i).unwrap_or(u32::MAX)))
+            .collect();
+        Self::build(vertices.to_vec(), indices, oriented)
     }
 
-    /// Builds the backend from `f32` positions and `u32` triangle indices.
+    /// From `f32` corners and three of them for each triangle, with the same errors.
     pub fn from_triangles_f32(
         vertices: &[[f32; 3]],
         triangles: &[[u32; 3]],
         oriented: bool,
     ) -> Result<Self, SpatialQueryError> {
-        if triangles.is_empty() {
+        let vertices = vertices
+            .iter()
+            .map(|v| v.map(f64::from))
+            .map(|[x, y, z]| Vec3::new(x, y, z))
+            .collect();
+        Self::build(vertices, triangles.to_vec(), oriented)
+    }
+
+    fn build(
+        vertices: Vec<Vec3>,
+        indices: Vec<[u32; 3]>,
+        oriented: bool,
+    ) -> Result<Self, SpatialQueryError> {
+        if indices.is_empty() {
             return Err(SpatialQueryError::EmptyMesh);
         }
-        let mut verts = Vec::with_capacity(vertices.len());
-        for &[x, y, z] in vertices {
-            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
-                return Err(SpatialQueryError::NonFiniteCoordinate);
-            }
-            verts.push(Vec3::new(f64::from(x), f64::from(y), f64::from(z)));
+        if !vertices.iter().all(|v| finite(*v)) {
+            return Err(SpatialQueryError::NonFiniteCoordinate);
         }
-        for tri in triangles {
-            if tri.iter().any(|&i| i as usize >= verts.len()) {
-                return Err(SpatialQueryError::InvalidIndex);
-            }
-        }
-        Ok(Self::build(verts, triangles.to_vec(), oriented))
-    }
-
-    fn build(vertices: Vec<Vec3>, indices: Vec<[u32; 3]>, oriented: bool) -> Self {
-        let triangles: Vec<DTriangle> = indices
+        // The highest bit of a number says in the tree that it is a leaf.
+        if indices
             .iter()
-            .map(|&[a, b, c]| DTriangle {
-                a: vertices[a as usize].to_dvec3(),
-                b: vertices[b as usize].to_dvec3(),
-                c: vertices[c as usize].to_dvec3(),
-            })
-            .collect();
-        // `DBvh::build` keeps the input order, so its `tri_index` is our triangle ID.
-        let bvh = DBvh::build(triangles);
-        let bounds = bvh.bounds().unwrap_or(DAabb3::EMPTY);
-        let size = bounds.size();
-        let diag = Vec3::from_dvec3(size).length();
-        let cell = if diag.is_finite() && diag > 0.0 {
-            2.0 * diag / (indices.len() as f64).cbrt()
-        } else {
-            1.0
-        };
-        let pseudo_normals = oriented.then(|| compute_pseudo_normals(&vertices, &indices));
-        Self {
-            vertices,
-            indices,
-            bvh: std::sync::Arc::new(bvh),
-            bounds,
-            cell,
-            pseudo_normals,
+            .flatten()
+            .any(|&i| i as usize >= vertices.len())
+            || indices.len() >= 1 << 31
+        {
+            return Err(SpatialQueryError::InvalidIndex);
         }
+        let tree = Tree::new(indices.len(), &|i| indices[i].map(|i| vertices[i as usize]));
+        let around = oriented.then(|| Around::new(&vertices, &indices));
+        Ok(Self {
+            mesh: Arc::new(Triangles {
+                vertices,
+                indices,
+                tree,
+                around,
+            }),
+        })
     }
 
-    /// The underlying `foundation` BVH.
-    ///
-    /// Every query of this backend traverses it through `DBvh::query_aabb`, whose stack
-    /// grows. `DBvh::closest_hit` / `DBvh::any_hit` use a fixed 64-entry stack: avoid
-    /// calling them directly on degenerate (very deep, > 64 level) trees.
-    #[inline]
-    pub fn bvh(&self) -> &DBvh {
-        &self.bvh
-    }
-
-    /// Whether pseudo-normals (solid inside/outside classification) are available.
+    /// Whether it knows inside from outside.
     #[inline]
     pub fn is_oriented(&self) -> bool {
-        self.pseudo_normals.is_some()
+        self.mesh.around.is_some()
+    }
+
+    #[inline]
+    pub fn triangle_count(&self) -> usize {
+        self.mesh.indices.len()
     }
 
     #[inline]
     pub fn vertex_count(&self) -> usize {
-        self.vertices.len()
+        self.mesh.vertices.len()
     }
 
-    /// Mesh bounds as `(min, max)`.
+    /// The lowest and the highest corner of the box around the mesh.
     #[inline]
     pub fn aabb(&self) -> (Vec3, Vec3) {
-        (
-            Vec3::from_dvec3(self.bounds.min),
-            Vec3::from_dvec3(self.bounds.max),
-        )
+        self.mesh.tree.bounds()
     }
 
-    fn corners(&self, tri: u32) -> [Vec3; 3] {
-        let [a, b, c] = self.indices[tri as usize];
-        [
-            self.vertices[a as usize],
-            self.vertices[b as usize],
-            self.vertices[c as usize],
-        ]
+    fn corners(&self, triangle: u32) -> [Vec3; 3] {
+        self.mesh.indices[triangle as usize].map(|i| self.mesh.vertices[i as usize])
     }
 
-    fn candidates(&self, query: DAabb3, out: &mut Vec<usize>) {
-        self.bvh.query_aabb(query, out);
-        out.sort_unstable();
-    }
-
-    fn project_on_triangle(&self, tri: u32, p: Vec3) -> (Vec3, Feature) {
-        let [a, b, c] = self.corners(tri);
-        let cross = (b - a).cross(c - a);
-        // `dclosest_point_triangle_with_feature` collapses the face projection to vertex
-        // `a` when `|ab x ac|^2 <= 1e-24`, an absolute threshold. Below it, rescale tiny
-        // but well-shaped triangles by an exact power of two; only triangles degenerate
-        // relative to their own size (collinear or slivers) fall back to an edge.
-        if cross.dot(cross) <= 1e-24 {
-            let longest = (b - a).length().max((c - b).length()).max((a - c).length());
-            if longest > 0.0 {
-                let scale = (-longest.log2().floor()).exp2();
-                let (sb, sc, sp) = ((b - a) * scale, (c - a) * scale, (p - a) * scale);
-                let sx = sb.cross(sc);
-                if sx.dot(sx) > 1e-24 && sp.x.is_finite() && sp.y.is_finite() && sp.z.is_finite() {
-                    let (q, _, feature) = dclosest_point_triangle_with_feature(
-                        sp.to_dvec3(),
-                        DVec3::ZERO,
-                        sb.to_dvec3(),
-                        sc.to_dvec3(),
-                    );
-                    return (
-                        a + Vec3::from_dvec3(q) * (1.0 / scale),
-                        map_feature(feature),
-                    );
-                }
-            }
-            // Degenerate (collinear or sliver) triangle: project on its longest edge.
-            let edges = [(a, b, 0, 0, 1), (b, c, 1, 1, 2), (c, a, 2, 2, 0)];
-            let (s, e, eid, va, vb) = edges
-                .into_iter()
-                .max_by(|x, y| (x.1 - x.0).length().total_cmp(&(y.1 - y.0).length()))
-                .unwrap_or((a, b, 0, 0, 1));
-            let q = Vec3::from_dvec3(dclosest_point_on_segment(
-                p.to_dvec3(),
-                s.to_dvec3(),
-                e.to_dvec3(),
-            ));
-            let feature = if q == s {
-                Feature::Vertex(va)
-            } else if q == e {
-                Feature::Vertex(vb)
-            } else {
-                Feature::Edge(eid)
-            };
-            return (q, feature);
-        }
-        let (q, _, feature) = dclosest_point_triangle_with_feature(
-            p.to_dvec3(),
-            a.to_dvec3(),
-            b.to_dvec3(),
-            c.to_dvec3(),
-        );
-        (Vec3::from_dvec3(q), map_feature(feature))
-    }
-
-    /// Exact nearest triangle to `p` strictly closer than `max_dist`.
-    /// `None` for an empty mesh or a non-finite query point (no finite distance exists).
-    fn nearest(&self, p: Vec3, max_dist: f64) -> Option<Nearest> {
-        if self.indices.is_empty() || !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
-            return None;
-        }
-        let to_bounds =
-            Vec3::from_dvec3(p.to_dvec3() - closest_on_box(p.to_dvec3(), self.bounds)).length();
-        let mut radius = (to_bounds + self.cell).max(f64::MIN_POSITIVE);
-        let mut out = Vec::new();
-        loop {
-            if radius >= max_dist {
-                radius = max_dist;
-            }
-            let half = DVec3::new(radius, radius, radius);
-            let pd = p.to_dvec3();
-            self.candidates(DAabb3::new(pd - half, pd + half), &mut out);
-            let mut best: Option<Nearest> = None;
-            for &tri in &out {
-                let tri = tri as u32;
-                let (point, feature) = self.project_on_triangle(tri, p);
-                let distance = (p - point).length();
-                if best.is_none_or(|b| distance < b.distance) {
-                    best = Some(Nearest {
-                        triangle: tri,
-                        point,
-                        distance,
-                        feature,
-                    });
-                }
-            }
-            match best {
-                // Every triangle closer than `d <= radius` overlaps the queried cube.
-                Some(b) if b.distance <= radius => {
-                    return (b.distance < max_dist).then_some(b);
-                }
-                // A candidate exists but further than the cube: one more exact pass.
-                Some(b) if b.distance < max_dist => radius = b.distance,
-                _ if radius >= max_dist => return None,
-                _ => {
-                    radius *= 2.0;
-                    if !radius.is_finite() {
-                        return self.nearest_brute_force(p, max_dist);
-                    }
-                }
-            }
-        }
-    }
-
-    fn nearest_brute_force(&self, p: Vec3, max_dist: f64) -> Option<Nearest> {
-        let mut best: Option<Nearest> = None;
-        for tri in 0..self.indices.len() as u32 {
-            let (point, feature) = self.project_on_triangle(tri, p);
-            let distance = (p - point).length();
-            // An overflowing (non-finite) distance is never a valid nearest triangle.
-            if distance.is_finite() && best.is_none_or(|b| distance < b.distance) {
-                best = Some(Nearest {
-                    triangle: tri,
-                    point,
-                    distance,
-                    feature,
-                });
-            }
-        }
-        best.filter(|b| b.distance < max_dist)
-    }
-
-    fn classify(&self, p: Vec3, nearest: &Nearest) -> bool {
-        let Some(pn) = &self.pseudo_normals else {
-            return relative_eq_vec(nearest.point, p);
-        };
-        let normal = match nearest.feature {
-            Feature::Face => {
+    /// Which way the surface looks at the closest point; not one long. Zero without inside and outside.
+    fn outward(&self, nearest: &Nearest) -> Vec3 {
+        let mesh = &*self.mesh;
+        let corners = mesh.indices[nearest.triangle as usize];
+        match (&mesh.around, nearest.feature) {
+            (Some(around), Feature::Vertex(i)) => around.normals[corners[i] as usize],
+            (Some(around), Feature::Edge(i)) => around.edge(
+                corners[i],
+                corners[(i + 1) % 3],
+                &mesh.vertices,
+                &mesh.indices,
+            ),
+            _ => {
                 let [a, b, c] = self.corners(nearest.triangle);
                 (b - a).cross(c - a)
             }
-            Feature::Edge(i) => pn.edges[nearest.triangle as usize][i],
-            Feature::Vertex(i) => pn.vertices[self.indices[nearest.triangle as usize][i] as usize],
-        };
-        (p - nearest.point).dot(normal) <= 0.0
+        }
     }
 
-    fn to_hit(&self, p: Vec3, nearest: Nearest) -> PointProjectionHit {
+    fn is_inside(&self, p: Vec3, nearest: &Nearest) -> bool {
+        let q = nearest.point;
+        if !self.is_oriented() {
+            return as_good_as_same(q.x, p.x)
+                && as_good_as_same(q.y, p.y)
+                && as_good_as_same(q.z, p.z);
+        }
+        (p - q).dot(self.outward(nearest)) <= 0.0
+    }
+
+    fn hit(&self, p: Vec3, nearest: &Nearest) -> PointProjectionHit {
         PointProjectionHit {
             point: nearest.point,
-            distance: nearest.distance,
-            is_inside: self.classify(p, &nearest),
+            distance: (p - nearest.point).length(),
+            is_inside: self.is_inside(p, nearest),
             triangle_id: nearest.triangle,
         }
     }
 
-    fn ray_triangle(&self, tri: u32, ray: DRay, culling: RayCulling) -> Option<f64> {
-        let [a, b, c] = self.corners(tri);
-        let n = (b - a).cross(c - a);
-        let facing = n.to_dvec3().dot(ray.dir);
-        let keep = match culling {
-            RayCulling::TwoSided => true,
-            RayCulling::IgnoreBackfaces => facing < 0.0,
-            RayCulling::IgnoreFrontfaces => facing > 0.0,
-        };
-        if !keep {
-            return None;
-        }
-        let t = dray_triangle(
-            ray,
-            DTriangle {
-                a: a.to_dvec3(),
-                b: b.to_dvec3(),
-                c: c.to_dvec3(),
-            },
-        )?
-        .0;
-        Some(t)
-    }
-
-    /// Clips the ray to the (slightly padded) mesh bounds, returning `[t0, t1]`.
-    fn clip_to_bounds(&self, ray: DRay, max_t: f64) -> Option<(f64, f64, f64)> {
-        let size = Vec3::from_dvec3(self.bounds.size()).length();
-        let pad = (size * 1e-9).max(1e-12);
-        let min = self.bounds.min.to_array();
-        let max = self.bounds.max.to_array();
-        let o = ray.origin.to_array();
-        let d = ray.dir.to_array();
-        let (mut t0, mut t1) = (0.0_f64, max_t);
-        for axis in 0..3 {
-            let (lo, hi) = (min[axis] - pad, max[axis] + pad);
-            if d[axis] == 0.0 {
-                if o[axis] < lo || o[axis] > hi {
-                    return None;
-                }
-            } else {
-                let inv = 1.0 / d[axis];
-                let (mut ta, mut tb) = ((lo - o[axis]) * inv, (hi - o[axis]) * inv);
-                if ta > tb {
-                    std::mem::swap(&mut ta, &mut tb);
-                }
-                t0 = t0.max(ta);
-                t1 = t1.min(tb);
-                if t0 > t1 {
-                    return None;
-                }
-            }
-        }
-        Some((t0, t1, pad))
-    }
-
-    fn march_ray(&self, ray: DRay, max_t: f64, culling: RayCulling) -> Option<(u32, f64)> {
-        let (t0, t1, pad) = self.clip_to_bounds(ray, max_t)?;
-        let dir_len = Vec3::from_dvec3(ray.dir).length();
-        let step = (self.cell / dir_len).max((t1 - t0) / 4096.0);
-        let mut tested: HashSet<usize> = HashSet::new();
-        let mut best: Option<(u32, f64)> = None;
-        let mut out = Vec::new();
-        let mut s = t0;
-        loop {
-            // Strict forward progress: far from the origin `s + step` can round back to `s`
-            // (step below half an ulp of `s`); then cover the rest of the ray in one segment.
-            let next = s + step;
-            let e = if step.is_finite() && next > s && next < t1 {
-                next
-            } else {
-                t1
-            };
-            let (ps, pe) = (ray.at(s), ray.at(e));
-            let padv = DVec3::new(pad, pad, pad);
-            self.candidates(DAabb3::new(ps.min(pe) - padv, ps.max(pe) + padv), &mut out);
-            for &tri in &out {
-                if !tested.insert(tri) {
-                    continue;
-                }
-                if let Some(t) = self.ray_triangle(tri as u32, ray, culling)
-                    && t < max_t
-                    && best.is_none_or(|(_, bt)| t < bt)
-                {
-                    best = Some((tri as u32, t));
-                }
-            }
-            if let Some((_, bt)) = best
-                && bt <= e
-            {
-                return best;
-            }
-            if e >= t1 {
-                return best;
-            }
-            s = e;
-        }
-    }
-}
-
-/// `foundation` and `parry3d` both number edges ab = 0, bc = 1, ca = 2.
-fn map_feature(feature: TriFeature) -> Feature {
-    match feature {
-        TriFeature::Vertex(i) => Feature::Vertex(i),
-        TriFeature::Edge(i) => Feature::Edge(i),
-        TriFeature::Face => Feature::Face,
-    }
-}
-
-fn closest_on_box(p: DVec3, b: DAabb3) -> DVec3 {
-    if b.is_empty() {
-        return p;
-    }
-    p.max(b.min).min(b.max)
-}
-
-fn compute_pseudo_normals(vertices: &[Vec3], indices: &[[u32; 3]]) -> PseudoNormals {
-    let mut vertex_normals = vec![Vec3::default(); vertices.len()];
-    let mut edge_sums: HashMap<(u32, u32), Vec3> = HashMap::new();
-    let sorted = |a: u32, b: u32| (a.min(b), a.max(b));
-    for idx in indices {
-        let [a, b, c] = idx.map(|i| vertices[i as usize]);
-        let scaled = (b - a).cross(c - a);
-        let len = scaled.length();
-        if !(len.is_finite() && len > 0.0) {
-            continue;
-        }
-        let n = scaled * (1.0 / len);
-        let angles = [
-            angle_between(b - a, c - a),
-            angle_between(a - b, c - b),
-            angle_between(b - c, a - c),
-        ];
-        for k in 0..3 {
-            let v = idx[k] as usize;
-            vertex_normals[v] = vertex_normals[v] + n * angles[k];
-        }
-        for (u, v) in [(idx[0], idx[1]), (idx[1], idx[2]), (idx[2], idx[0])] {
-            let entry = edge_sums.entry(sorted(u, v)).or_default();
-            *entry = *entry + n;
-        }
-    }
-    let edges = indices
-        .iter()
-        .map(|idx| {
-            [(idx[0], idx[1]), (idx[1], idx[2]), (idx[2], idx[0])]
-                .map(|(u, v)| edge_sums.get(&sorted(u, v)).copied().unwrap_or_default())
-        })
-        .collect();
-    PseudoNormals {
-        vertices: vertex_normals,
-        edges,
-    }
-}
-
-impl MeshSpatialBackend for FoundationBvhSpatialBackend {
-    fn kind(&self) -> SpatialBackendKind {
-        SpatialBackendKind::FoundationBvh
-    }
-
-    fn triangle_count(&self) -> usize {
-        self.indices.len()
-    }
-
-    fn project_point(&self, point: Vec3, _solid: bool) -> PointProjectionHit {
-        match self.nearest(point, f64::INFINITY) {
-            Some(n) => self.to_hit(point, n),
-            // Non-finite query point (no finite distance exists) or empty mesh.
+    /// The closest point of the mesh. For a place that is not finite that is the place itself, at a
+    /// distance that is not a number.
+    pub fn project_point(&self, point: Vec3, _solid: bool) -> PointProjectionHit {
+        match self.mesh.tree.nearest(point, f64::INFINITY) {
+            Some(nearest) => self.hit(point, &nearest),
             None => PointProjectionHit {
                 point,
                 distance: f64::NAN,
@@ -564,7 +313,8 @@ impl MeshSpatialBackend for FoundationBvhSpatialBackend {
         }
     }
 
-    fn project_point_with_max_dist(
+    /// The closest point of the mesh if it is nearer than `max_dist`.
+    pub fn project_point_with_max_dist(
         &self,
         point: Vec3,
         _solid: bool,
@@ -573,16 +323,30 @@ impl MeshSpatialBackend for FoundationBvhSpatialBackend {
         if !max_dist.is_finite() || max_dist < 0.0 {
             return None;
         }
-        let n = self.nearest(point, max_dist)?;
-        Some(self.to_hit(point, n))
+        let nearest = self.mesh.tree.nearest(point, max_dist)?;
+        Some(self.hit(point, &nearest))
     }
 
-    fn contains_point(&self, point: Vec3) -> bool {
-        self.nearest(point, f64::INFINITY)
-            .is_some_and(|n| self.classify(point, &n))
+    /// How far it is to the mesh, less than zero inside unless `solid`.
+    pub fn distance_to_point(&self, point: Vec3, solid: bool) -> f64 {
+        let hit = self.project_point(point, solid);
+        if solid || !hit.is_inside {
+            hit.distance
+        } else {
+            -hit.distance
+        }
     }
 
-    fn cast_ray(
+    /// Whether the place is inside, or on the surface of a mesh that has no inside.
+    pub fn contains_point(&self, point: Vec3) -> bool {
+        self.mesh
+            .tree
+            .nearest(point, f64::INFINITY)
+            .is_some_and(|nearest| self.is_inside(point, &nearest))
+    }
+
+    /// The first triangle that a ray meets before `max_toi`, with the normal on the side it comes from.
+    pub fn cast_ray(
         &self,
         origin: Vec3,
         dir: Vec3,
@@ -590,42 +354,225 @@ impl MeshSpatialBackend for FoundationBvhSpatialBackend {
         _solid: bool,
         culling: RayCulling,
     ) -> Option<RayIntersectionHit> {
-        if !origin.x.is_finite()
-            || !origin.y.is_finite()
-            || !origin.z.is_finite()
-            || !dir.x.is_finite()
-            || !dir.y.is_finite()
-            || !dir.z.is_finite()
+        if !finite(origin)
+            || !finite(dir)
+            || max_toi.is_nan()
             || max_toi < 0.0
+            || dir.dot(dir) <= 1e-24
         {
             return None;
         }
-        if dir.dot(dir) <= 1e-24 {
-            return None;
-        }
-        let max_t = if max_toi.is_finite() {
-            max_toi
-        } else {
-            f64::INFINITY
+        let sides = match culling {
+            RayCulling::TwoSided => Sides::Both,
+            RayCulling::IgnoreBackfaces => Sides::Front,
+            RayCulling::IgnoreFrontfaces => Sides::Back,
         };
-        let ray = DRay::new(origin.to_dvec3(), dir.to_dvec3());
-        let (tri, toi) = self.march_ray(ray, max_t, culling)?;
-        let [a, b, c] = self.corners(tri);
+        let (triangle_id, time) = self.mesh.tree.ray(origin, dir, max_toi, sides)?;
+        let [a, b, c] = self.corners(triangle_id);
         let n = (b - a).cross(c - a).normalized();
-        // Like `parry3d`, report the normal on the ray origin's side of the triangle.
-        let normal = if (origin - a).dot(n) < 0.0 { -n } else { n };
         Some(RayIntersectionHit {
-            time_of_impact: toi,
-            point: origin + dir * toi,
-            normal,
-            triangle_id: tri,
+            time_of_impact: time,
+            point: origin + dir * time,
+            normal: if n.dot(dir) > 0.0 { -n } else { n },
+            triangle_id,
         })
     }
 
+    /// The triangles whose boxes meet the one from `min` to `max`, by number.
+    pub fn intersect_aabb(&self, min: Vec3, max: Vec3) -> Vec<u32> {
+        let mut found = Vec::new();
+        self.mesh.tree.in_box(min, max, &mut found);
+        found.sort_unstable();
+        found
+    }
+
+    /// The triangles whose boxes meet the box around a ball, by number.
+    pub fn intersect_sphere_aabb(&self, center: Vec3, radius: f64) -> Vec<u32> {
+        let r = radius.max(0.0);
+        let more = Vec3::new(r, r, r);
+        self.intersect_aabb(center - more, center + more)
+    }
+
+    /// Every pair of a triangle of this mesh and one of the other whose boxes meet, in order.
+    pub fn bvh_overlap_pairs(&self, other: &Self) -> Vec<(u32, u32)> {
+        let mut pairs = Vec::new();
+        self.mesh.tree.pairs(&other.mesh.tree, &mut pairs);
+        pairs.sort_unstable();
+        pairs
+    }
+
+    /// Where a ball touches the mesh or is at most `prediction` away.
+    pub fn contact_with_sphere(
+        &self,
+        center: Vec3,
+        radius: f64,
+        prediction: f64,
+    ) -> Option<ContactHit> {
+        let (radius, prediction) = (radius.max(0.0), prediction.max(0.0));
+        let nearest = self
+            .mesh
+            .tree
+            .nearest(center, (radius + prediction).next_up())?;
+        let away = center - nearest.point;
+        let distance = away.length();
+        let normal = if distance > 0.0 {
+            away.normalized()
+        } else {
+            self.outward(&nearest).normalized()
+        };
+        Some(ContactHit {
+            point_on_first: nearest.point,
+            point_on_second: center - normal * radius,
+            normal_from_first: normal,
+            penetration_depth: radius - distance,
+            triangle_id: Some(nearest.triangle),
+        })
+    }
+
+    /// Where a box touches the mesh or is at most `prediction` away: at the triangle that it is
+    /// deepest in, or else the nearest one.
+    pub fn contact_with_box(
+        &self,
+        center: Vec3,
+        half_extents: Vec3,
+        prediction: f64,
+    ) -> Option<ContactHit> {
+        if !finite(center) || !finite(half_extents) {
+            return None;
+        }
+        let half = half_extents;
+        let cuboid = Cuboid {
+            centre: center,
+            half,
+        };
+        self.contact(&cuboid, (center - half, center + half), prediction)
+    }
+
+    /// The same for what is stretched between some points.
+    pub fn contact_with_convex_points(
+        &self,
+        convex_points: &[Vec3],
+        prediction: f64,
+    ) -> Option<ContactHit> {
+        if !convex_points.iter().all(|p| finite(*p)) {
+            return None;
+        }
+        let points = Points::new(convex_points)?;
+        self.contact(&points, points.bounds(), prediction)
+    }
+
+    fn contact(
+        &self,
+        shape: &impl Convex,
+        (low, high): (Vec3, Vec3),
+        prediction: f64,
+    ) -> Option<ContactHit> {
+        let mut best: Option<(u32, Meeting)> = None;
+        let limit = prediction.max(0.0).next_up();
+        self.mesh
+            .tree
+            .nearest_to_box(low, high, limit, |id, triangle, limit| {
+                // Through the triangle it gets out this soon, so it is no deeper in it.
+                let [a, b, c] = triangle;
+                let n = (b - a).cross(c - a).normalized();
+                let (front, back) = (
+                    (shape.farthest(n) - a).dot(n),
+                    (a - shape.farthest(-n)).dot(n),
+                );
+                if -front.min(back) >= limit {
+                    return limit;
+                }
+                match meet(&triangle, shape, limit) {
+                    Some(meeting) if meeting.gap < limit => {
+                        best = Some((id, meeting));
+                        meeting.gap
+                    }
+                    _ => limit,
+                }
+            });
+        best.map(|(id, meeting)| ContactHit {
+            triangle_id: Some(id),
+            ..contact_hit(&meeting)
+        })
+    }
+}
+
+fn contact_hit(meeting: &Meeting) -> ContactHit {
+    ContactHit {
+        point_on_first: meeting.on_a,
+        point_on_second: meeting.on_b,
+        normal_from_first: meeting.normal,
+        penetration_depth: -meeting.gap,
+        triangle_id: None,
+    }
+}
+
+fn two_hulls(a: &[Vec3], b: &[Vec3]) -> Result<Meeting, SpatialQueryError> {
+    if !a.iter().chain(b).all(|p| finite(*p)) {
+        return Err(SpatialQueryError::NonFiniteCoordinate);
+    }
+    let (Some(a), Some(b)) = (Points::new(a), Points::new(b)) else {
+        return Err(SpatialQueryError::EmptyMesh);
+    };
+    meet(&a, &b, f64::INFINITY).ok_or(SpatialQueryError::TopologyError)
+}
+
+/// How far what is stretched between `a` is from what is stretched between `b`, and the closest points of
+/// both. `None` if they touch or are in each other: [`gjk_epa_contact_convex_hulls`] says how deep.
+pub fn gjk_distance_convex_hulls(
+    a: &[Vec3],
+    b: &[Vec3],
+) -> Result<Option<(f64, Vec3, Vec3)>, SpatialQueryError> {
+    let meeting = two_hulls(a, b)?;
+    Ok((meeting.gap > 0.0).then_some((meeting.gap, meeting.on_a, meeting.on_b)))
+}
+
+/// How far or how deep, where, and in which direction `b` gets away from `a` soonest.
+pub fn gjk_epa_contact_convex_hulls(
+    a: &[Vec3],
+    b: &[Vec3],
+) -> Result<ContactHit, SpatialQueryError> {
+    two_hulls(a, b).map(|meeting| contact_hit(&meeting))
+}
+
+impl MeshSpatialBackend for FoundationBvhSpatialBackend {
+    fn kind(&self) -> SpatialBackendKind {
+        SpatialBackendKind::FoundationBvh
+    }
+
+    fn triangle_count(&self) -> usize {
+        Self::triangle_count(self)
+    }
+
+    fn project_point(&self, point: Vec3, solid: bool) -> PointProjectionHit {
+        Self::project_point(self, point, solid)
+    }
+
+    fn project_point_with_max_dist(
+        &self,
+        point: Vec3,
+        solid: bool,
+        max_dist: f64,
+    ) -> Option<PointProjectionHit> {
+        Self::project_point_with_max_dist(self, point, solid, max_dist)
+    }
+
+    fn contains_point(&self, point: Vec3) -> bool {
+        Self::contains_point(self, point)
+    }
+
+    fn cast_ray(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_toi: f64,
+        solid: bool,
+        culling: RayCulling,
+    ) -> Option<RayIntersectionHit> {
+        Self::cast_ray(self, origin, dir, max_toi, solid, culling)
+    }
+
     fn query_aabb(&self, min: Vec3, max: Vec3) -> Vec<u32> {
-        let mut out = Vec::new();
-        self.candidates(DAabb3::new(min.to_dvec3(), max.to_dvec3()), &mut out);
-        out.dedup();
-        out.into_iter().map(|i| i as u32).collect()
+        self.intersect_aabb(min, max)
     }
 }
