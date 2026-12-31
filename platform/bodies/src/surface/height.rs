@@ -4,8 +4,9 @@
 //! © Erin Catto), and cells are cut along the same diagonal as those of Forge's terrain.
 
 use super::ray::{Ray, RayHit};
-use crate::math::{Aabb, Vec3};
+use crate::math::{Aabb, Vec3, usable_vec};
 use crate::shape::ShapeError;
+use crate::tuning::MOST_GIVEN;
 
 /// Points and cells of a block along a side.
 const SIDE: usize = 16;
@@ -62,7 +63,7 @@ impl Height {
         if columns < 2 || heights.len() < 2 * columns || !heights.len().is_multiple_of(columns) {
             return Err(ShapeError::WrongLists);
         }
-        if !size.is_finite() || heights.iter().any(|h| (h * size.y).is_infinite()) {
+        if !usable_vec(size) || heights.iter().any(|h| (h * size.y).abs() > MOST_GIVEN) {
             return Err(ShapeError::NotFinite);
         }
         if size.x <= 0.0 || size.z <= 0.0 || size.y < 0.0 || heights.iter().all(|h| h.is_nan()) {

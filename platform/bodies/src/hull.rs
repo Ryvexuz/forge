@@ -13,7 +13,7 @@ use foundation::vec::DVec3;
 pub use large::Large;
 pub(crate) use large::MOST_SIDES;
 
-use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos};
+use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos, usable, usable_vec};
 use crate::shape::ShapeError;
 use crate::tuning::MOST_HULL;
 
@@ -181,7 +181,7 @@ impl Hull {
     /// Faces look to -x, +x, -y, +y, -z, +z. Edges `8 a` to `8 a + 7` run along axis `a`, the even
     /// ones up and the odd ones down; bit 1 and 2 say on which side of the next two axes they are.
     pub fn cube(half: Vec3) -> Result<Self, ShapeError> {
-        if !half.is_finite() {
+        if !usable_vec(half) {
             return Err(ShapeError::NotFinite);
         }
         let h = half.to_array();
@@ -298,7 +298,7 @@ impl Hull {
     /// An upright prism around the y axis with its corners on a circle. It rolls in steps; a shape
     /// that is really round is better where that matters. At most 42 sides.
     pub fn cylinder(radius: f32, half_height: f32, sides: usize) -> Result<Self, ShapeError> {
-        if !radius.is_finite() || !half_height.is_finite() {
+        if !usable(radius) || !usable(half_height) {
             return Err(ShapeError::NotFinite);
         }
         if radius < LEAST_THICKNESS || half_height < LEAST_THICKNESS || sides < 3 {
@@ -357,7 +357,7 @@ impl Hull {
 
     /// From the corners of each face, against the clock seen from outside.
     pub(crate) fn from_faces(corners: Vec<Vec3>, faces: &[Vec<u8>]) -> Result<Self, ShapeError> {
-        if corners.iter().any(|p| !p.is_finite()) {
+        if corners.iter().any(|p| !usable_vec(*p)) {
             return Err(ShapeError::NotFinite);
         }
         if corners.len() > MOST_HULL || faces.len() > MOST_HULL {

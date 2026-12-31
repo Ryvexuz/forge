@@ -5,15 +5,15 @@
 
 use std::sync::Arc;
 
-use crate::hull::{Hull, Large};
-use crate::math::{Aabb, Mat3, Pose, Vec3, boxed};
+use crate::hull::{Hull, LEAST_THICKNESS, Large};
+use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, usable_vec};
 use crate::round::Round;
 use crate::surface::{Height, Mesh, Surface};
 
 /// Why something cannot be a shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeError {
-    /// A coordinate or a radius is endless or not a number.
+    /// A coordinate or a radius is endless, not a number or more than [`crate::tuning::MOST_GIVEN`].
     NotFinite,
     /// Next to no thickness in some direction, or none at all: too few points, all in one plane or
     /// on one line, or a radius that is not above zero.
@@ -29,7 +29,7 @@ pub enum ShapeError {
 impl std::fmt::Display for ShapeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::NotFinite => "a shape has a coordinate that is endless or not a number",
+            Self::NotFinite => "a shape has a coordinate that is too large or not a number",
             Self::TooThin => "a shape has no thickness",
             Self::TooManyCorners => "a hull has too many corners",
             Self::Broken => "a hull has faces that do not close",
@@ -151,13 +151,14 @@ impl Shape {
             Self::Capsule(c) => (c.a.is_finite() && c.b.is_finite(), c.radius),
             Self::Mesh { scale, .. } => {
                 let thinnest = scale.x.abs().min(scale.y.abs()).min(scale.z.abs());
-                (scale.is_finite(), thinnest)
+                (scale.is_finite(), if thinnest > 0.0 { 1.0 } else { 0.0 })
             }
-            Self::Hull(_) | Self::Large(_) | Self::Round(_) | Self::Height(_) => return Ok(()),
+            Self::Hull(_) | Self::Large(_) | Self::Round(_) | Self::Height(_) => (true, 1.0),
         };
-        if !finite || !radius.is_finite() {
+        let area = self.bounds();
+        if !finite || !radius.is_finite() || !usable_vec(area.min) || !usable_vec(area.max) {
             Err(ShapeError::NotFinite)
-        } else if radius <= 0.0 {
+        } else if radius < LEAST_THICKNESS {
             Err(ShapeError::TooThin)
         } else {
             Ok(())

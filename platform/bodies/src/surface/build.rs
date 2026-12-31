@@ -12,7 +12,7 @@ use threads::prelude::*;
 use super::mesh::{INNER, LEAF, Mesh, Node};
 use crate::NONE;
 use crate::eights::Boxes;
-use crate::math::{Aabb, Vec3};
+use crate::math::{Aabb, Vec3, usable_vec};
 use crate::shape::ShapeError;
 
 /// Fewer triangles than this are built sooner by one thread than several can be woken.
@@ -34,7 +34,7 @@ pub(super) fn build(
     {
         return Err(ShapeError::WrongLists);
     }
-    if !vertices.iter().all(|v| v.is_finite()) {
+    if !vertices.iter().all(|v| usable_vec(*v)) {
         return Err(ShapeError::NotFinite);
     }
     if triangles.is_empty() {

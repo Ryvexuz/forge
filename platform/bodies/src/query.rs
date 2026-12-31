@@ -5,6 +5,9 @@
 //! holds things. Of two that are met at the same moment, or are equally close, the one with the lower
 //! number is given, so that the answer never depends on how the trees grew: not even its last bit, as
 //! what stands may be looked for in one of two trees, and when the second is ready is up to the threads.
+//!
+//! A question with something in it that is not a number, or from farther away than anything can be
+//! ([`crate::tuning::MOST_GIVEN`]), is answered with nothing. How far to look may be endless.
 
 use threads::Pool;
 
@@ -14,7 +17,7 @@ use crate::cast::{Cast, Hit, Near};
 use crate::collider::Collider;
 use crate::distance::Apart;
 use crate::eights::{Eights, PACKET, Packet};
-use crate::math::{Aabb, Pose, Vec3, boxed};
+use crate::math::{Aabb, Pose, Vec3, boxed, usable_vec};
 use crate::shape::Shape;
 use crate::shared::fetch_whole;
 use crate::tree::Line;
@@ -28,6 +31,19 @@ const EARLIER: f32 = 1e-4;
 #[inline]
 fn past(now: f32, most: f32, slack: f32) -> f32 {
     (now + now.abs() * (8.0 * f32::EPSILON) + slack).min(most)
+}
+
+/// Whether something can be asked from `from` along `way`.
+#[inline]
+fn can_go(from: Vec3, way: Vec3, most: f32) -> bool {
+    usable_vec(from) && way.length_sq().is_finite() && !most.is_nan()
+}
+
+/// The box around a shape where it is asked for, if both can be reckoned with.
+#[inline]
+fn asked(shape: &Shape, pose: &Pose) -> Option<Aabb> {
+    let area = boxed(shape.bounds(), pose);
+    (usable_vec(area.min) && usable_vec(area.max)).then_some(area)
 }
 
 /// All colliders and where they are.
@@ -66,6 +82,15 @@ impl Ray {
         }
     }
 
+    /// The same, or one that meets nothing if this one cannot be asked.
+    fn sound(&self) -> Self {
+        if can_go(self.from, self.way, self.most) {
+            *self
+        } else {
+            Self::new(Vec3::ZERO, Vec3::X, -1.0)
+        }
+    }
+
     fn line(&self) -> Line {
         Line::new(self.from, self.way, Vec3::splat(EARLIER))
     }
@@ -84,8 +109,8 @@ impl Space<'_> {
         most: f32,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<Found> {
-        let ray = Ray::new(from, way, most);
-        self.first(&ray.line(), most, |index, most| {
+        let ray = Ray::new(from, way, most).sound();
+        self.first(&ray.line(), ray.most, |index, most| {
             self.ray_at(&ray, index, most, &wants)
         })
     }
@@ -114,6 +139,9 @@ impl Space<'_> {
         most: f32,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> bool {
+        if !can_go(from, way, most) {
+            return false;
+        }
         let line = Line::new(from, way, Vec3::splat(EARLIER));
         let mut meets = false;
         self.broad.along(&line, most, |index, most| {
@@ -136,8 +164,11 @@ impl Space<'_> {
         wants: impl Fn(u32, &Collider) -> bool,
         found: &mut Vec<Found>,
     ) {
-        let line = Line::new(from, way, Vec3::splat(EARLIER));
         found.clear();
+        if !can_go(from, way, most) {
+            return;
+        }
+        let line = Line::new(from, way, Vec3::splat(EARLIER));
         self.broad.along(&line, most, |index, most| {
             let collider = &self.colliders[index as usize];
             if wants(index, collider) {
@@ -180,9 +211,10 @@ impl Space<'_> {
     fn packet(
         &self,
         eights: &Eights,
-        rays: &mut [Ray; PACKET],
+        given: &mut [Ray; PACKET],
         wants: &impl Fn(u32, &Collider) -> bool,
     ) {
+        let rays = given.each_ref().map(Ray::sound);
         let lines = rays.each_ref().map(Ray::line);
         let mut firsts = rays.each_ref().map(|ray| First::new(ray.most));
         let mut packet = Packet::new(rays.each_ref().map(|ray| ray.most));
@@ -209,11 +241,12 @@ impl Space<'_> {
                 packet.set_most(ray, first.most);
             }
         }
-        for ((ray, line), first) in rays.iter_mut().zip(&lines).zip(&mut firsts) {
-            self.broad.along_moving(line, first.most, |index, most| {
-                first.take(index, self.ray_at(ray, index, most, wants))
-            });
-            ray.found = first.found;
+        for (i, first) in firsts.iter_mut().enumerate() {
+            self.broad
+                .along_moving(&lines[i], first.most, |index, most| {
+                    first.take(index, self.ray_at(&rays[i], index, most, wants))
+                });
+            given[i].found = first.found;
         }
     }
 
@@ -225,9 +258,10 @@ impl Space<'_> {
         cast: &Cast,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<Found> {
+        let line = line_of(mover, pose, cast)?;
         // As long as nothing goes anywhere the way has no length, and then only its end counts.
         let slack = EARLIER / cast.way.length();
-        self.first(&line_of(mover, pose, cast), cast.most, |index, most| {
+        self.first(&line, cast.most, |index, most| {
             let most = past(most, cast.most, slack);
             self.cast_at(mover, pose, &Cast { most, ..*cast }, index, &wants)
         })
@@ -244,15 +278,17 @@ impl Space<'_> {
         found: &mut Vec<Found>,
     ) {
         found.clear();
-        self.broad
-            .along(&line_of(mover, pose, cast), cast.most, |index, most| {
-                let hit = self.cast_at(mover, pose, cast, index, &wants);
-                found.extend(hit.map(|hit| Found {
-                    collider: index,
-                    hit,
-                }));
-                most
-            });
+        let Some(line) = line_of(mover, pose, cast) else {
+            return;
+        };
+        self.broad.along(&line, cast.most, |index, most| {
+            let hit = self.cast_at(mover, pose, cast, index, &wants);
+            found.extend(hit.map(|hit| Found {
+                collider: index,
+                hit,
+            }));
+            most
+        });
         in_order(found);
     }
 
@@ -283,8 +319,11 @@ impl Space<'_> {
         wants: impl Fn(u32, &Collider) -> bool,
         found: &mut Vec<u32>,
     ) {
-        let area = boxed(shape.bounds(), pose).expand(reach + EARLIER);
-        self.inside(&area, found, |index, collider| {
+        found.clear();
+        let Some(area) = asked(shape, pose).filter(|_| !reach.is_nan()) else {
+            return;
+        };
+        self.inside(&area.expand(reach + EARLIER), found, |index, collider| {
             wants(index, collider) && {
                 let place = self.pose(collider);
                 collider.shape.overlaps(shape, &place.seen(pose), reach)
@@ -327,6 +366,9 @@ impl Space<'_> {
         most: f32,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<(u32, Near)> {
+        if !can_go(to, Vec3::ZERO, most) {
+            return None;
+        }
         let area = Aabb::new(to, to);
         self.nearest(
             &area,
@@ -355,7 +397,7 @@ impl Space<'_> {
         most: f32,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<(u32, Apart)> {
-        let area = boxed(shape.bounds(), pose);
+        let area = asked(shape, pose).filter(|_| !most.is_nan())?;
         self.nearest(
             &area,
             most,
@@ -448,10 +490,13 @@ impl First {
 }
 
 /// The line of the middle of a moving shape's box, which meets boxes that are larger by that box.
-fn line_of(mover: &Shape, pose: &Pose, cast: &Cast) -> Line {
-    let area = boxed(mover.bounds(), pose);
+fn line_of(mover: &Shape, pose: &Pose, cast: &Cast) -> Option<Line> {
+    let area = asked(mover, pose)?;
+    if !can_go(area.center(), cast.way, cast.most) || !cast.gap.is_finite() {
+        return None;
+    }
     let reach = area.extents() + Vec3::splat(cast.gap + EARLIER);
-    Line::new(area.center(), cast.way, reach)
+    Some(Line::new(area.center(), cast.way, reach))
 }
 
 fn in_order(found: &mut [Found]) {
