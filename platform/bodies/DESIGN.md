@@ -216,6 +216,9 @@ them, and what players could walk through after one blast may need a second one.
 - `unsafe` only in `simd.rs`, `shared.rs` and the solver, each with its reason.
 - Normals point from the first body or shape to the second. Impulses push the second along the
   normal and the first against it.
+- Inertia is scaled to numbers near one before it is inverted (`math::near_one`): a turn weighs with the
+  fifth power of the size, 1e-11 for a grain and 1e13 for a ship, and a determinant of three of them
+  leaves what `f32` can hold.
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 

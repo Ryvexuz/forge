@@ -27,7 +27,7 @@ use crate::contact::Contact;
 use crate::manifold::{Manifold, Point, Pushes};
 use crate::math::Vec3;
 use crate::shared::Shared;
-use crate::simd::{Wide, Wide3, on_widest};
+use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
 use crate::tuning::{BOUNCE_SPEED, MOST_MANIFOLDS, POINTS, SPECULATIVE};
 
@@ -159,19 +159,28 @@ impl<W: Wide> Sym8<W> {
     /// Zero where there is none.
     #[inline(always)]
     fn inverse(&self) -> Self {
+        let near = near_one(self.xx.add(self.yy).add(self.zz));
+        let m = Self {
+            xx: self.xx.mul(near),
+            xy: self.xy.mul(near),
+            xz: self.xz.mul(near),
+            yy: self.yy.mul(near),
+            yz: self.yz.mul(near),
+            zz: self.zz.mul(near),
+        };
         let less = |a: W, b: W, c: W, d: W| a.mul(b).sub(c.mul(d));
-        let xx = less(self.yy, self.zz, self.yz, self.yz);
-        let xy = less(self.xz, self.yz, self.xy, self.zz);
-        let xz = less(self.xy, self.yz, self.xz, self.yy);
-        let det = Wide3::new(self.xx, self.xy, self.xz).dot(Wide3::new(xx, xy, xz));
-        let s = one_over(det, W::all(SMALLEST).less(det.abs()));
+        let xx = less(m.yy, m.zz, m.yz, m.yz);
+        let xy = less(m.xz, m.yz, m.xy, m.zz);
+        let xz = less(m.xy, m.yz, m.xz, m.yy);
+        let det = Wide3::new(m.xx, m.xy, m.xz).dot(Wide3::new(xx, xy, xz));
+        let s = near.mul(one_over(det, W::all(SMALLEST).less(det.abs())));
         Self {
             xx: s.mul(xx),
             xy: s.mul(xy),
             xz: s.mul(xz),
-            yy: s.mul(less(self.xx, self.zz, self.xz, self.xz)),
-            yz: s.mul(less(self.xy, self.xz, self.xx, self.yz)),
-            zz: s.mul(less(self.xx, self.yy, self.xy, self.xy)),
+            yy: s.mul(less(m.xx, m.zz, m.xz, m.xz)),
+            yz: s.mul(less(m.xy, m.xz, m.xx, m.yz)),
+            zz: s.mul(less(m.xx, m.yy, m.xy, m.xy)),
         }
     }
 }

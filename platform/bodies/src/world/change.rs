@@ -4,7 +4,7 @@ use super::*;
 use crate::axle::Axle;
 use crate::contact::flag as contact;
 use crate::manifold::Cache;
-use crate::math::{atan2, outside, unit};
+use crate::math::{atan2, invert_or_zero, outside, unit};
 
 impl World {
     pub fn add_body(&mut self, new: &NewBody) -> Result<BodyId, Error> {
@@ -536,10 +536,14 @@ impl World {
         let shapes = weighed.iter().map(|&c| &self.colliders[c as usize].shape);
         body.axle = Axle::of(shapes, body.local_centre);
         let may_turn = body.flags & TURNS != TURNS;
-        let inverse = body.local_inertia.inverse().filter(|_| may_turn);
-        body.local_inverse_inertia = inverse.unwrap_or(Mat3::ZERO);
+        body.local_inverse_inertia = if may_turn {
+            invert_or_zero(&body.local_inertia)
+        } else {
+            Mat3::ZERO
+        };
         body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
-        let tumbles = inverse.is_some() && uneven(&body.local_inertia);
+        let turns = body.local_inverse_inertia != Mat3::ZERO;
+        let tumbles = turns && uneven(&body.local_inertia);
         set(&mut body.flags, flag::GYROSCOPIC, tumbles);
         let old = std::mem::replace(&mut body.centre, body.pose.point(body.local_centre));
         body.last_centre = body.centre;

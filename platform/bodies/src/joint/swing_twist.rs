@@ -11,7 +11,7 @@ use crate::joint::{
     Common, JointError, Muscle, add_mat3, solve_angular_block, solve_muscle_3d,
     solve_point_constraint, twist_angle_x, write_back,
 };
-use crate::math::{Mat3, Quat, Vec3, atan2, sin, sin_cos, unit};
+use crate::math::{Mat3, Quat, SINGULAR, Vec3, atan2, near_one, sin, sin_cos, unit};
 use crate::step::Step;
 
 /// Threshold below which a swing or twist limit counts as locked (0.5 degrees).
@@ -770,6 +770,8 @@ pub(crate) fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
     let yy = m.cols[1].y;
     let yz = m.cols[1].z;
     let zz = m.cols[2].z;
+    let near = near_one(xx + yy + zz);
+    let [xx, xy, xz, yy, yz, zz] = [xx, xy, xz, yy, yz, zz].map(|k| k * near);
     let cxx = yy * zz - yz * yz;
     let cyy = xx * zz - xz * xz;
     let czz = xx * yy - xy * xy;
@@ -777,8 +779,8 @@ pub(crate) fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
     let cxz = xy * yz - yy * xz;
     let cyz = xy * xz - xx * yz;
     let det = xx * cxx + xy * cxy + xz * cxz;
-    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
-        let inv = 1.0 / det;
+    if det.abs() > SINGULAR {
+        let inv = near / det;
         Vec3::new(
             inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
             inv * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
