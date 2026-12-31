@@ -80,6 +80,9 @@ pub struct SurfaceContact {
     pub caches: Vec<(u32, Cache)>,
     /// The box, in the space of the surface, that `caches` has all triangles of.
     pub around: Option<Aabb>,
+    /// From where the middle of the shape is taken to be, which for what rolls is a little ahead, to where it
+    /// is, in the space of the surface.
+    pub back: Vec3,
 }
 
 impl SurfaceContact {

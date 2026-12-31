@@ -15,6 +15,7 @@ use crate::manifold::{LocalManifold, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3, quat_between, turned};
 use crate::shape::Shape;
 use crate::surface::{self, Surface};
+use crate::sweep::middle_of;
 use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 
 /// What rolls and runs past others faster than this, in metres per second, are looked at anew
@@ -144,6 +145,8 @@ fn on_surface(
         static LISTS: RefCell<(Vec<LocalManifold>, Vec<Manifold>)> = RefCell::default();
     }
     let seen = contact.surface.get_or_insert_default();
+    let middle = middle_of(shape);
+    seen.back = contact.then.point(middle) - b_in_a.point(middle);
     LISTS.with_borrow_mut(|(found, old)| {
         match shape {
             Shape::Round(round) => {

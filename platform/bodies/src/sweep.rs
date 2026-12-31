@@ -238,6 +238,8 @@ pub struct Impact {
     pub point: Vec3,
     /// See [`Stop::pokes`].
     pub(crate) pokes: bool,
+    /// See [`Stop::turns`].
+    pub(crate) turns: bool,
 }
 
 /// The first moment, before `most` of the way, at which `b` comes as close to `a` as things rest on each
@@ -297,6 +299,7 @@ fn meet_wide<W: Wide>(
                 normal: place_a.way(near.normal).into(),
                 point: place_a.point(middle).into(),
                 pokes: false,
+                turns: false,
             })
         };
         // If it takes too long, which happens to a capsule that turns around the corner of a triangle,
@@ -538,6 +541,9 @@ pub struct Stop {
     pub point: Vec3,
     /// An end of it is in there and spins further in, so that it cannot be left to contacts.
     pub pokes: bool,
+    /// Its middle is as close as it may get. It stays where it is but goes on turning, or a needle that came
+    /// down on its end would never lie down.
+    pub turns: bool,
 }
 
 /// Some of the fast bodies, for one thread, and what stops them.
@@ -655,6 +661,8 @@ const LOOKS: u32 = 8;
 pub(crate) const GRAZES: f64 = 0.25;
 /// The middle of a shape goes no further towards something that is as close as this already.
 const CLOSEST: f64 = 0.25 * SLOP as f64;
+/// Contacts may let things down by up to about this much.
+const SAGS: f64 = 0.2 * SLOP as f64;
 
 impl Sweep {
     /// The most that any point within `radius` of the centre moves.
@@ -767,7 +775,14 @@ pub fn stop_fast<'s>(
             let group = groups.with(stop.body, bodies, joints);
             group.part = group.part.min(stop.part);
         } else {
-            put_back(&mut bodies[stop.body as usize], stop.part, step);
+            let body = &mut bodies[stop.body as usize];
+            let to = body.pose.turn;
+            put_back(body, stop.part, step);
+            let middle = middle_of(&colliders[stop.collider as usize].shape);
+            // Only what turns about its middle leaves that where it is.
+            if stop.turns && middle.distance(body.local_centre) < 0.01 * body.inner {
+                turn_on(body, to);
+            }
         }
         bodies[stop.body as usize].flags |= flag::STOPPED;
     }
@@ -844,6 +859,16 @@ fn put_back(body: &mut Body, part: f32, step: &Step) {
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
     body.velocity -= step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+}
+
+/// Turns it to where it would lie at the end of the step, about its centre.
+fn turn_on(body: &mut Body, to: Quat) {
+    let spin = (to * body.pose.turn.conjugate()).rotate_vec(body.spin);
+    body.spin = free(spin, (body.flags & flag::LOCKED) >> 3);
+    body.pose.turn = to;
+    body.pose.at = body.centre - to.rotate_vec(body.local_centre);
+    let inertia = crate::math::outside(to, &body.local_inverse_inertia);
+    body.inverse_inertia = free_to_turn(inertia, body.flags);
 }
 
 /// Takes away how fast the end of a body that pokes into something goes further in.
@@ -943,6 +968,7 @@ fn stop_in_part(
                             normal: hit.normal,
                             point: hit.point,
                             pokes: hit.pokes,
+                            turns: hit.turns,
                         });
                     }
                 }
@@ -953,7 +979,7 @@ fn stop_in_part(
     first
 }
 
-fn middle_of(shape: &Shape) -> Vec3 {
+pub(crate) fn middle_of(shape: &Shape) -> Vec3 {
     match shape {
         Shape::Sphere(s) => s.centre,
         Shape::Capsule(c) => (c.a + c.b) * 0.5,
@@ -1232,6 +1258,7 @@ impl<'a> Mover<'a> {
                 normal: there.way(normal).into(),
                 point: self.path.at(before).point(corner).into(),
                 pokes: true,
+                turns: false,
             });
         }
         first
@@ -1245,13 +1272,24 @@ impl<'a> Mover<'a> {
         if free <= 0.0 {
             return None;
         }
-        let core = (0.5 * f64::from(self.inner)).max(SLOP.into());
+        // What is as thin as a card lies with its middle nearly on the ground, and a part of a millimetre
+        // lower than it should.
+        let inner = f64::from(self.inner);
+        let core = 0.5 * inner * (inner / SAGS).min(1.0);
         let close = core.min(0.5 * free);
         let gap = [close + f64::from(other.radius), 0.25 * close];
         let mut hit = meet(other, place, &middle, &self.path, most.into(), gap)?;
-        if free < CLOSEST {
+        if free < CLOSEST.min(core) {
+            // What lies on a sheet is pushed out again to the side it was on, on whatever side its middle is
+            // by rounding.
+            let way = self.middles[1] - self.middles[0];
+            let normal = DVec3::from(hit.normal);
+            let out = |up: DVec3| way.dot(up) > 0.0 && up.dot(normal).abs() > 0.9;
+            if other.count() == 3 && self.floors.normals().any(out) {
+                return None;
+            }
             // Going half of what is left again and again would end on it, once rounded.
-            hit.part = 0.0;
+            (hit.part, hit.turns) = (0.0, true);
         }
         Some(hit)
     }

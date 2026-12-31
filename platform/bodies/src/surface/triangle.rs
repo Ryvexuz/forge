@@ -44,6 +44,8 @@ pub struct Triangle {
     pub corners: [Vec3; 3],
     /// Looks out of the front.
     pub plane: Plane,
+    /// The shape is known to be in front, wherever its middle is just now.
+    pub in_front: bool,
 }
 
 impl Triangle {
@@ -61,6 +63,7 @@ impl Triangle {
                 normal: between.back.mul_vec3(normal.into()),
                 offset: offset as f32,
             },
+            in_front: false,
         }
     }
 
@@ -942,6 +945,26 @@ fn again<W: Wide>(
     }
 }
 
+/// Whether a shape with its middle there is behind the triangle, so that this has nothing to do with it.
+#[inline(always)]
+pub(super) fn is_behind(t: &Triangle, middle: Vec3, cache: &mut Cache) -> bool {
+    if t.in_front {
+        return false;
+    }
+    let above = t.plane.distance(middle);
+    // On waves it must not go back and forth.
+    if let Cache::Behind { gap } = *cache
+        && (gap - above).abs() < SLOP
+    {
+        return true;
+    }
+    if above < -SLOP {
+        *cache = Cache::Behind { gap: above };
+        return true;
+    }
+    false
+}
+
 #[inline(always)]
 pub fn hull<W: Wide>(
     t: &Triangle,
@@ -950,15 +973,7 @@ pub fn hull<W: Wide>(
     work: &mut Work,
     out: &mut Vec<Spot>,
 ) -> Option<Touch> {
-    let above = t.plane.distance(hull.centre);
-    // On waves it must not go back and forth.
-    if let Cache::Behind { gap } = *cache
-        && (gap - above).abs() < SLOP
-    {
-        return None;
-    }
-    if above < -SLOP {
-        *cache = Cache::Behind { gap: above };
+    if is_behind(t, hull.centre, cache) {
         return None;
     }
     let begin = out.len();
@@ -1126,6 +1141,7 @@ mod tests {
             let normal = normal.normalize();
             let offset = normal.dot(corners[0]);
             let t = Triangle {
+                in_front: false,
                 number: 0,
                 here: 0,
                 corners,

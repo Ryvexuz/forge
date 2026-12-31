@@ -24,5 +24,6 @@ mod sizes;
 mod spin;
 mod stones;
 mod surfaces;
+mod thin;
 mod whole;
 mod world;

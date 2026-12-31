@@ -558,8 +558,8 @@ fn weigh(
     Ok((volume as f32, Vec3::from(centre + tip), inertia))
 }
 
-/// Thinner than this cannot be simulated: half a side, in metres.
-pub(crate) const LEAST_THICKNESS: f32 = 0.2 * crate::tuning::SLOP;
+/// Thinner than this cannot be simulated: half a side, in metres. Paper has five times as much.
+pub(crate) const LEAST_THICKNESS: f32 = 1e-5;
 
 /// The edges of a face with these corners, each from one to the next.
 fn sides(around: &[u8]) -> impl Iterator<Item = (u8, u8)> + '_ {

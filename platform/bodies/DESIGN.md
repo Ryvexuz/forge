@@ -321,6 +321,11 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
   stopped where it meets the ground, or it would come out on the wrong side of a thin triangle.
+- Coins, cards and panes are thinner than what contacts let things overlap by. So the sweep keeps the middle
+  of a shape off what it meets by a part of its own thickness, and one that is held like that goes on
+  turning, or a needle that came down on its end would never lie down. And on a sheet that holds things on
+  both sides each stays on its side until its middle is well on the other (`side_of`): pushed from both, it
+  would stick in the sheet. Tested from 0.2 mm on; stacks of them are pressed flat, as in Rapier.
 - A limb that meets something takes all that hangs together with it back to that moment, or the joints
   would open. If it lay there already it does not: one under a heavy trunk is stopped in every step, and
   the figure would stand still in time, weigh nothing and glide. It is lifted by what the limb went in.

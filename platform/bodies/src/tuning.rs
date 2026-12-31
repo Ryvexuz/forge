@@ -6,8 +6,10 @@
 pub const SLOP: f32 = 0.005;
 /// Contacts exist from this far apart, so that nothing arrives unseen between two steps.
 pub const SPECULATIVE: f32 = 4.0 * SLOP;
-/// How far above a surface of triangles things rest, which hides the edges between them.
-pub const SURFACE_REST: f32 = SLOP;
+/// How far above a surface of triangles things rest, which hides the edges between them. Without any
+/// boxes trip over them. With 5 mm coins and cups were seen to float, and small things on waves came to rest
+/// no sooner.
+pub const SURFACE_REST: f32 = 0.05 * SLOP;
 /// A contact is not worked out anew while its bodies moved less than this against each other…
 pub const RECYCLE_DISTANCE: f32 = 10.0 * SLOP;
 /// …or than this if both are slow, as only the points that it has are followed. What creeps on for

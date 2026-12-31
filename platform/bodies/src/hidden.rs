@@ -135,6 +135,11 @@ impl Floors {
         });
     }
 
+    /// Which ways they hold it.
+    pub fn normals(&self) -> impl Iterator<Item = DVec3> {
+        self.sides.iter().map(|side| side.normal.into())
+    }
+
     /// Whether one of them hides what the body would meet at `point` of something that has these
     /// corners, rounded by `radius`. `normal` is out of that something, and `end` is where that point of
     /// the body gets to if nothing stops it.
