@@ -554,6 +554,12 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 ---
 
+### Code that follows others
+
+`domains/render/path-tracer/src/tree.rs` and `tree_build.rs`, our own tree for tracing rays, are written in Rust and follow in some places [Embree](https://github.com/RenderKit/embree), 4.4, Apache-2.0 (section 5), Copyright 2009-2021 Intel Corporation. The files say in which.
+
+---
+
 ## 2. Native C/C++ SDK & Runtime Dependencies (`shared/native/`)
 
 All native C/C++ dependencies follow ADR 0003 Option B2 / ADR 0005 (**zero GPL linkage**: permissive static/header/dynamic or unmodified dynamic LGPL only; license files staged in `shared/native/`).

@@ -25,4 +25,8 @@ pub mod sss;
 pub mod studio;
 pub mod studio_bvh;
 pub mod texture;
+pub mod tree;
+pub mod tree_accel;
+mod tree_build;
 pub mod usd_rt;
+mod wide;

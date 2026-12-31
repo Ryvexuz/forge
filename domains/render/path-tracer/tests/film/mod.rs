@@ -5,9 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use foundation::rng::Rng;
-use gpu::compute_rt::{
-    GpuRtMaterial, MAT_EMISSIVE, RtCamera, RtEnvironment, RtInstance, RtScene,
-};
+use gpu::compute_rt::{GpuRtMaterial, MAT_EMISSIVE, RtCamera, RtEnvironment, RtInstance, RtScene};
 use path_tracer::embree_rt::{CpuRtAccel, resolve_hit_triangle};
 use path_tracer::hair::CompactHairSegment;
 use scene::gltf::{GlbDocument, import_gltf_file};
@@ -27,7 +25,11 @@ pub fn dot(a: V, b: V) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 pub fn cross(a: V, b: V) -> V {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
 }
 pub fn unit(a: V) -> V {
     times(a, 1.0 / dot(a, a).sqrt().max(1e-30))
@@ -51,7 +53,7 @@ pub struct Shot {
     pub lamp: Option<V>,
 }
 
-fn paint(color: V, roughness: f32) -> GpuRtMaterial {
+pub fn paint(color: V, roughness: f32) -> GpuRtMaterial {
     GpuRtMaterial {
         base_color: color,
         roughness,
@@ -60,7 +62,7 @@ fn paint(color: V, roughness: f32) -> GpuRtMaterial {
     }
 }
 
-fn daylight() -> RtEnvironment {
+pub fn daylight() -> RtEnvironment {
     RtEnvironment {
         enabled: true,
         sun_enabled: true,
@@ -70,7 +72,10 @@ fn daylight() -> RtEnvironment {
 
 /// Where models that are not in Git lie on this computer.
 fn models() -> Vec<PathBuf> {
-    let mut places: Vec<PathBuf> = std::env::var_os("FORGE_FILM_MODELS").into_iter().map(PathBuf::from).collect();
+    let mut places: Vec<PathBuf> = std::env::var_os("FORGE_FILM_MODELS")
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
         places.push(home.join(".local/share/broadsword-sdk/khronos-fidelity/Models"));
     }
@@ -81,7 +86,10 @@ fn models() -> Vec<PathBuf> {
 }
 
 pub fn model(name: &str) -> Option<PathBuf> {
-    models().into_iter().map(|at| at.join(name)).find(|at| at.is_file())
+    models()
+        .into_iter()
+        .map(|at| at.join(name))
+        .find(|at| at.is_file())
 }
 
 pub fn load(path: &Path) -> GlbDocument {
@@ -103,11 +111,16 @@ pub fn add_model(scene: &mut RtScene, model: &GlbDocument, mut place: impl FnMut
     let first = scene.materials.len() as u32;
     for m in &model.materials {
         let c = m.base_color_factor;
-        scene.add_material(paint([c[0] * 0.7, c[1] * 0.7, c[2] * 0.7], m.roughness_factor.max(0.3)));
+        scene.add_material(paint(
+            [c[0] * 0.7, c[1] * 0.7, c[2] * 0.7],
+            m.roughness_factor.max(0.3),
+        ));
     }
     let bare = scene.add_material(paint([0.7; 3], 0.6));
     for (node, shown) in model.nodes.iter().zip(&model.shown) {
-        let Some(mesh) = node.mesh.filter(|_| *shown) else { continue };
+        let Some(mesh) = node.mesh.filter(|_| *shown) else {
+            continue;
+        };
         let m = &node.world_matrix;
         for part in &model.meshes[mesh].primitives {
             let corners: Vec<V> = part
@@ -119,7 +132,9 @@ pub fn add_model(scene: &mut RtScene, model: &GlbDocument, mut place: impl FnMut
                     let world: V = if node.skin.is_some() {
                         p.map(|v| v as f32)
                     } else {
-                        std::array::from_fn(|r| (m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]) as f32)
+                        std::array::from_fn(|r| {
+                            (m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]) as f32
+                        })
                     };
                     place(world)
                 })
@@ -154,7 +169,13 @@ pub fn room() -> Shot {
     s.add_quad([w, 0.0, d], [-w, 0.0, d], [-w, h, d], [w, h, d], wall);
     s.add_quad([-w, 0.0, d], [-w, 0.0, -d], [-w, h, -d], [-w, h, d], wall);
     s.add_quad([w, 0.0, -d], [w, 0.0, d], [w, h, d], [w, h, -d], wall);
-    s.add_quad([-0.5, h - 0.02, -0.5], [0.5, h - 0.02, -0.5], [0.5, h - 0.02, 0.5], [-0.5, h - 0.02, 0.5], lamp);
+    s.add_quad(
+        [-0.5, h - 0.02, -0.5],
+        [0.5, h - 0.02, -0.5],
+        [0.5, h - 0.02, 0.5],
+        [-0.5, h - 0.02, 0.5],
+        lamp,
+    );
     // A table with things on it, chairs, shelves full of books, and cushions.
     s.add_box([-0.9, 0.70, -0.6], [0.9, 0.75, 0.6], wood);
     for (x, z) in [(-0.8, -0.5), (0.8, -0.5), (-0.8, 0.5), (0.8, 0.5)] {
@@ -162,13 +183,27 @@ pub fn room() -> Shot {
     }
     for i in 0..12 {
         let turn = i as f32 * 0.55;
-        s.add_uv_sphere([0.7 * turn.cos(), 0.80, 0.4 * turn.sin()], 0.05, 48, 64, cloth);
+        s.add_uv_sphere(
+            [0.7 * turn.cos(), 0.80, 0.4 * turn.sin()],
+            0.05,
+            48,
+            64,
+            cloth,
+        );
     }
     for side in [-1.4_f32, 1.4] {
         s.add_box([side - 0.25, 0.42, -0.25], [side + 0.25, 0.47, 0.25], wood);
-        s.add_box([side + side.signum() * 0.2, 0.47, -0.25], [side + side.signum() * 0.25 + 0.03, 1.0, 0.25], wood);
+        s.add_box(
+            [side + side.signum() * 0.2, 0.47, -0.25],
+            [side + side.signum() * 0.25 + 0.03, 1.0, 0.25],
+            wood,
+        );
         for (x, z) in [(-0.22, -0.22), (0.22, -0.22), (-0.22, 0.22), (0.22, 0.22)] {
-            s.add_box([side + x - 0.02, 0.0, z - 0.02], [side + x + 0.02, 0.42, z + 0.02], wood);
+            s.add_box(
+                [side + x - 0.02, 0.0, z - 0.02],
+                [side + x + 0.02, 0.42, z + 0.02],
+                wood,
+            );
         }
         s.add_uv_sphere([side, 0.52, 0.0], 0.18, 96, 128, cloth);
     }
@@ -180,14 +215,25 @@ pub fn room() -> Shot {
         while z < 1.15 {
             let thick = rng.range_f32(0.015, 0.05);
             let high = rng.range_f32(0.2, 0.36);
-            s.add_box([-w + 0.05, y, z], [-w + rng.range_f32(0.2, 0.28), y + high, z + thick], if rng.next_u64() & 1 == 0 { cloth } else { wall });
+            s.add_box(
+                [-w + 0.05, y, z],
+                [-w + rng.range_f32(0.2, 0.28), y + high, z + thick],
+                if rng.next_u64() & 1 == 0 { cloth } else { wall },
+            );
             z += thick + 0.002;
         }
     }
     Shot {
         name: "room",
         scene: s,
-        camera: RtCamera::look_at([2.4, 1.6, 3.4], [-0.6, 0.8, -0.8], [0.0, 1.0, 0.0], 1.0, 0.0, 3.0),
+        camera: RtCamera::look_at(
+            [2.4, 1.6, 3.4],
+            [-0.6, 0.8, -0.8],
+            [0.0, 1.0, 0.0],
+            1.0,
+            0.0,
+            3.0,
+        ),
         env: RtEnvironment::default(),
         lamp: Some([0.0, 2.66, 0.0]),
     }
@@ -200,8 +246,18 @@ pub fn hall() -> Option<Shot> {
     Some(Shot {
         name: "hall",
         scene: s,
-        camera: RtCamera::look_at([-8.0, 1.8, 0.4], [2.0, 2.6, -0.6], [0.0, 1.0, 0.0], 1.1, 0.0, 3.0),
-        env: RtEnvironment { sun_dir: unit([0.15, 1.0, 0.1]), ..daylight() },
+        camera: RtCamera::look_at(
+            [-8.0, 1.8, 0.4],
+            [2.0, 2.6, -0.6],
+            [0.0, 1.0, 0.0],
+            1.1,
+            0.0,
+            3.0,
+        ),
+        env: RtEnvironment {
+            sun_dir: unit([0.15, 1.0, 0.1]),
+            ..daylight()
+        },
         lamp: None,
     })
 }
@@ -209,11 +265,22 @@ pub fn hall() -> Option<Shot> {
 /// A street with 2.8 million triangles.
 pub fn street() -> Option<Shot> {
     let mut s = RtScene::new();
-    add_model(&mut s, &load(&model("bistro/scene/BistroExterior.gltf")?), |p| p);
+    add_model(
+        &mut s,
+        &load(&model("bistro/scene/BistroExterior.gltf")?),
+        |p| p,
+    );
     Some(Shot {
         name: "street",
         scene: s,
-        camera: RtCamera::look_at([-18.0, 3.0, -1.0], [0.0, 3.5, 2.0], [0.0, 1.0, 0.0], 1.0, 0.0, 3.0),
+        camera: RtCamera::look_at(
+            [-18.0, 3.0, -1.0],
+            [0.0, 3.5, 2.0],
+            [0.0, 1.0, 0.0],
+            1.0,
+            0.0,
+            3.0,
+        ),
         env: daylight(),
         lamp: None,
     })
@@ -223,7 +290,11 @@ pub fn street() -> Option<Shot> {
 pub fn copies() -> Option<Shot> {
     let mut s = RtScene::new();
     let mut one = RtScene::new();
-    add_model(&mut one, &load(&model("DamagedHelmet/glTF/DamagedHelmet.gltf")?), |p| p);
+    add_model(
+        &mut one,
+        &load(&model("DamagedHelmet/glTF-Binary/DamagedHelmet.glb")?),
+        |p| p,
+    );
     s.materials = one.materials.clone();
     s.add_prototype(&one.triangles);
     let mut rng = Rng::from_seed(9);
@@ -231,13 +302,22 @@ pub fn copies() -> Option<Shot> {
     for i in 0..20_000 {
         let (x, z) = ((i % 200) as f32 - 100.0, (i / 200) as f32 * 2.0 - 100.0);
         let (x, z) = (x + rng.range_f32(-0.4, 0.4), z + rng.range_f32(-0.8, 0.8));
-        let (turn, size) = (rng.range_f32(0.0, 6.28), rng.range_f32(0.3, 0.7));
+        let (turn, size) = (rng.range_f32(0.0, std::f32::consts::TAU), rng.range_f32(0.3, 0.7));
         let (sin, cos) = (turn.sin() * size, turn.cos() * size);
         let mut copy = RtInstance::identity(0);
         copy.transform = [
-            cos, 0.0, sin, x, //
-            0.0, size, 0.0, height(x, z) + size * 0.8, //
-            -sin, 0.0, cos, z,
+            cos,
+            0.0,
+            sin,
+            x, //
+            0.0,
+            size,
+            0.0,
+            height(x, z) + size * 0.8, //
+            -sin,
+            0.0,
+            cos,
+            z,
         ];
         s.add_instance(copy);
     }
@@ -245,13 +325,26 @@ pub fn copies() -> Option<Shot> {
     let at = |x: i32, z: i32| [x as f32, height(x as f32, z as f32), z as f32];
     for z in (-110..110).step_by(2) {
         for x in (-110..110).step_by(2) {
-            s.add_quad(at(x, z + 2), at(x + 2, z + 2), at(x + 2, z), at(x, z), ground);
+            s.add_quad(
+                at(x, z + 2),
+                at(x + 2, z + 2),
+                at(x + 2, z),
+                at(x, z),
+                ground,
+            );
         }
     }
     Some(Shot {
         name: "copies",
         scene: s,
-        camera: RtCamera::look_at([0.0, 9.0, 80.0], [0.0, 1.0, 30.0], [0.0, 1.0, 0.0], 0.9, 0.0, 3.0),
+        camera: RtCamera::look_at(
+            [0.0, 9.0, 80.0],
+            [0.0, 1.0, 30.0],
+            [0.0, 1.0, 0.0],
+            0.9,
+            0.0,
+            3.0,
+        ),
         env: daylight(),
         lamp: None,
     })
@@ -266,7 +359,10 @@ pub fn slivers() -> Shot {
     for _ in 0..60_000 {
         let from = at(&mut rng, 5.0);
         let long = times(any_direction(&mut rng), rng.range_f32(0.5, 8.0));
-        let wide = times(unit(cross(long, any_direction(&mut rng))), rng.range_f32(0.0002, 0.006));
+        let wide = times(
+            unit(cross(long, any_direction(&mut rng))),
+            rng.range_f32(0.0002, 0.006),
+        );
         s.add_triangle(from, add(from, long), add(from, wide), steel);
     }
     // Round plates cut into thin slices that all meet in the middle.
@@ -276,7 +372,10 @@ pub fn slivers() -> Shot {
         let z = cross(up, x);
         let rim = |i: usize| {
             let turn = i as f32 / 4000.0 * std::f32::consts::TAU;
-            add(middle, add(times(x, 1.5 * turn.cos()), times(z, 1.5 * turn.sin())))
+            add(
+                middle,
+                add(times(x, 1.5 * turn.cos()), times(z, 1.5 * turn.sin())),
+            )
         };
         for i in 0..4000 {
             s.add_triangle(middle, rim(i), rim((i + 1) % 4000), steel);
@@ -302,7 +401,11 @@ pub fn bending(time: f32) -> Option<Shot> {
             let p = [p[0], p[2], -p[1]];
             let turn = (p[1] - 0.9).max(0.0) * (time * 2.0 + i as f32).sin();
             let (sin, cos) = turn.sin_cos();
-            [x + p[0] * cos + p[2] * sin, p[1], z - p[0] * sin + p[2] * cos]
+            [
+                x + p[0] * cos + p[2] * sin,
+                p[1],
+                z - p[0] * sin + p[2] * cos,
+            ]
         });
     }
     let cloth = s.add_material(paint([0.6, 0.15, 0.12], 0.9));
@@ -313,15 +416,34 @@ pub fn bending(time: f32) -> Option<Shot> {
     };
     for j in 0..200 {
         for i in 0..500 {
-            s.add_quad(at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1), cloth);
+            s.add_quad(
+                at(i, j),
+                at(i + 1, j),
+                at(i + 1, j + 1),
+                at(i, j + 1),
+                cloth,
+            );
         }
     }
     let floor = s.add_material(paint([0.5; 3], 0.6));
-    s.add_quad([-6.0, 0.0, 6.0], [6.0, 0.0, 6.0], [6.0, 0.0, -6.0], [-6.0, 0.0, -6.0], floor);
+    s.add_quad(
+        [-6.0, 0.0, 6.0],
+        [6.0, 0.0, 6.0],
+        [6.0, 0.0, -6.0],
+        [-6.0, 0.0, -6.0],
+        floor,
+    );
     Some(Shot {
         name: "bending",
         scene: s,
-        camera: RtCamera::look_at([0.6, 1.5, 4.0], [0.0, 1.1, 0.0], [0.0, 1.0, 0.0], 0.9, 0.0, 3.0),
+        camera: RtCamera::look_at(
+            [0.6, 1.5, 4.0],
+            [0.0, 1.1, 0.0],
+            [0.0, 1.0, 0.0],
+            0.9,
+            0.0,
+            3.0,
+        ),
         env: daylight(),
         lamp: None,
     })
@@ -342,7 +464,7 @@ pub fn hair(strands: usize) -> Vec<CompactHairSegment> {
         };
         let mut p = add(middle, times(root, 0.10));
         let mut go = add(times(root, 0.012), times(any_direction(&mut rng), 0.004));
-        let curl = rng.range_f32(0.0, 6.28);
+        let curl = rng.range_f32(0.0, std::f32::consts::TAU);
         for i in 0..16 {
             go = add(times(go, 0.86), [0.0, -0.0028, 0.0]);
             let turn = curl + i as f32 * 0.9;
@@ -389,10 +511,18 @@ pub fn camera_rays(camera: &RtCamera, wide: u32, high: u32) -> Vec<TestRay> {
     let mut rays = Vec::with_capacity((wide * high) as usize);
     for y in 0..high {
         for x in 0..wide {
-            let sx = ((x as f32 + 0.37) / wide as f32 * 2.0 - 1.0) * half * wide as f32 / high as f32;
+            let sx =
+                ((x as f32 + 0.37) / wide as f32 * 2.0 - 1.0) * half * wide as f32 / high as f32;
             let sy = (1.0 - (y as f32 + 0.59) / high as f32 * 2.0) * half;
-            let dir = unit(add(camera.forward, add(times(camera.right, sx), times(camera.up, sy))));
-            rays.push(TestRay { from: camera.origin, dir, most: 1e20 });
+            let dir = unit(add(
+                camera.forward,
+                add(times(camera.right, sx), times(camera.up, sy)),
+            ));
+            rays.push(TestRay {
+                from: camera.origin,
+                dir,
+                most: 1e20,
+            });
         }
     }
     rays
@@ -406,7 +536,9 @@ pub fn picture_rays(shot: &Shot, accel: &dyn CpuRtAccel, wide: u32, high: u32) -
     for &ray in &first {
         let mut ray = ray;
         for _ in 0..2 {
-            let Some(hit) = accel.intersect_closest(ray.from, ray.dir, 1e-5, ray.most) else { break };
+            let Some(hit) = accel.intersect_closest(ray.from, ray.dir, 1e-5, ray.most) else {
+                break;
+            };
             let (tri, _) = resolve_hit_triangle(&shot.scene, accel, hit);
             let mut n = unit(cross(tri.e1, tri.e2));
             if dot(n, ray.dir) > 0.0 {
@@ -415,19 +547,33 @@ pub fn picture_rays(shot: &Shot, accel: &dyn CpuRtAccel, wide: u32, high: u32) -
             let from = add(add(ray.from, times(ray.dir, hit.t)), times(n, 1e-4));
             let (dir, most) = match shot.lamp {
                 Some(lamp) => {
-                    let to = add(lamp, [rng.range_f32(-0.5, 0.5), 0.0, rng.range_f32(-0.5, 0.5)]);
+                    let to = add(
+                        lamp,
+                        [rng.range_f32(-0.5, 0.5), 0.0, rng.range_f32(-0.5, 0.5)],
+                    );
                     let way = sub(to, from);
                     (unit(way), dot(way, way).sqrt() * 0.999)
                 }
-                None => (unit(add(shot.env.sun_dir, times(any_direction(&mut rng), 0.04))), 1e20),
+                None => (
+                    unit(add(shot.env.sun_dir, times(any_direction(&mut rng), 0.04))),
+                    1e20,
+                ),
             };
             if dot(dir, n) > 0.0 {
                 shadow.push(TestRay { from, dir, most });
             }
             let dir = unit(add(n, times(any_direction(&mut rng), 0.999)));
-            ray = TestRay { from, dir, most: 1e20 };
+            ray = TestRay {
+                from,
+                dir,
+                most: 1e20,
+            };
             scattered.push(ray);
         }
     }
-    Rays { first, shadow, scattered }
+    Rays {
+        first,
+        shadow,
+        scattered,
+    }
 }

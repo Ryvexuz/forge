@@ -26,6 +26,9 @@ picture-blocks = { path = "../../../platform/picture-blocks" }
 scene = { path = "../../../core/scene" }
 threads = { path = "../../../core/threads" }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 
 [lints]
