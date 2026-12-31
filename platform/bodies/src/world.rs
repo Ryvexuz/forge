@@ -8,6 +8,7 @@ mod change;
 mod check;
 mod contacts;
 mod joints;
+mod passing;
 mod sleep;
 mod step;
 #[cfg(test)]
@@ -29,6 +30,7 @@ use crate::math::{Aabb, Mat3, Pose, Quat, Vec3};
 use crate::query::Space;
 use crate::shape::{Mass, Shape, ShapeError};
 use crate::tuning;
+use passing::Passing;
 
 pub use joints::{JointId, NewJoint};
 pub use step::Times;
@@ -220,6 +222,7 @@ pub struct World {
     went: Vec<BodyId>,
     /// Bodies that get up, while [`World::rouse`] is at it.
     rising: Vec<u32>,
+    passing: Passing,
     /// Joints that gave way in this step, with the force and torque that they held.
     broken: Vec<(u32, f32, f32)>,
     /// How long the last step was.
@@ -259,6 +262,7 @@ impl World {
             going: Vec::new(),
             went: Vec::new(),
             rising: Vec::new(),
+            passing: Passing::default(),
             broken: Vec::new(),
             dt: 0.0,
             times: Times::default(),

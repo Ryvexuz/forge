@@ -13,6 +13,7 @@ impl World {
         self.check_bodies();
         self.check_contacts();
         self.check_joints();
+        self.check_passing();
         self.islands.check(&self.bodies, self.config.rest_alone);
         for (_, island) in self.islands.iter() {
             // Whatever touches is in one island, whether it still holds together or not.
@@ -108,6 +109,7 @@ impl World {
                 continue;
             }
             assert!(self.broad.tied(one.colliders), "it would be found again");
+            assert!(!self.passing.has(one.bodies[0], one.bodies[1]));
             tied += 1;
             for side in 0..2 {
                 let owner = &self.bodies[one.bodies[side] as usize];

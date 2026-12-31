@@ -1,6 +1,6 @@
 //! Contacts: from two boxes that overlap to bodies that hold each other, and back.
 
-use super::joints::held_apart;
+use super::joints::apart;
 use super::*;
 use crate::contact::flag;
 use crate::events::{Blow, Pair};
@@ -102,10 +102,10 @@ impl World {
     /// Makes contacts for the pairs that are new. Looks at boxes only.
     pub(super) fn find_pairs(&mut self, team: &mut Team) {
         let (colliders, bodies) = (&self.colliders, &self.bodies);
-        let joints = &self.joints;
+        let (joints, passing) = (&self.joints, &self.passing);
         let pairs = self.broad.pairs(team, |a, b| {
             let owners = [a, b].map(|c| colliders[c as usize].body);
-            wanted(a, b, colliders, bodies) && !held_apart(owners[0], owners[1], bodies, joints)
+            wanted(a, b, colliders, bodies) && !apart(owners[0], owners[1], bodies, joints, passing)
         });
         let pairs = pairs.len();
         for i in 0..pairs {

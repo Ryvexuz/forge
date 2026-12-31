@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use super::contacts::{NEWS, Seen, near, roused};
-use super::joints::held_apart;
+use super::joints::apart;
 use super::*;
 use crate::axle::Axle;
 use crate::contact::flag as contact;
@@ -332,7 +332,7 @@ impl World {
         if scratch.fast.is_empty() {
             return false;
         }
-        let (colliders, joints) = (&self.colliders, &self.joints);
+        let (colliders, joints, passing) = (&self.colliders, &self.joints, &self.passing);
         let stopping = Stopping {
             team,
             step,
@@ -345,7 +345,7 @@ impl World {
         };
         let keep = |bodies: &[Body], a: u32, b: u32| {
             let [a, b] = [a, b].map(|c| colliders[c as usize].body);
-            !held_apart(a, b, bodies, joints)
+            !apart(a, b, bodies, joints, passing)
         };
         let stops = stop_fast(stopping, keep, &mut scratch.sweep);
         let any = !stops.is_empty();
