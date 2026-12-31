@@ -138,7 +138,7 @@ impl World {
     }
 
     fn advance(&mut self, dt: f32, team: &mut Team) {
-        let step = Step::new(dt, self.config.substeps, self.config.gravity);
+        let step = self.told(dt);
         self.dt = dt;
         let mut scratch = std::mem::take(&mut self.scratch);
         let mut clock = Clock(Instant::now());

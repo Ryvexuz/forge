@@ -121,7 +121,7 @@ impl World {
         if self.dt == 0.0 {
             return self.joint(id).map(|_| (Vec3::ZERO, Vec3::ZERO));
         }
-        let step = Step::new(self.dt, self.config.substeps, self.config.gravity);
+        let step = self.told(self.dt);
         self.joint(id).map(|joint| joint.load(&step))
     }
 

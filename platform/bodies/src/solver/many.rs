@@ -10,7 +10,7 @@ use crate::body::{Body, State, flag};
 use crate::math::Vec3;
 use crate::simd::{Wide, Wide3, on_widest};
 use crate::step::Step;
-use crate::tuning::{FAR_TURN, MOST_SPEED};
+use crate::tuning::FAR_TURN;
 
 /// How a body lay and how hard it is to turn when the step began, for those that tumble.
 #[derive(Debug, Clone, Copy, Default)]
@@ -280,7 +280,7 @@ fn advance_wide<W: Wide>(
 ) -> bool {
     let (h, half) = (W::all(step.h), W::all(0.5));
     let spins = most_spins(step);
-    let most = [MOST_SPEED, spins[0].min(spins[1])].map(|v| W::all(v * v));
+    let most = [step.most_speed, spins[0].min(spins[1])].map(|v| W::all(v * v));
     let far = W::all(FAR_TURN * FAR_TURN);
     let mut turn_far = 0;
     let all = states.chunks_mut(LANES).zip(before.chunks_mut(LANES));

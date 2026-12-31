@@ -502,6 +502,81 @@ fn what_is_fast_does_not_go_through_a_wall() {
     );
 }
 
+/// The same world with and without it, since a game may want both.
+#[test]
+fn whether_what_is_fast_is_stopped_can_be_changed() {
+    let mut world = world();
+    thin_wall(&mut world, Kind::Static);
+    for sweep in [false, true, false] {
+        world.set_sweep(sweep);
+        let farthest = thrown(&mut world, ball(0.05), false).0;
+        assert_eq!(farthest < 0.0, sweep, "{sweep}: got to {farthest}");
+    }
+}
+
+#[test]
+fn a_world_says_how_fast_things_may_be() {
+    let far = |most_speed, speed| {
+        let config = Config {
+            most_speed,
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        };
+        let mut world = World::new(config).expect("a world");
+        let start = NewBody {
+            velocity: v(speed, 0.0, 0.0),
+            ..dynamic(at(0.0, 0.0, 0.0))
+        };
+        // Alone, and as one of more than eight, which are moved together.
+        let (id, _) = add(&mut world, &start, ball(0.05));
+        for i in 1..12 {
+            let start = NewBody {
+                pose: at(0.0, 0.0, 3.0 * i as f32),
+                ..start.clone()
+            };
+            add(&mut world, &start, ball(0.05));
+        }
+        steps(&mut world, 60);
+        let all: Vec<f32> = (world.awake())
+            .map(|id| world.body(id).expect("a body").pose.at.x)
+            .collect();
+        assert_eq!(all.len(), 12);
+        let first = world.body(id).expect("a body").pose.at.x;
+        assert!(all.iter().all(|x| *x == first), "{all:?}");
+        first
+    };
+    for (most, speed, want) in [
+        (Config::default().most_speed, 3000.0, 400.0),
+        (10_000.0, 3000.0, 3000.0),
+        (10_000.0, 20_000.0, 10_000.0),
+        (5.0, 9.0, 5.0),
+    ] {
+        let went = far(most, speed);
+        assert!((went - want).abs() < 1e-3 * want, "{most}, {speed}: {went}");
+    }
+    // At three kilometres in a second a wall of a few centimetres still stops it.
+    let config = Config {
+        most_speed: 10_000.0,
+        ..Config::default()
+    };
+    let mut world = World::new(config).expect("a world");
+    thin_wall(&mut world, Kind::Static);
+    let mut fast = dynamic(at(-3.0, 2.0, 0.0));
+    fast.velocity = v(3000.0, 0.0, 0.0);
+    let (id, _) = add(&mut world, &fast, ball(0.05));
+    for _ in 0..20 {
+        steps(&mut world, 1);
+        assert!(world.body(id).expect("a body").pose.at.x < 0.0);
+    }
+    for wrong in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let config = Config {
+            most_speed: wrong,
+            ..Config::default()
+        };
+        assert!(World::new(config).is_err(), "{wrong}");
+    }
+}
+
 #[test]
 fn a_bullet_does_not_go_through_what_moves() {
     let hit = |bullet| {
