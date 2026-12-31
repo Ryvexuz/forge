@@ -1,6 +1,6 @@
 //! What rays of bounced light see of a model or a ground: few triangles, each in one colour.
 use super::super::glows::{self, Panels, Patch, Spot};
-use super::super::levels::Level;
+use super::super::levels::{AllVertices, BY, Level, in_light};
 use super::super::model::{
     Model, Picture, after, maps_of, moved, pack_direction, stretch, unpack_direction,
 };
@@ -235,6 +235,7 @@ impl Body {
     /// could fall on.
     pub(in super::super) fn of_model(
         model: &Model,
+        vertices: &AllVertices,
         indices: &[u32],
         levels: &[Level],
     ) -> Option<Self> {
@@ -244,7 +245,7 @@ impl Body {
         }
         // Light meets both sides of a leaf, as if there were a triangle for each.
         let sides = |part: &super::super::model::Part| 1 + usize::from(part.geometry.twins);
-        let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1);
+        let most = (STRAYS.0 * model.bounds().1).min(STRAYS.1) / in_light(BY, model);
         let count = |level: &Level| {
             let parts = level.parts.iter().zip(&model.parts);
             let parts = parts.map(|((_, count), part)| *count as usize * sides(part));
@@ -319,7 +320,7 @@ impl Body {
             });
             let lies = |info: &GlbTextureInfo, corners: [u32; 3]| {
                 corners.map(|i| {
-                    let uv = model.looks[i as usize].uv;
+                    let uv = vertices.looks[i as usize].uv;
                     let uv = if info.tex_coord == 1 {
                         [uv[2], uv[3]]
                     } else {
@@ -355,7 +356,7 @@ impl Body {
                 skins,
             } = heap(&mut limbs, hangs);
             for corners in own.as_chunks::<3>().0 {
-                let [a, b, c] = corners.map(|i| moved(place, model.positions[i as usize]));
+                let [a, b, c] = corners.map(|i| moved(place, vertices.positions[i as usize]));
                 let across = cross(sub(b, a), sub(c, a));
                 let area = dot(across, across);
                 if area.is_nan() || area <= 0.0 {
@@ -363,7 +364,7 @@ impl Body {
                 }
                 let texel = shown(maps[0], *corners).unwrap_or([1.0; 4]);
                 let painted: [Vec3; 3] = corners.map(|i| {
-                    let packed = model.looks[i as usize].color.to_le_bytes();
+                    let packed = vertices.looks[i as usize].color.to_le_bytes();
                     std::array::from_fn(|k| (f32::from(packed[k]) / 255.0).powi(2))
                 });
                 let factor = material.base_color_factor;
@@ -402,7 +403,7 @@ impl Body {
                 });
                 materials.push(part.material as u32);
                 let normals = corners.map(|i| {
-                    let normal = unpack_direction(model.frames[i as usize][0]);
+                    let normal = unpack_direction(vertices.frames[i as usize][0]);
                     unit(bent.map(|row| dot(row, normal)), [0.0; 3])
                 });
                 let flat = unit(across, [0.0; 3]);

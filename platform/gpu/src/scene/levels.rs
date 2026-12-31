@@ -4,8 +4,11 @@
 //! too. Each says how far it strays from the model at most. The renderer takes the simplest that
 //! strays by less than what [`super::Quality::models`] allows in the picture.
 use super::light::View;
-use super::model::{Geometry, Model, stretch, unpack_direction};
+use super::model::{Geometry, Model, PackedLook, pack_direction, stretch, unpack_direction};
+use super::renderer::unorm8x4;
+use adaptive_geom::tree::{Tree, Vertices};
 use adaptive_geom::{Bound, Piece, Pieces, Surface, welded};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ops::Range;
 
@@ -36,6 +39,22 @@ pub(super) const STEPS: [f32; 12] = [
 /// What bends may stray more than it did when the triangles were chosen.
 const BENDING: f32 = 1.5;
 
+/// Who makes them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum By {
+    Meshoptimizer,
+    /// Our own simplifier. What does not bend gets new vertices where those fit better.
+    Us,
+}
+
+/// So many times what our simplifier says a version strays is what the renderer takes it for. Pieces and versions made of
+/// them have some to spare already, as none may stray less than those it is made from. With this, the wood, the Foundry,
+/// the yard and the Bistro look as close to the full models as with those of meshoptimizer, for fewer triangles.
+const SHOWS: f32 = 2.0;
+
+/// Until ours is at least as good and as fast for everything.
+pub(super) const BY: By = By::Meshoptimizer;
+
 /// One simpler version.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Level {
@@ -45,6 +64,101 @@ pub(super) struct Level {
     pub count: usize,
     /// For each part of the model, its first index and how many it has.
     pub parts: Vec<(u32, u32)>,
+}
+
+/// Vertices that only simpler versions have. Their numbers follow those of the model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Added {
+    /// Which vertex of the model each comes from. All that is not here is as there.
+    pub was: Vec<u32>,
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<u32>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<u32>,
+}
+
+impl Added {
+    /// Adds those of a geometry, and says what number the first has.
+    fn add(&mut self, model: &Model, shape: &Geometry, new: Vertices) -> u32 {
+        let first = (model.positions.len() + self.was.len()) as u32;
+        self.was
+            .extend(new.was.iter().map(|i| i + shape.first_vertex));
+        self.positions.extend(new.positions);
+        self.normals
+            .extend(new.normals.iter().map(|n| pack_direction(*n)));
+        self.uvs.extend(new.uvs);
+        if new.colors.is_empty() {
+            let own = &model.looks[shape.first_vertex as usize..];
+            (self.colors).extend(new.was.iter().map(|i| own[*i as usize].color));
+        } else {
+            self.colors.extend(new.colors.into_iter().map(unorm8x4));
+        }
+        first
+    }
+
+    /// Forgets those that none of these indices has. `own` is how many vertices the model has.
+    fn trim(&mut self, own: usize, indices: &mut [u32]) {
+        let mut number = vec![u32::MAX; self.was.len()];
+        for i in indices.iter().filter(|i| **i as usize >= own) {
+            number[*i as usize - own] = 0;
+        }
+        let used: Vec<usize> = (0..number.len()).filter(|i| number[*i] == 0).collect();
+        for (new, i) in (own as u32..).zip(&used) {
+            number[*i] = new;
+        }
+        for i in indices.iter_mut().filter(|i| **i as usize >= own) {
+            *i = number[*i as usize - own];
+        }
+        *self = Self {
+            was: used.iter().map(|i| self.was[*i]).collect(),
+            positions: used.iter().map(|i| self.positions[*i]).collect(),
+            normals: used.iter().map(|i| self.normals[*i]).collect(),
+            uvs: used.iter().map(|i| self.uvs[*i]).collect(),
+            colors: used.iter().map(|i| self.colors[*i]).collect(),
+        };
+    }
+}
+
+/// The vertices of a model and those that its simpler versions have of their own.
+pub(super) struct AllVertices<'a> {
+    pub positions: Cow<'a, [[f32; 3]]>,
+    pub frames: Cow<'a, [[u32; 2]]>,
+    pub looks: Cow<'a, [PackedLook]>,
+}
+
+impl<'a> AllVertices<'a> {
+    pub(super) fn of(model: &'a Model, added: &Added) -> Self {
+        let mut out = Self {
+            positions: Cow::Borrowed(&model.positions),
+            frames: Cow::Borrowed(&model.frames),
+            looks: Cow::Borrowed(&model.looks),
+        };
+        if !added.was.is_empty() {
+            let was = || added.was.iter().map(|i| *i as usize);
+            out.positions.to_mut().extend(&added.positions);
+            let normals = was().zip(&added.normals);
+            (out.frames.to_mut()).extend(normals.map(|(i, normal)| [*normal, model.frames[i][1]]));
+            let looks = was().zip(added.uvs.iter().zip(&added.colors));
+            let looks = looks.map(|(i, ([u, v], color))| {
+                let look = model.looks[i];
+                PackedLook {
+                    color: *color,
+                    uv: [*u, *v, look.uv[2], look.uv[3]],
+                }
+            });
+            out.looks.to_mut().extend(looks);
+        }
+        out
+    }
+}
+
+/// All that is made of a model.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct Simpler {
+    pub levels: Vec<Level>,
+    /// Large models come in pieces too.
+    pub cut: Option<Cut>,
+    pub added: Added,
 }
 
 /// Where a picture is taken from, and how closely it is looked at.
@@ -192,6 +306,8 @@ struct Shapes<'a> {
     shared: Vec<bool>,
     normals: Vec<[f32; 3]>,
     uvs: Vec<[f32; 2]>,
+    /// For each of them, those of its vertices, or none if all are the same.
+    colors: Vec<Vec<[f32; 4]>>,
     /// For each of them, see [`moves`].
     moves: Vec<Vec<f32>>,
     /// Its own triangles.
@@ -211,6 +327,15 @@ impl<'a> Shapes<'a> {
             let own = model.indices[range].iter();
             own.map(|i| i - shape.first_vertex).collect()
         };
+        let colors = |(shape, _): &(&Geometry, f32)| {
+            let range = shape.first_vertex as usize..(shape.first_vertex + shape.vertices) as usize;
+            let own = &model.looks[range];
+            if own.iter().all(|look| look.color == own[0].color) {
+                return Vec::new();
+            }
+            let color = |look: &PackedLook| look.color.to_le_bytes().map(|v| f32::from(v) / 255.0);
+            own.iter().map(color).collect()
+        };
         let moves = |(shape, grown): &(&Geometry, f32)| {
             let astray = ASTRAY * radius / grown.max(1e-9);
             moves(model, shape, astray)
@@ -220,6 +345,7 @@ impl<'a> Shapes<'a> {
             positions,
             normals: frames.map(|[n, _]| unpack_direction(*n)).collect(),
             uvs: model.looks.iter().map(|l| [l.uv[0], l.uv[1]]).collect(),
+            colors: all.iter().map(colors).collect(),
             moves: all.iter().map(moves).collect(),
             indices: all.iter().map(own).collect(),
             all,
@@ -234,6 +360,7 @@ impl<'a> Shapes<'a> {
             positions: &self.positions[of.clone()],
             normals: &self.normals[of.clone()],
             uvs: &self.uvs[of.clone()],
+            colors: &self.colors[i],
             more: &self.moves[i],
             held: self.shared.get(of).unwrap_or(&[]),
         }
@@ -245,11 +372,13 @@ impl<'a> Shapes<'a> {
         self.all[i].0.radius < error || self.surface(i, &self.indices[i]).left(indices) >= LEFT
     }
 
-    /// Adds a version to the others, if it is worth it. Says whether simpler ones may be.
+    /// Adds a version to the others, if it is worth it. `news` are the numbers of the first vertex that each geometry has got
+    /// in addition. Says whether simpler ones may be.
     fn keep(
         &self,
         model: &Model,
         (error, version): (f32, &[Vec<u32>]),
+        news: &[u32],
         out: &mut Vec<Level>,
         indices: &mut Vec<u32>,
     ) -> bool {
@@ -263,9 +392,9 @@ impl<'a> Shapes<'a> {
             return true;
         }
         let mut places = Vec::new();
-        for ((shape, _), own) in self.all.iter().zip(version) {
+        for (((shape, _), own), new) in self.all.iter().zip(version).zip(news) {
             places.push((shape.first_index, (indices.len() as u32, own.len() as u32)));
-            indices.extend(own.iter().map(|i| i + shape.first_vertex));
+            indices.extend(own.iter().map(|i| numbered(shape, *new, *i)));
         }
         let place = |first: u32| {
             let at = places.binary_search_by_key(&first, |(first, _)| *first);
@@ -281,26 +410,55 @@ impl<'a> Shapes<'a> {
     }
 }
 
+/// The number in the model of a vertex of a geometry, if those that this has in addition begin at `new`.
+fn numbered(shape: &Geometry, new: u32, i: u32) -> u32 {
+    (i.checked_sub(shape.vertices)).map_or(i + shape.first_vertex, |i| i + new)
+}
+
 /// Whether a model can have any.
 pub(super) fn worthwhile(model: &Model) -> bool {
     let radius = model.bounds().1;
     !model.flat && model.indices.len() >= 3 * FEW && radius.is_finite() && radius > 0.0
 }
 
+/// Whether it is cut into pieces. What bends is not, for nobody knows how far a piece of it reaches.
+fn in_pieces(model: &Model) -> bool {
+    model.indices.len() >= 3 * LARGE && model.skin.is_empty() && model.deltas.is_empty()
+}
+
+/// So many times what a version is said to stray counts where light meets it. Those of our pieces are made for being
+/// looked at, and bounced light shows more of them than a picture does.
+pub(super) fn in_light(by: By, model: &Model) -> f32 {
+    if by == By::Us && in_pieces(model) {
+        SHOWS
+    } else {
+        1.0
+    }
+}
+
 /// Makes them, and adds their triangles after those of the model in `indices`. Large models come in
 /// pieces too. The triangles of the model itself may change places then.
-pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> (Vec<Level>, Option<Cut>) {
+pub(super) fn make(by: By, model: &Model, indices: &mut Vec<u32>) -> Simpler {
     let mut out: Vec<Level> = Vec::new();
     if !worthwhile(model) {
-        return (out, None);
+        return Simpler::default();
     }
     let radius = model.bounds().1;
     let shapes = Shapes::new(model, radius);
     let bends = !model.skin.is_empty() || !model.deltas.is_empty();
-    if model.indices.len() >= 3 * LARGE && !bends {
-        let cut = cut(model, radius, &shapes, &mut out, indices);
-        return (out, Some(cut));
+    if in_pieces(model) {
+        let mut added = Added::default();
+        let cut = cut(by, model, radius, &shapes, (&mut out, &mut added), indices);
+        return Simpler {
+            levels: out,
+            cut: Some(cut),
+            added,
+        };
     }
+    if by == By::Us {
+        return versions(model, radius, &shapes, indices);
+    }
+    let news = vec![0; shapes.all.len()];
     // Making each version from the model itself gives the best ones. From the one before it is faster.
     let chained = model.indices.len() > 3 * MANY;
     let mut last = shapes.indices.clone();
@@ -323,11 +481,60 @@ pub(super) fn make(model: &Model, indices: &mut Vec<u32>) -> (Vec<Level>, Option
         }
         before = error;
         let strays = error * if bends { BENDING } else { 1.0 };
-        if !shapes.keep(model, (strays, &last), &mut out, indices) {
+        if !shapes.keep(model, (strays, &last), &news, &mut out, indices) {
             break;
         }
     }
-    (out, None)
+    Simpler {
+        levels: out,
+        ..Simpler::default()
+    }
+}
+
+/// The simpler versions of a model that is not cut into pieces.
+fn versions(model: &Model, radius: f32, shapes: &Shapes, indices: &mut Vec<u32>) -> Simpler {
+    let bends = !model.skin.is_empty() || !model.deltas.is_empty();
+    let moving = !bends;
+    let made = threads::each(shapes.all.len(), |i| {
+        let grown = shapes.all[i].1;
+        if grown <= 0.0 {
+            return None;
+        }
+        let errors = STRAYS.map(|part| part * radius / grown / SHOWS);
+        (shapes.surface(i, &shapes.indices[i]))
+            .versions(moving, &errors)
+            .ok()
+    });
+    let mut added = Added::default();
+    let (mut all, mut news) = (Vec::new(), Vec::new());
+    for (made, (shape, _)) in made.into_iter().zip(&shapes.all) {
+        let made = made.unwrap_or_default();
+        all.push(made.all);
+        news.push(added.add(model, shape, made.new));
+    }
+    let mut levels = Vec::new();
+    let mut last = shapes.indices.clone();
+    for (k, part) in STRAYS.iter().enumerate() {
+        let error = part * radius;
+        for (i, (_, grown)) in shapes.all.iter().enumerate() {
+            if let Some(next) = all[i].get_mut(k)
+                && (moving || shapes.stands_for(i, next, error / grown))
+            {
+                last[i] = std::mem::take(next);
+            }
+        }
+        let strays = error * if bends { BENDING } else { 1.0 };
+        if !shapes.keep(model, (strays, &last), &news, &mut levels, indices) {
+            break;
+        }
+    }
+    // Most of the versions that are not worth it have some too.
+    added.trim(model.positions.len(), indices);
+    Simpler {
+        levels,
+        cut: None,
+        added,
+    }
 }
 
 /// A large model in pieces of several sizes.
@@ -368,33 +575,46 @@ fn standing<'a>(pieces: &'a Pieces, error: f32) -> impl Iterator<Item = &'a [u32
 
 /// Cuts it up. Its simpler versions are of the same pieces.
 fn cut(
+    by: By,
     model: &Model,
     radius: f32,
     shapes: &Shapes,
-    out: &mut Vec<Level>,
+    (out, added): (&mut Vec<Level>, &mut Added),
     indices: &mut Vec<u32>,
 ) -> Cut {
-    let cut = (0..shapes.all.len()).map(|i| shapes.surface(i, &shapes.indices[i]).pieces());
-    let cut: Vec<Pieces> = cut.collect();
+    let mut news = Vec::new();
+    let mut cut: Vec<Pieces> = Vec::new();
+    for (i, (shape, _)) in shapes.all.iter().enumerate() {
+        let surface = shapes.surface(i, &shapes.indices[i]);
+        let made = match by {
+            By::Meshoptimizer => Tree {
+                pieces: surface.pieces(),
+                ..Tree::default()
+            },
+            By::Us => surface.tree(true).unwrap_or_default(),
+        };
+        cut.push(made.pieces);
+        news.push(added.add(model, shape, made.new));
+    }
     let mut version = shapes.indices.clone();
     for part in STRAYS {
         let error = part * radius;
         for (i, (pieces, (_, grown))) in cut.iter().zip(&shapes.all).enumerate() {
             let own = error / grown.max(1e-9);
             let next: Vec<u32> = standing(pieces, own).flatten().copied().collect();
-            if shapes.stands_for(i, &next, own) {
+            if by == By::Us || shapes.stands_for(i, &next, own) {
                 version[i] = next;
             }
         }
-        if !shapes.keep(model, (error, &version), out, indices) {
+        if !shapes.keep(model, (error, &version), &news, out, indices) {
             break;
         }
     }
     let mut all = Vec::new();
     let mut ranges = HashMap::new();
-    for (pieces, (shape, _)) in cut.iter().zip(&shapes.all) {
+    for ((pieces, (shape, _)), new) in cut.iter().zip(&shapes.all).zip(&news) {
         let (finest, coarser) = pieces.indices.split_at(pieces.finest);
-        let moved = |i: &u32| i + shape.first_vertex;
+        let moved = |i: &u32| numbered(shape, *new, *i);
         // Those of the model itself are there already, in another order. What has no surface was left
         // out.
         let own = &mut indices[shape.first_index as usize..][..finest.len()];

@@ -7,6 +7,7 @@
 use super::cuts;
 use super::decoded::PictureFile;
 use super::graphs::OWN_MAPS;
+use super::levels::{Added, AllVertices, Simpler};
 use super::model::{FEW, Image, KINDS, Ktx2, Model, Part, Picture, maps_of};
 use super::models::{
     Bending, Bound, ENDS, Job, Look, STANDS, Shelved, feature, key_of, pack_finish, solids,
@@ -893,19 +894,12 @@ impl ModelLoader {
             skin.clone_from(&model.skin);
             skin.resize(model.positions.len(), [0; 8]);
         }
-        let positions = buffer(
-            "model positions",
-            cast_slice(&model.positions),
-            Usage::VERTEX | bent,
-        );
-        let frames = buffer(
-            "model frames",
-            cast_slice(&model.frames),
-            Usage::VERTEX | bent,
-        );
-        let looks = buffer("model looks", cast_slice(&model.looks), Usage::VERTEX);
         let mut triangles = model.indices.clone();
-        let (mut levels, mut cut) = cuts::make(self.kept.as_ref(), model, &mut triangles);
+        let Simpler {
+            mut levels,
+            mut cut,
+            mut added,
+        } = cuts::make(self.kept.as_ref(), model, &mut triangles);
         let limits = &self.ctx.limits;
         let size = size_of_val(&triangles[..]) as u64;
         if size > limits.max_buffer_size {
@@ -913,10 +907,24 @@ impl ModelLoader {
             levels.clear();
             cut = None;
             triangles.truncate(model.indices.len());
+            added = Added::default();
         } else if size > limits.max_storage_buffer_binding_size {
             cut = None;
         }
-        let traced = super::bounce::Body::of_model(model, &triangles, &levels).map(Arc::new);
+        let vertices = AllVertices::of(model, &added);
+        let positions = buffer(
+            "model positions",
+            cast_slice(&vertices.positions),
+            Usage::VERTEX | bent,
+        );
+        let frames = buffer(
+            "model frames",
+            cast_slice(&vertices.frames),
+            Usage::VERTEX | bent,
+        );
+        let looks = buffer("model looks", cast_slice(&vertices.looks), Usage::VERTEX);
+        let traced =
+            super::bounce::Body::of_model(model, &vertices, &triangles, &levels).map(Arc::new);
         let rods = super::figures::rods(model);
         let read = if cut.is_some() {
             Usage::STORAGE

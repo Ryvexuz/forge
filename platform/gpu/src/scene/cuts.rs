@@ -1,6 +1,6 @@
 //! The simpler versions of models as files, for making them takes long: 9 seconds of processor time
 //! for a street of 2.8 million triangles.
-use super::levels::{self, Cut, CutPart, Level, STEPS, STRAYS};
+use super::levels::{self, Added, BY, Cut, CutPart, Level, STEPS, STRAYS, Simpler};
 use super::model::Model;
 use adaptive_geom::{Bound, Piece};
 use bytemuck::cast_slice;
@@ -9,31 +9,27 @@ use std::ops::Range;
 use std::sync::Arc;
 
 /// Raise this when the same model gets other versions than before, or when the files change.
-const VERSION: u32 = 3;
+const VERSION: u32 = 5;
 /// Numbers for each piece.
 const PIECE: usize = 16;
 
 /// The same as [`levels::make`], from `store` if somebody made them before.
-pub(super) fn make(
-    store: Option<&Arc<Store>>,
-    model: &Model,
-    indices: &mut Vec<u32>,
-) -> (Vec<Level>, Option<Cut>) {
+pub(super) fn make(store: Option<&Arc<Store>>, model: &Model, indices: &mut Vec<u32>) -> Simpler {
     let Some(store) = store.filter(|_| levels::worthwhile(model)) else {
-        return levels::make(model, indices);
+        return levels::make(BY, model, indices);
     };
     let sum = sum_of(model);
     if let Some(found) = store.find(sum).and_then(|file| read(&file, model, indices)) {
         return found;
     }
-    let made = levels::make(model, indices);
+    let made = levels::make(BY, model, indices);
     store.write_down(sum, written(model, indices, &made));
     made
 }
 
 /// Of all that the versions depend on.
 fn sum_of(model: &Model) -> Sum {
-    let mut parts = vec![VERSION, u32::from(model.flat)];
+    let mut parts = vec![VERSION, BY as u32, u32::from(model.flat)];
     parts.extend(STRAYS.iter().chain(&STEPS).map(|v| v.to_bits()));
     for part in &model.parts {
         let shape = &part.geometry;
@@ -65,7 +61,8 @@ fn sum_of(model: &Model) -> Sum {
 
 /// All indices where the model is cut into pieces, for its own may have changed places, and
 /// otherwise those after its own.
-fn written(model: &Model, indices: &[u32], (levels, cut): &(Vec<Level>, Option<Cut>)) -> Vec<u8> {
+fn written(model: &Model, indices: &[u32], made: &Simpler) -> Vec<u8> {
+    let Simpler { levels, cut, added } = made;
     let new = &indices[if cut.is_some() {
         0
     } else {
@@ -94,6 +91,10 @@ fn written(model: &Model, indices: &[u32], (levels, cut): &(Vec<Level>, Option<C
             );
         }
     }
+    out.push(added.was.len() as u32);
+    out.extend(added.was.iter().chain(&added.normals).chain(&added.colors));
+    let reals = added.positions.as_flattened().iter();
+    out.extend(reals.chain(added.uvs.as_flattened()).map(|v| v.to_bits()));
     out.extend(new);
     out.iter().flat_map(|v| v.to_le_bytes()).collect()
 }
@@ -144,7 +145,7 @@ impl<'a> Numbers<'a> {
 }
 
 /// `None`, and no change to `indices`, if this does not belong to the model.
-fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<(Vec<Level>, Option<Cut>)> {
+fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<Simpler> {
     let (words, []) = file.as_chunks::<4>() else {
         return None;
     };
@@ -190,15 +191,29 @@ fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<(Vec<Level
             })
         }
     };
+    let more = from.one()?;
+    let mut list = |wide: usize| from.take(more.checked_mul(wide)?);
+    let [was, normals, colors] = [list(1)?, list(1)?, list(1)?].map(<[u32]>::to_vec);
+    let positions = list(3)?.as_chunks().0.iter();
+    let uvs = list(2)?.as_chunks().0.iter();
+    let added = Added {
+        was,
+        normals,
+        colors,
+        positions: positions.map(|p| p.map(f32::from_bits)).collect(),
+        uvs: uvs.map(|uv| uv.map(f32::from_bits)).collect(),
+    };
     let own = if cut.is_some() {
         0
     } else {
         model.indices.len()
     };
+    let vertices = model.positions.len();
     let all = own.checked_add(new)?;
     let within = |first: u32, count: u32| first as usize + count as usize <= all;
     let whole = from.0.len() == new
-        && (from.0.iter()).all(|index| (*index as usize) < model.positions.len())
+        && (added.was.iter()).all(|index| (*index as usize) < vertices)
+        && (from.0.iter()).all(|index| (*index as usize) < vertices + more)
         && (levels.iter()).all(|level| level.parts.iter().all(|(first, n)| within(*first, *n)))
         && cut.as_ref().is_none_or(|cut| {
             new >= model.indices.len()
@@ -216,11 +231,13 @@ fn read(file: &[u8], model: &Model, indices: &mut Vec<u32>) -> Option<(Vec<Level
     }
     indices.truncate(own);
     indices.extend(from.0);
-    Some((levels, cut))
+    Some(Simpler { levels, cut, added })
 }
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::levels::By;
+    use super::super::renderer::unorm8x4;
     use super::*;
     use scene::gltf::{GlbDocument, GlbMesh, GlbNode, GlbPlace, GlbPrimitive};
 
@@ -289,11 +306,26 @@ pub(super) mod tests {
     #[test]
     fn what_was_written_down_is_what_was_made() {
         // The second one is large enough for pieces.
-        for (squares, cut) in [(60, false), (130, true)] {
+        let sizes = [(60, false), (130, true)];
+        let all = [By::Meshoptimizer, By::Us].map(|by| sizes.map(|size| (by, size)));
+        for (by, (squares, cut)) in all.into_iter().flatten() {
             let model = waves(squares);
             let mut indices = model.indices.clone();
-            let made = levels::make(&model, &mut indices);
-            assert!(made.0.len() > 2 && made.1.is_some() == cut);
+            let made = levels::make(by, &model, &mut indices);
+            assert!(made.levels.len() > 2 && made.cut.is_some() == cut);
+            assert_eq!(made.added.was.is_empty(), by == By::Meshoptimizer);
+            // Every new vertex is there, looks like something, and has a triangle.
+            let all = levels::AllVertices::of(&model, &made.added);
+            let count = model.positions.len() + made.added.was.len();
+            assert_eq!(all.positions.len(), count);
+            assert_eq!((all.frames.len(), all.looks.len()), (count, count));
+            let used: std::collections::HashSet<u32> = indices.iter().copied().collect();
+            assert!((0..count as u32).all(|i| used.contains(&i)));
+            // They are where the sheet is, which goes from 0 to 1 and 0.1 up and down. Where few are left, one stands a
+            // little above the top of a wave to fit its slopes.
+            for [x, y, z] in &all.positions[model.positions.len()..] {
+                assert!((-0.03..1.03).contains(x) && (-0.03..1.03).contains(z) && y.abs() < 0.13);
+            }
             let file = written(&model, &indices, &made);
             let mut read_back = model.indices.clone();
             assert_eq!(read(&file, &model, &mut read_back), Some(made));
@@ -311,6 +343,40 @@ pub(super) mod tests {
             // Or one of another model.
             assert_eq!(read(&file, &waves(20), &mut fresh), None);
             assert_eq!(fresh, model.indices);
+        }
+    }
+
+    /// Many models have their shade in the colours of their vertices.
+    #[test]
+    fn simpler_versions_are_painted_as_the_model() {
+        // From dark on one side to bright on the other, one third of the way wide.
+        let shade = |x: f32| (x * 3.0 - 1.0).clamp(0.0, 1.0);
+        for squares in [60, 130] {
+            let mut model = waves(squares);
+            // Without waves nothing but the colours needs any triangles.
+            model.positions.iter_mut().for_each(|p| p[1] = 0.0);
+            for (look, [x, ..]) in model.looks.iter_mut().zip(&model.positions) {
+                look.color = unorm8x4([shade(*x), 1.0, 1.0, 1.0]);
+            }
+            for by in [By::Meshoptimizer, By::Us] {
+                let mut indices = model.indices.clone();
+                let made = levels::make(by, &model, &mut indices);
+                let all = levels::AllVertices::of(&model, &made.added);
+                let red = |i: u32| f32::from(all.looks[i as usize].color.to_le_bytes()[0]) / 255.0;
+                for level in made.levels.iter().take(3) {
+                    let (first, count) = level.parts[0];
+                    let own = &indices[first as usize..(first + count) as usize];
+                    let (mut wrong, mut whole) = (0.0, 0.0);
+                    for t in own.as_chunks::<3>().0 {
+                        let [a, b, c] = t.map(|i| all.positions[i as usize]);
+                        let area = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]);
+                        let mean = t.map(red).iter().sum::<f32>() / 3.0;
+                        wrong += (mean - shade((a[0] + b[0] + c[0]) / 3.0)).abs() * area.abs();
+                        whole += area.abs();
+                    }
+                    assert!(wrong < 0.02 * whole, "{by:?} {squares}: {}", wrong / whole);
+                }
+            }
         }
     }
 
@@ -348,7 +414,10 @@ pub(super) mod tests {
         let (files, missing) = store.wanted();
         assert_eq!((files.len(), missing), (1, 0));
         // Something else of that name with a right sum shows that the file is what counts.
-        let other = (vec![first.0.0[0].clone()], None);
+        let other = Simpler {
+            levels: vec![first.0.levels[0].clone()],
+            ..Simpler::default()
+        };
         store.write_down(sum_of(&model), written(&model, &first.1, &other));
         store.finish();
         assert_eq!(cut(&fresh()).0, other);
