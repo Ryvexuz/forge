@@ -20,7 +20,7 @@ use mediaio::denoise::{
 };
 use mediaio::{limits::DecodeLimits, png::decode_png_raw, visual_eval::srgb_to_linear};
 use path_tracer::bvh::{Bvh, Triangle};
-use path_tracer::cpu_rt::cpu_trace_with_accel;
+use path_tracer::cpu_rt::{cpu_trace_with_accel, rays_expected};
 use path_tracer::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
 use path_tracer::integrator::{RenderParams, render_candidate};
 use path_tracer::material::PbrMaterial;
@@ -257,8 +257,6 @@ impl CapabilityProvider for CpuRtProvider {
             env.enabled = true;
             env.sun_enabled = true;
         }
-        let accel = build_cpu_rt_accel(&rt_scene, requested)
-            .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
         let opts = RtRenderOptions {
             params: RtRenderParams {
                 width,
@@ -273,6 +271,8 @@ impl CapabilityProvider for CpuRtProvider {
             readback_display: true,
             ..RtRenderOptions::default()
         };
+        let accel = build_cpu_rt_accel(&rt_scene, requested, rays_expected(&opts.params))
+            .map_err(|e| AgentError::UnsupportedCapability(e.to_string()))?;
         let rt_out =
             cpu_trace_with_accel(&rt_scene, accel.as_ref(), &cam, &env, None, None, &opts)
                 .map_err(AgentError::ValidationFailed)?;
@@ -982,7 +982,7 @@ mod denoise_mode_tests {
         seed: u32,
     ) -> Vec<u8> {
         let (rt_scene, cam, env) = build_agent_rt_scene(session).expect("legacy scene");
-        let accel = build_cpu_rt_accel(&rt_scene, CpuRtBackend::BuiltinBvh).expect("StudioBvh");
+        let accel = build_cpu_rt_accel(&rt_scene, CpuRtBackend::BuiltinBvh, u64::MAX).expect("StudioBvh");
         let opts = RtRenderOptions {
             params: RtRenderParams {
                 width,

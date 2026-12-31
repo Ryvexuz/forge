@@ -1,5 +1,5 @@
 //! Dynamic C-ABI wrapper for Intel Embree v4.5.0 (`Apache-2.0`) via `foundation::dynlib::DynLib`
-//! and replaceable [`CpuRtAccel`] abstraction (`Embree4` vs built-in [`StudioBvh`]).
+//! and replaceable [`CpuRtAccel`] abstraction (`Embree4` or our own [`TreeAccel`]).
 
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
@@ -13,8 +13,8 @@ use foundation::native::{NativeError, NativeLib};
 use gpu::compute_rt::{GpuRtTriangle, INVALID_ID, RtInstance, RtScene};
 
 use crate::hair::CompactHairSegment;
-use crate::math::{Ray, Vec3};
-use crate::studio_bvh::{CompactTriangle, RichHitKind, StudioBvh, StudioBvhError};
+use crate::tree::Use;
+use crate::tree_accel::TreeAccel;
 
 /// Selectable CPU ray-tracing acceleration backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -24,7 +24,7 @@ pub enum CpuRtBackend {
     Auto,
     /// Require Intel Embree 4.5.0 (`embree4.dll` / `libembree4`).
     Embree4,
-    /// Use Broadsword's built-in Rust binned-SAH [`StudioBvh`].
+    /// Our own tree, [`TreeAccel`].
     BuiltinBvh,
 }
 
@@ -67,7 +67,6 @@ pub enum EmbreeError {
         vertex_index: u32,
         vertex_count: usize,
     },
-    BvhFallback(StudioBvhError),
 }
 
 impl fmt::Display for EmbreeError {
@@ -92,7 +91,6 @@ impl fmt::Display for EmbreeError {
                 f,
                 "invalid triangle index at tri {tri_index}: vertex index {vertex_index} >= vertex count {vertex_count}"
             ),
-            Self::BvhFallback(e) => write!(f, "StudioBvh build error: {e}"),
         }
     }
 }
@@ -981,7 +979,6 @@ pub trait CpuRtAccel: Send + Sync {
     fn blas_count(&self) -> u32;
     fn instance_count(&self) -> u32;
     fn triangle_count(&self) -> usize;
-    fn world_triangles(&self) -> Option<&[GpuRtTriangle]>;
     fn intersect_closest(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> Option<CpuRtHit>;
     fn occluded(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool;
 }
@@ -1117,10 +1114,6 @@ impl CpuRtAccel for Embree4Accel {
         self.triangle_count
     }
 
-    fn world_triangles(&self) -> Option<&[GpuRtTriangle]> {
-        None
-    }
-
     #[inline]
     fn intersect_closest(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> Option<CpuRtHit> {
         let hit = self.scene.intersect1(origin, dir, t_min, t_max)?;
@@ -1144,166 +1137,41 @@ impl CpuRtAccel for Embree4Accel {
     }
 }
 
-/// Built-in Rust binned-SAH [`StudioBvh`] backend implementing [`CpuRtAccel`].
-pub struct StudioBvhAccel {
-    bvh: StudioBvh,
-    world_tris: Vec<GpuRtTriangle>,
-    compact_to_world: Vec<u32>,
-    build_ms: f64,
-    triangle_count: usize,
-}
-
-impl StudioBvhAccel {
-    pub fn from_rt_scene(rt_scene: &RtScene) -> Result<Self, EmbreeError> {
-        let world_tris = materialize_world_triangles_readonly(rt_scene)?;
-        if world_tris.is_empty() {
-            return Err(EmbreeError::InvalidInput(
-                "scene contains zero triangles".into(),
-            ));
-        }
-
-        let t0 = Instant::now();
-        let mut compact = Vec::with_capacity(world_tris.len());
-        let mut compact_to_world = Vec::with_capacity(world_tris.len());
-        for (wi, tri) in world_tris.iter().enumerate() {
-            let p0 = tri.p0;
-            let p1 = [tri.p0[0] + tri.e1[0], tri.p0[1] + tri.e1[1], tri.p0[2] + tri.e1[2]];
-            let p2 = [tri.p0[0] + tri.e2[0], tri.p0[1] + tri.e2[1], tri.p0[2] + tri.e2[2]];
-            let Ok(mut ct) = CompactTriangle::from_vertices_flat(p0, p1, p2, tri.material_id, 0) else {
-                continue;
-            };
-            ct.n = [tri.n0, tri.n1, tri.n2];
-            ct.uv = [tri.uv0, tri.uv1, tri.uv2];
-            compact.push(ct);
-            compact_to_world.push(wi as u32);
-        }
-        let bvh = StudioBvh::build(compact, Vec::new(), 1e6).map_err(EmbreeError::BvhFallback)?;
-        let build_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let triangle_count = world_tris.len();
-
-        Ok(Self {
-            bvh,
-            world_tris,
-            compact_to_world,
-            build_ms,
-            triangle_count,
-        })
-    }
-}
-
-impl StudioBvhAccel {
-    /// How many bytes the tree and its own copy of the triangles take.
-    #[must_use]
-    pub fn memory_bytes(&self) -> usize {
-        self.bvh.memory_bytes()
-            + std::mem::size_of_val(&*self.world_tris)
-            + std::mem::size_of_val(&*self.compact_to_world)
-    }
-}
-
-impl CpuRtAccel for StudioBvhAccel {
-    fn backend(&self) -> CpuRtBackend {
-        CpuRtBackend::BuiltinBvh
-    }
-
-    fn backend_label(&self) -> &'static str {
-        "StudioBvh CPU"
-    }
-
-    fn build_ms(&self) -> f64 {
-        self.build_ms
-    }
-
-    fn blas_build_ms(&self) -> f64 {
-        self.build_ms
-    }
-
-    fn tlas_build_ms(&self) -> f64 {
-        0.0
-    }
-
-    fn blas_count(&self) -> u32 {
-        1
-    }
-
-    fn instance_count(&self) -> u32 {
-        1
-    }
-
-    fn triangle_count(&self) -> usize {
-        self.triangle_count
-    }
-
-    fn world_triangles(&self) -> Option<&[GpuRtTriangle]> {
-        Some(&self.world_tris)
-    }
-
-    #[inline]
-    fn intersect_closest(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> Option<CpuRtHit> {
-        if !valid_ray(origin, dir, t_min, t_max) {
-            return None;
-        }
-        let ray = Ray {
-            origin: Vec3::new(f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])),
-            dir: Vec3::new(f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])),
-            t_min: f64::from(t_min),
-            t_max: f64::from(t_max),
-        };
-        let hit = self.bvh.intersect(&ray)?;
-        let RichHitKind::Triangle { tri_idx } = hit.kind else {
-            return None;
-        };
-        let world_idx = self.compact_to_world[tri_idx as usize];
-        let wt = &self.world_tris[world_idx as usize];
-        let (u, v) = barycentrics_for_hit(wt, hit.pos);
-        Some(CpuRtHit {
-            t: hit.t as f32,
-            u,
-            v,
-            tri_idx: world_idx,
-            inst_idx: INVALID_ID,
-        })
-    }
-
-    #[inline]
-    fn occluded(&self, origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
-        if !valid_ray(origin, dir, t_min, t_max) {
-            return false;
-        }
-        let ray = Ray {
-            origin: Vec3::new(f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])),
-            dir: Vec3::new(f64::from(dir[0]), f64::from(dir[1]), f64::from(dir[2])),
-            t_min: f64::from(t_min),
-            t_max: f64::from(t_max),
-        };
-        self.bvh.any_hit_opaque(&ray)
-    }
-}
-
 /// Builds a [`CpuRtAccel`] for `rt_scene` according to `requested`.
-/// In [`CpuRtBackend::Auto`], tries Intel Embree 4 and falls back cleanly to [`StudioBvhAccel`].
+/// In [`CpuRtBackend::Auto`], tries Intel Embree 4 and falls back cleanly to [`TreeAccel`].
+/// About `rays` will go through it: with few of them, our own is made quickly.
 pub fn build_cpu_rt_accel(
     rt_scene: &RtScene,
     requested: CpuRtBackend,
+    rays: u64,
 ) -> Result<Box<dyn CpuRtAccel>, EmbreeError> {
-    build_cpu_rt_accel_with_dir(rt_scene, requested, None)
+    build_accel(rt_scene, requested, None, Use::Rays(rays))
 }
 
-/// Same as [`build_cpu_rt_accel`] with an explicit Embree directory override (for fallback testing).
+/// Same as [`build_cpu_rt_accel`] for many rays, with an explicit Embree directory override (for fallback testing).
 pub fn build_cpu_rt_accel_with_dir(
     rt_scene: &RtScene,
     requested: CpuRtBackend,
     embree_dir_override: Option<&Path>,
 ) -> Result<Box<dyn CpuRtAccel>, EmbreeError> {
+    build_accel(rt_scene, requested, embree_dir_override, Use::MANY_RAYS)
+}
+
+fn build_accel(
+    rt_scene: &RtScene,
+    requested: CpuRtBackend,
+    embree_dir_override: Option<&Path>,
+    to: Use,
+) -> Result<Box<dyn CpuRtAccel>, EmbreeError> {
     match requested {
-        CpuRtBackend::BuiltinBvh => Ok(Box::new(StudioBvhAccel::from_rt_scene(rt_scene)?)),
+        CpuRtBackend::BuiltinBvh => Ok(Box::new(TreeAccel::for_use(rt_scene, to)?)),
         CpuRtBackend::Embree4 => Ok(Box::new(Embree4Accel::from_rt_scene(
             rt_scene,
             embree_dir_override,
         )?)),
         CpuRtBackend::Auto => match Embree4Accel::from_rt_scene(rt_scene, embree_dir_override) {
             Ok(embree) => Ok(Box::new(embree)),
-            Err(_) => Ok(Box::new(StudioBvhAccel::from_rt_scene(rt_scene)?)),
+            Err(_) => Ok(Box::new(TreeAccel::for_use(rt_scene, to)?)),
         },
     }
 }
@@ -1322,26 +1190,6 @@ fn pack_gpu_triangles(tris: &[GpuRtTriangle]) -> (Vec<[f32; 3]>, Vec<[u32; 3]>) 
         idxs.push([base, base + 1, base + 2]);
     }
     (verts, idxs)
-}
-
-#[inline]
-fn barycentrics_for_hit(tri: &GpuRtTriangle, pos: Vec3) -> (f32, f32) {
-    let v0v1 = Vec3::new(f64::from(tri.e1[0]), f64::from(tri.e1[1]), f64::from(tri.e1[2]));
-    let v0v2 = Vec3::new(f64::from(tri.e2[0]), f64::from(tri.e2[1]), f64::from(tri.e2[2]));
-    let pvec = pos - Vec3::new(f64::from(tri.p0[0]), f64::from(tri.p0[1]), f64::from(tri.p0[2]));
-    let d00 = v0v1.dot(v0v1);
-    let d01 = v0v1.dot(v0v2);
-    let d11 = v0v2.dot(v0v2);
-    let d20 = pvec.dot(v0v1);
-    let d21 = pvec.dot(v0v2);
-    let denom = d00 * d11 - d01 * d01;
-    if denom.abs() <= 1e-24 {
-        return (0.0, 0.0);
-    }
-    let inv = 1.0 / denom;
-    let u = ((d11 * d20 - d01 * d21) * inv).clamp(0.0, 1.0) as f32;
-    let v = ((d00 * d21 - d01 * d20) * inv).clamp(0.0, 1.0) as f32;
-    (u, v)
 }
 
 #[inline]
@@ -1383,76 +1231,9 @@ fn xform_normal_inv_t(gpu_inst: &gpu::compute_rt::GpuRtInstance, n: [f32; 3]) ->
     }
 }
 
-fn materialize_world_triangles_readonly(rt_scene: &RtScene) -> Result<Vec<GpuRtTriangle>, EmbreeError> {
-    let total = rt_scene.checked_triangle_count()
-        .map_err(|e| EmbreeError::InvalidInput(e.to_string()))? as usize;
-    if rt_scene.triangles.len() == total {
-        return Ok(rt_scene.triangles.clone());
-    }
-    let mut out = Vec::new();
-    out.try_reserve_exact(total)
-        .map_err(|_| EmbreeError::InvalidInput("cannot allocate expanded triangle storage".into()))?;
-    out.extend_from_slice(rt_scene.direct_triangles());
-    for (instance, inst) in rt_scene.instances.iter().enumerate() {
-        let proto = &rt_scene.prototypes[inst.prototype_id as usize];
-        let start = proto.tri_offset as usize;
-        let tris = &rt_scene.proto_triangles[start..start + proto.tri_count as usize];
-        let gpu_inst = inst.to_gpu(proto.tri_offset);
-        let det_sign = gpu_inst.inv_t_row0[3];
-        for (primitive, tri) in tris.iter().enumerate() {
-            let mut wt = *tri;
-            wt.light_id = rt_scene.instance_light_id(instance as u32, primitive as u32);
-            let p0 = xform_point_3x4(&inst.transform, tri.p0);
-            let p1 = xform_point_3x4(
-                &inst.transform,
-                [tri.p0[0] + tri.e1[0], tri.p0[1] + tri.e1[1], tri.p0[2] + tri.e1[2]],
-            );
-            let p2 = xform_point_3x4(
-                &inst.transform,
-                [tri.p0[0] + tri.e2[0], tri.p0[1] + tri.e2[1], tri.p0[2] + tri.e2[2]],
-            );
-            wt.p0 = p0;
-            if det_sign < 0.0 {
-                wt.e1 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                wt.e2 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                wt.n0 = xform_normal_inv_t(&gpu_inst, tri.n0);
-                wt.n1 = xform_normal_inv_t(&gpu_inst, tri.n2);
-                wt.n2 = xform_normal_inv_t(&gpu_inst, tri.n1);
-                wt.t0 = xform_vec_3x4(&inst.transform, tri.t0);
-                wt.t1 = xform_vec_3x4(&inst.transform, tri.t2);
-                wt.t2 = xform_vec_3x4(&inst.transform, tri.t1);
-                wt.uv1 = tri.uv2;
-                wt.uv2 = tri.uv1;
-            } else {
-                wt.e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
-                wt.e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
-                wt.n0 = xform_normal_inv_t(&gpu_inst, tri.n0);
-                wt.n1 = xform_normal_inv_t(&gpu_inst, tri.n1);
-                wt.n2 = xform_normal_inv_t(&gpu_inst, tri.n2);
-                wt.t0 = xform_vec_3x4(&inst.transform, tri.t0);
-                wt.t1 = xform_vec_3x4(&inst.transform, tri.t1);
-                wt.t2 = xform_vec_3x4(&inst.transform, tri.t2);
-            }
-            if inst.material_id != INVALID_ID {
-                wt.material_id = inst.material_id;
-            }
-            out.push(wt);
-        }
-    }
-    Ok(out)
-}
-
 /// Resolves the hit triangle (with world-space edges/normals/tangents) and material ID from a [`CpuRtHit`].
 #[inline]
-pub fn resolve_hit_triangle(
-    scene: &RtScene,
-    accel: &dyn CpuRtAccel,
-    hit: CpuRtHit,
-) -> (GpuRtTriangle, f32) {
-    if let Some(world) = accel.world_triangles() {
-        let tri = world[hit.tri_idx as usize];
-        return (tri, 1.0);
-    }
+pub fn resolve_hit_triangle(scene: &RtScene, hit: CpuRtHit) -> (GpuRtTriangle, f32) {
     if hit.inst_idx == INVALID_ID {
         let tri = scene.direct_triangles()[hit.tri_idx as usize];
         return (tri, 1.0);

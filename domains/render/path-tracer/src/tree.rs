@@ -21,7 +21,8 @@ use threads::Pool;
 use crate::hair::CompactHairSegment;
 use crate::studio_bvh::CompactTriangle;
 use crate::tree_build::{
-    Bounds, DEEPEST, Item, LEAF, Part, Place, Shapes, build, cut_triangle, grow, slice_triangle,
+    Bounds, Care, DEEPEST, Item, LEAF, Part, Place, Shapes, build, cut_triangle, grow,
+    slice_triangle,
 };
 #[cfg(not(target_arch = "x86_64"))]
 use crate::wide::Plain;
@@ -282,8 +283,6 @@ fn within(item: &Item, low: Bounds, high: Bounds) -> (Bounds, Bounds) {
     (low, high)
 }
 
-struct CutHair<'a>(&'a [CompactHairSegment]);
-
 fn hair_bounds(hair: &CompactHairSegment) -> Bounds {
     let mut bounds = Bounds::EMPTY;
     for (p, r) in [(hair.p0, hair.r0), (hair.p1, hair.r1)] {
@@ -291,71 +290,6 @@ fn hair_bounds(hair: &CompactHairSegment) -> Bounds {
         bounds.add_point(p.map(|v| v + r));
     }
     bounds
-}
-
-impl Shapes for CutHair<'_> {
-    fn cut(&self, item: &Item, axis: usize, at: f32) -> (Bounds, Bounds) {
-        let hair = &self.0[item.id() as usize];
-        let thick = hair.r0.max(hair.r1);
-        // The middle line on each side, as far as the hair is thick beyond the plane, and thickness around that.
-        let part = |at: f32, below: bool| {
-            let mut bounds = Bounds::EMPTY;
-            let (a, b) = (hair.p0, hair.p1);
-            for p in [a, b] {
-                if (p[axis] <= at) == below {
-                    bounds.add_point(p);
-                }
-            }
-            if (a[axis] <= at) != (b[axis] <= at) {
-                let part = ((at - a[axis]) / (b[axis] - a[axis])).clamp(0.0, 1.0);
-                bounds.add_point(std::array::from_fn(|i| a[i] + (b[i] - a[i]) * part));
-            }
-            for i in 0..3 {
-                bounds.low[i] -= thick;
-                bounds.high[i] += thick;
-            }
-            bounds
-        };
-        let (mut low, mut high) = (part(at + thick, true), part(at - thick, false));
-        low.high[axis] = low.high[axis].min(at);
-        high.low[axis] = high.low[axis].max(at);
-        within(item, low, high)
-    }
-
-    fn slice(&self, item: &Item, axis: usize, planes: &[f32], parts: &mut [Bounds]) {
-        let hair = &self.0[item.id() as usize];
-        let thick = hair.r0.max(hair.r1);
-        let (a, b) = if hair.p0[axis] <= hair.p1[axis] {
-            (hair.p0, hair.p1)
-        } else {
-            (hair.p1, hair.p0)
-        };
-        let (begin, long) = (a[axis], b[axis] - a[axis]);
-        let last = planes.len();
-        for (i, part) in parts.iter_mut().enumerate() {
-            // The middle line as far as the hair is thick beyond both planes, and thickness around that.
-            let from = if i == 0 {
-                f32::NEG_INFINITY
-            } else {
-                planes[i - 1]
-            };
-            let to = if i == last { f32::INFINITY } else { planes[i] };
-            for (at, flat) in [(from - thick, 0.0), (to + thick, 1.0)] {
-                let share = if long > 0.0 {
-                    ((at - begin) / long).clamp(0.0, 1.0)
-                } else {
-                    flat
-                };
-                part.add_point(std::array::from_fn(|k| a[k] + (b[k] - a[k]) * share));
-            }
-            for k in 0..3 {
-                part.low[k] -= thick;
-                part.high[k] += thick;
-            }
-            part.low[axis] = part.low[axis].max(from);
-            part.high[axis] = part.high[axis].min(to);
-        }
-    }
 }
 
 struct Uncut;
@@ -368,14 +302,46 @@ impl Shapes for Uncut {
     }
 }
 
+/// What a tree is made for. The more rays there will be, the more care pays.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Use {
+    /// Its triangles move, see [`Tree::refit`]: made quickly, and nothing is cut.
+    Bends,
+    /// About so many rays will go through it.
+    Rays(u64),
+}
+
+impl Use {
+    pub const MANY_RAYS: Self = Self::Rays(u64::MAX);
+    /// With more rays than this for each thing, a ray saves more time than a good tree costs.
+    const RAYS_FOR_CARE: u64 = 4;
+
+    /// Whether a good tree for `things` triangles, hairs and copies pays.
+    #[must_use]
+    pub fn pays_care(self, things: usize) -> bool {
+        matches!(self, Self::Rays(rays) if rays / Self::RAYS_FOR_CARE >= things as u64)
+    }
+}
+
+/// `more` is how much more than `things` there may be if some are cut.
+fn care(good: bool, things: usize, more: f32) -> Care {
+    if good {
+        Care::Good {
+            spare: (things as f32 * more) as usize,
+        }
+    } else {
+        Care::Quick
+    }
+}
+
 impl Tree {
     /// How many more pieces there may be for each triangle, because some are cut.
     const SPARE: f32 = 0.25;
 
-    /// A tree of triangles. `bends` is for those that [`Self::refit`] moves: they are not cut.
-    pub fn of_triangles(all: &(impl Corners + ?Sized), bends: bool, pool: &Pool) -> Self {
+    /// A tree of triangles.
+    pub fn of_triangles(all: &(impl Corners + ?Sized), to: Use, pool: &Pool) -> Self {
         let mut tree = Self::default();
-        tree.root = tree.add_triangles(all, bends, pool);
+        tree.root = tree.add_triangles(all, to.pays_care(all.count()), pool);
         tree
     }
 
@@ -383,10 +349,12 @@ impl Tree {
     pub fn of_hair_and_triangles(
         hair: &[CompactHairSegment],
         all: &(impl Corners + ?Sized),
+        to: Use,
         pool: &Pool,
     ) -> Self {
         let mut tree = Self::default();
-        let triangles = tree.add_triangles(all, false, pool);
+        let good = to.pays_care(all.count());
+        let triangles = tree.add_triangles(all, good, pool);
         let hair = tree.add_hair(hair, pool);
         tree.root = tree.join(triangles.into_iter().chain(hair).collect());
         tree
@@ -397,15 +365,18 @@ impl Tree {
         world: &C,
         meshes: &[&C],
         copies: &[(u32, [f32; 12])],
+        to: Use,
         pool: &Pool,
     ) -> Self {
         let mut tree = Self::default();
-        let mut tops: Vec<u32> = tree.add_triangles(world, false, pool).into_iter().collect();
+        let things = meshes.iter().map(|mesh| mesh.count()).sum::<usize>();
+        let good = to.pays_care(world.count() + things + copies.len());
+        let mut tops: Vec<u32> = tree.add_triangles(world, good, pool).into_iter().collect();
         let roots: Vec<Option<u32>> = meshes
             .iter()
-            .map(|mesh| tree.add_triangles(*mesh, false, pool))
+            .map(|mesh| tree.add_triangles(*mesh, good, pool))
             .collect();
-        tops.extend(tree.add_copies(&roots, copies, pool));
+        tops.extend(tree.add_copies(&roots, copies, good, pool));
         tree.root = tree.join(tops);
         tree
     }
@@ -413,7 +384,7 @@ impl Tree {
     fn add_triangles(
         &mut self,
         all: &(impl Corners + ?Sized),
-        bends: bool,
+        good: bool,
         pool: &Pool,
     ) -> Option<u32> {
         let items = items(all.count(), pool, |id| {
@@ -423,12 +394,8 @@ impl Tree {
                 .for_each(|p| bounds.add_point(p));
             bounds
         });
-        let spare = if bends {
-            0
-        } else {
-            (items.len() as f32 * Self::SPARE) as usize
-        };
-        let parts = build(items, &CutTriangles(all), spare, pool);
+        let care = care(good, items.len(), Self::SPARE);
+        let parts = build(items, &CutTriangles(all), care, pool);
         self.add_parts(
             &parts,
             TRIANGLES,
@@ -440,8 +407,8 @@ impl Tree {
 
     fn add_hair(&mut self, all: &[CompactHairSegment], pool: &Pool) -> Option<u32> {
         let items = items(all.len(), pool, |id| hair_bounds(&all[id]));
-        let spare = items.len();
-        let parts = build(items, &CutHair(all), spare, pool);
+        // More care, and boxes for parts of a hair, take five times as long and gain nothing for rays.
+        let parts = build(items, &Uncut, Care::Quick, pool);
         self.add_parts(
             &parts,
             HAIR,
@@ -526,6 +493,7 @@ impl Tree {
         &mut self,
         roots: &[Option<u32>],
         copies: &[(u32, [f32; 12])],
+        good: bool,
         pool: &Pool,
     ) -> Option<u32> {
         let first = self.copies.len() as u32;
@@ -551,7 +519,8 @@ impl Tree {
             });
         }
         let boxes: Vec<Bounds> = items.iter().map(|item| *item.bounds()).collect();
-        self.add_copy_parts(&build(items, &Uncut, 0, pool), first, &boxes)
+        let care = care(good, items.len(), 0.0);
+        self.add_copy_parts(&build(items, &Uncut, care, pool), first, &boxes)
     }
 
     /// Leaves with several copies become nodes, as each copy needs a box.

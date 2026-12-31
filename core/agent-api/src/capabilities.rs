@@ -642,11 +642,11 @@ impl CapabilityRegistry {
                 ),
                 backend(
                     "studio_bvh",
-                    "Broadsword StudioBvh",
+                    "Forge tree",
                     "FirstParty",
-                    "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+                    "domains/render/path-tracer::tree_accel::TreeAccel",
                     BackendMaturity::Integrated,
-                    "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback",
+                    "Our own tree of eight boxes a node for tracing on the processor, also used where Embree is missing",
                     false,
                 ),
                 backend(

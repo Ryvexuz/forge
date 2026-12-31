@@ -3556,13 +3556,13 @@
             "summary": "Dynamic C-ABI Intel Embree 4.5.0 BVH/TLAS CPU ray-tracing backend"
           },
           {
-            "crate_path": "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+            "crate_path": "domains/render/path-tracer::tree_accel::TreeAccel",
             "id": "studio_bvh",
             "is_default": false,
             "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "Broadsword StudioBvh",
-            "summary": "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback"
+            "provider": "Forge tree",
+            "summary": "Our own tree of eight boxes a node for tracing on the processor, also used where Embree is missing"
           },
           {
             "crate_path": "domains/render/path-tracer::integrator::render_candidate",
@@ -4093,13 +4093,13 @@
             "trace_rt_scene"
           ],
           "backend": {
-            "crate_path": "domains/render/path-tracer::embree_rt::StudioBvhAccel",
+            "crate_path": "domains/render/path-tracer::tree_accel::TreeAccel",
             "id": "studio_bvh",
             "is_default": false,
             "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "Broadsword StudioBvh",
-            "summary": "Pure-Rust binned-SAH f32 CPU ray-tracing backend & automatic fallback"
+            "provider": "Forge tree",
+            "summary": "Our own tree of eight boxes a node for tracing on the processor, also used where Embree is missing"
           },
           "backend_id": "studio_bvh",
           "capability_id": "rendering.invoke_headless",

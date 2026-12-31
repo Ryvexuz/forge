@@ -5,8 +5,9 @@ use std::sync::Arc;
 use gpu::compute_rt::{GpuRtMaterial, GpuRtTriangle, INVALID_ID, MAT_DIFFUSE, RtInstance, RtMeshPrototype, RtScene};
 use path_tracer::embree_rt::{
     CpuRtAccel, CpuRtBackend, Embree4Accel, EmbreeApi, EmbreeDevice, EmbreeError, EmbreeScene,
-    StudioBvhAccel, build_cpu_rt_accel_with_dir, resolve_hit_triangle,
+    build_cpu_rt_accel_with_dir, resolve_hit_triangle,
 };
+use path_tracer::tree_accel::TreeAccel;
 
 fn temp_test_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -235,10 +236,10 @@ fn embree_validation_nan_rays_instancing_and_bvh_parity() {
     assert!(scene.occluded1([5.25, 0.25, 2.0], [0.0, 0.0, -1.0], 1e-4, 100.0));
     assert!(!scene.occluded1([0.25, 0.25, 2.0], [0.0, 0.0, -1.0], 1e-4, 100.0));
 
-    // 6. Embree4Accel vs StudioBvhAccel parity on instanced RtScene.
+    // 6. Embree4Accel vs TreeAccel parity on instanced RtScene.
     let rt_scene = instanced_rt_scene();
     let embree_accel = Embree4Accel::from_rt_scene(&rt_scene, None).expect("Embree4Accel");
-    let bvh_accel = StudioBvhAccel::from_rt_scene(&rt_scene).expect("StudioBvhAccel");
+    let bvh_accel = TreeAccel::from_rt_scene(&rt_scene).expect("our tree");
 
     let ro = [2.0, 0.0, -1.0];
     let rd = [0.0, 0.0, -1.0];
@@ -250,8 +251,8 @@ fn embree_validation_nan_rays_instancing_and_bvh_parity() {
         .expect("BVH instanced hit");
     assert!((eh.t - 2.0).abs() < 1e-4 && (bh.t - 2.0).abs() < 1e-4);
     assert_eq!(eh.inst_idx, 0);
-    let (etri, _) = resolve_hit_triangle(&rt_scene, &embree_accel, eh);
-    let (btri, _) = resolve_hit_triangle(&rt_scene, &bvh_accel, bh);
+    let (etri, _) = resolve_hit_triangle(&rt_scene, eh);
+    let (btri, _) = resolve_hit_triangle(&rt_scene, bh);
     assert_eq!(etri.material_id, btri.material_id);
 }
 
@@ -303,8 +304,9 @@ fn forced_fallback_preserves_instanced_grid_hits_and_materials() {
         let distance = 1.0 + (i % 7) as f32;
         let hit = accel.intersect_closest(origin, dir, 0.001, 10.0).expect("grid cell");
         assert!((hit.t - distance).abs() < 1e-5);
-        assert_eq!(hit.tri_idx, i as u32);
-        let (tri, _) = resolve_hit_triangle(&scene, accel.as_ref(), hit);
+        // Which copy, and which triangle of its mesh, as Embree says it.
+        assert_eq!((hit.inst_idx, hit.tri_idx), (i as u32, 0));
+        let (tri, _) = resolve_hit_triangle(&scene, hit);
         assert_eq!(tri.material_id, (i % 2) as u32);
         assert!(!accel.occluded(origin, dir, 0.001, distance - 0.01));
     }
@@ -421,7 +423,7 @@ fn linux_soname_fallback_loads_embree4_and_matches_studio_bvh() {
     EmbreeApi::load_from_dir(&root).expect("load staged Embree 4 SDK root");
 
     let scene = grid_rt_scene();
-    let bvh = StudioBvhAccel::from_rt_scene(&scene).expect("StudioBvhAccel");
+    let bvh = TreeAccel::from_rt_scene(&scene).expect("our tree");
     for name in EMBREE_LIB_CANDIDATES {
         let tag = format!("soname-{}", name.replace('.', "_"));
         let dir = linux_embree_dir_with_only(&sdk_lib, name, &tag);
@@ -460,8 +462,8 @@ fn linux_soname_fallback_loads_embree4_and_matches_studio_bvh() {
                             eh.t,
                             bh.t
                         );
-                        let (etri, _) = resolve_hit_triangle(&scene, &embree, eh);
-                        let (btri, _) = resolve_hit_triangle(&scene, &bvh, bh);
+                        let (etri, _) = resolve_hit_triangle(&scene, eh);
+                        let (btri, _) = resolve_hit_triangle(&scene, bh);
                         assert_eq!(
                             etri.material_id, btri.material_id,
                             "material mismatch at {ro:?}"

@@ -2,6 +2,7 @@
 //!
 //! `tracing SCENE [ROUNDS]` with SCENE one of room, hall, street, copies, slivers, bending, hair;
 //! `tracing picture SCENE [SAMPLES]` for whole pictures. `FORGE_THREADS` says how many threads.
+//! At the end stands what somebody waits for: a tree and the rays of a picture of 1920x1080.
 //! `FORGE_FILM_EMBREE=folder` takes another build of Embree. Times are the best and the middle of all rounds.
 
 use std::path::PathBuf;
@@ -9,13 +10,11 @@ use std::time::Instant;
 
 use gpu::compute_rt::{RtRenderOptions, RtRenderParams};
 use path_tracer::cpu_rt::cpu_trace_with_accel;
-use path_tracer::embree_rt::{
-    CpuRtAccel, Embree4Accel, EmbreeApi, EmbreeDevice, EmbreeScene, StudioBvhAccel,
-};
+use path_tracer::embree_rt::{CpuRtAccel, Embree4Accel, EmbreeApi, EmbreeDevice, EmbreeScene};
 use path_tracer::hair::{CompactHairSegment, intersect_hair_segment};
 use path_tracer::math::{Ray, Vec3};
 use path_tracer::studio_bvh::StudioBvh;
-use path_tracer::tree::{Ask, Tree};
+use path_tracer::tree::{Ask, Tree, Use};
 use path_tracer::tree_accel::TreeAccel;
 use threads::Pool;
 
@@ -40,13 +39,18 @@ impl Times {
 }
 
 fn embree_device() -> std::sync::Arc<EmbreeDevice> {
-    let api = match std::env::var_os("FORGE_FILM_EMBREE") {
-        Some(folder) => EmbreeApi::load_from_dir(&PathBuf::from(folder)),
-        None => EmbreeApi::load_default(),
-    };
+    // Never unloaded: the threads of a build with TBB may only just be starting.
+    static API: std::sync::OnceLock<std::sync::Arc<EmbreeApi>> = std::sync::OnceLock::new();
+    let api = API.get_or_init(|| {
+        let api = match std::env::var_os("FORGE_FILM_EMBREE") {
+            Some(folder) => EmbreeApi::load_from_dir(&PathBuf::from(folder)),
+            None => EmbreeApi::load_default(),
+        };
+        api.expect("Embree")
+    });
     let config =
         std::ffi::CString::new(format!("threads={}", Pool::shared().size())).expect("config");
-    EmbreeDevice::with_config(api.expect("Embree"), &config).expect("Embree device")
+    EmbreeDevice::with_config(api.clone(), &config).expect("Embree device")
 }
 
 /// Traces all rays on the shared threads. Gives seconds and a sum that must be the same for all.
@@ -91,15 +95,9 @@ fn contenders(shot: &Shot, builds: usize) -> Vec<Contender> {
         let accel = Embree4Accel::with_device(&shot.scene, device.clone()).expect("Embree tree");
         (Box::new(accel), device.memory_bytes())
     });
-    add("ours", &|| {
-        let accel = TreeAccel::from_rt_scene(&shot.scene).expect("tree");
-        let memory = accel.memory_bytes();
-        (Box::new(accel), memory)
-    });
-    // It copies every instance, which takes 170 bytes for each triangle twice.
-    if shot.scene.logical_triangle_count() < 4_000_000 {
-        add("present", &|| {
-            let accel = StudioBvhAccel::from_rt_scene(&shot.scene).expect("tree");
+    for (name, to) in [("ours", Use::MANY_RAYS), ("ours quick", Use::Rays(0))] {
+        add(name, &|| {
+            let accel = TreeAccel::for_use(&shot.scene, to).expect("tree");
             let memory = accel.memory_bytes();
             (Box::new(accel), memory)
         });
@@ -119,8 +117,44 @@ fn rates(what: &str, names: &[&str], count: usize, times: &[Times], hits: &[u64]
     }
 }
 
+/// Building and all rays of a picture of 1920x1080: what the camera sees, and three times on from there
+/// with a ray to a light each. `seconds` are those for each ray of the three kinds, `counts` how many of
+/// them a small picture has. Embree comes first, then two of ours: the second is taken where care for so
+/// many `things` does not pay.
+fn sums(
+    names: [&str; 2],
+    build_ms: &[f64; 3],
+    seconds: &[[f64; 3]; 3],
+    counts: [usize; 3],
+    things: usize,
+) {
+    let hit = counts[2] as f64 / counts[0] as f64;
+    let lit = counts[1] as f64 / counts[0] as f64;
+    for samples in [1, 4, 64] {
+        let paths = 1920.0 * 1080.0 * f64::from(samples);
+        let kinds = [paths, 3.0 * paths * lit, 3.0 * paths * hit];
+        let whole = |which: usize| {
+            let rays: f64 = (0..3).map(|kind| kinds[kind] * seconds[kind][which]).sum();
+            build_ms[which] / 1e3 + rays
+        };
+        let rays = kinds.iter().sum::<f64>() as u64;
+        let ours = 1 + usize::from(!Use::Rays(rays).pays_care(things));
+        println!(
+            "  1080p x{samples:<3} embree {:>8.3} s   ours {:>8.3} s ({}), {:>5.2} times as fast   {} {:.3}, {} {:.3}",
+            whole(0),
+            whole(ours),
+            names[ours - 1],
+            whole(0) / whole(ours),
+            names[0],
+            whole(1),
+            names[1],
+            whole(2),
+        );
+    }
+}
+
 fn measure(shot: &Shot, rounds: usize) {
-    let all = contenders(shot, 3);
+    let all = contenders(shot, 7);
     println!(
         "{}: {} triangles, {} instances, {} threads",
         shot.name,
@@ -149,11 +183,15 @@ fn measure(shot: &Shot, rounds: usize) {
         scattered,
     } = film::picture_rays(shot, all[0].accel.as_ref(), wide, high);
     let names: Vec<&str> = all.iter().map(|c| c.name).collect();
-    for (what, rays, any) in [
+    let mut each = [[0.0; 3]; 3];
+    for (kind, (what, rays, any)) in [
         ("first", &first, false),
         ("shadow", &shadow, true),
         ("scattered", &scattered, false),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut times: Vec<Times> = all.iter().map(|_| Times(Vec::new())).collect();
         let mut hits = vec![0; all.len()];
         let one = |rays: &[TestRay], c: &Contender| {
@@ -183,7 +221,16 @@ fn measure(shot: &Shot, rounds: usize) {
             }
         }
         rates(what, &names, many.len(), &times, &hits);
+        each[kind] = std::array::from_fn(|i| times[i].best() / many.len() as f64);
     }
+    let scene = &shot.scene;
+    sums(
+        ["with care", "quickly"],
+        &std::array::from_fn(|i| all[i].build_ms.best()),
+        &each,
+        [first.len(), shadow.len(), scattered.len()],
+        scene.triangles.len() + scene.proto_triangles.len() + scene.instances.len(),
+    );
 }
 
 /// Eight frames: bring the tree up to date, and trace what the camera sees.
@@ -203,23 +250,17 @@ fn measure_bending() {
     tree.set_bending();
     tree.add_bending_mesh(&start, &faces).expect("mesh");
     tree.commit().expect("tree");
-    let mut ours = Tree::of_triangles(shot.scene.triangles.as_slice(), true, &Pool::shared());
+    let mut ours = Tree::of_triangles(shot.scene.triangles.as_slice(), Use::Bends, &Pool::shared());
     println!(
         "bending: {} triangles, {} threads, 8 frames",
         faces.len(),
         Pool::shared().size()
     );
     let first = film::camera_rays(&shot.camera, 640, 360);
-    let names = [
-        "embree refit",
-        "ours refit",
-        "embree anew",
-        "ours anew",
-        "present",
-    ];
+    let names = ["embree refit", "ours refit", "embree anew", "ours anew"];
     let mut updates = names.map(|_| Times(vec![]));
     let mut traced = names.map(|_| Times(vec![]));
-    let mut hits = [0; 5];
+    let mut hits = [0; 4];
     for frame in 1..=8 {
         let shot = film::bending(frame as f32 * 0.1).expect("the figure");
         let moved = corners(&shot);
@@ -234,10 +275,8 @@ fn measure_bending() {
         lap(1);
         let built = Embree4Accel::with_device(&shot.scene, device.clone()).expect("tree");
         lap(2);
-        let made = TreeAccel::from_rt_scene(&shot.scene).expect("tree");
+        let made = TreeAccel::for_use(&shot.scene, Use::Bends).expect("tree");
         lap(3);
-        let old = StudioBvhAccel::from_rt_scene(&shot.scene).expect("tree");
-        lap(4);
         let answers = [
             trace(&first, |r| {
                 u64::from(tree.intersect1(r.from, r.dir, 1e-5, r.most).is_some())
@@ -257,9 +296,6 @@ fn measure_bending() {
                     made.intersect_closest(r.from, r.dir, 1e-5, r.most)
                         .is_some(),
                 )
-            }),
-            trace(&first, |r| {
-                u64::from(old.intersect_closest(r.from, r.dir, 1e-5, r.most).is_some())
             }),
         ];
         for (i, (seconds, sum)) in answers.into_iter().enumerate() {
@@ -310,10 +346,10 @@ impl Ask for Hair<'_> {
 fn measure_hair(rounds: usize) {
     let hair = film::hair(20_000);
     let device = embree_device();
-    let names = ["embree", "ours", "present"];
+    let names = ["embree", "ours", "studio"];
     let mut builds = names.map(|_| Times(vec![]));
     let mut made = None;
-    for _ in 0..3 {
+    for _ in 0..7 {
         drop(made.take());
         let mut begun = Instant::now();
         let mut lap = |which: usize| {
@@ -324,13 +360,14 @@ fn measure_hair(rounds: usize) {
         tree.add_hair(&hair).expect("hair");
         tree.commit().expect("tree");
         lap(0);
-        let ours = Tree::of_hair_and_triangles(&hair, &[][..] as &[[V; 3]], &Pool::shared());
+        let none = &[][..] as &[[V; 3]];
+        let ours = Tree::of_hair_and_triangles(&hair, none, Use::MANY_RAYS, &Pool::shared());
         lap(1);
-        let present = StudioBvh::build(Vec::new(), hair.clone(), 1e4).expect("tree");
+        let studio = StudioBvh::build(Vec::new(), hair.clone(), 1e4).expect("tree");
         lap(2);
-        made = Some((tree, ours, present));
+        made = Some((tree, ours, studio));
     }
-    let (tree, ours, present) = made.expect("trees");
+    let (tree, ours, studio) = made.expect("trees");
     println!(
         "hair: {} pieces, {} threads",
         hair.len(),
@@ -339,7 +376,7 @@ fn measure_hair(rounds: usize) {
     let memory = [
         device.memory_bytes(),
         ours.memory_bytes() + size_of_val(&*hair),
-        present.memory_bytes(),
+        studio.memory_bytes(),
     ];
     for ((name, times), bytes) in names.iter().zip(&builds).zip(memory) {
         println!(
@@ -382,15 +419,33 @@ fn measure_hair(rounds: usize) {
             });
         }
     }
-    for (what, rays) in [
+    let mut each = [[0.0; 3]; 3];
+    for (kind, (what, rays)) in [
         ("first", &first),
         ("shadow", &shadow),
         ("scattered", &scattered),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut times = names.map(|_| Times(vec![]));
         let mut hits = [0; 3];
         for _ in 0..rounds {
             let any = what == "shadow";
+            let through = |tree: &Tree| {
+                trace(rays, |r| {
+                    let mut ask = Hair {
+                        all: &hair,
+                        ray: wide_ray(r),
+                    };
+                    u64::from(if any {
+                        tree.blocked_of(r.from, r.dir, 1e-5, r.most, &mut ask)
+                    } else {
+                        tree.closest_of(r.from, r.dir, 1e-5, r.most, &mut ask)
+                            .is_some()
+                    })
+                })
+            };
             let answers = [
                 trace(rays, |r| {
                     u64::from(if any {
@@ -399,20 +454,9 @@ fn measure_hair(rounds: usize) {
                         tree.intersect1(r.from, r.dir, 1e-5, r.most).is_some()
                     })
                 }),
+                through(&ours),
                 trace(rays, |r| {
-                    let mut ask = Hair {
-                        all: &hair,
-                        ray: wide_ray(r),
-                    };
-                    u64::from(if any {
-                        ours.blocked_of(r.from, r.dir, 1e-5, r.most, &mut ask)
-                    } else {
-                        ours.closest_of(r.from, r.dir, 1e-5, r.most, &mut ask)
-                            .is_some()
-                    })
-                }),
-                trace(rays, |r| {
-                    u64::from(present.intersect(&wide_ray(r)).is_some())
+                    u64::from(studio.intersect(&wide_ray(r)).is_some())
                 }),
             ];
             for (i, (seconds, sum)) in answers.into_iter().enumerate() {
@@ -421,7 +465,15 @@ fn measure_hair(rounds: usize) {
             }
         }
         rates(what, &names, rays.len(), &times, &hits);
+        each[kind] = std::array::from_fn(|i| times[i].best() / rays.len() as f64);
     }
+    sums(
+        ["ours", "StudioBvh"],
+        &std::array::from_fn(|i| builds[i].best()),
+        &each,
+        [first.len(), shadow.len(), scattered.len()],
+        0,
+    );
 }
 
 fn picture(shot: &mut Shot, samples: u32) {

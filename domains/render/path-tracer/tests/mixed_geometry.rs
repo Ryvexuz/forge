@@ -81,7 +81,7 @@ fn verify(s: &RtScene, expected: &[(f32, u32)]) {
                 .intersect_closest(eye, dir, 0.01, 2.01)
                 .unwrap_or_else(|| panic!("{} lost x={x}", accel.backend_label()));
             assert!((hit.t - 2.0).abs() < 1e-5);
-            let (tri, _) = resolve_hit_triangle(s, accel, hit);
+            let (tri, _) = resolve_hit_triangle(s, hit);
             assert_eq!(tri.p0, [x - 0.4, -0.5, 0.0], "{backend:?} x={x}");
             assert_eq!(tri.material_id, material);
         }
@@ -204,7 +204,7 @@ fn shared_emitter_has_a_distinct_light_for_each_instance() {
             let hit = accel
                 .intersect_closest([x, 0., 2.], [0., 0., -1.], 0.01, 2.01)
                 .unwrap();
-            let (tri, _) = resolve_hit_triangle(&s, accel, hit);
+            let (tri, _) = resolve_hit_triangle(&s, hit);
             assert_eq!(tri.light_id, id as u32);
             assert_eq!(tri.p0, s.lights[id].p0);
         }

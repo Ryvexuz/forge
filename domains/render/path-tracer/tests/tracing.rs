@@ -3,18 +3,18 @@
 
 use foundation::rng::Rng;
 use gpu::compute_rt::{GpuRtMaterial, INVALID_ID, RtInstance, RtScene};
-use path_tracer::embree_rt::{CpuRtAccel, CpuRtBackend, Embree4Accel, EmbreeError, StudioBvhAccel};
-
+use path_tracer::embree_rt::{CpuRtAccel, CpuRtBackend, Embree4Accel, EmbreeError};
+use path_tracer::tree::{Tree, Use};
 use path_tracer::tree_accel::TreeAccel;
 
 mod film;
 use film::{V, add, any_direction, cross, sub, times, unit};
 
 fn all_ways(scene: &RtScene) -> Vec<Box<dyn CpuRtAccel>> {
-    let mut all: Vec<Box<dyn CpuRtAccel>> = vec![
-        Box::new(TreeAccel::from_rt_scene(scene).expect("our tree")),
-        Box::new(StudioBvhAccel::from_rt_scene(scene).expect("tree")),
-    ];
+    let mut all: Vec<Box<dyn CpuRtAccel>> = vec![Use::MANY_RAYS, Use::Rays(0)]
+        .into_iter()
+        .map(|to| Box::new(TreeAccel::for_use(scene, to).expect("our tree")) as _)
+        .collect();
     match Embree4Accel::from_rt_scene(scene, None) {
         Ok(embree) => all.push(Box::new(embree)),
         Err(e @ (EmbreeError::MissingDirectory { .. } | EmbreeError::NativeResolve(_))) => {
@@ -393,5 +393,26 @@ fn film_scenes_are_traced_like_trying_everything() {
                 check(&world, way.as_ref(), r.from, r.dir, r.most);
             }
         }
+    }
+}
+
+/// Pictures must not depend on the computer, so neither may the tree.
+#[test]
+fn a_tree_is_the_same_for_any_number_of_threads() {
+    let mut rng = Rng::from_seed(11);
+    let mut all: Vec<[V; 3]> = Vec::new();
+    for i in 0..70_000 {
+        let from = times(any_direction(&mut rng), 5.0);
+        // Some are long, so that there is something to cut.
+        let long = if i % 16 == 0 { 2.0 } else { 0.05 };
+        let [b, c] = [(); 2].map(|()| add(from, times(any_direction(&mut rng), long)));
+        all.push([from, b, c]);
+    }
+    for to in [Use::MANY_RAYS, Use::Rays(0)] {
+        let [one, three, six] = [1, 3, 6].map(|threads| {
+            let tree = Tree::of_triangles(all.as_slice(), to, &threads::Pool::new(threads));
+            format!("{tree:?}")
+        });
+        assert!(one == three && one == six, "{to:?}");
     }
 }

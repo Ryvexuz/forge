@@ -1,13 +1,16 @@
 //! Puts triangles, hair and copies into a [`Tree`](crate::tree::Tree) for rays.
 //!
 //! First a tree of pairs: each split is the best of those between and through what is there, by how
-//! often a ray comes to each side times what is in it. Then the pairs become nodes of eight, chosen so
-//! that a ray has the least to do. Followed here:
+//! often a ray comes to each side times what is in it. The quick way sorts everything into small cells
+//! once and then splits rows of cells, and cuts nothing. Then the pairs become nodes of eight, chosen
+//! so that a ray has the least to do. Followed here:
 //! - Wald 2007, "On fast Construction of SAH-based Bounding Volume Hierarchies": sorting into bins
 //! - Stich, Friedrich, Dietrich 2009, "Spatial Splits in Bounding Volume Hierarchies", and how Embree
 //!   (Apache-2.0, `heuristic_spatial.h`) keeps the number of pieces within a budget
 //! - Embree 4 (Apache-2.0, `heuristic_spatial_array.h`, `primrefgen.cpp`): cut only where two halves
 //!   share enough, and only what is large
+//! - Garanzha, Pantaleoni, McAllister 2011, "Simpler and Faster HLBVH with Work Queues": sorting into
+//!   cells once, and looking for the best splits between whole cells
 //! - Ylitie, Karras, Laine 2017, "Efficient Incoherent Ray Traversal on GPUs Through Compressed Wide
 //!   BVHs", section 3.1: the best nodes of eight out of a tree of pairs
 //!
@@ -23,6 +26,13 @@ const BINS: usize = 16;
 /// More than this many are sorted by several threads, in pieces of [`PIECE`]; fewer are one job.
 const JOB: usize = 24_000;
 const PIECE: usize = 12_000;
+/// How many things a cell has if they are spread evenly, and how many bits the number of a cell has.
+const IN_A_CELL: usize = 64;
+const MOST_CELLS: u32 = 16;
+/// Cells with so few things together are looked at thing by thing.
+const GATHER: usize = 1024;
+/// So few are split in the middle of an axis, without bins.
+const FEW: usize = 12;
 /// A leaf holds up to so many.
 pub(crate) const LEAF: usize = 8;
 /// Below this depth pairs are halves, so that no tree gets deeper than [`DEEPEST`].
@@ -38,11 +48,17 @@ const OVERLAP: f32 = 1e-5;
 const OWN_OVERLAP: f32 = 0.1;
 /// and if there are more than this many: cuts between a few things gain nothing.
 const CUT_ABOVE: usize = 256;
-/// Things with a surface below the whole tree's, shared by this many times all things, stay whole.
-const LEAST_CUT: f32 = 10.0;
-/// So many are asked first whether a cut is worth it, and this much worse may it look for them.
+/// Things with less surface than this many times what each has of the whole tree's stay whole.
+const LEAST_CUT: f32 = 1.0;
+/// Where there are many, a part of them tells where to split: at least so many, and at least one in
+/// [`STEP`].
+const ASK: usize = 1024;
+const STEP: usize = 16;
+/// So many are asked first whether a cut is worth it, and this much worse may it look for them. With
+/// more than [`TRUST`] what they say is good enough for the cut itself.
 const SAMPLE: usize = 128;
 const DOUBT: f32 = 1.2;
+const TRUST: usize = 4096;
 
 /// Rays go to and fro in a tree, and a processor remembers where only some thousand pages are. On Linux
 /// a program gets pages of 2 MB instead of 4 KB where it asks before it writes. Embree does so too.
@@ -400,9 +416,9 @@ fn best_split(bins: &Bins, grid: &Grid) -> (Split, f32) {
     (best, overlap)
 }
 
-fn bin_middles(items: &[Item], grid: &Grid) -> Bins {
+fn bin_middles(items: &[Item], step: usize, grid: &Grid) -> Bins {
     let mut bins = [[EMPTY_BIN; BINS]; 3];
-    for item in items {
+    for item in items.iter().step_by(step) {
         let at = grid.bins(&item.middle());
         for axis in 0..3 {
             let bin = &mut bins[axis][at[axis]];
@@ -461,10 +477,43 @@ fn extent(items: &[Item]) -> Extent {
     (bounds, middles)
 }
 
+/// Splits a few items in the middle of one of the axes, without counting them into bins.
+fn split_few(items: &[Item], middles: &Bounds) -> Choice {
+    let at = Four::new(middles.low)
+        .add(Four::new(middles.high))
+        .mul(Four::all(0.5));
+    let mut sides = [[Bounds::EMPTY; 2]; 3];
+    let mut counts = [0_u32; 3];
+    let half = at.to_array();
+    for item in items {
+        let middle = item.middle();
+        for axis in 0..3 {
+            let left = middle[axis] < half[axis];
+            sides[axis][usize::from(!left)].add(&item.0);
+            counts[axis] += u32::from(left);
+        }
+    }
+    let mut best = (f32::INFINITY, Choice::Halves);
+    for axis in 0..3 {
+        let left = counts[axis];
+        let right = items.len() as u32 - left;
+        if left == 0 || right == 0 {
+            continue;
+        }
+        let cost = sides[axis][0].area() * left as f32 + sides[axis][1].area() * right as f32;
+        if cost < best.0 {
+            best = (cost, Choice::Before(axis, half[axis]));
+        }
+    }
+    best.1
+}
+
 /// What to do with some items.
 enum Choice {
     Middles(Grid, Split),
     Cut(Grid, Split),
+    /// Twice the middle on this axis is less than that for the left.
+    Before(usize, f32),
     Halves,
 }
 
@@ -511,10 +560,14 @@ impl<S: Shapes> Builder<'_, S> {
         if depth >= HALVES_BELOW || items.len() == 2 {
             return Choice::Halves;
         }
+        if items.len() <= FEW {
+            return split_few(items, middles);
+        }
         let grid = Grid::new(middles.low, middles.high, items.len());
+        let step = (items.len() / ASK).clamp(1, STEP);
         let bins = self.sums(
             items,
-            |items| bin_middles(items, &grid),
+            |items| bin_middles(items, step, &grid),
             |a, b| join_bins(a, &b),
         );
         let (split, overlap) = best_split(&bins, &grid);
@@ -522,7 +575,8 @@ impl<S: Shapes> Builder<'_, S> {
         if spare > 0
             && items.len() > CUT_ABOVE
             && (worth || split.cost.is_infinite())
-            && let Some((grid, split)) = self.choose_cut(items, bounds, split.cost, spare)
+            && let Some((grid, split)) =
+                self.choose_cut(items, bounds, split.cost * step as f32, spare)
         {
             return Choice::Cut(grid, split);
         }
@@ -557,6 +611,9 @@ impl<S: Shapes> Builder<'_, S> {
             let more = (more_items(&bins, &cut) - asked) * step;
             if !(cut.cost * (step as f32) < most * DOUBT && more as f32 <= spare as f32 * DOUBT) {
                 return None;
+            }
+            if items.len() > TRUST {
+                return Some((grid, cut));
             }
         }
         let bins = self.sums(
@@ -600,6 +657,13 @@ impl<S: Shapes> Builder<'_, S> {
                     if !no_b {
                         right.push(Item::new(b, item.id()));
                     }
+                }
+            }
+            Choice::Before(axis, at) => {
+                if item.middle()[*axis] < *at {
+                    left.push(*item)
+                } else {
+                    right.push(*item)
                 }
             }
             Choice::Halves => {}
@@ -669,6 +733,179 @@ impl<S: Shapes> Builder<'_, S> {
     }
 }
 
+/// Things whose middles lie in the same small part of space, one behind the other in a row that is
+/// sorted by those parts.
+#[derive(Clone, Copy)]
+struct Cell {
+    bounds: Bounds,
+    /// The box around twice their middles.
+    middles: Bounds,
+    from: u32,
+    count: u32,
+}
+
+/// Sorts items into cells: once through all of them, instead of once for each level of the tree above.
+/// Those of one cell keep their order, so it does not matter how many threads there are.
+fn into_cells(items: &[Item], middles: &Bounds, pool: &Pool) -> (Vec<Item>, Vec<Cell>) {
+    let bits = (items.len() / IN_A_CELL).max(1).ilog2().min(MOST_CELLS);
+    // Each bit halves the longest side that a cell has by then.
+    let mut wide: [f32; 3] = std::array::from_fn(|i| middles.high[i] - middles.low[i]);
+    let mut per_axis = [0_u32; 3];
+    let order: Vec<usize> = (0..bits)
+        .map(|_| {
+            let axis = (0..3).fold(0, |a, b| if wide[b] > wide[a] { b } else { a });
+            wide[axis] *= 0.5;
+            per_axis[axis] += 1;
+            axis
+        })
+        .collect();
+    // For each axis what a place along it adds to the number of a cell.
+    let tables = [0, 1, 2].map(|axis| -> Vec<u32> {
+        (0..1_u32 << per_axis[axis])
+            .map(|place| {
+                let mut left = per_axis[axis];
+                order.iter().fold(0, |code, &at| {
+                    let bit = if at == axis {
+                        left -= 1;
+                        place >> left & 1
+                    } else {
+                        0
+                    };
+                    code << 1 | bit
+                })
+            })
+            .collect()
+    });
+    let scale: [f32; 4] = std::array::from_fn(|i| {
+        let wide = if i < 3 {
+            middles.high[i] - middles.low[i]
+        } else {
+            0.0
+        };
+        if wide > 1e-30 {
+            ((1_u32 << per_axis[i]) as f32 * 0.99999 / wide).min(1e30)
+        } else {
+            0.0
+        }
+    });
+    let last: [f32; 4] = std::array::from_fn(|i| {
+        if i < 3 {
+            ((1_u32 << per_axis[i]) - 1) as f32
+        } else {
+            0.0
+        }
+    });
+    let cell_of = |item: &Item| -> usize {
+        let at = Four::new(item.middle())
+            .sub(Four::new(middles.low))
+            .mul(Four::new(scale))
+            .max(Four::all(0.0))
+            .min(Four::new(last))
+            .to_whole();
+        (tables[0][at[0] as usize] + tables[1][at[1] as usize] + tables[2][at[2] as usize]) as usize
+    };
+    let piece = items.len().div_ceil(pool.size() * 2).max(PIECE);
+    let pieces: Vec<&[Item]> = items.chunks(piece).collect();
+    let mut begins = pool.each(pieces.len(), |i| {
+        let mut counts = vec![0_u32; 1 << bits];
+        pieces[i].iter().for_each(|item| counts[cell_of(item)] += 1);
+        counts
+    });
+    let mut ranges = Vec::with_capacity(1 << bits);
+    let mut at = 0;
+    for cell in 0..1 << bits {
+        let from = at;
+        for counts in &mut begins {
+            let count = counts[cell];
+            counts[cell] = at;
+            at += count;
+        }
+        if at > from {
+            ranges.push((from, at - from));
+        }
+    }
+    let mut sorted: Vec<Item> = Vec::with_capacity(items.len());
+    ask_for_large_pages(sorted.spare_capacity_mut());
+    struct Room(*mut Item);
+    // SAFETY: each thread writes to places of its own, see below.
+    unsafe impl Sync for Room {}
+    let room = Room(sorted.as_mut_ptr());
+    let work: Vec<_> = pieces.into_iter().zip(begins).collect();
+    pool.map(work, |(piece, mut at)| {
+        let room = &room;
+        for item in piece {
+            let place = &mut at[cell_of(item)];
+            // SAFETY: `at` counts through places below `items.len()` that no other piece has: each has as
+            // many in a cell as it counted there, with the same `cell_of`.
+            unsafe { room.0.add(*place as usize).write(*item) };
+            *place += 1;
+        }
+    });
+    // SAFETY: all pieces together have written every place once.
+    unsafe { sorted.set_len(items.len()) };
+    let some: Vec<&[(u32, u32)]> = ranges.chunks(1024).collect();
+    let cells = pool.each(some.len(), |i| {
+        let one = |&(from, count): &(u32, u32)| {
+            let (bounds, middles) = extent(&sorted[from as usize..(from + count) as usize]);
+            Cell {
+                bounds,
+                middles,
+                from,
+                count,
+            }
+        };
+        some[i].iter().map(one).collect::<Vec<_>>()
+    });
+    (sorted, cells.concat())
+}
+
+fn count_of(cells: &[Cell]) -> usize {
+    cells.iter().map(|c| c.count as usize).sum()
+}
+
+/// Puts the cells for the left side before those for the right. Gives the box around all, and how many
+/// are on the left.
+fn part_cells(cells: &mut [Cell], depth: usize) -> (Bounds, usize) {
+    let (mut bounds, mut middles) = (Bounds::EMPTY, Bounds::EMPTY);
+    let middle = |c: &Cell| {
+        Four::new(c.middles.low)
+            .add(Four::new(c.middles.high))
+            .to_array()
+    };
+    for cell in cells.iter() {
+        bounds.add(&cell.bounds);
+        let m = middle(cell);
+        middles.add(&Bounds { low: m, high: m });
+    }
+    let half = (bounds, cells.len() / 2);
+    if depth >= HALVES_BELOW || cells.len() == 2 {
+        return half;
+    }
+    let grid = Grid::new(middles.low, middles.high, cells.len());
+    let mut bins = [[EMPTY_BIN; BINS]; 3];
+    for cell in cells.iter() {
+        let at = grid.bins(&middle(cell));
+        for axis in 0..3 {
+            let bin = &mut bins[axis][at[axis]];
+            bin.bounds.add(&cell.bounds);
+            bin.begins += cell.count;
+            bin.ends += cell.count;
+        }
+    }
+    let (split, _) = best_split(&bins, &grid);
+    if split.cost.is_infinite() {
+        return half;
+    }
+    let mut left = 0;
+    for i in 0..cells.len() {
+        if grid.bins(&middle(&cells[i]))[split.axis] < split.bin {
+            cells.swap(left, i);
+            left += 1;
+        }
+    }
+    (bounds, left)
+}
+
 /// Divides what is left of the budget by how much there is on each side.
 fn share(spare: usize, left: usize, right: usize) -> (usize, usize) {
     let a = (spare as u64 * left as u64 / (left + right) as u64) as usize;
@@ -683,7 +920,64 @@ struct Job<'a, S> {
     right: Vec<Item>,
 }
 
+impl<S: Shapes> Builder<'_, S> {
+    /// Splits rows of cells with all threads until there are only jobs left.
+    fn large_cells(&self, cells: &mut [Cell], items: &[Item], depth: usize) -> Tree {
+        let count = count_of(cells);
+        if count <= JOB || cells.len() == 1 {
+            let mut job = Job {
+                builder: self,
+                items: Vec::with_capacity((GATHER).max(count.min(JOB))),
+                pairs: Pairs {
+                    all: Vec::with_capacity(count),
+                    ids: Vec::with_capacity(count),
+                },
+                right: Vec::new(),
+            };
+            job.cells(cells, items, depth);
+            return Tree::Job(job.pairs);
+        }
+        let (bounds, left) = part_cells(cells, depth);
+        let (left, right) = cells.split_at_mut(left);
+        let (left, right) = self.pool.join(
+            || self.large_cells(left, items, depth + 1),
+            || self.large_cells(right, items, depth + 1),
+        );
+        Tree::Pair(bounds, Box::new([left, right]))
+    }
+}
+
 impl<S: Shapes> Job<'_, S> {
+    /// The same as [`Self::small`] for whole cells, until few enough things are left to look at each.
+    fn cells(&mut self, cells: &mut [Cell], items: &[Item], depth: usize) -> u32 {
+        if cells.len() == 1 || count_of(cells) <= GATHER {
+            self.items.clear();
+            for cell in cells {
+                let from = cell.from as usize;
+                self.items
+                    .extend_from_slice(&items[from..from + cell.count as usize]);
+            }
+            return self.small(0, 0, depth);
+        }
+        let first = self.pairs.ids.len() as u32;
+        let (bounds, left) = part_cells(cells, depth);
+        let (left, right) = cells.split_at_mut(left);
+        let right = self.cells(right, items, depth + 1);
+        let left = self.cells(left, items, depth + 1);
+        let mut two = Two {
+            bounds,
+            left,
+            right,
+            from: first,
+            count: self.pairs.ids.len() as u32 - first,
+            cost: [0.0; 7],
+            ways: [0; 8],
+        };
+        self.weigh(&mut two);
+        self.pairs.all.push(two);
+        self.pairs.all.len() as u32 - 1
+    }
+
     /// Uses up all items after `from`.
     fn small(&mut self, from: usize, spare: usize, depth: usize) -> u32 {
         let here = &self.items[from..];
@@ -735,6 +1029,15 @@ impl<S: Shapes> Job<'_, S> {
             for i in from..end {
                 let item = self.items[i];
                 left.clear();
+                if let Choice::Before(axis, at) = choice {
+                    if item.middle()[*axis] < *at {
+                        self.items[to] = item;
+                        to += 1;
+                    } else {
+                        right.push(item);
+                    }
+                    continue;
+                }
                 if let Choice::Middles(grid, split) = choice {
                     if grid.bins(&item.middle())[split.axis] < split.bin {
                         self.items[to] = item;
@@ -975,14 +1278,17 @@ fn maker_root(pairs: &Pairs) -> u32 {
     pairs.all.len() as u32 - 1
 }
 
-/// Builds nodes for all `items`. `spare` of them more may come out, because some are cut. The first
-/// part has the first node, and [`Place::Part`] counts from it.
-pub(crate) fn build(
-    items: Vec<Item>,
-    shapes: &impl Shapes,
-    spare: usize,
-    pool: &Pool,
-) -> Vec<Part> {
+/// How a tree is made.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Care {
+    /// Sorted into cells first, and nothing is cut: three to five times as fast.
+    Quick,
+    /// About `spare` things more may come out, because some are cut: less to do for each ray.
+    Good { spare: usize },
+}
+
+/// Builds nodes for all `items`. The first part has the first node, and [`Place::Part`] counts from it.
+pub(crate) fn build(items: Vec<Item>, shapes: &impl Shapes, care: Care, pool: &Pool) -> Vec<Part> {
     if items.is_empty() {
         return Vec::new();
     }
@@ -994,9 +1300,16 @@ pub(crate) fn build(
     };
     let about = builder.sums(&items, extent, join_extents);
     let bounds = about.0;
-    builder.least_cut = bounds.area() / (items.len() as f32 * LEAST_CUT);
+    builder.least_cut = LEAST_CUT * bounds.area() / items.len() as f32;
     builder.least_overlap = bounds.area() * OVERLAP;
-    let tree = pool.run(|| builder.large(items, about, spare, 0));
+    let tree = match care {
+        Care::Quick => {
+            let (sorted, mut cells) = into_cells(&items, &about.1, pool);
+            drop(items);
+            pool.run(|| builder.large_cells(&mut cells, &sorted, 0))
+        }
+        Care::Good { spare } => pool.run(|| builder.large(items, about, spare, 0)),
+    };
     let mut top = Top {
         pairs: Vec::new(),
         jobs: Vec::new(),

@@ -5,7 +5,7 @@ use std::fmt;
 
 use crate::hair::{CompactHairSegment, intersect_hair_segment};
 use crate::math::{Aabb, Ray, Vec3, Vec3Ext};
-use crate::tree::{Ask, Found, Tree};
+use crate::tree::{Ask, Found, Tree, Use};
 use threads::Pool;
 
 const HAIR_TAG: u32 = 0x8000_0000;
@@ -309,7 +309,7 @@ impl StudioBvh {
             }
         }
 
-        let tree = Tree::of_hair_and_triangles(&hair_segments, triangles.as_slice(), &Pool::shared());
+        let tree = Tree::of_hair_and_triangles(&hair_segments, triangles.as_slice(), Use::MANY_RAYS, &Pool::shared());
         Ok(Self { triangles, hair_segments, tree, bounds })
     }
 

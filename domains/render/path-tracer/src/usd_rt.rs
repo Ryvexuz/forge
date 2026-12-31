@@ -43,7 +43,7 @@ use crate::color_pipeline::{
     Aces2ColorContext, ColorPipeline, apply_khronos_hdr_to_rgba8_parallel,
     bake_khronos_gpu_lut3d, peak_rss_mib,
 };
-use crate::cpu_rt::cpu_trace_with_accel;
+use crate::cpu_rt::{cpu_trace_with_accel, rays_expected};
 use crate::embree_rt::{CpuRtBackend, build_cpu_rt_accel};
 use crate::env::EnvironmentMap;
 use crate::hair::sigma_a_from_melanin;
@@ -2378,9 +2378,6 @@ impl RenderSession {
                 if params.color_pipeline == ColorPipeline::OcioAces2 {
                     self.ensure_aces()?;
                 }
-                let accel = build_cpu_rt_accel(&scene.rt_scene, params.cpu_rt_backend)
-                    .map_err(|e| format!("CPU BVH/Embree build failed ({:?}): {e}", params.cpu_rt_backend))?;
-                let bvh_prep_ms = accel.build_ms();
                 let rt_options = RtRenderOptions {
                     params: RtRenderParams {
                         width: params.width,
@@ -2400,6 +2397,9 @@ impl RenderSession {
                     output_aovs: need_aovs,
                     readback_display: false,
                 };
+                let accel = build_cpu_rt_accel(&scene.rt_scene, params.cpu_rt_backend, rays_expected(&rt_options.params))
+                    .map_err(|e| format!("CPU BVH/Embree build failed ({:?}): {e}", params.cpu_rt_backend))?;
+                let bvh_prep_ms = accel.build_ms();
                 let gpu_hdri_ref = if scene.env.hdri_enabled {
                     scene.gpu_hdri.as_ref()
                 } else {

@@ -226,7 +226,7 @@ fn stage6_unified_capability_pipeline_dispatches_all_acquired_backends() {
         bvh_params,
     );
     assert!(bvh_rep.metrics["total_rays"] >= 256.0);
-    assert_eq!(bvh_rep.details["active_backend"], "StudioBvh CPU");
+    assert_eq!(bvh_rep.details["active_backend"], "Forge tree CPU");
 
     if path_tracer::embree_rt::EmbreeApi::load_default().is_ok() {
         let mut emb_params = BTreeMap::new();

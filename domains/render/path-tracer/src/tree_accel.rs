@@ -6,7 +6,7 @@ use gpu::compute_rt::{GpuRtTriangle, RtScene};
 use threads::Pool;
 
 use crate::embree_rt::{CpuRtAccel, CpuRtBackend, CpuRtHit, EmbreeError, valid_ray};
-use crate::tree::Tree;
+use crate::tree::{Tree, Use};
 
 pub struct TreeAccel {
     tree: Tree,
@@ -17,7 +17,12 @@ pub struct TreeAccel {
 }
 
 impl TreeAccel {
+    /// For a picture with many rays for each triangle.
     pub fn from_rt_scene(scene: &RtScene) -> Result<Self, EmbreeError> {
+        Self::for_use(scene, Use::MANY_RAYS)
+    }
+
+    pub fn for_use(scene: &RtScene, to: Use) -> Result<Self, EmbreeError> {
         let count = scene
             .checked_triangle_count()
             .map_err(|e| EmbreeError::InvalidInput(e.to_string()))?;
@@ -80,7 +85,7 @@ impl TreeAccel {
             .iter()
             .map(|copy| (copy.prototype_id, copy.transform))
             .collect();
-        let tree = Tree::of_scene(world, &meshes, &copies, &pool);
+        let tree = Tree::of_scene(world, &meshes, &copies, to, &pool);
         Ok(Self {
             tree,
             build_ms: begun.elapsed().as_secs_f64() * 1e3,
@@ -120,9 +125,6 @@ impl CpuRtAccel for TreeAccel {
     }
     fn triangle_count(&self) -> usize {
         self.triangle_count
-    }
-    fn world_triangles(&self) -> Option<&[GpuRtTriangle]> {
-        None
     }
 
     fn intersect_closest(
