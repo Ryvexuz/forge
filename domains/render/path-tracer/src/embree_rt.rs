@@ -4,6 +4,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -11,6 +12,7 @@ use foundation::dynlib::{DynLib, DynLibError};
 use foundation::native::{NativeError, NativeLib};
 use gpu::compute_rt::{GpuRtTriangle, INVALID_ID, RtInstance, RtScene};
 
+use crate::hair::CompactHairSegment;
 use crate::math::{Ray, Vec3};
 use crate::studio_bvh::{CompactTriangle, RichHitKind, StudioBvh, StudioBvhError};
 
@@ -153,14 +155,21 @@ fn resolve_embree_lib_in_dir(dir: &Path) -> Option<(PathBuf, &'static str)> {
 
 const RTC_INVALID_GEOMETRY_ID: u32 = u32::MAX;
 const RTC_GEOMETRY_TYPE_TRIANGLE: u32 = 0;
+const RTC_GEOMETRY_TYPE_ROUND_LINEAR_CURVE: u32 = 16;
 const RTC_GEOMETRY_TYPE_INSTANCE: u32 = 121;
 const RTC_BUFFER_TYPE_INDEX: u32 = 0;
 const RTC_BUFFER_TYPE_VERTEX: u32 = 1;
+const RTC_BUFFER_TYPE_FLAGS: u32 = 32;
+const RTC_FORMAT_UCHAR: u32 = 0x1001;
+const RTC_FORMAT_UINT: u32 = 0x5001;
 const RTC_FORMAT_UINT3: u32 = 0x5003;
 const RTC_FORMAT_FLOAT3: u32 = 0x9003;
+const RTC_FORMAT_FLOAT4: u32 = 0x9004;
 const RTC_FORMAT_FLOAT3X4_ROW_MAJOR: u32 = 0x9134;
 const RTC_BUILD_QUALITY_MEDIUM: u32 = 1;
 const RTC_BUILD_QUALITY_HIGH: u32 = 2;
+const RTC_BUILD_QUALITY_REFIT: u32 = 3;
+const RTC_SCENE_FLAG_DYNAMIC: u32 = 1;
 const RTC_SCENE_FLAG_ROBUST: u32 = 1 << 2;
 const RTC_DEVICE_PROPERTY_VERSION: u32 = 0;
 
@@ -238,6 +247,10 @@ type FnRtcGetDeviceLastErrorMessage = unsafe extern "C" fn(RtcDevicePtr) -> *con
 type FnRtcGetDeviceProperty = unsafe extern "C" fn(RtcDevicePtr, u32) -> isize;
 type FnRtcSetDeviceErrorFunction = unsafe extern "C" fn(RtcDevicePtr, RtcErrorFn, *mut c_void);
 
+type RtcMemoryMonitorFn = Option<unsafe extern "C" fn(*mut c_void, isize, bool) -> bool>;
+type FnRtcSetDeviceMemoryMonitorFunction =
+    unsafe extern "C" fn(RtcDevicePtr, RtcMemoryMonitorFn, *mut c_void);
+
 type FnRtcNewScene = unsafe extern "C" fn(RtcDevicePtr) -> RtcScenePtr;
 type FnRtcReleaseScene = unsafe extern "C" fn(RtcScenePtr);
 type FnRtcCommitScene = unsafe extern "C" fn(RtcScenePtr);
@@ -255,12 +268,21 @@ type FnRtcSetNewGeometryBuffer =
     unsafe extern "C" fn(RtcGeometryPtr, u32, u32, u32, usize, usize) -> *mut c_void;
 type FnRtcSetSharedGeometryBuffer =
     unsafe extern "C" fn(RtcGeometryPtr, u32, u32, u32, *const c_void, usize, usize, usize);
+type FnRtcSetGeometryBuildQuality = unsafe extern "C" fn(RtcGeometryPtr, u32);
+type FnRtcUpdateGeometryBuffer = unsafe extern "C" fn(RtcGeometryPtr, u32, u32);
 type FnRtcSetGeometryInstancedScene = unsafe extern "C" fn(RtcGeometryPtr, RtcScenePtr);
 type FnRtcSetGeometryTransform =
     unsafe extern "C" fn(RtcGeometryPtr, u32, u32, *const c_void);
 
 type FnRtcIntersect1 = unsafe extern "C" fn(RtcScenePtr, *mut RtcRayHit, *const c_void);
 type FnRtcOccluded1 = unsafe extern "C" fn(RtcScenePtr, *mut RtcRay, *const c_void);
+
+/// Adds up what Embree takes and gives back, in the counter that `counter` points to.
+unsafe extern "C" fn count_memory(counter: *mut c_void, bytes: isize, _after: bool) -> bool {
+    // SAFETY: `EmbreeDevice` gives its own counter here and outlives the device in it.
+    unsafe { &*counter.cast::<AtomicIsize>() }.fetch_add(bytes, Ordering::Relaxed);
+    true
+}
 
 unsafe extern "C" fn silent_embree_error_cb(_user_ptr: *mut c_void, _code: u32, _msg: *const c_char) {}
 
@@ -273,6 +295,7 @@ pub struct EmbreeApi {
     rtc_get_device_last_error_message: FnRtcGetDeviceLastErrorMessage,
     rtc_get_device_property: FnRtcGetDeviceProperty,
     rtc_set_device_error_function: FnRtcSetDeviceErrorFunction,
+    rtc_set_device_memory_monitor_function: FnRtcSetDeviceMemoryMonitorFunction,
     rtc_new_scene: FnRtcNewScene,
     rtc_release_scene: FnRtcReleaseScene,
     rtc_commit_scene: FnRtcCommitScene,
@@ -286,6 +309,8 @@ pub struct EmbreeApi {
     rtc_attach_geometry_by_id: FnRtcAttachGeometryByID,
     rtc_set_new_geometry_buffer: FnRtcSetNewGeometryBuffer,
     rtc_set_shared_geometry_buffer: FnRtcSetSharedGeometryBuffer,
+    rtc_set_geometry_build_quality: FnRtcSetGeometryBuildQuality,
+    rtc_update_geometry_buffer: FnRtcUpdateGeometryBuffer,
     rtc_set_geometry_instanced_scene: FnRtcSetGeometryInstancedScene,
     rtc_set_geometry_transform: FnRtcSetGeometryTransform,
     rtc_intersect1: FnRtcIntersect1,
@@ -338,6 +363,8 @@ impl EmbreeApi {
                 rtc_get_device_last_error_message: lib.symbol_str("rtcGetDeviceLastErrorMessage")?,
                 rtc_get_device_property: lib.symbol_str("rtcGetDeviceProperty")?,
                 rtc_set_device_error_function: lib.symbol_str("rtcSetDeviceErrorFunction")?,
+                rtc_set_device_memory_monitor_function: lib
+                    .symbol_str("rtcSetDeviceMemoryMonitorFunction")?,
                 rtc_new_scene: lib.symbol_str("rtcNewScene")?,
                 rtc_release_scene: lib.symbol_str("rtcReleaseScene")?,
                 rtc_commit_scene: lib.symbol_str("rtcCommitScene")?,
@@ -351,6 +378,8 @@ impl EmbreeApi {
                 rtc_attach_geometry_by_id: lib.symbol_str("rtcAttachGeometryByID")?,
                 rtc_set_new_geometry_buffer: lib.symbol_str("rtcSetNewGeometryBuffer")?,
                 rtc_set_shared_geometry_buffer: lib.symbol_str("rtcSetSharedGeometryBuffer")?,
+                rtc_set_geometry_build_quality: lib.symbol_str("rtcSetGeometryBuildQuality")?,
+                rtc_update_geometry_buffer: lib.symbol_str("rtcUpdateGeometryBuffer")?,
                 rtc_set_geometry_instanced_scene: lib.symbol_str("rtcSetGeometryInstancedScene")?,
                 rtc_set_geometry_transform: lib.symbol_str("rtcSetGeometryTransform")?,
                 rtc_intersect1: lib.symbol_str("rtcIntersect1")?,
@@ -377,6 +406,7 @@ fn discover_embree_dir() -> Result<PathBuf, EmbreeError> {
 pub struct EmbreeDevice {
     api: Arc<EmbreeApi>,
     raw: RtcDevicePtr,
+    memory: Box<AtomicIsize>,
 }
 
 // SAFETY: `RTCDevice` is thread-safe across Embree API calls and released once in `Drop`.
@@ -386,8 +416,13 @@ unsafe impl Sync for EmbreeDevice {}
 
 impl EmbreeDevice {
     pub fn new(api: Arc<EmbreeApi>) -> Result<Arc<Self>, EmbreeError> {
-        // SAFETY: `rtcNewDevice(null)` creates a default CPU device; null is checked immediately.
-        let raw = unsafe { (api.rtc_new_device)(core::ptr::null()) };
+        Self::with_config(api, c"")
+    }
+
+    /// `config` as Embree documents it for `rtcNewDevice`, for example `threads=1`.
+    pub fn with_config(api: Arc<EmbreeApi>, config: &CStr) -> Result<Arc<Self>, EmbreeError> {
+        // SAFETY: the text ends in a zero and is only read during the call; null is checked immediately.
+        let raw = unsafe { (api.rtc_new_device)(config.as_ptr()) };
         if raw.is_null() {
             // SAFETY: `rtcGetDeviceLastErrorMessage(null)` returns static error string if creation failed.
             let msg_ptr = unsafe { (api.rtc_get_device_last_error_message)(core::ptr::null_mut()) };
@@ -406,7 +441,17 @@ impl EmbreeDevice {
         unsafe {
             (api.rtc_set_device_error_function)(raw, Some(silent_embree_error_cb), core::ptr::null_mut());
         }
-        Ok(Arc::new(Self { api, raw }))
+        let memory = Box::new(AtomicIsize::new(0));
+        let counter = core::ptr::from_ref(&*memory).cast_mut().cast::<c_void>();
+        // SAFETY: the counter stays where it is until this device is released, see `Drop`.
+        unsafe { (api.rtc_set_device_memory_monitor_function)(raw, Some(count_memory), counter) };
+        Ok(Arc::new(Self { api, raw, memory }))
+    }
+
+    /// How many bytes Embree holds for everything made with this device.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.memory.load(Ordering::Relaxed).max(0) as usize
     }
 
     #[must_use]
@@ -453,6 +498,13 @@ pub struct EmbreeScene {
     prototypes: Vec<Arc<EmbreeScene>>,
     shared_buffers: Vec<Vec<[f32; 3]>>,
     shared_index_buffers: Vec<Vec<[u32; 3]>>,
+    bending: Vec<BendingMesh>,
+}
+
+struct BendingMesh {
+    geometry: RtcGeometryPtr,
+    vertices: *mut [f32; 3],
+    count: usize,
 }
 
 // SAFETY: Committed `RTCScene` queries (`rtcIntersect1`, `rtcOccluded1`) are thread-safe in Embree 4.
@@ -479,7 +531,78 @@ impl EmbreeScene {
             prototypes: Vec::new(),
             shared_buffers: Vec::new(),
             shared_index_buffers: Vec::new(),
+            bending: Vec::new(),
         })
+    }
+
+    /// Keeps the tree so that [`Self::refit`] can move what is in it. To be called before anything is added.
+    pub fn set_bending(&mut self) {
+        // SAFETY: `self.raw` is a valid scene without geometry.
+        unsafe {
+            (self.device.api.rtc_set_scene_flags)(self.raw, RTC_SCENE_FLAG_ROBUST | RTC_SCENE_FLAG_DYNAMIC);
+            (self.device.api.rtc_set_scene_build_quality)(self.raw, RTC_BUILD_QUALITY_MEDIUM);
+        }
+    }
+
+    /// Adds triangles whose corners [`Self::refit`] may move later.
+    pub fn add_bending_mesh(
+        &mut self,
+        vertices: &[[f32; 3]],
+        indices: &[[u32; 3]],
+    ) -> Result<(), EmbreeError> {
+        self.add_triangles(vertices, indices, true).map(|_| ())
+    }
+
+    /// Moves the corners of the bending mesh `which`, in the order they were added, and fits the tree to them.
+    pub fn refit(&mut self, which: usize, vertices: &[[f32; 3]]) -> Result<(), EmbreeError> {
+        let Some(mesh) = self.bending.get(which).filter(|mesh| mesh.count == vertices.len()) else {
+            return Err(EmbreeError::InvalidInput("no bending mesh with so many vertices".into()));
+        };
+        let api = &self.device.api;
+        // SAFETY: the buffer belongs to the geometry, which this scene keeps, and holds `count` corners.
+        unsafe {
+            core::ptr::copy_nonoverlapping(vertices.as_ptr(), mesh.vertices, vertices.len());
+            (api.rtc_set_geometry_build_quality)(mesh.geometry, RTC_BUILD_QUALITY_REFIT);
+            (api.rtc_update_geometry_buffer)(mesh.geometry, RTC_BUFFER_TYPE_VERTEX, 0);
+            (api.rtc_commit_geometry)(mesh.geometry);
+        }
+        self.commit()
+    }
+
+    /// Adds hair as Embree's round lines: a cone between each two points and a ball at each.
+    pub fn add_hair(&mut self, segments: &[CompactHairSegment]) -> Result<u32, EmbreeError> {
+        if segments.is_empty() {
+            return Err(EmbreeError::InvalidInput("no hair".into()));
+        }
+        let api = &self.device.api;
+        // SAFETY: the device is valid; every buffer is checked and filled as long as it was asked for.
+        unsafe {
+            let geom = (api.rtc_new_geometry)(self.device.raw, RTC_GEOMETRY_TYPE_ROUND_LINEAR_CURVE);
+            if geom.is_null() {
+                return Err(EmbreeError::GeometryCreationFailed);
+            }
+            let buffer = |kind, format, size, count| {
+                (api.rtc_set_new_geometry_buffer)(geom, kind, 0, format, size, count)
+            };
+            let points = buffer(RTC_BUFFER_TYPE_VERTEX, RTC_FORMAT_FLOAT4, 16, segments.len() * 2).cast::<[f32; 4]>();
+            let starts = buffer(RTC_BUFFER_TYPE_INDEX, RTC_FORMAT_UINT, 4, segments.len()).cast::<u32>();
+            let flags = buffer(RTC_BUFFER_TYPE_FLAGS, RTC_FORMAT_UCHAR, 1, segments.len()).cast::<u8>();
+            if points.is_null() || starts.is_null() || flags.is_null() {
+                (api.rtc_release_geometry)(geom);
+                return Err(EmbreeError::BufferCreationFailed);
+            }
+            for (i, s) in segments.iter().enumerate() {
+                points.add(2 * i).write([s.p0[0], s.p0[1], s.p0[2], s.r0]);
+                points.add(2 * i + 1).write([s.p1[0], s.p1[1], s.p1[2], s.r1]);
+                starts.add(i).write(2 * i as u32);
+                flags.add(i).write(0);
+            }
+            (api.rtc_commit_geometry)(geom);
+            let id = (api.rtc_attach_geometry)(self.raw, geom);
+            (api.rtc_release_geometry)(geom);
+            self.committed = false;
+            Ok(id)
+        }
     }
 
     pub fn set_build_quality_medium(&mut self) {
@@ -494,6 +617,15 @@ impl EmbreeScene {
         &mut self,
         vertices: &[[f32; 3]],
         indices: &[[u32; 3]],
+    ) -> Result<u32, EmbreeError> {
+        self.add_triangles(vertices, indices, false)
+    }
+
+    fn add_triangles(
+        &mut self,
+        vertices: &[[f32; 3]],
+        indices: &[[u32; 3]],
+        bending: bool,
     ) -> Result<u32, EmbreeError> {
         validate_triangle_mesh(vertices, indices)?;
         let api = &self.device.api;
@@ -537,7 +669,15 @@ impl EmbreeScene {
             core::ptr::copy_nonoverlapping(indices.as_ptr(), i_ptr, indices.len());
             (api.rtc_commit_geometry)(geom);
             let gid = (api.rtc_attach_geometry)(self.raw, geom);
+            // The scene keeps the geometry as long as it lives.
             (api.rtc_release_geometry)(geom);
+            if bending {
+                self.bending.push(BendingMesh {
+                    geometry: geom,
+                    vertices: v_ptr,
+                    count: vertices.len(),
+                });
+            }
             self.committed = false;
             Ok(gid)
         }
@@ -776,7 +916,7 @@ impl Drop for EmbreeScene {
 
 
 #[inline]
-fn valid_ray(origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
+pub(crate) fn valid_ray(origin: [f32; 3], dir: [f32; 3], t_min: f32, t_max: f32) -> bool {
     origin[0].is_finite()
         && origin[1].is_finite()
         && origin[2].is_finite()
@@ -864,7 +1004,10 @@ impl Embree4Accel {
             Some(dir) => EmbreeApi::load_from_dir(dir)?,
             None => EmbreeApi::load_default()?,
         };
-        let device = EmbreeDevice::new(api)?;
+        Self::with_device(rt_scene, EmbreeDevice::new(api)?)
+    }
+
+    pub fn with_device(rt_scene: &RtScene, device: Arc<EmbreeDevice>) -> Result<Self, EmbreeError> {
         let triangle_count = rt_scene.checked_triangle_count()
             .map_err(|e| EmbreeError::InvalidInput(e.to_string()))? as usize;
         if triangle_count == 0 {
@@ -1045,6 +1188,16 @@ impl StudioBvhAccel {
             build_ms,
             triangle_count,
         })
+    }
+}
+
+impl StudioBvhAccel {
+    /// How many bytes the tree and its own copy of the triangles take.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.bvh.memory_bytes()
+            + std::mem::size_of_val(&*self.world_tris)
+            + std::mem::size_of_val(&*self.compact_to_world)
     }
 }
 
