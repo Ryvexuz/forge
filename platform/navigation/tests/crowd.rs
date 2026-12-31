@@ -5,6 +5,7 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use foundation::vec::Vec3;
 use navigation::{AgentParams, Crowd, CrowdSettings, Geometry, Link, NavMesh, Status};
 use threads::Pool;
 
@@ -213,6 +214,261 @@ fn a_crowd_does_not_jam_in_any_doorway() {
         (wide, turn, before(&crowd), steps)
     });
     assert!(stuck.iter().all(|s| s.2 == 0), "{stuck:?}");
+}
+
+/// Two rooms with a doorway between them, `wide` metres, in a wall that is turned.
+struct Doorway {
+    surfaces: [NavMesh; 1],
+    turn: f32,
+    thick: f32,
+}
+
+const DOOR: Vec3 = Vec3::new(30.0, 0.0, 15.0);
+
+impl Doorway {
+    fn new(wide: f32, turn: f32, thick: f32) -> Self {
+        let (sin, cos) = turn.sin_cos();
+        let mut geometry = floor_only(60.0, 30.0);
+        for (from, to) in [(-40.0, -0.5 * wide), (0.5 * wide, 40.0)] {
+            let first = geometry.vertices.len();
+            solid(
+                &mut geometry,
+                v(-0.5 * thick, -0.5, from),
+                v(0.5 * thick, 2.5, to),
+            );
+            for p in &mut geometry.vertices[first..] {
+                *p = DOOR + v(p.x * cos - p.z * sin, p.y, p.x * sin + p.z * cos);
+            }
+        }
+        Self {
+            surfaces: [build(geometry)],
+            turn,
+            thick,
+        }
+    }
+
+    /// How far somebody is behind the door, seen from `side`.
+    fn behind(&self, at: Vec3, side: f32) -> f32 {
+        let (sin, cos) = self.turn.sin_cos();
+        let off = at - DOOR;
+        -side * (off.x * cos + off.z * sin) - 0.5 * self.thick
+    }
+
+    /// Sends a crowd through it, from one side or from both. How many never get through, how many
+    /// of the others never come to rest, how far somebody was off the ground, and where all are in
+    /// the end.
+    fn send(
+        &self,
+        count: u8,
+        both: bool,
+        group: bool,
+        shift: f32,
+        pool: Pool,
+    ) -> (usize, usize, f32, Vec<Vec3>) {
+        let mut crowd = Crowd::new(CrowdSettings {
+            pool,
+            ..CrowdSettings::default()
+        });
+        let side = |id: u64| if both && id % 2 == 1 { 1.0 } else { -1.0 };
+        for id in 0..count {
+            let place = if both { id / 2 } else { id };
+            // Not all alike, and in no even rows.
+            let odd = f32::from(id % 11 * 7 % 11) / 11.0;
+            let at = v(
+                side(u64::from(id)) * (6.5 + 1.1 * f32::from(place / 8) + 0.1 * odd),
+                0.0,
+                shift + 1.1 * (f32::from(place % 8) - 3.5) + 0.07 * odd,
+            );
+            let params = AgentParams {
+                radius: 0.27 + 0.12 * odd,
+                max_speed: 4.5 - 1.7 * odd,
+                ..AgentParams::default()
+            };
+            crowd.add(u64::from(id), params, DOOR + at).unwrap();
+        }
+        let ids: Vec<u64> = crowd.ids().collect();
+        for from in [-1.0, 1.0] {
+            let ids: Vec<u64> = ids.iter().copied().filter(|&id| side(id) == from).collect();
+            let goal = DOOR - v(from * 15.0, 0.0, 0.0);
+            if group {
+                crowd.move_group(&ids, goal, &self.surfaces);
+            } else {
+                ids.iter().for_each(|&id| assert!(crowd.move_to(id, goal)));
+            }
+        }
+        let mut waiting: Vec<u64> = ids.clone();
+        let mut furthest = 0.0f32;
+        let restless = |crowd: &Crowd| {
+            let all = crowd.ids().map(|id| status(crowd, id));
+            all.filter(|&now| now != Status::Arrived).count()
+        };
+        for step in 0..6000 {
+            tick(&mut crowd, &self.surfaces);
+            let at = |id: u64| crowd.state(id).unwrap().position;
+            waiting.retain(|&id| self.behind(at(id), side(id)) < 0.0);
+            if step % 10 == 0 {
+                let mesh = &self.surfaces[0];
+                for &id in &ids {
+                    let ground = mesh.nearest(
+                        at(id),
+                        mesh.default_extent(),
+                        &AgentParams::default().filter,
+                    );
+                    let ground = ground.map_or(f32::MAX, |ground| {
+                        (ground.position.x - at(id).x).hypot(ground.position.z - at(id).z)
+                    });
+                    furthest = furthest.max(ground);
+                }
+            }
+            if waiting.is_empty() && restless(&crowd) == 0 {
+                break;
+            }
+        }
+        let places = ids.iter().map(|&id| crowd.state(id).unwrap().position);
+        (waiting.len(), restless(&crowd), furthest, places.collect())
+    }
+}
+
+/// Crowds of many kinds in front of narrow and wide doorways. However they stand, they come through,
+/// rest behind it, and nobody is pushed over a wall. Of a group everybody has another place to go
+/// to, so who has the least way left says nothing about who is at the door.
+#[test]
+fn every_crowd_gets_through_and_comes_to_rest() {
+    let mut crowds = Vec::new();
+    for (n, wide) in [1.15f32, 1.3, 1.5, 2.0].into_iter().enumerate() {
+        let n = n as f32;
+        for (both, group) in [(false, true), (false, false), (true, true), (true, false)] {
+            let turn = 0.5 - 0.31 * n;
+            crowds.push((wide, turn, 0.2 + 0.2 * n, both, group, 1.7 * n - 2.0));
+        }
+    }
+    let ends = Pool::new(4).map(crowds, |crowd| {
+        let (wide, turn, thick, both, group, shift) = crowd;
+        let door = Doorway::new(wide, turn, thick);
+        let (waiting, restless, off, _) = door.send(48, both, group, shift, Pool::one());
+        (crowd, waiting, restless, off)
+    });
+    let wrong: Vec<_> = ends
+        .iter()
+        .filter(|(_, waiting, restless, off)| *waiting > 0 || *restless > 0 || *off > 0.051)
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {}: {wrong:?}",
+        wrong.len(),
+        ends.len()
+    );
+}
+
+#[test]
+fn a_jam_comes_loose_in_the_same_way_with_any_number_of_threads() {
+    let door = Doorway::new(1.3, 0.2, 0.4);
+    let one = door.send(40, true, true, 0.5, Pool::one());
+    assert_eq!(one, door.send(40, true, true, 0.5, Pool::new(4)));
+}
+
+/// Fifty in front of a doorway that three fit through side by side. From these starts 8 to 20 of
+/// them stood beside it for ever, and from the first ones the last of them never came to rest.
+#[test]
+fn everybody_in_a_large_group_comes_to_rest() {
+    let starts = vec![0u16, 1, 5, 9, 14, 103, 178, 184, 195, 240];
+    let restless = Pool::new(4).map(starts, |start| {
+        let mut geometry = floor_only(30.0, 22.0);
+        solid(&mut geometry, v(14.75, 0.0, 0.0), v(15.25, 2.0, 10.0));
+        solid(&mut geometry, v(14.75, 0.0, 12.0), v(15.25, 2.0, 22.0));
+        let surfaces = [build(geometry)];
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        let off = 0.37 * f32::from(start);
+        for id in 0..50u8 {
+            let at = v(
+                11.0 - f32::from(id % 10) - 0.013 * off,
+                0.0,
+                8.6 + 1.2 * f32::from(id / 10) + 0.007 * off,
+            );
+            let params = AgentParams {
+                radius: 0.3,
+                max_speed: 4.0,
+                ..AgentParams::default()
+            };
+            crowd.add(u64::from(id), params, at).unwrap();
+        }
+        let ids: Vec<u64> = crowd.ids().collect();
+        assert!(crowd.move_group(&ids, v(25.0, 0.0, 11.0), &surfaces));
+        for _ in 0..2100 {
+            tick(&mut crowd, &surfaces);
+        }
+        let mut walking = Vec::new();
+        for id in ids {
+            let state = crowd.state(id).unwrap();
+            let away = state.position.distance(v(25.0, 0.0, 11.0));
+            if state.status != Status::Arrived || away > 6.0 {
+                walking.push((id, state.status, state.position));
+            }
+        }
+        (start, walking)
+    });
+    assert!(restless.iter().all(|s| s.1.is_empty()), "{restless:?}");
+}
+
+/// Four of a group. The last one is slim, and so has to come closer to its place than the others. It
+/// finds the three side by side in its way, `out` metres before their places, where they stand fast,
+/// as bodies do that lean on each other. Returns what became of it in twenty seconds, in which
+/// others walk past it over and over if `beside`.
+fn last_of_a_group(out: f32, beside: bool) -> Status {
+    let surfaces = [build(floor_only(30.0, 12.0))];
+    let mut crowd = crowd_of(&[(20.0, 5.0), (20.0, 6.0), (20.0, 7.0)]);
+    let slim = AgentParams {
+        radius: 0.2,
+        ..AgentParams::default()
+    };
+    crowd.add(4, slim, v(5.0, 0.0, 6.0)).unwrap();
+    assert!(crowd.move_group(&[1, 2, 3, 4], v(22.0, 0.0, 6.0), &surfaces));
+    for _ in 0..120 {
+        tick(&mut crowd, &surfaces);
+    }
+    for id in 1..=3 {
+        assert_eq!(status(&crowd, id), Status::Arrived);
+    }
+    assert_eq!(status(&crowd, 4), Status::Moving);
+    for step in 0..1200 {
+        for (id, z) in [(1, 5.18), (2, 6.0), (3, 6.82)] {
+            crowd.set_state(id, v(22.0 - out, 0.0, z), Vec3::ZERO);
+        }
+        crowd.set_state(4, v(21.39 - out, 0.0, 6.0), Vec3::ZERO);
+        if beside {
+            // A new one of them every second.
+            let along = (step % 60) as f32 / 60.0;
+            if step % 60 == 0 {
+                crowd.remove(9);
+                let at = v(20.0 - out, 0.0, 5.3);
+                crowd.add(9, AgentParams::default(), at).unwrap();
+                crowd.move_to(9, v(28.0, 0.0, 1.0));
+            }
+            crowd.set_state(9, v(20.0 - out + 2.0 * along, 0.0, 5.3), v(2.0, 0.0, 0.0));
+        }
+        tick(&mut crowd, &surfaces);
+        if status(&crowd, 4) == Status::Arrived {
+            break;
+        }
+    }
+    status(&crowd, 4)
+}
+
+#[test]
+fn the_last_of_a_group_rests_beside_the_others() {
+    assert_eq!(last_of_a_group(2.5, false), Status::Arrived);
+}
+
+/// In a doorway, for one, it would be in their way.
+#[test]
+fn the_last_of_a_group_does_not_rest_where_others_go_past() {
+    assert_eq!(last_of_a_group(2.5, true), Status::Moving);
+}
+
+/// Others may have pushed them there, and it is no place to stay.
+#[test]
+fn the_last_of_a_group_does_not_rest_beside_others_who_were_pushed_away() {
+    assert_eq!(last_of_a_group(7.0, false), Status::Moving);
 }
 
 #[test]

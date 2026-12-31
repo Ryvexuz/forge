@@ -26,6 +26,9 @@ const AT_CORNER: f32 = 0.01;
 const OUTSIDE: f32 = 0.05;
 /// Seconds an agent takes over the last stretch to its goal, at least.
 const ARRIVAL_TIME: f32 = 0.2;
+/// Those that do not get on and have no more than this between them, in metres, are wedged in
+/// together.
+const WEDGED: f32 = 0.3;
 /// Turning right by 20 degrees, to pass someone who comes the other way.
 const ASIDE: (f32, f32) = (0.939_692_6, 0.342_020_14);
 
@@ -40,6 +43,12 @@ const GOAL_DRIFT: f32 = 4.0;
 const PARTIAL_GAIN: f32 = 0.5;
 /// How far a goal that cannot be reached moves before the walker is said to plan again.
 const WORTH_A_LOOK: f32 = 1.0;
+
+/// So many seconds without getting on, and with it a new search for a way, and a walker is content
+/// to stand beside those who wanted to go to the same place and are done.
+const GIVES_UP: u8 = 4;
+/// So many seconds nobody may have gone past it before that.
+const QUIET: f32 = 2.0;
 
 /// Polygons that an agent looks at to get around a broken part of its way at once.
 const MEND: usize = 256;
@@ -165,6 +174,8 @@ struct Agent {
     /// Centre and reach of the places of the group it was sent with.
     group: Option<(Vec2, f32)>,
     status: Status,
+    /// Where it stood when it had arrived.
+    rest: Option<Vec3>,
     ground: Option<NavPoint>,
     corridor: Vec<Step>,
     complete: bool,
@@ -180,10 +191,14 @@ struct Agent {
     walls_at: Vec3,
     walls_stale: bool,
     remaining: f32,
+    /// Where its way bends next, or ends.
+    corner: Vec2,
     /// Path left when progress was last looked at.
     mark: f32,
     mark_age: f32,
     stalls: u8,
+    /// Seconds in which nobody has gone past, counted only by one that would give up.
+    quiet: f32,
     preferred: Vec2,
     wanted: Vec2,
 }
@@ -225,8 +240,10 @@ struct Body {
     id: u64,
     position: Vec3,
     velocity: Vec2,
-    /// Where it would go if it were not hemmed in.
-    stuck: Option<Vec2>,
+    /// Where it would go if it were alone.
+    heading: Vec2,
+    /// It does not get on.
+    stuck: bool,
     radius: f32,
     height: f32,
     /// Infinite for an obstacle, which gives way to nobody.
@@ -234,8 +251,12 @@ struct Body {
     walking: bool,
     /// Where it is going, or has arrived.
     spot: Option<Vec2>,
+    /// Where its way bends next, or ends.
+    corner: Vec2,
     /// Metres of path left.
     remaining: f32,
+    /// Where the first of all those wants to go that are wedged in together with it.
+    lead: Vec2,
 }
 
 /// My part in getting out of the way of `other`; the two parts of a pair of
@@ -254,10 +275,9 @@ fn share(me: &Body, other: &Body) -> f32 {
         (true, false, true) => 0.0,
         (true, true, false) => 1.0,
         // Neither gets on: side by side in front of a door, each would wait for the other to give
-        // way for ever. Whoever has less of its way left goes first.
+        // way for ever.
         _ if in_line(me, other) => {
-            let first = me.remaining.total_cmp(&other.remaining);
-            if first.then(me.id.cmp(&other.id)).is_lt() {
+            if goes_first(me, other) {
                 0.0
             } else {
                 1.0
@@ -267,9 +287,48 @@ fn share(me: &Body, other: &Body) -> f32 {
     }
 }
 
-/// Whether of the two one goes first and the other makes room, as one of them does not get on.
+/// Whether of the two one goes first and the other makes room.
 fn in_line(me: &Body, other: &Body) -> bool {
-    me.stuck.or(other.stuck).is_some() && me.walking && other.walking && me.weight == other.weight
+    held_up(me, other) && wedged(me, other)
+}
+
+/// Whether one of two walkers does not get on.
+fn held_up(me: &Body, other: &Body) -> bool {
+    (me.stuck || other.stuck) && me.walking && other.walking
+}
+
+/// Whether two walkers are so close to each other that neither gets past.
+fn wedged(me: &Body, other: &Body) -> bool {
+    let most = me.radius + other.radius + WEDGED;
+    let distance_sq = (flat(other.position) - flat(me.position)).length_sq();
+    me.walking && other.walking && distance_sq <= most * most && level(me, other)
+}
+
+/// Which of the two that is. All around have to see it the same way, or each holds up the next:
+/// how much of its way somebody has left says nothing about who is closer to the door.
+fn goes_first(me: &Body, other: &Body) -> bool {
+    let order = if against(me, other) {
+        // One side goes through and the other steps back.
+        let along = |body: &Body| body.heading.dot(me.lead);
+        along(other).total_cmp(&along(me))
+    } else {
+        // Whoever is closer to where both have to go next.
+        let left = |body: &Body| {
+            let at = flat(body.position);
+            at.distance(me.corner) + at.distance(other.corner)
+        };
+        left(me).total_cmp(&left(other))
+    };
+    order.then(me.id.cmp(&other.id)).is_lt()
+}
+
+fn against(me: &Body, other: &Body) -> bool {
+    me.heading.dot(other.heading) < 0.0
+}
+
+/// Whether they are at the same height, so that they can touch.
+fn level(me: &Body, other: &Body) -> bool {
+    (other.position.y - me.position.y).abs() < 0.5 * (me.height + other.height)
 }
 
 struct Neighborhood {
@@ -297,6 +356,49 @@ impl Neighborhood {
 
     fn key(at: Vec3, cell: f32) -> (i32, i32) {
         ((at.x / cell).floor() as i32, (at.z / cell).floor() as i32)
+    }
+
+    /// Has all of the first `agents` bodies that are wedged in with each other follow one of them:
+    /// of those with the highest priority the one with the least of its way left, so whichever side
+    /// gets on stays ahead.
+    fn agree(&mut self, agents: usize) {
+        // Each leads to one that comes before it, up to the first.
+        let mut before: Vec<usize> = (0..agents).collect();
+        let first = |before: &[usize], mut at: usize| {
+            while before[at] != at {
+                at = before[at];
+            }
+            at
+        };
+        let bodies = &self.bodies[..agents];
+        let widest = bodies.iter().map(|body| body.radius).fold(0.0, f32::max);
+        let mut found = Vec::new();
+        for (index, me) in bodies.iter().enumerate().filter(|(_, me)| me.stuck) {
+            self.near(me.position, me.radius + widest + WEDGED, &mut found);
+            for &(_, other) in &found {
+                let other = other as usize;
+                if !bodies.get(other).is_some_and(|there| wedged(me, there)) {
+                    continue;
+                }
+                let (a, b) = (first(&before, index), first(&before, other));
+                let order = bodies[b].weight.total_cmp(&bodies[a].weight);
+                let order = order.then(bodies[a].remaining.total_cmp(&bodies[b].remaining));
+                let (ahead, behind) = if order.then(a.cmp(&b)).is_le() {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                before[behind] = ahead;
+                before[index] = ahead;
+                before[other] = ahead;
+            }
+        }
+        let leads: Vec<Vec2> = (0..agents)
+            .map(|index| bodies[first(&before, index)].heading)
+            .collect();
+        for (body, lead) in self.bodies.iter_mut().zip(leads) {
+            body.lead = lead;
+        }
     }
 
     /// Bodies whose centre is within `range`, in a fixed order.
@@ -374,6 +476,7 @@ impl Crowd {
             follow: None,
             group: None,
             status: Status::Idle,
+            rest: None,
             ground: None,
             corridor: Vec::new(),
             complete: false,
@@ -386,9 +489,11 @@ impl Crowd {
             walls_at: position,
             walls_stale: true,
             remaining: 0.0,
+            corner: flat(position),
             mark: 0.0,
             mark_age: 0.0,
             stalls: 0,
+            quiet: 0.0,
             preferred: Vec2::ZERO,
             wanted: Vec2::ZERO,
         };
@@ -858,33 +963,42 @@ impl Crowd {
                 id: agent.id,
                 position: agent.position,
                 velocity: agent.velocity,
-                stuck: (agent.status == Status::Moving && agent.stalls > 0)
-                    .then_some(agent.preferred),
+                heading: agent.preferred,
+                stuck: agent.status == Status::Moving && agent.stalls > 0,
                 radius: agent.params.radius,
                 height: agent.params.height,
                 weight: agent.weight(),
                 walking: agent.walking(),
                 spot: (agent.status == Status::Arrived || agent.walking()).then(|| flat(agent.end)),
+                corner: agent.corner,
                 remaining: agent.remaining,
+                lead: agent.preferred,
             })
             .collect();
         bodies.extend(self.obstacles.iter().map(|(&id, obstacle)| Body {
             id,
             position: obstacle.position,
             velocity: flat(obstacle.velocity),
-            stuck: None,
+            heading: Vec2::ZERO,
+            stuck: false,
             radius: obstacle.radius,
             height: obstacle.height,
             weight: f32::INFINITY,
             walking: false,
             spot: None,
+            corner: flat(obstacle.position),
             remaining: 0.0,
+            lead: Vec2::ZERO,
         }));
         let cell = bodies
             .iter()
             .map(|body| body.radius * 4.0)
             .fold(3.0, f32::max);
-        Neighborhood::new(bodies, cell)
+        let mut all = Neighborhood::new(bodies, cell);
+        if all.bodies.iter().any(|body| body.stuck) {
+            all.agree(self.agents.len());
+        }
+        all
     }
 
     /// Takes out of the wanted velocities whatever would still make two bodies
@@ -911,7 +1025,7 @@ impl Crowd {
                     continue;
                 }
                 let other = &bodies[j];
-                if (other.position.y - me.position.y).abs() < 0.5 * (me.height + other.height) {
+                if level(me, other) {
                     pairs.push((i, j));
                 }
             }
@@ -933,7 +1047,7 @@ impl Crowd {
             (gap, normal, (agents[i].wanted - theirs).dot(normal))
         };
         // First share the correction between the two, so that both go on.
-        for round in 0..8 {
+        for round in 0..24 {
             let mut changed = false;
             for &(i, j) in &pairs {
                 let (gap, normal, closing) = closing(&self.agents, i, j);
@@ -950,9 +1064,13 @@ impl Crowd {
                 changed = true;
                 let mut mine = share(&bodies[i], &bodies[j]);
                 // Who had to make room for the first in line may be wedged in. That one then goes
-                // around it.
-                if round >= 4 && in_line(&bodies[i], &bodies[j]) {
-                    mine = 1.0 - mine;
+                // around it, and if that is no better either, both do what they can.
+                if in_line(&bodies[i], &bodies[j]) {
+                    mine = match round {
+                        0..4 => mine,
+                        4..8 => 1.0 - mine,
+                        _ => 0.5,
+                    };
                 }
                 self.agents[i].wanted -= normal * (excess * mine);
                 if j < count {
@@ -966,9 +1084,38 @@ impl Crowd {
                 break;
             }
         }
-        // Where walls or a third body still leave two closing in too fast, both
-        // stand still for this step. Each round only stops agents, so it ends,
-        // and then no two bodies of agents overlap more than they already did.
+        // Where walls or a third body still leave two closing in too fast, they go more slowly, by
+        // just enough. Who only stopped would hold up everybody behind, and so for ever where
+        // they stand packed. A part of a step that no wall stops is not stopped by one either.
+        for _ in 0..16 {
+            let mut changed = false;
+            for &(i, j) in &pairs {
+                let (gap, normal, closing) = closing(&self.agents, i, j);
+                let allowed = gap.max(0.0) / dt;
+                if closing <= allowed + 1.0e-3 {
+                    continue;
+                }
+                // Each one's part in it. Whoever goes away from the other goes on.
+                let mine = self.agents[i].wanted.dot(normal);
+                let parts = [(i, mine), (j, closing - mine)];
+                let parts =
+                    parts.map(|(at, part)| (at, if at < count { part.max(0.0) } else { 0.0 }));
+                let both = parts[0].1 + parts[1].1;
+                if both <= 0.0 {
+                    continue;
+                }
+                let left = ((allowed - (closing - both)) / both).clamp(0.0, 1.0);
+                for (at, _) in parts.into_iter().filter(|part| part.1 > 0.0) {
+                    self.agents[at].wanted *= left;
+                }
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        // Whoever is still too fast stands still for this step. Each round only stops agents, so
+        // it ends, and then no two bodies of agents overlap more than they already did.
         loop {
             let mut changed = false;
             for &(i, j) in &pairs {
@@ -995,38 +1142,62 @@ impl Crowd {
         let step = self.steps;
         let mut found = Vec::new();
         let mut arrived = Vec::new();
+        let mut passed = Vec::new();
         for (index, agent) in self.agents.iter().enumerate() {
+            if agent.status != Status::Moving || !agent.complete {
+                continue;
+            }
             // Members of a group also count as near anywhere among its places:
             // those that stand there may leave no way through to one of them.
             let among_group = agent.group.is_some_and(|(centre, reach)| {
                 flat(agent.position).distance(centre) < reach + agent.params.radius * 2.0
             });
-            let near_end = agent.status == Status::Moving
-                && agent.complete
-                && (flat_distance(agent.position, agent.end) < agent.params.radius * 8.0
-                    || among_group);
-            if !near_end {
+            let near_end =
+                among_group || flat_distance(agent.position, agent.end) < agent.params.radius * 8.0;
+            // They may stand further around the places than anybody thought, too.
+            let gives_up = agent.stalls >= GIVES_UP;
+            if !near_end && !gives_up {
                 continue;
             }
             neighborhood.near(agent.position, agent.params.radius * 4.0, &mut found);
-            let crowded = found.iter().any(|&(distance, other)| {
+            let mut crowded = false;
+            for &(distance, other) in &found {
                 let other = other as usize;
-                let Some(there) = self.agents.get(other) else {
-                    return false;
+                let Some(there) = self.agents.get(other).filter(|_| other != index) else {
+                    continue;
                 };
                 let both = agent.params.radius + there.params.radius;
+                if distance.sqrt() >= both + 0.15 {
+                    continue;
+                }
                 let same_spot = flat_distance(there.end, agent.end) < both;
-                // Someone who is done stands in the way: at once if it wanted
-                // the same spot, and otherwise once no progress is being made.
-                // Walkers that all want one spot can also block each other with
-                // none of them there; no progress ends that too.
-                let done = there.status == Status::Arrived && (same_spot || agent.stalls > 0);
-                let jammed = same_spot && agent.stalls > 0;
-                other != index && distance.sqrt() < both + 0.15 && (done || jammed)
-            });
-            if crowded {
+                let same_group = agent.group.is_some() && agent.group == there.group;
+                let done = there.status == Status::Arrived;
+                crowded |= if near_end {
+                    // Someone who is done stands in the way: at once if it wanted
+                    // the same spot, and otherwise once no progress is being made.
+                    // Walkers that all want one spot can also block each other with
+                    // none of them there; no progress ends that too.
+                    (done && same_spot) || (agent.stalls > 0 && (done || same_spot))
+                } else {
+                    // Others may have pushed it far away since.
+                    let stayed =
+                        |at: Vec3| flat_distance(at, there.position) < 8.0 * there.params.radius;
+                    done && (same_spot || same_group) && there.rest.is_some_and(stayed)
+                };
+                // Where others still go past, as in a doorway, it is in their way.
+                if !near_end && there.walking() && there.stalls == 0 {
+                    passed.push(index);
+                    crowded = false;
+                    break;
+                }
+            }
+            if crowded && (near_end || agent.quiet >= QUIET) {
                 arrived.push(index);
             }
+        }
+        for index in passed {
+            self.agents[index].quiet = 0.0;
         }
         for index in arrived {
             let agent = &mut self.agents[index];
@@ -1034,11 +1205,21 @@ impl Crowd {
             agent.status = Status::Arrived;
         }
         for agent in &mut self.agents {
+            if agent.status == Status::Arrived {
+                agent.rest.get_or_insert(agent.position);
+            } else {
+                agent.rest = None;
+            }
             if agent.status != Status::Moving {
                 agent.mark_age = 0.0;
                 agent.stalls = 0;
                 continue;
             }
+            agent.quiet = if agent.stalls < GIVES_UP {
+                0.0
+            } else {
+                agent.quiet + dt
+            };
             agent.mark_age += dt;
             if agent.mark_age < 1.0 {
                 continue;
@@ -1478,6 +1659,7 @@ fn follow_corridor(agent: &mut Agent, mesh: &NavMesh, step: u64) -> Option<Vec2>
         .find(|p| flat_distance(p.position, from) > AT_CORNER)
         .map_or(target, |p| p.position);
 
+    agent.corner = flat(corner);
     let ahead: f32 = points
         .windows(2)
         .map(|pair| pair[0].position.distance(pair[1].position))
@@ -1655,13 +1837,22 @@ fn avoid(
         {
             oncoming = true;
         }
+        // In front of a door that is taken, looking far ahead only keeps everybody at a distance.
+        if held_up(&body, &other) && !wedged(&body, &other) {
+            continue;
+        }
         let mine = share(&body, &other);
         if mine <= 0.0 {
             continue;
         }
-        // Who stands about makes room for someone who is hemmed in, though that one stands too.
-        let pushes = other.stuck.filter(|_| !agent.walking());
-        let their_velocity = pushes.unwrap_or(other.velocity);
+        // Who stands about makes room for someone who is hemmed in, though that one stands too, and
+        // so does who has to step back for those who come the other way.
+        let makes_room = !agent.walking() || (in_line(&body, &other) && against(&body, &other));
+        let their_velocity = if other.stuck && makes_room {
+            other.heading
+        } else {
+            other.velocity
+        };
         lines.push(neighbor_line(
             offset,
             agent.velocity,
@@ -1721,6 +1912,32 @@ fn goes_around(walls: &[(Vec2, Vec2)], number: usize, second: bool) -> bool {
     })
 }
 
+/// Whether a step from `me` leads in right between wall `number` and the one that goes on from its
+/// second or its first end.
+fn between(walls: &[(Vec2, Vec2)], number: usize, second: bool, me: Vec2, step: Vec2) -> bool {
+    let (a, b) = walls[number];
+    let end = if second { b } else { a };
+    let next = walls.iter().find(|&&(first, last)| {
+        let joint = if second { first } else { last };
+        joint.distance(end) < 1.0e-3
+    });
+    let Some(&(c, d)) = next else {
+        return false;
+    };
+    // Behind both is inside of what they stand around. It gets there where it is behind the second.
+    let mut there = 0.0f32;
+    for (from, to) in [(a, b), (c, d)] {
+        let (now, then) = (side(from, to, me), side(from, to, me + step));
+        if then >= 0.0 {
+            return false;
+        }
+        if now > 0.0 {
+            there = there.max(now / (now - then));
+        }
+    }
+    (me + step * there).distance(end) < 2.0 * AT_CORNER
+}
+
 /// Takes out of the velocity what would carry the agent over a wall within the
 /// step.
 fn keep_off_walls(agent: &mut Agent, dt: f32) {
@@ -1748,26 +1965,31 @@ fn keep_off_each(agent: &mut Agent, dt: f32) -> bool {
     for (number, &(a, b)) in agent.walls.iter().enumerate() {
         let along = b - a;
         let t = closest_on_segment(a, b, me);
+        let inward = Vec2::new(-along.y, along.x).normalize();
+        let away = (me - a).dot(inward);
         // Beside an end the wall stops nobody, but in an inner corner somebody may stand right on it.
         let inner = |end: Vec2, second| {
             me.distance(end) <= OUTSIDE && !goes_around(&agent.walls, number, second)
         };
-        if (t <= 0.0 && !inner(a, false))
-            || (t >= 1.0 && !inner(b, true))
-            || side(a, b, me) < -OUTSIDE
+        // Where it meets the next one, in a wall that is hardly bent, neither may let go.
+        let into = |second| between(&agent.walls, number, second, me, agent.wanted * dt);
+        if (t <= 0.0 && !inner(a, false) && !into(false))
+            || (t >= 1.0 && !inner(b, true) && !into(true))
+            || away < -OUTSIDE
         {
             continue;
         }
-        let inward = Vec2::new(-along.y, along.x).normalize();
-        let distance = (me - a).dot(inward).max(0.0);
+        let distance = away.max(0.0);
         let towards = -agent.wanted.dot(inward);
         if towards > distance / dt {
             // Not if it is past the end of the wall by then, to within a centimetre.
             let length = along.length();
             let there = me + agent.wanted * (distance / towards) - a;
             let at = there.dot(along) / length;
-            if (at < AT_CORNER && goes_around(&agent.walls, number, false))
-                || (at > length - AT_CORNER && goes_around(&agent.walls, number, true))
+            if (at < AT_CORNER && goes_around(&agent.walls, number, false) && !into(false))
+                || (at > length - AT_CORNER
+                    && goes_around(&agent.walls, number, true)
+                    && !into(true))
             {
                 continue;
             }
@@ -1777,4 +1999,57 @@ fn keep_off_each(agent: &mut Agent, dt: f32) -> bool {
         }
     }
     free
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const STEP: f32 = 1.0 / 60.0;
+
+    /// What is left of a wish to go somewhere, for somebody at `me` with these walls around it.
+    fn held(walls: &[(Vec2, Vec2)], me: Vec2, wanted: Vec2) -> Vec2 {
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        let at = Vec3::new(me.x, 0.0, me.y);
+        crowd.add(1, AgentParams::default(), at).unwrap();
+        let agent = &mut crowd.agents[0];
+        agent.walls = walls.to_vec();
+        agent.wanted = wanted;
+        keep_off_walls(agent, STEP);
+        agent.wanted
+    }
+
+    /// The ground is where z is larger.
+    fn wall(ax: f32, az: f32, bx: f32, bz: f32) -> (Vec2, Vec2) {
+        (Vec2::new(ax, az), Vec2::new(bx, bz))
+    }
+
+    /// Whoever was pushed a few centimetres over a wall gets no further, however long the wall is.
+    #[test]
+    fn a_long_wall_holds_as_well_as_a_short_one() {
+        for length in [0.5, 1.0, 8.5, 60.0] {
+            let me = Vec2::new(0.5 * length, -0.04);
+            let left = held(&[wall(0.0, 0.0, length, 0.0)], me, Vec2::new(1.0, -2.0));
+            assert!(left.y.abs() < 1.0e-3 && left.x > 0.9, "{length}: {left:?}");
+        }
+    }
+
+    /// Two walls that make an outer corner of a few degrees: nobody slips through where they meet.
+    #[test]
+    fn hardly_bent_walls_hold_where_they_meet() {
+        for bend in [0.0, 0.01, 0.05] {
+            let walls = [wall(-4.0, -bend, 0.0, 0.0), wall(0.0, 0.0, 4.0, -bend)];
+            for x in [-0.004, 0.0, 0.004] {
+                for along in [-1.0, 0.0, 1.0] {
+                    let me = Vec2::new(x, 0.001);
+                    let left = held(&walls, me, Vec2::new(along, -3.0));
+                    let then = me + left * STEP;
+                    let out = walls.iter().all(|&(a, b)| {
+                        (then - a).dot(Vec2::new(a.y - b.y, b.x - a.x).normalize()) < -2.0e-3
+                    });
+                    assert!(!out, "{bend} {x} {along}: {left:?}");
+                }
+            }
+        }
+    }
 }

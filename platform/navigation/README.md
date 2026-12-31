@@ -48,6 +48,9 @@ moves along with somebody some always are, so whoever finds no way asks around t
   shortest way there is.
 - Agents come no closer than their radii as long as their bodies move as they were told. Bodies
   that something else stops or pushes can overlap; the crowd then parts them.
+- Not everybody in a crowd gets to the very place it was sent to. Whoever finds others of its group,
+  or others who wanted to the same spot, at rest in its way has arrived beside them, but not where
+  somebody still goes past.
 - The same calls give the same results with any number of threads, on the same build.
 
 ## What it does not do
