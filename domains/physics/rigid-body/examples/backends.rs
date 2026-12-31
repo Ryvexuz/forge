@@ -17,9 +17,10 @@ use rigid_body::settings::Rigid31Settings;
 use rigid_body::step::World;
 use rigid_body::{PhysicsError, Quat, RigidBackend, Vec3};
 
-const ENGINES: [(&str, RigidBackend); 2] = [
+const ENGINES: [(&str, RigidBackend); 3] = [
     ("exact", RigidBackend::BuiltinPgs),
     ("Rapier", RigidBackend::Rapier3d),
+    ("ours", RigidBackend::Own),
 ];
 const DT: f64 = 1.0 / 60.0;
 const G: f64 = 9.81;
@@ -275,16 +276,25 @@ fn stacks(engine: RigidBackend) -> Answers {
     Ok(answers)
 }
 
+fn flies(engine: RigidBackend, name: &'static str, speed: f64) -> Answers {
+    let mut world = world(engine, Vec3::ZERO)?;
+    let mut ball = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
+    ball.linear_velocity = Vec3::new(speed, 0.0, 0.0);
+    let ball = world.add_body(&ball)?;
+    run(&mut world, 1.0, |_| ())?;
+    let off = (at(&world, ball).x / speed - 1.0).abs();
+    Ok(vec![(name, off, "of the way")])
+}
+
 fn fast(engine: RigidBackend) -> Answers {
-    let mut answers = Vec::new();
-    for (name, speed) in [("flies at 300 m/s", 300.0), ("flies at 3000 m/s", 3000.0)] {
-        let mut world = world(engine, Vec3::ZERO)?;
-        let mut ball = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
-        ball.linear_velocity = Vec3::new(speed, 0.0, 0.0);
-        let ball = world.add_body(&ball)?;
-        run(&mut world, 1.0, |_| ())?;
-        answers.push((name, (at(&world, ball).x / speed - 1.0).abs(), "of the way"));
-    }
+    flies(engine, "flies at 300 m/s", 300.0)
+}
+
+fn very_fast(engine: RigidBackend) -> Answers {
+    flies(engine, "flies at 3000 m/s", 3000.0)
+}
+
+fn wall(engine: RigidBackend) -> Answers {
     let mut through = 0.0;
     for i in 0..50 {
         let mut world = world(engine, Vec3::ZERO)?;
@@ -297,8 +307,7 @@ fn fast(engine: RigidBackend) -> Answers {
         run(&mut world, 0.5, |_| ())?;
         through += f64::from(at(&world, ball).x > 4.0);
     }
-    answers.push(("goes through a thin wall", through, "of 50"));
-    Ok(answers)
+    Ok(vec![("goes through a thin wall", through, "of 50")])
 }
 
 fn collide(engine: RigidBackend) -> Answers {
@@ -409,7 +418,7 @@ fn hulls(engine: RigidBackend) -> Answers {
 fn answers() {
     let mut table: Vec<(String, Vec<String>)> = Vec::new();
     type Part = (&'static str, fn(RigidBackend) -> Answers);
-    let parts: [Part; 10] = [
+    let parts: [Part; 12] = [
         ("fall", fall),
         ("bounce", bounce),
         ("slide", slide),
@@ -418,6 +427,8 @@ fn answers() {
         ("tumble", tumble),
         ("stacks", stacks),
         ("fast", fast),
+        ("very fast", very_fast),
+        ("wall", wall),
         ("collide", collide),
         ("hulls", hulls),
     ];

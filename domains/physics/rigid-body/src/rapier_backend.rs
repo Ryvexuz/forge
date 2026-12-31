@@ -13,6 +13,8 @@ pub enum RigidBackend {
     /// Canonical `rapier3d 0.36.1` (Apache-2.0) BVH broadphase + Parry narrowphase + impulse PGS/CCD solver.
     #[default]
     Rapier3d,
+    /// Our own engine, `platform/bodies`.
+    Own,
 }
 
 #[inline]

@@ -13,6 +13,7 @@ name = "replay_probe"
 path = "src/bin/replay_probe.rs"
 
 [dependencies]
+bodies = { path = "../../../platform/bodies" }
 foundation = { path = "../../../core/foundation" }
 rapier3d = { workspace = true }
 

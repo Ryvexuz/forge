@@ -7,6 +7,7 @@ pub mod epa;
 pub mod gjk;
 pub mod joints;
 pub mod mass_props;
+pub mod own_backend;
 pub mod query;
 pub mod rapier_backend;
 pub mod replay;

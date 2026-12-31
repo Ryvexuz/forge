@@ -3885,6 +3885,7 @@ dependencies = [
 name = "rigid-body"
 version = "0.1.0"
 dependencies = [
+ "bodies",
  "foundation",
  "rapier3d",
 ]
