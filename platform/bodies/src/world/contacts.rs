@@ -6,6 +6,7 @@ use crate::contact::flag;
 use crate::events::{Blow, Pair};
 use crate::manifold::{Cache, Manifold};
 use crate::math::Quat;
+use crate::shared::fetch;
 use crate::team::Team;
 
 /// The box that a collider needs in the tree: whoever comes that near gets a contact.
@@ -287,11 +288,26 @@ impl World {
     }
 
     /// Goes through what was `seen` of the contacts in `which`, in the order of their numbers.
-    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen]) {
+    /// `news` is only a list to use again.
+    pub(super) fn settle(&mut self, which: &[u32], seen: &[Seen], news: &mut Vec<(u32, u8)>) {
         self.begun.clear();
-        for (&index, &Seen { changed, .. }) in which.iter().zip(seen) {
-            if changed == 0 {
-                continue;
+        news.clear();
+        news.reserve(which.len());
+        let all = which.iter().zip(seen);
+        news.extend(
+            all.filter_map(|(&index, one)| (one.changed != 0).then_some((index, one.changed))),
+        );
+        for (i, &(index, changed)) in news.iter().enumerate() {
+            // They lie all over the memory, so they are asked for some time before their turn.
+            if let Some(&(index, _)) = news.get(i + 12) {
+                fetch(&self.contacts[index as usize], 0..CONTACT_LINES);
+            }
+            if let Some(&(index, _)) = news.get(i + 6) {
+                for body in self.contacts[index as usize].bodies {
+                    let body = &self.bodies[body as usize];
+                    fetch(body, 0..1);
+                    fetch(&body.contacts, 0..1);
+                }
             }
             let (flags, bodies) = {
                 let contact = &self.contacts[index as usize];
@@ -336,6 +352,9 @@ impl World {
         }
     }
 }
+
+/// Lines of 64 bytes.
+const CONTACT_LINES: usize = size_of::<Contact>().div_ceil(64);
 
 /// Room for so many more contacts in the list of a body that has more than a few.
 const CROWD: usize = 28;

@@ -140,6 +140,16 @@ Of `pairs` with six threads two thirds are the search through the trees. That an
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
+## Where the solver does more than one pass
+
+- **Flat landings.** One after the other, the points of a contact would give a box that lands flat a spin.
+  So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
+  that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
+  with fixed things always do.
+- **Blows on what has joints.** A body with joints that contacts push hard in a substep is `HIT`, and
+  its joints are gone through three times more. That is also so for a limb at rest that carries more than eight
+  times its weight. Without it a thin arm under a heavy trunk creeps away.
+
 ## Things that turn fast
 
 `Body::axle` says what a body is round about: a ball about everything, wheels, barrels, capsules and
@@ -164,7 +174,8 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   they notice, so `sweep` also looks how deep each end is behind what lies between it and the middle of
   the body (`Mover::pokes`). At two centimetres (`POKES`) the body stops, and the end loses the speed at
   which it goes further in (`hold_up`). With triangles it looks at eight moments of the way, since an end
-  goes in through one and is behind its neighbour by the end. What runs along the ground is left to
+  goes in through one and is behind its neighbour by the end. For the same reason a corner is only left to
+  contacts if it was near when the step began, not when a later part of the way did. What runs along the ground is left to
   contacts, and so is what hangs on a joint. `tests/all/spin.rs` asks that no end gets three centimetres
   through a wall or a sheet and that nothing sticks in it. Of 9,000 other throws, at up to 370 rad/s or
   400 m/s, half against a wall and half against a sheet, 5 had an end deeper than that: one of them for

@@ -30,6 +30,7 @@ const SPLIT: usize = 1000;
 pub(super) struct Scratch {
     contacts: Vec<u32>,
     changed: Vec<Seen>,
+    news: Vec<(u32, u8)>,
     bodies: Vec<Finished>,
     left: Vec<u32>,
     done: Vec<()>,
@@ -144,7 +145,7 @@ impl World {
         self.times.pairs = clock.lap();
         self.collide(dt, team, &mut scratch);
         self.times.collide = clock.lap();
-        self.settle(&scratch.contacts, &scratch.changed);
+        self.settle(&scratch.contacts, &scratch.changed, &mut scratch.news);
         self.looked();
         self.sort_awake();
         self.find_resting(&mut scratch.resting);
