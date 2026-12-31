@@ -25,10 +25,16 @@ are in `THIRD_PARTY_NOTICES.md`.
 
 ## A step
 
+One team of threads (`team.rs`) goes through the whole step together. They are started once, wait for
+each stage without going to sleep, and take blocks of it with one counter. So a stage of a few
+microseconds is still worth sharing, and nothing in a step may use the `Pool` itself.
+
 1. **Pairs**: colliders whose fat boxes left their place in the tree look for new neighbours. New
-   pairs become contacts, pairs whose boxes parted go.
+   pairs become contacts, with room made once for as many as were found.
 2. **Collide**: each awake contact is kept if its bodies barely moved against each other, and worked
-   out anew otherwise. Contacts that begin or end to touch enter or leave the constraint graph and
+   out anew otherwise: after five centimetres, or after one if both are slow and have sides, as they may
+   soon lie down with what they know then. Pairs whose boxes parted go. The next trees are built
+   beside this by whoever comes first. Contacts that begin or end to touch enter or leave the constraint graph and
    join islands, in the order of their index.
 3. **Solve**: awake bodies' velocities go into dense `State`s. For each substep: gravity and damping,
    warm start, push (corrects overlap), move, relax (takes the correction's speed away again).
@@ -39,6 +45,13 @@ are in `THIRD_PARTY_NOTICES.md`.
    left, and only contacts of such bodies (`NEW_BOX`) compare boxes in the next step. What stayed
    still long enough sleeps.
 5. **Events**: began, ended, sensors, broken joints.
+
+## Pairs that pass, shapes that change
+
+`World::set_passing(a, b, true)` lets two bodies through each other without a joint between them, and
+wakes both. `World::set_shape(collider, shape, weight)` changes a collider where it is. If the new shape
+is of the same kind its contacts stay and are only worked out anew, so whoever stands on it notices
+nothing but the new size; otherwise they end and begin again.
 
 ## Sleep
 
@@ -373,9 +386,9 @@ A joint is solved with two `State`s and what it stored in `prepare` (where the b
 
 The solver takes what it needs and owns the threads while it runs:
 
-    pub struct Solving<'a> {
+    pub struct Solving<'a, 't> {
         pub step: &'a Step,
-        pub pool: &'a Pool,
+        pub team: &'a mut Team<'t>,
         pub bodies: &'a mut [Body],
         pub awake: &'a [u32],          // indices of bodies; `Body::awake` is the place in here
         pub resting: &'a [u32],        // asleep by themselves: they weigh, but do not move
