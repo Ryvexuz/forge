@@ -1,6 +1,5 @@
 //! Questions to a triangle mesh, answered by our own [`crate::tree`] and [`crate::convex`] with `f64`:
-//! the closest point, inside or outside, rays, boxes, pairs of triangles, and contact with a ball, a box
-//! or a convex shape.
+//! the closest point, inside or outside, rays, boxes, and contact with a ball, a box or a convex shape.
 //!
 //! Inside or outside goes by the normal of what is closest, a face, an edge or a corner, where those of an
 //! edge and a corner are the sum of the normals around, for corners weighted by the angle: Baerentzen and
@@ -447,11 +446,6 @@ impl SpatialMeshQuery {
         let r = radius.max(0.0);
         let more = Vec3::new(r, r, r);
         self.intersect_aabb(center - more, center + more)
-    }
-
-    /// Every pair of a triangle of this mesh and one of the other whose boxes meet, in order.
-    pub fn bvh_overlap_pairs(&self, other: &Self) -> Vec<(u32, u32)> {
-        self.mesh.tree.pairs(&other.mesh.tree)
     }
 
     /// Where a ball touches the mesh or is at most `prediction` away.

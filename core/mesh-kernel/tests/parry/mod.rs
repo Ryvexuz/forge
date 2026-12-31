@@ -259,28 +259,6 @@ impl ParryQuery {
         self.intersect_aabb(center - ext, center + ext)
     }
 
-    /// Returns sorted overlapping triangle-AABB candidate pairs between `self` and `other`
-    /// using `parry3d::partitioning::Bvh`.
-    pub fn bvh_overlap_pairs(&self, other: &Self) -> Vec<(u32, u32)> {
-        let mut pairs = Vec::new();
-        let other_bvh = other.trimesh.bvh();
-        for (idx_a, tri_a) in self.trimesh.indices().iter().enumerate() {
-            let verts = self.trimesh.vertices();
-            let va = verts[tri_a[0] as usize];
-            let vb = verts[tri_a[1] as usize];
-            let vc = verts[tri_a[2] as usize];
-            let mins = va.min(vb).min(vc);
-            let maxs = va.max(vb).max(vc);
-            let aabb = Aabb::new(mins, maxs);
-            for idx_b in other_bvh.intersect_aabb(&aabb) {
-                pairs.push((idx_a as u32, idx_b));
-            }
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        pairs
-    }
-
     /// Contact / penetration query against a sphere using `parry3d::query::contact`.
     pub fn contact_with_sphere(
         &self,

@@ -699,31 +699,6 @@ fn time(shape: &Shape, what: &str) {
             );
         }
     }
-    if wants("pairs") {
-        let moved = Shape {
-            name: String::new(),
-            vertices: v
-                .iter()
-                .map(|&p| single(p + Vec3::new(0.31, 0.17, 0.05)))
-                .collect(),
-            triangles: t.clone(),
-            closed: false,
-        };
-        let other = self::both(&moved, false);
-        race(
-            "pairs with a second mesh",
-            3,
-            1,
-            &mut [
-                ("Parry", &mut || {
-                    both.parry.bvh_overlap_pairs(&other.parry).len() as f64
-                }),
-                ("ours", &mut || {
-                    both.ours.bvh_overlap_pairs(&other.ours).len() as f64
-                }),
-            ],
-        );
-    }
     let few = &near[..200];
     let points: Vec<Vec<Vec3>> = few
         .iter()

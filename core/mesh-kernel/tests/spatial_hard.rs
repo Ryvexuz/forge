@@ -76,14 +76,16 @@ fn closest_points_rays_and_boxes_are_those_of_the_slow_way() {
                 }
                 (a, b) => assert_eq!(a, b, "{name}"),
             }
-            let half = Vec3::new(0.1, 0.2, 0.15) * size;
-            let right: Vec<u32> = (0..t.len())
-                .filter(|&i| {
-                    judge::boxes_meet(judge::bounds(&t[i].map(|i| v[i])), (p - half, p + half))
-                })
-                .map(|i| i as u32)
-                .collect();
-            assert_eq!(query.intersect_aabb(p - half, p + half), right, "{name}");
+            // In the large ones there are whole branches of the tree.
+            for half in [0.1, 0.6].map(|x| Vec3::new(x, 2.0 * x, 1.5 * x) * size) {
+                let right: Vec<u32> = (0..t.len())
+                    .filter(|&i| {
+                        judge::boxes_meet(judge::bounds(&t[i].map(|i| v[i])), (p - half, p + half))
+                    })
+                    .map(|i| i as u32)
+                    .collect();
+                assert_eq!(query.intersect_aabb(p - half, p + half), right, "{name}");
+            }
         }
     }
 }
@@ -296,27 +298,4 @@ fn numbers_at_the_end_of_what_there_is() {
             .is_none()
     );
     assert!(query.contact_with_box(v[0], Vec3::default(), 0.0).is_some());
-}
-
-#[test]
-fn pairs_of_two_meshes_are_all_whose_boxes_meet() {
-    let ((a, s), (b, t)) = (ball(), placed(soup(), 0.8, Vec3::new(0.3, 0.1, 0.0)));
-    let first = Query::from_triangles_f64(&a, &s, false).unwrap();
-    let second = Query::from_triangles_f64(&b, &t, false).unwrap();
-    let bounds = |v: &[Vec3], t: &[[usize; 3]]| -> Vec<_> {
-        t.iter().map(|t| judge::bounds(&t.map(|i| v[i]))).collect()
-    };
-    let (s, t) = (bounds(&a, &s), bounds(&b, &t));
-    let mut right = Vec::new();
-    for (i, &s) in s.iter().enumerate() {
-        for (k, _) in t
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| judge::boxes_meet(s, **t))
-        {
-            right.push((i as u32, k as u32));
-        }
-    }
-    assert!(right.len() > 500, "{} pairs", right.len());
-    assert_eq!(first.bvh_overlap_pairs(&second), right);
 }
