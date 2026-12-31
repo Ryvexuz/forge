@@ -1,10 +1,9 @@
 //! Heaps of hulls that fall from high up: they are not squeezed more than they must be, and once they
 //! rest every contact knows how deep it is.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::BodyId;
 use bodies::collide::convex;
 use bodies::contact::Contact;
@@ -12,7 +11,6 @@ use bodies::hull::Hull;
 use bodies::manifold::{Cache, LocalManifold};
 use bodies::shape::Shape;
 use bodies::world::{NewBody, World};
-use common::*;
 
 /// Barrels with 24 sides and odd stones, 12 high over 5 by 5, between four walls.
 fn heap_of_hulls(world: &mut World, seed: u64) -> Vec<(BodyId, Shape)> {

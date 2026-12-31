@@ -1,12 +1,10 @@
 //! Bodies that hang on joints.
 
-mod common;
-
+use crate::common::*;
 use bodies::body::BodyId;
 use bodies::events::Event;
 use bodies::joint::{Ball, JointKind};
 use bodies::world::{NewJoint, World};
-use common::*;
 
 /// A chain that hangs from the world.
 fn chain(world: &mut World, links: usize, break_force: f32) -> Vec<BodyId> {

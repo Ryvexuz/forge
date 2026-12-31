@@ -1,9 +1,8 @@
 //! What changes while the world goes on: who passes through whom, and the shape of a collider.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::ColliderId;
 use bodies::events::Event;
@@ -11,7 +10,6 @@ use bodies::math::Vec3;
 use bodies::shape::Shape;
 use bodies::surface::Height;
 use bodies::world::{Error, NewBody, NewCollider, Weight, World};
-use common::*;
 
 /// How many contacts began and ended in so many steps.
 fn news(world: &mut World, count: usize) -> [usize; 2] {

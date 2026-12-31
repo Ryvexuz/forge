@@ -1,19 +1,20 @@
 //! Small bodies that fall on wavy ground at 10 m/s do not get through it, hardly ever get deep into it,
 //! and come to rest. `examples/surface_soak.rs` does it with many more of them, next to Box3D's counts.
 
-#[path = "common/soak.rs"]
-mod soak;
+use threads::Pool;
 
-use soak::{Outcome, Wave, generation};
+use crate::soak::{Outcome, Wave, generation};
 
 fn nobody_sinks(shape: usize) {
     for (rough, grid) in [(false, false), (false, true), (true, false), (true, true)] {
         let wave = Wave::new(rough, grid);
         let mut sum = Outcome::default();
         // Fewer than that on the rough one, and two of them by chance would be too many.
-        for number in 0..if rough { 2 } else { 4 } {
-            sum.add(&generation(&wave, shape, 14, number));
-        }
+        let generations = if rough { 2 } else { 4 };
+        let all = Pool::new(4).each(generations, |number| {
+            generation(&wave, shape, 14, number as u32)
+        });
+        all.iter().for_each(|one| sum.add(one));
         println!("rough {rough} grid {grid}: {sum:?}");
         assert_eq!((sum.through, sum.awake), (0, 0), "{sum:?}");
         // In Box3D one capsule or cylinder of 20 gets deeper than the first, and one of 80 than the second.
@@ -48,7 +49,7 @@ fn balls_stay_on_the_ground() {
 /// that came near in an earlier part of a step and did not look how deep the ends of what spins are.
 fn hardly_any_sinks(shape: usize, generations: usize, most: usize) {
     let wave = Wave::new(false, false);
-    let all = threads::Pool::new(3).each(generations, |number| {
+    let all = Pool::new(3).each(generations, |number| {
         generation(&wave, shape, 32, (4 * number + shape) as u32)
     });
     let mut sum = Outcome::default();

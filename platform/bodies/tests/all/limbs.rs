@@ -1,13 +1,11 @@
 //! Figures with limbs as thin as a finger, which spin and turn over fast when they strike the ground.
 
-mod common;
-
+use crate::common::*;
 use bodies::body::BodyId;
 use bodies::collider::Material;
 use bodies::joint::{Ball, Hinge, JointKind, SwingTwist};
 use bodies::math::{Pose, Vec3, quat_between, quat_from_axis_angle};
 use bodies::world::{NewBody, NewCollider, NewJoint, Weight, World};
-use common::*;
 
 const FIGURES: usize = 24;
 

@@ -165,7 +165,7 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   the body (`Mover::pokes`). At two centimetres (`POKES`) the body stops, and the end loses the speed at
   which it goes further in (`hold_up`). With triangles it looks at eight moments of the way, since an end
   goes in through one and is behind its neighbour by the end. What runs along the ground is left to
-  contacts, and so is what hangs on a joint. `tests/spin.rs` asks that no end gets three centimetres
+  contacts, and so is what hangs on a joint. `tests/all/spin.rs` asks that no end gets three centimetres
   through a wall or a sheet and that nothing sticks in it. Of 9,000 other throws, at up to 370 rad/s or
   400 m/s, half against a wall and half against a sheet, 5 had an end deeper than that: one of them for
   four steps, the worst 13 cm.

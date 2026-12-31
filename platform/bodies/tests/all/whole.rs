@@ -1,14 +1,12 @@
 //! What holds for the engine as a whole: the same bits for any number of threads, copies that go on
 //! as the original would, and lists that fit together whatever happens.
 
-mod common;
-
+use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::Filter;
 use bodies::joint::{Ball, JointKind};
 use bodies::math::{Pose, Vec3};
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, World};
-use common::*;
 use threads::Pool;
 
 #[test]

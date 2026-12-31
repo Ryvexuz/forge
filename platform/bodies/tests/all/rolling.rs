@@ -1,16 +1,14 @@
 //! Cylinders and cones in a world: they roll as far as physics says, without steps, and come to rest.
 
-mod common;
-
 use std::sync::Arc;
 
+use crate::common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
 use bodies::body::BodyId;
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle, unit};
 use bodies::round::Round;
 use bodies::shape::{Capsule, Shape};
 use bodies::surface::{Height, Mesh};
 use bodies::world::{NewBody, World};
-use common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
 
 /// With its axis along z.
 fn lying(radius: f32, half: f32) -> Shape {
