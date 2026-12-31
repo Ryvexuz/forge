@@ -1,6 +1,6 @@
 """Teaches the net of `net.py` with pictures from our own tracer alone.
 
-    cleaning lessons LESSONS 0 400          (examples/cleaning.rs: scenes put together by chance)
+    cleaning lessons LESSONS 0 193          (examples/cleaning.rs: scenes put together by chance)
     train.py LESSONS OUT [STEPS]            goes on where OUT/last.pt ends
 
 It uses half of the graphics card at most: after each step it rests as long as the step took. Every twentieth lesson is
@@ -131,7 +131,7 @@ def ask(model, lessons, device):
 
 def main():
     folder, to = sys.argv[1], Path(sys.argv[2])
-    steps = int(sys.argv[3]) if len(sys.argv) > 3 else 100_000
+    steps = int(sys.argv[3]) if len(sys.argv) > 3 else 60_000
     to.mkdir(parents=True, exist_ok=True)
     device = torch.device("cuda")
     torch.cuda.set_per_process_memory_fraction(0.4)

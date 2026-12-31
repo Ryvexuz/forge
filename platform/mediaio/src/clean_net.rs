@@ -11,6 +11,8 @@
 //! A product and a sum are two steps here, as not every processor has both in one: so the same picture
 //! comes out everywhere, bit for bit, with any number of threads.
 
+use std::sync::OnceLock;
+
 use threads::Pool;
 
 pub use crate::clean_sums::Layer;
@@ -102,6 +104,18 @@ fn whole(half: u16) -> f32 {
 }
 
 impl Net {
+    /// The one that comes with Forge. `clean_net.bin` holds what it learned.
+    ///
+    /// # Panics
+    /// Never: a test reads the same file.
+    #[must_use]
+    pub fn ours() -> &'static Self {
+        static OURS: OnceLock<Net> = OnceLock::new();
+        OURS.get_or_init(|| {
+            Self::read(include_bytes!("clean_net.bin")).expect("as many weights as it has")
+        })
+    }
+
     /// Reads weights as `training/pack.py` writes them.
     ///
     /// # Errors
@@ -345,17 +359,47 @@ fn mixed<const N: usize>(x: &Map, bench: &Bench<'_>, says: &Map, first: usize) -
     Map::new((x.wide, x.high), 3, bench, |y, out| {
         let rows = near(y, x.high).map(|y| x.row(y).as_chunks::<3>().0);
         let says = says.row(y).chunks_exact(says.deep);
-        for (i, (to, says)) in out.as_chunks_mut::<3>().0.iter_mut().zip(says).enumerate() {
-            let w: [f32; N] = std::array::from_fn(|k| positive(says[first + k]));
-            let all: f32 = w.iter().sum();
-            let columns = near(i, x.wide);
-            let mut sum = [0.0; 3];
-            for (k, w) in w.iter().enumerate() {
-                let v = &rows[k / side][columns[k % side]];
-                sum.iter_mut().zip(v).for_each(|(s, v)| *s += v * (w / all));
+        let pixels = out.as_chunks_mut::<3>().0.iter_mut().zip(says);
+        #[inline(always)]
+        fn all<'a, const N: usize>(
+            pixels: impl Iterator<Item = (usize, (&'a mut V, &'a [f32]))>,
+            rows: &[&[V]; 5],
+            side: usize,
+            near: impl Fn(usize) -> [usize; 5],
+        ) {
+            for (i, (to, says)) in pixels {
+                let mut w = [0.0; N];
+                w.iter_mut().zip(says).for_each(|(w, v)| *w = positive(*v));
+                let columns = near(i);
+                let mut sum = [0.0; 4];
+                for (row, w) in rows.iter().zip(w.chunks_exact(side)) {
+                    for (column, w) in columns.iter().zip(w) {
+                        let [r, g, b] = row[*column];
+                        sum.iter_mut()
+                            .zip([r, g, b, 1.0])
+                            .for_each(|(s, v)| *s += v * w);
+                    }
+                }
+                *to = [sum[0] / sum[3], sum[1] / sum[3], sum[2] / sum[3]];
             }
-            *to = sum;
         }
+        let pixels = pixels.map(|(to, says)| (to, &says[first..])).enumerate();
+        let near = |i| near(i, x.wide);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[target_feature(enable = "avx2")]
+            fn wide<'a, const N: usize>(
+                pixels: impl Iterator<Item = (usize, (&'a mut V, &'a [f32]))>,
+                rows: &[&[V]; 5],
+                side: usize,
+                near: impl Fn(usize) -> [usize; 5],
+            ) {
+                all::<N>(pixels, rows, side, near);
+            }
+            // SAFETY: this processor has what the function needs, as was just asked.
+            return unsafe { wide::<N>(pixels, &rows, side, near) };
+        }
+        all::<N>(pixels, &rows, side, near);
     })
 }
 

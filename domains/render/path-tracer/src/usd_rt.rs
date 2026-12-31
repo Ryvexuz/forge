@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -11,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use foundation::hash::fnv1a64;
 use foundation::json::escape_json_string as json_escape;
 
+use gpu::clean_net::CleanNet;
 use gpu::compute_rt::{
     AccelBuildStats, GpuAddressMode, GpuHdriEnvMap, GpuLut3D, GpuPathTracer, GpuRtMaterial,
     GpuRtTriangle, GpuTextureDesc, GpuTextureFilter, GpuTextureFormat, INVALID_ID,
@@ -19,6 +21,7 @@ use gpu::compute_rt::{
     RtEnvironment, RtInstance, RtRenderOptions, RtRenderParams, RtScene, RtToneMapMode,
     TRI_FLAG_DOUBLE_SIDED,
 };
+use mediaio::clean_net::Net;
 use mediaio::denoise::{
     AovBuffer, DenoiseInput, DenoiserBackendKind, DenoiserSelector, DenoiserWorkload,
     DetailPreservingOidnConfig, ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser,
@@ -39,6 +42,7 @@ use scene::usd_backend::{
 static NEXT_SCENE_ID: AtomicU64 = AtomicU64::new(1);
 
 use crate::camera::ThinLensCamera;
+use crate::cleaning::{self, Noisy};
 use crate::color_pipeline::{
     Aces2ColorContext, ColorPipeline, apply_khronos_hdr_to_rgba8_parallel,
     bake_khronos_gpu_lut3d, peak_rss_mib,
@@ -120,8 +124,8 @@ pub struct StageTimings {
 /// Denoiser backend selection mode for [`RtJobParams`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DenoiserMode {
-    /// Workload-aware selection via [`DenoiserSelector`] (`OidnCuda` > `OidnCpu` > `JointATrous`)
-    /// with albedo/edge high-frequency detail preservation.
+    /// Workload-aware selection via [`DenoiserSelector`] (`OidnCuda` > `OidnCpu`) with albedo/edge
+    /// high-frequency detail preservation, and our own net where neither is there or worth its start.
     #[default]
     Auto,
     /// Require Intel Open Image Denoise 2.5.1 on CUDA + albedo/edge detail preservation.
@@ -130,6 +134,8 @@ pub enum DenoiserMode {
     OidnCuda,
     /// Require Intel Open Image Denoise 2.5.1 on CPU (raw OIDN output).
     OidnCpu,
+    /// Our own net (`mediaio::clean_net`), which needs nothing that Forge does not have itself.
+    Own,
     /// Built-in edge-aware Joint A-trous denoiser (`mediaio::denoise::JointATrousDenoiser`).
     ATrous,
     /// Disable denoising and output raw linear HDR.
@@ -137,6 +143,11 @@ pub enum DenoiserMode {
 }
 
 impl DenoiserMode {
+    /// Whether our own net may have to clean the picture, which wants to see what each half of the samples saw.
+    const fn halves(self) -> bool {
+        matches!(self, Self::Auto | Self::Own)
+    }
+
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -144,6 +155,7 @@ impl DenoiserMode {
             Self::OidnDetail => "oidn-detail",
             Self::OidnCuda => "oidn-cuda",
             Self::OidnCpu => "oidn-cpu",
+            Self::Own => "own",
             Self::ATrous => "atrous",
             Self::None => "none",
         }
@@ -155,10 +167,11 @@ impl DenoiserMode {
             "oidn-detail" | "detail" | "hybrid" => Ok(Self::OidnDetail),
             "oidn-cuda" | "cuda" => Ok(Self::OidnCuda),
             "oidn-cpu" | "cpu" => Ok(Self::OidnCpu),
+            "own" => Ok(Self::Own),
             "atrous" | "a-trous" | "joint-atrous" => Ok(Self::ATrous),
             "none" | "off" | "disabled" => Ok(Self::None),
             other => Err(format!(
-                "unknown --denoiser `{other}` (expected auto, oidn-detail, oidn-cuda, oidn-cpu, atrous, or none)"
+                "unknown --denoiser `{other}` (expected auto, oidn-detail, oidn-cuda, oidn-cpu, own, atrous, or none)"
             )),
         }
     }
@@ -1871,12 +1884,33 @@ impl PreparedRtScene {
 // Linear RGBA pixels, elapsed milliseconds, selected denoiser and selection reason.
 type DenoisedFrame = (Vec<[f32; 4]>, f64, String, String);
 
+type Pixels<'a> = &'a [[f32; 4]];
+
+/// The same picture with only these samples.
+fn only(options: &RtRenderOptions, samples: Range<u32>) -> RtRenderOptions {
+    RtRenderOptions {
+        params: RtRenderParams {
+            samples_per_dispatch: samples.len() as u32,
+            sample_offset: samples.start,
+            reset_accum: samples.start == 0,
+            ..options.params
+        },
+        ..*options
+    }
+}
+
 /// What helps to clean a picture.
 struct Aux<'a> {
     albedo: Option<&'a [[f32; 4]]>,
     normal: Option<&'a [[f32; 4]]>,
     /// Whether they are without noise themselves.
     clean: bool,
+    depth: Option<&'a [f32]>,
+    /// What each half of the samples saw, if [`DenoiserMode::halves`] asked for it. With one sample there
+    /// is only one.
+    halves: Option<(Pixels<'a>, Option<Pixels<'a>>)>,
+    samples: u32,
+    on_card: bool,
 }
 
 /// Persistent rendering session caching GPU device/pipelines, uploaded scene/BLAS/TLAS,
@@ -1893,6 +1927,8 @@ pub struct RenderSession {
     oidn_selector: Option<DenoiserSelector>,
     oidn_cuda: Option<OidnDenoiser>,
     oidn_cpu: Option<OidnDenoiser>,
+    /// Our own net on the graphics card.
+    own: Option<CleanNet>,
 }
 
 impl Default for RenderSession {
@@ -1915,6 +1951,7 @@ impl RenderSession {
             oidn_selector: None,
             oidn_cuda: None,
             oidn_cpu: None,
+            own: None,
         }
     }
 
@@ -2016,6 +2053,31 @@ impl RenderSession {
         }
     }
 
+    /// Cleans with our own net.
+    fn clean_ourselves(
+        &mut self,
+        (width, height): (u32, u32),
+        aux: &Aux<'_>,
+    ) -> Result<(Vec<f32>, String), String> {
+        let missing = || format!("a part of the {width}x{height} picture is missing");
+        if aux.on_card && self.own.is_none() {
+            // Without it the processor does the same.
+            self.own = gpu::shared_context()
+                .and_then(|context| CleanNet::new(context, Net::ours()))
+                .ok();
+        }
+        let noisy = Noisy {
+            wide: width,
+            samples: aux.samples,
+            halves: aux.halves.ok_or_else(missing)?,
+            albedo: aux.albedo.ok_or_else(missing)?,
+            normal: aux.normal.ok_or_else(missing)?,
+            depth: aux.depth.ok_or_else(missing)?,
+            sharp: aux.clean,
+        };
+        cleaning::clean(&noisy, self.own.as_ref().filter(|_| aux.on_card))
+    }
+
     fn denoise_cached(
         &mut self,
         width: u32,
@@ -2058,6 +2120,10 @@ impl RenderSession {
         let t0 = std::time::Instant::now();
         let (mut denoised_vec, used_label, reason) = match mode {
             DenoiserMode::None => unreachable!(),
+            DenoiserMode::Own => {
+                let (out, place) = self.clean_ourselves((width, height), &aux)?;
+                (out, "own".to_owned(), format!("our own net was asked for, {place}"))
+            }
             DenoiserMode::ATrous => {
                 let d = JointATrousDenoiser::default();
                 let out = d
@@ -2132,10 +2198,15 @@ impl RenderSession {
                 let decision = selector.select(workload);
                 match decision.backend {
                     DenoiserBackendKind::JointATrous => {
-                        let out = JointATrousDenoiser::default()
-                            .denoise(&input)
-                            .map_err(|e| format!("JointATrousDenoiser failed: {e}"))?;
-                        (out.rgba32f, "joint-atrous".to_owned(), decision.reason)
+                        // What the selector says here is about the filter; our own net is better and
+                        // faster than that.
+                        let (out, place) = self.clean_ourselves((width, height), &aux)?;
+                        let why = if selector.capabilities().oidn_staged {
+                            "small picture or no device for Open Image Denoise"
+                        } else {
+                            "Open Image Denoise is not there"
+                        };
+                        (out, "own".to_owned(), format!("{why}: our own net, {place}"))
                     }
                     DenoiserBackendKind::OidnCuda | DenoiserBackendKind::OidnCpu => {
                         let pref = if decision.backend == DenoiserBackendKind::OidnCuda {
@@ -2167,14 +2238,14 @@ impl RenderSession {
                                 (out.rgba32f, lbl.to_owned(), decision.reason)
                             }
                             Err(err) => {
-                                let out = JointATrousDenoiser::default().denoise(&input).map_err(|e| {
-                                    format!("JointATrous fallback failed after `{err}`: {e}")
-                                })?;
+                                let (out, place) = self
+                                    .clean_ourselves((width, height), &aux)
+                                    .map_err(|e| format!("our own net failed after `{err}`: {e}"))?;
                                 (
-                                    out.rgba32f,
-                                    "joint-atrous".to_owned(),
+                                    out,
+                                    "own".to_owned(),
                                     format!(
-                                        "{} runtime denoise failed ({err}); fell back to JointATrousDenoiser",
+                                        "{} runtime denoise failed ({err}); our own net instead, {place}",
                                         backend_label(decision.backend)
                                     ),
                                 )
@@ -2209,6 +2280,8 @@ impl RenderSession {
 
         let effective_denoiser = params.effective_denoiser_mode();
         let need_aovs = params.output_aovs || effective_denoiser != DenoiserMode::None;
+        // So many samples are traced first and seen by themselves.
+        let half = if effective_denoiser.halves() { params.spp / 2 } else { 0 };
 
         match params.backend {
             RenderBackend::Gpu => {
@@ -2295,14 +2368,25 @@ impl RenderSession {
                     readback_display: effective_denoiser == DenoiserMode::None,
                 };
                 let t_trace_all = std::time::Instant::now();
-                let out = pt
-                    .render_with_options(&rt_cam, &scene.env, &rt_options)
-                    .map_err(|e| format!("GPU render failed: {e}"))?;
+                let mut trace = |samples: Range<u32>| {
+                    pt.render_with_options(&rt_cam, &scene.env, &only(&rt_options, samples))
+                        .map_err(|e| format!("GPU render failed: {e}"))
+                };
+                let first = (half > 0).then(|| trace(0..half)).transpose()?;
+                // The card goes on with the sum of the first ones.
+                let mut out = trace(half..params.spp)?;
+                if let Some(first) = &first {
+                    cleaning::count(first, &mut out);
+                }
                 let total_gpu_exec_ms = t_trace_all.elapsed().as_secs_f64() * 1e3;
                 let readback_ms = (total_gpu_exec_ms - out.wall_ms).max(0.0);
                 let raw_hdr = out.hdr_rgba32f.unwrap_or_default();
                 let albedo_aov = out.albedo_aov;
                 let normal_aov = out.normal_aov;
+                let halves = first.and_then(|first| first.hdr_rgba32f).map(|first| {
+                    let rest = cleaning::rest(&raw_hdr, &first, half, params.spp);
+                    (first, rest)
+                });
 
                 let (
                     hdr,
@@ -2321,6 +2405,13 @@ impl RenderSession {
                             albedo: albedo_aov.as_deref(),
                             normal: normal_aov.as_deref(),
                             clean: clean_aux,
+                            depth: out.depth_aov.as_deref(),
+                            halves: Some(match &halves {
+                                Some((first, second)) => (first, Some(second)),
+                                None => (&raw_hdr, None),
+                            }),
+                            samples: params.spp,
+                            on_card: true,
                         },
                         effective_denoiser,
                     )?;
@@ -2416,16 +2507,26 @@ impl RenderSession {
                 } else {
                     None
                 };
-                let out = cpu_trace_with_accel(
-                    &scene.rt_scene,
-                    &accel,
-                    &rt_cam,
-                    &scene.env,
-                    gpu_hdri_ref,
-                    None,
-                    &rt_options,
-                )
-                .map_err(|e| format!("CPU render failed: {e}"))?;
+                let trace = |samples: Range<u32>| {
+                    cpu_trace_with_accel(
+                        &scene.rt_scene,
+                        &accel,
+                        &rt_cam,
+                        &scene.env,
+                        gpu_hdri_ref,
+                        None,
+                        &only(&rt_options, samples),
+                    )
+                    .map_err(|e| format!("CPU render failed: {e}"))
+                };
+                let first = (half > 0).then(|| trace(0..half)).transpose()?;
+                let mut out = trace(half..params.spp)?;
+                let mut halves = None;
+                if let Some(first) = first {
+                    let second = out.hdr_rgba32f.clone().unwrap_or_default();
+                    out = cleaning::together(&first, out);
+                    halves = first.hdr_rgba32f.map(|first| (first, second));
+                }
                 let raw_hdr = out.hdr_rgba32f.unwrap_or_default();
                 let albedo_aov = out.albedo_aov;
                 let normal_aov = out.normal_aov;
@@ -2445,6 +2546,13 @@ impl RenderSession {
                             albedo: albedo_aov.as_deref(),
                             normal: normal_aov.as_deref(),
                             clean: clean_aux,
+                            depth: out.depth_aov.as_deref(),
+                            halves: Some(match &halves {
+                                Some((first, second)) => (first, Some(second)),
+                                None => (&raw_hdr, None),
+                            }),
+                            samples: params.spp,
+                            on_card: false,
                         },
                         effective_denoiser,
                     )?;

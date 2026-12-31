@@ -60,6 +60,33 @@ fn flip_answers_like_the_one_of_nvidia() {
     assert_eq!(judge::off_by(&truth, &truth, 0.01), 0.0);
 }
 
+/// A shot of `film` as a film job gets it.
+fn job_scene(shot: film::Shot, camera: ThinLensCamera) -> PreparedRtScene {
+    PreparedRtScene {
+        scene_id: 1,
+        triangle_count: shot.scene.triangles.len(),
+        rt_scene: shot.scene,
+        camera,
+        env: shot.env,
+        hdri_dome: None,
+        gpu_hdri: None,
+        bounds_min: [-2.0, 0.0, -2.0],
+        bounds_max: [2.0, 1.0, 2.0],
+        prototype_count: 0,
+        instance_count: 0,
+        authored_camera_count: 1,
+        authored_light_count: 1,
+        active_light_count: 1,
+        up_axis: "Y".into(),
+        scene_scale: 1.0,
+        usd_backend: String::new(),
+        usd_selection_reason: String::new(),
+        usd_load_ms: 0.0,
+        scene_prep_ms: 0.0,
+        bvh_prep_ms: 0.0,
+    }
+}
+
 /// The page of text through a lens: what is out of focus has noise in its colours and normals as well,
 /// and the cleaner must hear so, or it keeps that noise.
 #[test]
@@ -93,29 +120,7 @@ fn a_lens_makes_the_helpers_noisy_and_the_cleaner_hears_so() {
             0.56,
         )
     };
-    let mut scene = PreparedRtScene {
-        scene_id: 1,
-        triangle_count: page.scene.triangles.len(),
-        rt_scene: page.scene,
-        camera: camera(2.63),
-        env: page.env,
-        hdri_dome: None,
-        gpu_hdri: None,
-        bounds_min: [-2.0, 0.0, -2.0],
-        bounds_max: [2.0, 1.0, 2.0],
-        prototype_count: 0,
-        instance_count: 0,
-        authored_camera_count: 1,
-        authored_light_count: 1,
-        active_light_count: 1,
-        up_axis: "Y".into(),
-        scene_scale: 1.0,
-        usd_backend: String::new(),
-        usd_selection_reason: String::new(),
-        usd_load_ms: 0.0,
-        scene_prep_ms: 0.0,
-        bvh_prep_ms: 0.0,
-    };
+    let mut scene = job_scene(page, camera(2.63));
     let mut session = RenderSession::new();
     let mut render = |scene: &mut PreparedRtScene, spp, denoiser_mode| {
         let job = RtJobParams {
@@ -174,6 +179,75 @@ fn a_lens_makes_the_helpers_noisy_and_the_cleaner_hears_so() {
             let (told, not) = (off(&told), off(&not));
             println!("page of text through a lens: {told:.4} from the truth, {not:.4} if not told");
             assert!(told < 0.9 * not, "{told} against {not}");
+        }
+    }
+}
+
+/// Our own net on the processor and on the graphics card: both must come much closer to the truth than the
+/// picture with noise and than the filter that was there before.
+#[test]
+fn our_own_net_cleans_film_jobs() {
+    let mut room = film::room();
+    room.scene.ensure_lights_ready().expect("lamps");
+    let seen = room.camera;
+    let (from, to) = (seen.origin, film::add(seen.origin, seen.forward));
+    let vec = |v: film::V| Vec3::new(f64::from(v[0]), f64::from(v[1]), f64::from(v[2]));
+    let camera = ThinLensCamera::new(
+        vec(from),
+        vec(to),
+        Vec3::new(0.0, 1.0, 0.0),
+        // As wide as the room is seen in `film`.
+        36.0 * 9.0 / 16.0 / 2.0 / (0.5 * f64::from(seen.fov_y_rad)).tan(),
+        36.0,
+        0.0,
+        1.0,
+    );
+    let mut scene = job_scene(room, camera);
+    let mut session = RenderSession::new();
+    let (width, height) = (320, 180);
+    let mut render = |backend, spp, denoiser_mode| {
+        let job = RtJobParams {
+            width,
+            height,
+            spp,
+            max_bounces: 5,
+            backend,
+            rt_backend: RayTracingBackend::Auto,
+            denoiser_mode,
+            ..RtJobParams::default()
+        };
+        session.render(&mut scene, &job)
+    };
+    let screen = |picture: &[[f32; 4]]| -> Vec<[f32; 3]> {
+        let one = |v: f32| (v / (1.0 + v)).clamp(0.0, 1.0);
+        picture
+            .iter()
+            .map(|p| [one(p[0]), one(p[1]), one(p[2])])
+            .collect()
+    };
+    let truth = render(RenderBackend::Cpu, 384, DenoiserMode::None).expect("the truth");
+    let truth = screen(&truth.hdr_rgba32f);
+    let off = |p: &[[f32; 4]]| judge::mean(&judge::flip(&truth, &screen(p), width as usize));
+    for backend in [RenderBackend::Cpu, RenderBackend::Gpu] {
+        for spp in [1, 4] {
+            let own = match render(backend, spp, DenoiserMode::Own) {
+                Ok(own) => own,
+                Err(e) if backend == RenderBackend::Gpu => {
+                    eprintln!("without a graphics card: {e}");
+                    return;
+                }
+                Err(e) => panic!("{e}"),
+            };
+            assert_eq!(own.denoiser_used, "own");
+            let filter = render(backend, spp, DenoiserMode::ATrous).expect("a picture");
+            let noisy = off(own.noisy_hdr_rgba32f.as_deref().expect("as it was before"));
+            let [ours, before] = [&own, &filter].map(|out| off(&out.hdr_rgba32f));
+            println!(
+                "{backend:?}, {spp} samples: {ours:.4} from the truth, {noisy:.4} with noise, \
+                 {before:.4} by the filter ({})",
+                own.denoiser_reason
+            );
+            assert!(ours < 0.75 * noisy && ours < 0.9 * before);
         }
     }
 }

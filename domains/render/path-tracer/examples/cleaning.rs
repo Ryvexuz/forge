@@ -6,14 +6,14 @@
 //! `cleaning judge FOLDER [SCENE…]`: cleans them in every way and says how far each is from the truth.
 //! The pictures go into `FOLDER/SCENE`, one PNG for each way;
 //! `FORGE_FILM_WAYS=net,intel` leaves out the other ways,
-//! and `FORGE_FILM_NET` is the file with weights for the ways `net` and `net-on-card`;
+//! and `FORGE_FILM_NET` is a file with other weights for the ways `net` and `net-on-card`, as
+//! `training/pack.py` writes them;
 //! `cleaning time FOLDER`: time and memory at 1920 by 1080;
 //! `cleaning compare A.png B.png`: FLIP of two pictures, as NVIDIA's program says it.
 
 use std::fs::File;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpu::clean_net::CleanNet;
@@ -492,24 +492,24 @@ fn ways() -> Result<Vec<Way>, Any> {
         with(intels(true)?, "intel-as-used"),
         with(intels(false)?, "intel"),
     ];
-    // Weights that `training/pack.py` wrote, on the processor and on the graphics card.
-    if let Some(weights) = std::env::var_os("FORGE_FILM_NET") {
-        let net = Arc::new(Net::read(&std::fs::read(weights)?)?);
-        let context = gpu::shared_context()?;
-        let card = CleanNet::new(context, &net)?;
-        all.push(Way {
-            name: "net",
-            clean: Box::new(move |noisy, wide| {
-                Ok(net.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
-            }),
-        });
-        all.push(Way {
-            name: "net-on-card",
-            clean: Box::new(move |noisy, wide| {
-                Ok(card.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
-            }),
-        });
-    }
+    // Our own net on the processor and on the graphics card, with other weights if they are named.
+    let net: &'static Net = match std::env::var_os("FORGE_FILM_NET") {
+        Some(weights) => Box::leak(Box::new(Net::read(&std::fs::read(weights)?)?)),
+        None => Net::ours(),
+    };
+    let card = CleanNet::new(gpu::shared_context()?, net)?;
+    all.push(Way {
+        name: "net",
+        clean: Box::new(move |noisy, wide| {
+            Ok(net.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
+        }),
+    });
+    all.push(Way {
+        name: "net-on-card",
+        clean: Box::new(move |noisy, wide| {
+            Ok(card.clean(&noisy.seen(wide), noisy.samples, &Pool::shared())?)
+        }),
+    });
     Ok(all)
 }
 

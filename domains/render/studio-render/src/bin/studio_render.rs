@@ -45,9 +45,9 @@ fn print_usage() {
          \x20 --panels 0,1,2,3                 Comma-separated panel indices (default: all)\n\
          \x20 --tile-dir <dir>                 Resumable panel tile cache directory\n\
          \x20 --resume                         Skip tiles already marked done in --tile-dir\n\
-         \x20 --denoise                        Enable denoiser (auto-selects OIDN CUDA/CPU or JointATrous)\n\
+         \x20 --denoise                        Enable denoiser (auto-selects OIDN CUDA/CPU or our own net)\n\
          \x20 --no-denoise                     Disable denoiser\n\
-         \x20 --denoiser auto|oidn-cuda|oidn-cpu|atrous|none  Explicit denoiser mode\n\
+         \x20 --denoiser auto|oidn-cuda|oidn-cpu|own|atrous|none  Explicit denoiser mode\n\
          \x20 --tonemap <mode>                 khronos (default) | aces | agx | linear\n\
          \x20 --crop x,y,w,h                   1:1 sub-rectangle crop in full-canvas pixels\n\
          \x20 --tile-size <N>                  Interior tile size in pixels (default: 256)\n\

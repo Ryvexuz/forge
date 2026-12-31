@@ -6,6 +6,7 @@
 pub mod accel;
 pub mod bvh;
 pub mod camera;
+mod cleaning;
 pub mod color_pipeline;
 pub mod config;
 pub mod cpu_rt;
