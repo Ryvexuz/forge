@@ -1,6 +1,7 @@
 //! The basic controls, driven only through input events.
 
 use studio_ui::accesskit::{Action, ActionData, Role, Toggled};
+use studio_ui::controls::board::Board;
 use studio_ui::controls::button::{Button, checkbox};
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::color::{ColorSpec, color_field, from_hex, to_hex};
@@ -16,9 +17,12 @@ use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::{ToolbarItem, toolbar};
 use studio_ui::egui::Event;
 use studio_ui::harness::Harness;
+use studio_ui::input::window_events;
 use studio_ui::{
-    Command, CommandSet, Edit, Icon, Key, Modifiers, Shortcut, Step, Theme, UndoRecorder, vec2,
+    Command, CommandSet, Edit, Icon, Key, Modifiers, Palette, Pos2, Rect, Shortcut, Step, Theme,
+    UndoRecorder, pos2, vec2,
 };
+use window_input::events::EventKind;
 
 /// A value with its undo steps, the way an application would hold it.
 struct Edited<T> {
@@ -1050,4 +1054,151 @@ fn a_text_field_is_as_wide_as_asked() {
     h.settle();
     assert_eq!(h.find(Role::TextInput, "Plain").rect.width(), 120.0);
     assert_eq!(h.find(Role::TextInput, "Search").rect.width(), 140.0);
+}
+
+#[test]
+fn a_menu_shows_in_the_frame_that_opens_it() {
+    let state = CommandSet::new([Command::new("cut", "Edit", "Cut")]);
+    let menus = [Menu::new("Edit", vec![MenuEntry::Command("cut")])];
+    let mut h = Harness::new([300.0, 200.0], state, move |ui, commands| {
+        let _ = menu_bar(ui, commands, &menus);
+    });
+    let title = h.find(Role::MenuItem, "Edit").rect;
+    h.move_to(title.center());
+    h.press();
+    // The title itself changes, too, so only what is below it counts.
+    let below = |h: &Harness<CommandSet>| {
+        let top = title.bottom() as usize + 4;
+        h.image().crop(0, top, 300, 200)
+    };
+    let before = below(&h);
+    assert!(h.try_find(Role::MenuItem, "Cut").is_none());
+    h.release();
+    assert!(before != below(&h), "one frame after the click");
+    assert!(h.try_find(Role::MenuItem, "Cut").is_some());
+}
+
+#[test]
+fn a_game_gets_each_event_once_although_a_popup_opens() {
+    let state = (CommandSet::new([Command::new("cut", "Edit", "Cut")]), 0, 0);
+    let menus = [Menu::new("Edit", vec![MenuEntry::Command("cut")])];
+    let mut h = Harness::new(
+        [300.0, 200.0],
+        state,
+        move |ui, (commands, runs, events)| {
+            *runs += 1;
+            *events += window_events(ui.ctx()).len();
+            let _ = menu_bar(ui, commands, &menus);
+        },
+    );
+    h.move_to(h.find(Role::MenuItem, "Edit").rect.center());
+    h.press();
+    let before = h.state.1;
+    h.window_event(EventKind::Key {
+        code: 30,
+        down: true,
+    });
+    h.release();
+    assert_eq!(
+        h.state.1 - before,
+        2,
+        "once to measure the menu, once to show it"
+    );
+    assert_eq!(h.state.2, 1);
+}
+
+#[test]
+fn the_dots_of_a_board_look_like_single_squares() {
+    let area = Rect::from_min_max(pos2(10.0, 7.0), pos2(190.0, 93.0));
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let theme = Theme::Dark;
+        let mut kept = Harness::with(
+            [200.0, 100.0],
+            scale,
+            theme,
+            Board::default(),
+            move |ui, board| {
+                board.dots(ui.painter(), area, Palette::of(ui), 32.0);
+            },
+        );
+        let all = Rect::from_center_size(Pos2::ZERO, vec2(100.0, 40.0));
+        for step in 0..4 {
+            // Another zoom each time, and with it other places of the dots.
+            let all = all.translate(vec2(step as f32 * 3.3, step as f32 * 1.7));
+            kept.state.frame(area, all.expand(step as f32 * 21.0));
+            kept.frame();
+            let board = kept.state.clone();
+            let single = Harness::with([200.0, 100.0], scale, theme, (), move |ui, ()| {
+                let spacing = 32.0 * board.zoom();
+                let spacing = if spacing < 18.0 {
+                    spacing * 2.0
+                } else {
+                    spacing
+                };
+                let step = spacing / board.zoom();
+                let first = board.to_board(area, area.min) / step;
+                let first = pos2(first.x.floor(), first.y.floor()) * step;
+                let start = board.to_screen(area, first);
+                let color = Palette::of(ui).border.gamma_multiply(0.8);
+                for x in 0..(area.width() / spacing) as usize + 2 {
+                    for y in 0..(area.height() / spacing) as usize + 2 {
+                        let at = start + vec2(x as f32, y as f32) * spacing;
+                        let dot = Rect::from_center_size(at, vec2(1.5, 1.5));
+                        ui.painter().rect_filled(dot, 0.0, color);
+                    }
+                }
+            });
+            assert!(kept.image() == single.image(), "scale {scale}, step {step}");
+        }
+    }
+}
+
+/// The pointer rests for a while before a tip comes, so it is not worth a second run of the frame.
+#[test]
+fn a_tip_comes_without_a_second_run_of_a_frame() {
+    let mut h = Harness::new([300.0, 200.0], 0, |ui, runs| {
+        *runs += 1;
+        let _ = ui.add(Button::icon_only(Icon::Plus, "Add Something"));
+    });
+    h.move_to(h.find(Role::Button, "Add Something").rect.center());
+    let without = h.image().clone();
+    for _ in 0..90 {
+        let before = h.state;
+        h.frame();
+        assert_eq!(h.state - before, 1);
+    }
+    assert!(without != *h.image(), "the tip shows");
+}
+
+#[test]
+fn names_in_a_property_grid_stay_beside_their_controls() {
+    let mut h = Harness::new([320.0, 200.0], 0.0, |ui, value| {
+        PropertyGrid::new("Properties").show(ui, |rows| {
+            let mut values = [*value];
+            let _ = rows.number("Reach", &mut values, NumberSpec::default(), None);
+            *value = values[0];
+        });
+    });
+    let names = |h: &mut Harness<f64>, width: f32| {
+        h.resize([width, 200.0]);
+        h.settle();
+        h.find(Role::SpinButton, "Reach").rect.left()
+    };
+    assert!(names(&mut h, 900.0) <= 212.0, "near in a wide panel");
+    let narrow = names(&mut h, 230.0);
+    assert!((80.0..=108.0).contains(&narrow), "{narrow}");
+    // Three numbers beside each other need the room more than the names do.
+    let tiny = names(&mut h, 180.0);
+    assert!(tiny <= 180.0 * 0.36 + 10.0, "{tiny}");
+    let narrow = names(&mut h, 230.0);
+    // Where somebody put the line, it stays.
+    let line = h.find(Role::Splitter, "Name column width").rect.center();
+    h.drag(line, line + vec2(30.0, 0.0));
+    let moved = h.find(Role::SpinButton, "Reach").rect.left();
+    // The first step of the pointer only shows that it is no click.
+    assert!(
+        (26.0..=31.0).contains(&(moved - narrow)),
+        "{narrow} to {moved}"
+    );
+    assert_eq!(names(&mut h, 230.0), moved);
 }

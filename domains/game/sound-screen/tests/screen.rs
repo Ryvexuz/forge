@@ -14,7 +14,8 @@ use game_runtime::world::SoundBank;
 use sound_screen::{Chosen, SoundScreen, Sounds};
 use studio_ui::accesskit::Role;
 use studio_ui::harness::Harness;
-use studio_ui::{Key, Modifiers, pos2};
+use studio_ui::software::Image;
+use studio_ui::{Key, Modifiers, pos2, vec2};
 
 const RATE: u32 = 48_000;
 /// Frames of the engine for one frame of the screen.
@@ -578,4 +579,59 @@ fn little_room_is_enough() {
         }
     }
     assert!(!h.state.is_dirty(), "looking changes nothing");
+}
+
+#[test]
+fn names_with_numbers_are_listed_as_people_count() {
+    let folder = folder("order");
+    let mut h = open(&folder);
+    for _ in 0..11 {
+        h.click(Role::Button, "Add Limit");
+        h.settle();
+    }
+    let top = |h: &Screen, name: &str| h.find(Role::Button, &format!("Limit {name}")).rect.top();
+    assert!(
+        top(&h, "limit_2") < top(&h, "limit_10"),
+        "{}",
+        h.tree_text()
+    );
+}
+
+/// The picture of a sound, once the file is read.
+fn wave(h: &mut Screen, path: &str) -> Image {
+    let end = Instant::now() + Duration::from_secs(30);
+    h.settle();
+    loop {
+        let at = h.find(Role::Canvas, &format!("Picture of {path}")).rect;
+        let part = [at.left(), at.top(), at.width(), at.height()];
+        let [x, y, width, height] = part.map(|points| points as usize);
+        let picture = h.image().crop(x, y, width, height);
+        if picture.pixels.contains(&h.theme().palette().accent) {
+            return picture;
+        }
+        assert!(Instant::now() < end, "waited too long for {path}");
+        std::thread::sleep(Duration::from_millis(2));
+        h.frame();
+    }
+}
+
+#[test]
+fn the_picture_of_a_sound_is_never_an_old_one() {
+    let (low, high) = ("low.wav", "high.wav");
+    let folder = folder("wave");
+    let mut h = open(&folder);
+    h.click(Role::Button, "Event wind");
+    h.click(Role::TreeItem, "soft: low.wav");
+    let whole = wave(&mut h, low);
+    let at = h.find(Role::Canvas, &format!("Picture of {low}")).rect;
+    h.move_to(at.center());
+    h.wheel(vec2(0.0, 40.0));
+    assert!(whole != wave(&mut h, low), "the wheel makes it larger");
+    h.wheel(vec2(0.0, -80.0));
+    assert!(whole == wave(&mut h, low), "and smaller again");
+    // Another sound in the same place.
+    h.click(Role::TreeItem, "hard: high.wav");
+    assert!(whole != wave(&mut h, high));
+    h.click(Role::TreeItem, "soft: low.wav");
+    assert!(whole == wave(&mut h, low), "the first one again");
 }

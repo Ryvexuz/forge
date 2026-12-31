@@ -4,9 +4,13 @@
 //! they stay sharp at every screen scale, take any colour, and can never turn
 //! into an empty box because a font lacks a character.
 
-use egui::epaint::{CircleShape, PathShape, PathStroke, RectShape};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use egui::epaint::{CircleShape, Mesh, PathShape, PathStroke, RectShape, Tessellator};
 use egui::{
-    Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
+    Color32, Context, Id, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
+    Vec2, pos2, vec2,
 };
 
 use crate::theme::size;
@@ -150,13 +154,73 @@ impl Pen<'_> {
     }
 }
 
+/// The triangles of the icons on the screen, by all that they depend on. Most stay where they are
+/// for many frames, and lines are slow to turn into triangles.
+#[derive(Default)]
+struct Drawn {
+    /// Each with the pass that last painted it.
+    all: HashMap<(Icon, [u32; 5], Color32), (Look, u64)>,
+    /// The pass in which those that are gone from the screen were last thrown away.
+    tidied: u64,
+}
+
+enum Look {
+    /// It came in this pass. In a list that scrolls, all are elsewhere in the next.
+    New,
+    Kept(Arc<Mesh>),
+    /// It has a disc. Small ones are in the texture of the letters, where they can move.
+    HasDisc,
+}
+
 impl Icon {
     /// Draws the icon centred in `rect`, at the size of its shorter side.
     pub fn paint(self, painter: &Painter, rect: Rect, color: Color32) {
-        let mut add = |shape| {
-            painter.add(shape);
+        if !painter.is_visible() || !painter.clip_rect().intersects(rect.expand(1.0)) {
+            return;
+        }
+        let ctx = painter.ctx();
+        let scale = painter.pixels_per_point();
+        let sides = [rect.min.x, rect.min.y, rect.max.x, rect.max.y, scale];
+        let key = (self, sides.map(f32::to_bits), color);
+        let drawn = ctx.data_mut(|data| {
+            let all: &mut Arc<Mutex<Drawn>> = data.get_temp_mut_or_default(Id::NULL);
+            all.clone()
+        });
+        let Ok(mut drawn) = drawn.lock() else {
+            return;
         };
-        self.shapes(painter.pixels_per_point(), rect, color, &mut add);
+        let now = ctx.cumulative_pass_nr();
+        if drawn.tidied != now && !drawn.all.contains_key(&key) {
+            drawn.tidied = now;
+            // A frame can be two passes.
+            drawn.all.retain(|_, (_, used)| *used + 2 >= now);
+        }
+        let (look, used) = drawn.all.entry(key).or_insert((Look::New, now));
+        if matches!(look, Look::New) && *used != now {
+            *look = self.look(ctx, scale, rect, color);
+        }
+        *used = now;
+        if let Look::Kept(mesh) = look {
+            painter.add(Shape::Mesh(mesh.clone()));
+            return;
+        }
+        self.shapes(scale, rect, color, &mut |shape| {
+            painter.add(shape);
+        });
+    }
+
+    fn look(self, ctx: &Context, scale: f32, rect: Rect, color: Color32) -> Look {
+        let options = ctx.tessellation_options(|options| *options);
+        let mut tessellator = Tessellator::new(scale, options, [1, 1], Vec::new());
+        let (mut mesh, mut has_disc) = (Mesh::default(), false);
+        self.shapes(scale, rect, color, &mut |shape| {
+            has_disc |= matches!(&shape, Shape::Circle(c) if c.fill != Color32::TRANSPARENT);
+            tessellator.tessellate_shape(shape, &mut mesh);
+        });
+        match has_disc {
+            true => Look::HasDisc,
+            false => Look::Kept(Arc::new(mesh)),
+        }
     }
 
     /// The shapes that [`Self::paint`] paints, for a window with `scale` pixels per point.

@@ -42,6 +42,22 @@ features = [
 ]
 
 [dev-dependencies]
+animation-core = { path = "../../platform/animation-core" }
+decal-screen = { path = "../../domains/game/decal-screen" }
+effect-screen = { path = "../../domains/game/effect-screen" }
+game-audio = { path = "../../platform/game-audio" }
+game-ui = { path = "../../platform/game-ui" }
+graph-screen = { path = "../../domains/game/graph-screen" }
+mediaio = { path = "../../platform/mediaio" }
+menu-screen = { path = "../../domains/game/menu-screen" }
+mind-screen = { path = "../../domains/game/mind-screen" }
+png = { workspace = true }
+project-screen = { path = "../../domains/game/project-screen" }
+script-screen = { path = "../../domains/game/script-screen" }
+sequence = { path = "../../platform/sequence" }
+sequence-screen = { path = "../../domains/game/sequence-screen" }
+sound-screen = { path = "../../domains/game/sound-screen" }
+text = { path = "../../platform/text" }
 viewport-tools = { path = "../../platform/viewport-tools" }
 window-input = { path = "../../platform/window-input" }
 

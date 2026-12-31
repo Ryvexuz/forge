@@ -471,3 +471,24 @@ fn a_large_game_stays_quick() {
     println!("longest frame with 20 000 texts: {longest:?}");
     assert!(longest < Duration::from_millis(500), "{longest:?}");
 }
+
+/// In the middle of the level editor there is not much more room.
+#[test]
+fn little_room_is_enough_for_the_bar() {
+    let folder = Folder::with_texts("narrow");
+    let mut h = open(&folder);
+    h.resize([860.0, 500.0]);
+    h.settle();
+    let find = h.find(Role::TextInput, "Find").rect;
+    for button in ["Add Text", "Export…", "Import…"] {
+        let at = h.find(Role::Button, button).rect;
+        assert_eq!(
+            at.center().y,
+            find.center().y,
+            "{button} is in the same line"
+        );
+    }
+    let count = format!("{} texts", h.state.listed().len());
+    let below = h.find(Role::Label, &count).rect;
+    assert!(below.top() > 460.0 && below.height() < 20.0, "{below}");
+}

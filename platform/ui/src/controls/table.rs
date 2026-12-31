@@ -529,20 +529,22 @@ impl TableState {
 /// Compares text the way people sort names: without regard to upper and lower
 /// case, and `shot_9` before `shot_10`.
 pub fn natural_order(a: &str, b: &str) -> Ordering {
-    let (mut left, mut right) = (a.chars().peekable(), b.chars().peekable());
+    // Takes the digits at the start of `rest`, without zeros before them.
+    fn number<'a>(rest: &mut &'a str) -> &'a str {
+        let end = rest.find(|c: char| !c.is_ascii_digit());
+        let (digits, after) = rest.split_at(end.unwrap_or(rest.len()));
+        *rest = after;
+        digits.trim_start_matches('0')
+    }
+    let (mut left, mut right) = (a, b);
     loop {
-        match (left.peek().copied(), right.peek().copied()) {
+        match (left.chars().next(), right.chars().next()) {
             (None, None) => return a.cmp(b),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) if x.is_ascii_digit() && y.is_ascii_digit() => {
-                let number = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>| {
-                    let digits: String =
-                        std::iter::from_fn(|| chars.next_if(char::is_ascii_digit)).collect();
-                    digits.trim_start_matches('0').to_owned()
-                };
                 let (x, y) = (number(&mut left), number(&mut right));
-                let order = x.len().cmp(&y.len()).then_with(|| x.cmp(&y));
+                let order = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
                 if order != Ordering::Equal {
                     return order;
                 }
@@ -552,8 +554,8 @@ pub fn natural_order(a: &str, b: &str) -> Ordering {
                 if order != Ordering::Equal {
                     return order;
                 }
-                left.next();
-                right.next();
+                left = &left[x.len_utf8()..];
+                right = &right[y.len_utf8()..];
             }
         }
     }

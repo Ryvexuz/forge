@@ -150,7 +150,7 @@ pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
         ui.label(RichText::new(problem).color(Palette::of(ui).error));
     }
     let chosen = work.chosen.clone();
-    let graph = work.document.now().clone();
+    let graph = work.document.shared();
     let machine = graph.machine(work.machine);
     ScrollArea::vertical()
         .id_salt("graph properties")

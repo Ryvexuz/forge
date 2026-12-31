@@ -66,6 +66,14 @@ pub struct Rows<'u, 'a> {
     section_open: bool,
     row: usize,
     shown: usize,
+    inherited: Option<Inherited>,
+}
+
+/// Of a value that comes from somewhere else as long as nobody gives another.
+#[derive(Clone, Copy)]
+struct Inherited {
+    given: bool,
+    reset: bool,
 }
 
 const RESET: f32 = 20.0;
@@ -85,8 +93,10 @@ impl<'a> PropertyGrid<'a> {
 
     pub fn show<R>(self, ui: &mut Ui, add: impl FnOnce(&mut Rows<'_, 'a>) -> R) -> R {
         let id = ui.scope_id().with(self.name).with("property grid");
-        let mut split: f32 = ui.data(|data| data.get_temp(id)).unwrap_or(0.36);
         let width = ui.available_width().max(NARROWEST);
+        // It follows the width of the panel until somebody moves it.
+        let moved: Option<f32> = ui.data(|data| data.get_temp(id));
+        let mut split = moved.unwrap_or_else(|| usual_split(width));
         let top = ui.cursor().top();
         let builder = UiBuilder::new()
             .id_salt(self.name)
@@ -105,6 +115,7 @@ impl<'a> PropertyGrid<'a> {
                     section_open: true,
                     row: 0,
                     shown: 0,
+                    inherited: None,
                 };
                 let result = add(&mut rows);
                 let (shown, ui) = (rows.shown, rows.ui);
@@ -120,9 +131,19 @@ impl<'a> PropertyGrid<'a> {
             .inner;
         let bottom = ui.min_rect().bottom();
         splitter(ui, id, &mut split, width, top, bottom);
-        ui.data_mut(|data| data.insert_temp(id, split));
+        if moved.is_some() || split != usual_split(width) {
+            ui.data_mut(|data| data.insert_temp(id, split));
+        }
         result
     }
+}
+
+/// The share for names at first: enough for most of them where the controls keep room for three
+/// numbers with their letters, and in a wide panel not so much that the eye loses the row on the way
+/// to its control.
+fn usual_split(width: f32) -> f32 {
+    let enough = (width - 150.0).min(110.0);
+    (width * 0.36).max(enough).min(200.0) / width
 }
 
 /// The line between names and controls can be moved.
@@ -141,7 +162,7 @@ fn splitter(ui: &mut Ui, id: Id, split: &mut f32, width: f32, top: f32, bottom: 
         *split += response.drag_delta().x / width;
     }
     if response.double_clicked() {
-        *split = 0.36;
+        *split = usual_split(width);
     }
     if response.has_focus() {
         keep_keys(ui, id, true, false, false);
@@ -276,6 +297,15 @@ impl<'a> Rows<'_, 'a> {
         Some((result, was_reset))
     }
 
+    /// For a value that comes from another file, say, unless one is `given` here. Then the row that
+    /// `add` makes has a button to reset it. Returns whether that was pressed.
+    pub fn inherited(&mut self, given: bool, add: impl FnOnce(&mut Self)) -> bool {
+        let reset = false;
+        let outer = self.inherited.replace(Inherited { given, reset });
+        add(self);
+        std::mem::replace(&mut self.inherited, outer).is_some_and(|it| it.reset)
+    }
+
     /// Runs a row whose values can go back to a default.
     fn value_row<T: Clone + PartialEq>(
         &mut self,
@@ -284,16 +314,23 @@ impl<'a> Rows<'_, 'a> {
         default: Option<T>,
         add: impl FnOnce(&mut Ui, Id, f32, &mut [T]) -> Edit,
     ) -> Edit {
-        let changed = default
-            .as_ref()
-            .is_some_and(|default| values.iter().any(|value| value != default));
+        let changed = match (self.inherited, &default) {
+            (Some(inherited), _) => inherited.given,
+            (None, Some(default)) => values.iter().any(|value| value != default),
+            (None, None) => false,
+        };
         let mut noop = || {};
         let reset: Option<&mut dyn FnMut()> = if changed { Some(&mut noop) } else { None };
         let mut edit = Edit::NONE;
         let shown = self.row(name, reset, |ui, id, width| {
             edit = add(ui, id, width, values);
         });
-        if let (Some((_, true)), Some(default)) = (shown, default) {
+        let pressed = matches!(shown, Some((_, true)));
+        if let Some(inherited) = self.inherited.as_mut().filter(|_| pressed) {
+            inherited.reset = true;
+            return Edit::NONE;
+        }
+        if let (true, Some(default)) = (pressed, default) {
             values.fill(default);
             edit = Edit::INSTANT;
         }

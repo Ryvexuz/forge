@@ -314,7 +314,7 @@ impl SoundsView {
             let inside = Rect::from_x_y_ranges(scale.x(from)..=scale.x(to), below.y_range());
             painter.rect_filled(inside, 0.0, p.selection.gamma_multiply(0.35));
         }
-        strip::wave(&painter, scale, &sound, [0.0, length], p.accent);
+        (self.strip).wave(&painter, 0, scale, &sound, length, p.accent);
         if let Some(part) = looped {
             self.ends(ui, shown.document, event, part, scale, sound.data.as_ref());
         }

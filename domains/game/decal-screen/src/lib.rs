@@ -244,21 +244,30 @@ impl DecalScreen {
         self.trial.set(setting);
         // They take the place of what is there, in one step.
         self.starts = section_heading(ui, "Start From", self.starts);
-        for ready in READY_MADE.iter().filter(|_| self.starts) {
-            if ui.add(Button::new(ready.name)).clicked() {
-                // Its pictures go into the folder of the decal.
-                match ready.bring(self.document.folder()) {
-                    Ok(def) => {
-                        self.document.edit(ready.name, |decal| {
-                            *decal = def;
-                            Ok(())
-                        });
-                        self.library.refresh();
-                        self.trial.look_again();
+        let mut taken = None;
+        if self.starts {
+            ui.horizontal_wrapped(|ui| {
+                for ready in READY_MADE {
+                    if ui.add(Button::new(ready.name)).clicked() {
+                        taken = Some(ready);
                     }
-                    Err(problem) => self.document.problem = Some(problem),
                 }
+            });
+        }
+        let Some(ready) = taken else {
+            return;
+        };
+        // Its pictures go into the folder of the decal.
+        match ready.bring(self.document.folder()) {
+            Ok(def) => {
+                self.document.edit(ready.name, |decal| {
+                    *decal = def;
+                    Ok(())
+                });
+                self.library.refresh();
+                self.trial.look_again();
             }
+            Err(problem) => self.document.problem = Some(problem),
         }
     }
 }

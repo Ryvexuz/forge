@@ -37,7 +37,8 @@ struct Known {
 
 pub struct Library {
     root: PathBuf,
-    known: BTreeMap<Wanted, Known>,
+    /// By the sample rate, and then by the path.
+    known: BTreeMap<Option<u32>, BTreeMap<String, Known>>,
     ask: Sender<(Wanted, Context)>,
     receive: Receiver<(Wanted, Read)>,
     frame: u64,
@@ -104,8 +105,9 @@ impl Library {
     /// Takes what has been read. Call this in every frame.
     pub fn update(&mut self) {
         self.frame += 1;
-        for (wanted, sound) in self.receive.try_iter() {
-            if let Some(known) = self.known.get_mut(&wanted) {
+        for ((path, rate), sound) in self.receive.try_iter() {
+            let known = self.known.get_mut(&rate);
+            if let Some(known) = known.and_then(|known| known.get_mut(&path)) {
                 known.sound = Some(sound);
                 self.version += 1;
             }
@@ -114,17 +116,24 @@ impl Library {
             Some(Ok(sound)) => size_of_val(sound.data.samples()),
             _ => 0,
         };
-        let mut all: usize = self.known.values().map(size).sum();
+        let every = self.known.values().flat_map(BTreeMap::values);
+        let mut all: usize = every.map(size).sum();
         while all > MEMORY {
-            let old = self.known.iter().filter(|(_, known)| {
+            let every = self.known.iter_mut().flat_map(|(rate, known)| {
+                known
+                    .iter_mut()
+                    .map(move |(path, known)| (*rate, path, known))
+            });
+            let old = every.filter(|(.., known)| {
                 // What was asked for a moment ago is still needed.
                 size(known) > 0 && known.used + 2 < self.frame
             });
-            let Some(oldest) = old.min_by_key(|(_, known)| known.used) else {
+            let Some((rate, path, _)) = old.min_by_key(|(.., known)| known.used) else {
                 break;
             };
-            let oldest = oldest.0.clone();
-            if let Some(gone) = self.known.remove(&oldest) {
+            let path = path.clone();
+            let known = self.known.get_mut(&rate);
+            if let Some(gone) = known.and_then(|known| known.remove(&path)) {
                 all -= size(&gone);
             }
         }
@@ -132,44 +141,46 @@ impl Library {
 
     /// Read files again that changed.
     pub fn refresh(&mut self) {
-        let (root, before) = (&self.root, self.known.len());
-        self.known
-            .retain(|(path, _), known| changed(&root.join(path)) == known.changed);
-        if self.known.len() != before {
-            self.version += 1;
+        let (root, mut gone) = (&self.root, false);
+        for known in self.known.values_mut() {
+            let before = known.len();
+            known.retain(|path, known| changed(&root.join(path)) == known.changed);
+            gone |= known.len() != before;
         }
+        self.version += u64::from(gone);
     }
 
     /// `None` as long as it is being read.
     pub fn get(&mut self, ctx: &Context, path: &str) -> Option<Read> {
-        self.find(ctx, (path.to_owned(), None))
+        self.find(ctx, path, None)
     }
 
     /// The sound as music for an engine with this sample rate.
     pub fn music(&mut self, ctx: &Context, path: &str, rate: u32) -> Option<Read> {
-        self.find(ctx, (path.to_owned(), Some(rate)))
+        self.find(ctx, path, Some(rate))
     }
 
     /// Seconds that a sound lasts, if it was read.
     pub fn length(&self, path: &str) -> Option<f64> {
-        let known = self.known.get(&(path.to_owned(), None))?;
+        let known = self.known.get(&None)?.get(path)?;
         let sound = known.sound.as_ref()?.as_ref().ok()?;
         Some(sound.data.duration_secs())
     }
 
-    fn find(&mut self, ctx: &Context, wanted: Wanted) -> Option<Read> {
-        if let Some(known) = self.known.get_mut(&wanted) {
+    fn find(&mut self, ctx: &Context, path: &str, rate: Option<u32>) -> Option<Read> {
+        let all = self.known.entry(rate).or_default();
+        if let Some(known) = all.get_mut(path) {
             known.used = self.frame;
             return known.sound.clone();
         }
         let known = Known {
             sound: None,
-            changed: changed(&self.root.join(&wanted.0)),
+            changed: changed(&self.root.join(path)),
             used: self.frame,
         };
-        self.known.insert(wanted.clone(), known);
+        all.insert(path.to_owned(), known);
         // The thread listens as long as the library is there.
-        let _ = self.ask.send((wanted, ctx.clone()));
+        let _ = self.ask.send(((path.to_owned(), rate), ctx.clone()));
         None
     }
 }

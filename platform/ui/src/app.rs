@@ -211,6 +211,7 @@ pub struct Runner<S: Screens> {
 
 impl<S: Screens + 'static> Runner<S> {
     pub fn new(title: &str, options: Options, screens: S) -> Result<Self, String> {
+        crate::memory::keep_for_frames();
         let ctx = Context::default();
         crate::install(&ctx, options.theme);
         ctx.set_embed_viewports(false);

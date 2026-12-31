@@ -22,6 +22,7 @@ use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
 use studio_ui::controls::menu::{Menu, menu_bar};
 use studio_ui::controls::palette::CommandPalette;
+use studio_ui::controls::status::status_line;
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::toolbar;
@@ -1013,10 +1014,7 @@ impl LevelScreen {
                 }
             });
         });
-        Panel::bottom("level status").frame(bar(3)).show(ui, |ui| {
-            let text = self.status();
-            ui.label(RichText::new(text).color(p.text_weak));
-        });
+        status_line(ui, "level status", self.status());
         picked
     }
 

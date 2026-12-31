@@ -23,10 +23,13 @@ pub mod gpu_screens;
 pub mod harness;
 pub mod icons;
 pub mod input;
+pub mod kept;
 pub mod lines;
 pub mod loading;
+pub mod memory;
 pub mod output;
 pub mod picture;
+mod popups;
 pub mod software;
 pub mod software_screens;
 pub mod stamps;
@@ -45,7 +48,6 @@ pub use egui::{
     Margin, Modifiers, Panel, PointerButton, Pos2, Rect, Response, RichText, ScrollArea, Sense,
     Shape, Stroke, TextStyle, TextureHandle, TextureId, Ui, Vec2, WidgetText, pos2, vec2,
 };
-pub use egui_extras;
 pub use egui_tiles;
 
 /// Whether the person works in a window of the application. What only moves to be looked at can
@@ -64,5 +66,6 @@ pub fn install(ctx: &Context, theme: Theme) {
     theme::install(ctx);
     focus::install(ctx);
     ctx.add_plugin(controls::drag::Dragging::default());
+    ctx.add_plugin(popups::AtOnce);
     theme.apply(ctx);
 }

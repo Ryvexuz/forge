@@ -155,9 +155,13 @@ impl LevelEditor {
 
     /// The space that the place of `id` is in.
     pub(super) fn space(&self, id: u64) -> DTransform {
+        let mut base = self.base(id);
+        if base.is_none() {
+            // Most hang on nothing, and this is asked for each of them in every frame.
+            return DTransform::IDENTITY;
+        }
         let mut chain = Vec::new();
         let mut seen = vec![id];
-        let mut base = self.base(id);
         while let Some(Base { id, seat }) = base {
             chain.extend(seat);
             // Two figures can hang on each other. The game says so and does not begin.

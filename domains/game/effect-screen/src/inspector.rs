@@ -86,7 +86,7 @@ fn apart<T>(points: &mut [(f32, T)]) {
 
 pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
     let chosen = work.chosen.clone();
-    let effect = work.document.now().clone();
+    let effect = work.document.shared();
     ScrollArea::vertical()
         .id_salt("effect properties")
         .auto_shrink([false, false])

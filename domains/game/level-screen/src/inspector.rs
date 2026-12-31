@@ -460,6 +460,7 @@ fn size() -> NumberSpec {
 fn degrees(least: f64, most: f64) -> NumberSpec {
     // The level stores these in degrees, unlike turns.
     NumberSpec::default()
+        .unit(Unit::DEGREES)
         .range(least, most)
         .speed(0.25)
         .decimals(0, 1)
@@ -1085,7 +1086,7 @@ fn light(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     let least = work.parts.iter().map(|c| narrow(c)[0]).fold(0.0, f64::max);
     work.number(
         rows,
-        "Bright to °",
+        "Bright to",
         degrees(0.0, most),
         None,
         |c| match &mut c.light.as_mut()?.kind {
@@ -1095,7 +1096,7 @@ fn light(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
     );
     work.number(
         rows,
-        "Dark from °",
+        "Dark from",
         degrees(least, 89.0),
         None,
         |c| match &mut c.light.as_mut()?.kind {
@@ -1415,7 +1416,7 @@ fn finish_zone(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
 }
 
 fn camera(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
-    work.number(rows, "Height of view °", degrees(1.0, 179.0), None, |c| {
+    work.number(rows, "Height of view", degrees(1.0, 179.0), None, |c| {
         Some(&mut c.camera.as_mut()?.fov)
     });
     work.number(rows, "Sees from", size(), None, |c| {

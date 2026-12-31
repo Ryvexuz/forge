@@ -161,6 +161,8 @@ pub struct SequenceScreen {
     library: Library,
     heard: Heard,
     clips: ClipLengths,
+    /// The revision whose clips are all among them.
+    learnt: u64,
     /// The sequence as the stage shows it: the last one that made sense.
     made: Option<Arc<Sequence>>,
     /// What it was made from.
@@ -191,12 +193,16 @@ enum Casting {
 /// The tracks as they are shown, until something changes.
 #[derive(Default)]
 struct Layout {
-    rows: Vec<Row>,
+    rows: Arc<Vec<Row>>,
     /// The lane of items that are not on the first one.
     lane_of: BTreeMap<Item, usize>,
     /// The times of the keys on a track, rising.
     times: BTreeMap<RowId, Arc<Vec<f32>>>,
     made_of: Option<(u64, u64, u64, Filter, BTreeSet<String>)>,
+    /// The path in the project of each sound file that the sequence names, for the revision
+    /// `heard_of`. `None` for one outside the project.
+    heard: BTreeMap<String, Option<String>>,
+    heard_of: u64,
 }
 
 impl SequenceScreen {
@@ -239,6 +245,7 @@ impl SequenceScreen {
             library: Library::new(root),
             heard: Heard::new(root),
             clips: ClipLengths::new(),
+            learnt: 0,
             made: None,
             made_of: (0, BTreeSet::new()),
             broken: None,
@@ -340,6 +347,7 @@ impl SequenceScreen {
         self.library.refresh();
         self.heard.refresh();
         self.clips.clear();
+        self.learnt = 0;
         self.looked = f64::NEG_INFINITY;
     }
 
@@ -412,7 +420,11 @@ impl SequenceScreen {
 
     /// How long a sound of this sequence is, as soon as it was read.
     fn lasts(&self, sound: &str) -> Option<f64> {
-        self.library.length(&paths::place(self.folder(), sound)?)
+        match self.layout.heard.get(sound) {
+            Some(path) => self.library.length(path.as_deref()?),
+            // It came in this very frame.
+            None => self.library.length(&paths::place(self.folder(), sound)?),
+        }
     }
 
     /// When an item ends that does not say so itself, in seconds.
@@ -492,7 +504,11 @@ impl SequenceScreen {
                 self.made_of.0 = 0;
             }
             // Models that were still being read may be there now.
+            let before = self.clips.len();
             self.clips.retain(|_, clips| !clips.is_empty());
+            if self.clips.len() != before {
+                self.learnt = 0;
+            }
         }
         self.guide = None;
         self.learn_clips(around.stage);
@@ -505,6 +521,10 @@ impl SequenceScreen {
 
     /// Asks once how long the clips of each figure are.
     fn learn_clips(&mut self, stage: &mut dyn Stage) {
+        let revision = self.document.revision();
+        if std::mem::replace(&mut self.learnt, revision) == revision {
+            return;
+        }
         let film = self.document.now();
         for role in film.roles.iter().filter(|role| !role.clips.is_empty()) {
             for clip in &role.clips {
@@ -556,21 +576,27 @@ impl SequenceScreen {
         let film = self.document.now();
         let folder = paths::folder(self.document.path());
         // Sounds say how long they are once they were read.
+        let revision = self.document.revision();
+        if self.layout.heard_of != revision {
+            let sounds = film.own.sounds.iter().map(|sound| &sound.sound);
+            let places = sounds.map(|sound| (sound.clone(), paths::place(folder, sound)));
+            (self.layout.heard, self.layout.heard_of) = (places.collect(), revision);
+        }
         for sound in film.own.sounds.iter().filter(|sound| sound.event.is_none()) {
-            if let Some(path) = paths::place(folder, &sound.sound) {
-                let _ = self.library.get(ctx, &path);
+            if let Some(Some(path)) = self.layout.heard.get(&sound.sound) {
+                let _ = self.library.get(ctx, path);
             }
         }
-        let made_of = (
-            self.document.revision(),
-            self.library.version(),
-            self.made_of.0,
-            self.filter.clone(),
-            self.open.clone(),
-        );
-        if self.layout.made_of.as_ref() == Some(&made_of) {
+        let (read, made) = (self.library.version(), self.made_of.0);
+        let same = |before: &(u64, u64, u64, Filter, BTreeSet<String>)| {
+            (before.0, before.1, before.2) == (revision, read, made)
+                && before.3 == self.filter
+                && before.4 == self.open
+        };
+        if self.layout.made_of.as_ref().is_some_and(same) {
             return;
         }
+        let made_of = (revision, read, made, self.filter.clone(), self.open.clone());
         let mut layout = Layout {
             made_of: Some(made_of),
             ..Layout::default()
@@ -594,9 +620,12 @@ impl SequenceScreen {
             let below = below.map(|(at, lane)| (Item { kind, role: 0, at }, lane));
             layout.lane_of.extend(below);
         }
-        layout.rows = rows::build(film, &self.open, &self.filter, |id| {
+        let rows = rows::build(film, &self.open, &self.filter, |id| {
             counts.get(id).copied().unwrap_or(1)
         });
+        layout.rows = Arc::new(rows);
+        layout.heard = std::mem::take(&mut self.layout.heard);
+        layout.heard_of = revision;
         self.layout = layout;
     }
 

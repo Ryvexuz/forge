@@ -1,17 +1,38 @@
 //! Time from left to right: which part of it shows, and pictures of sounds.
 
+use std::sync::Arc;
+
 use studio_ui::egui::Painter;
-use studio_ui::{Color32, Edit, Key, Rect, Response, Stroke, Ui, pos2, vec2};
+use studio_ui::kept::Kept;
+use studio_ui::{Color32, Edit, Key, Pos2, Rect, Response, Stroke, Ui, pos2, vec2};
 
 use crate::library::Sound;
 
 /// The part of a sound or a piece of music that shows.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Strip {
     /// Seconds at the left edge.
     start: f64,
     /// How many times larger than all of it.
     zoom: f64,
+    /// The pictures of the sounds, one below the other.
+    waves: Vec<Kept<Wave>>,
+}
+
+/// All that the picture of a sound depends on.
+#[derive(Clone, Debug)]
+struct Wave {
+    peaks: Arc<[[f32; 2]]>,
+    scale: Scale,
+    until: f64,
+    ink: Color32,
+}
+
+impl PartialEq for Wave {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.peaks, &other.peaks)
+            && (self.scale, self.until, self.ink) == (other.scale, other.until, other.ink)
+    }
 }
 
 impl Default for Strip {
@@ -19,12 +40,13 @@ impl Default for Strip {
         Self {
             start: 0.0,
             zoom: 1.0,
+            waves: Vec::new(),
         }
     }
 }
 
 /// Seconds to points and back, for one area.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Scale {
     pub area: Rect,
     start: f64,
@@ -85,15 +107,41 @@ impl Strip {
             second: width / shown,
         }
     }
+
+    /// Draws a sound that begins at zero, up to `until` seconds. `row` tells several of them apart.
+    pub fn wave(
+        &mut self,
+        painter: &Painter,
+        row: usize,
+        scale: Scale,
+        sound: &Sound,
+        until: f64,
+        ink: Color32,
+    ) {
+        let of = Wave {
+            peaks: sound.peaks.clone(),
+            scale,
+            until,
+            ink,
+        };
+        if self.waves.len() <= row {
+            self.waves.resize_with(row + 1, Kept::default);
+        }
+        self.waves[row].paint(painter, of, |tessellator, mesh| {
+            wave(scale, sound, until, |ends| {
+                tessellator.tessellate_line_segment(ends, Stroke::new(1.0, ink), mesh);
+            });
+        });
+    }
 }
 
-/// Draws a sound that begins at `from` seconds, up to `until`.
-pub fn wave(painter: &Painter, scale: Scale, sound: &Sound, [from, until]: [f64; 2], ink: Color32) {
+/// The lines of a sound, one for each point, from its start to `until` seconds.
+fn wave(scale: Scale, sound: &Sound, until: f64, mut line: impl FnMut([Pos2; 2])) {
     let area = scale.area;
     let data = &sound.data;
     let (frames, rate) = (data.frames(), f64::from(data.sample_rate()));
-    let end = (from + frames as f64 / rate).min(until);
-    let left = scale.x(from).max(area.left());
+    let end = (frames as f64 / rate).min(until);
+    let left = scale.x(0.0).max(area.left());
     let right = scale.x(end).min(area.right());
     if frames == 0 || right <= left {
         return;
@@ -101,8 +149,7 @@ pub fn wave(painter: &Painter, scale: Scale, sound: &Sound, [from, until]: [f64;
     let channels = usize::from(data.channels()).max(1);
     let per_piece = frames.div_ceil(sound.peaks.len()).max(1);
     let half = area.height() / 2.0 - 2.0;
-    let stroke = Stroke::new(1.0, ink);
-    let frame = |x: f32| (((scale.time(x) - from) * rate).max(0.0) as usize).min(frames - 1);
+    let frame = |x: f32| ((scale.time(x) * rate).max(0.0) as usize).min(frames - 1);
     let mut x = left.floor() + 0.5;
     while x < right {
         let (first, last) = (frame(x), frame(x + 1.0));
@@ -120,7 +167,7 @@ pub fn wave(painter: &Painter, scale: Scale, sound: &Sound, [from, until]: [f64;
         let (top, bottom) = (y(high), y(low));
         // Silence is a line.
         let bottom = bottom.max(top + 1.0);
-        painter.line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+        line([pos2(x, top), pos2(x, bottom)]);
         x += 1.0;
     }
 }

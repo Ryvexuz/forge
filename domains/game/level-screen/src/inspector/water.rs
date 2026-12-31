@@ -144,7 +144,7 @@ fn waves(rows: &mut Rows<'_, '_>, work: &mut Work<'_>) {
             calm(water);
         });
     }
-    work.number(rows, "Go left °", degrees(-360.0, 360.0), Some(0.0), |c| {
+    work.number(rows, "Go left", degrees(-360.0, 360.0), Some(0.0), |c| {
         Some(&mut c.water.as_mut()?.waves.as_mut()?.to)
     });
 }

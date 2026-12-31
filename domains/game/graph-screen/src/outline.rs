@@ -26,7 +26,7 @@ pub fn show(
     machine: &mut String,
     chosen: &mut Chosen,
 ) {
-    let graph = document.now().clone();
+    let graph = document.shared();
     ui.spacing_mut().item_spacing.y = 1.0;
     ScrollArea::vertical()
         .id_salt("graph outline")

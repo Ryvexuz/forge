@@ -7,7 +7,7 @@ This document provides machine-verified third-party license notices, copyright a
 ## Supply-Chain Zero-GPL Summary
 
 - **Root Harness (`crates/broadsword`):** `1` workspace crate, `0` external third-party crates (pure Rust `std`-only).
-- **Forge Workspace (`projects/forge`):** `99` workspace crates, `479` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
+- **Forge Workspace (`projects/forge`):** `99` workspace crates, `476` resolved external third-party crates (`cargo metadata --format-version 1 --offline --locked`), **0 GPL/AGPL-only crates** (dual-licensed `r-efi 7.2.0` (`MIT OR Apache-2.0 OR LGPL-2.1-or-later`) is consumed under `MIT` / `Apache-2.0`; `self_cell 1.3.0` (`Apache-2.0 OR GPL-2.0-only`) is consumed under `Apache-2.0`).
 - **Native C/C++ Bundles (`shared/native/`):** `10` staged bundles (`0` GPL-linked libraries; dynamic unmodified LGPL only for `ffmpeg-lgpl`, `occt`, `proj-gdal`; `libx264`/`libx265`/`xvid` excluded; `libopenh264` enabled).
 - **Automated Gate:** `python -I -B scripts/check_licenses.py` and `python -I -B scripts/native_deps.py verify-manifest`.
 
@@ -15,7 +15,7 @@ This document provides machine-verified third-party license notices, copyright a
 
 ## 1. Forge Workspace Resolved Third-Party Rust Crates
 
-Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **479**.
+Total resolved external crate packages from `cargo metadata --format-version 1 --offline --locked`: **476**.
 
 Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0.24.4`, `MIT`), `libm` (`0.2.16`, `MIT`), `wgpu` (`30.0.2`, `MIT OR Apache-2.0`), `rapier3d` (`0.36.1`, `Apache-2.0`), `parry3d` (`0.31.1`, `Apache-2.0`; both only in tests and yardsticks that compare our own engines with them, in nothing that is shipped), `robust` (`1.2.0`, `MIT/Apache-2.0`), `meshopt` (`0.7.0`, `MIT`), `rkyv` (`0.8.18`, `MIT`), `lz4_flex` (`0.14.2`, `MIT`), `rustfft` (`6.4.1`, `MIT OR Apache-2.0`), `tree-sitter` (`0.27.2`, `MIT`), `wasmi` (`2.0.5`, `MIT OR Apache-2.0`), `exr` (`1.74.3`, `BSD-3-Clause`), `png` (`0.17.16`, `MIT OR Apache-2.0`), `rustybuzz` (`0.20.1`, `MIT`), `ttf-parser` (`0.25.1`, `MIT OR Apache-2.0`), and `openusd` / `openusd-schemas` (`0.9.0`, `MIT OR Apache-2.0`). Pictures are compressed with the BC7 encoder of [Basis Universal](https://github.com/BinomialLLC/basis_universal) by Binomial LLC (`Apache-2.0`, unchanged), which `ctt-bc7f` (`0.7.1`) brings along as source. KTX2 files are read with `basisu` (`0.1.1`, `Apache-2.0`), a port of its transcoder to Rust, and `ruzstd` (`0.9.1`, `MIT`). The local avoidance in `platform/navigation` is our own code after the published ORCA method, as in RVO2 (Apache-2.0). Games decode FLAC, Vorbis and MP3 with Symphonia (`MPL-2.0`, unchanged; its source is at the address below) and Opus with `rusty-opus` (`BSD-3-Clause`).
 
@@ -96,15 +96,12 @@ Key adopted libraries include `egui` (`0.38.1`, `MIT OR Apache-2.0`), `faer` (`0
 | `ecolor` | `0.38.1` | `MIT OR Apache-2.0` | https://github.com/emilk/egui | Emil Ernerfeldt <emil.ernerfeldt@gmail.com>, Andreas Reich <reichandreas@gmx.de> |
 | `egui` | `0.38.1` | `MIT OR Apache-2.0` | https://github.com/emilk/egui | Emil Ernerfeldt <emil.ernerfeldt@gmail.com> |
 | `egui-wgpu` | `0.38.1` | `MIT OR Apache-2.0` | https://github.com/emilk/egui/tree/main/crates/egui-wgpu | Nils Hasenbanck <nils@hasenbanck.de>, embotech <opensource@embotech.com>, Emil Ernerfeldt <emil.ernerfeldt@gmail.com> |
-| `egui_extras` | `0.38.1` | `MIT OR Apache-2.0` | https://github.com/emilk/egui | Dominik Rössler <dominik@freshx.de>, Emil Ernerfeldt <emil.ernerfeldt@gmail.com>, René Rössler <rene@freshx.de> |
 | `egui_tiles` | `0.19.0` | `MIT OR Apache-2.0` | https://github.com/rerun-io/egui_crates | Emil Ernerfeldt <emil.ernerfeldt@gmail.com>, rerun.io <opensource@rerun.io> |
 | `either` | `1.19.0` | `MIT OR Apache-2.0` | https://github.com/rayon-rs/either | *(not specified in Cargo metadata)* |
 | `emath` | `0.38.1` | `MIT OR Apache-2.0` | https://github.com/emilk/egui/tree/main/crates/emath | Emil Ernerfeldt <emil.ernerfeldt@gmail.com> |
 | `ena` | `0.14.4` | `MIT OR Apache-2.0` | https://github.com/rust-lang/ena | Niko Matsakis <niko@alum.mit.edu> |
 | `endi` | `1.1.1` | `MIT` | https://github.com/zeenix/endi | Zeeshan Ali Khan <zeenix@gmail.com> |
 | `enum-as-inner` | `0.6.1` | `MIT/Apache-2.0` | https://github.com/bluejekyll/enum-as-inner | Benjamin Fry <benjaminfry@me.com> |
-| `enum-map` | `3.1.0` | `MIT OR Apache-2.0` | https://codeberg.org/sugar700/enum-map | Luna Borowska <luna@borowska.pw> |
-| `enum-map-derive` | `1.0.1` | `MIT OR Apache-2.0` | https://codeberg.org/sugar700/enum-map | Luna Borowska <luna@borowska.pw> |
 | `enumflags2` | `0.7.12` | `MIT OR Apache-2.0` | https://github.com/meithecatte/enumflags2 | maik klein <maikklein@googlemail.com>, Maja Kądziołka <maya@compilercrim.es> |
 | `enumflags2_derive` | `0.7.12` | `MIT OR Apache-2.0` | https://github.com/meithecatte/enumflags2 | maik klein <maikklein@googlemail.com>, Maja Kądziołka <maya@compilercrim.es> |
 | `enumn` | `0.1.14` | `MIT OR Apache-2.0` | https://github.com/dtolnay/enumn | David Tolnay <dtolnay@gmail.com> |

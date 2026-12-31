@@ -1,0 +1,641 @@
+Window
+  GenericContainer
+    Pane
+      GenericContainer
+        MenuBar "Main menu"
+          GenericContainer
+            Menu
+              MenuItem "File"
+              MenuItem "Edit"
+              MenuItem "Create"
+              MenuItem "Tools"
+              MenuItem "View"
+              MenuItem "Play"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            Toolbar "Tools"
+              Button "Save"
+              Button "Undo" (disabled)
+              Button "Redo" (disabled)
+              Button "Move"
+              Button "Rotate"
+              Button "Scale"
+              Button "Shape Ground"
+              Button "Draw Path"
+              Button "Use Own Axes"
+              Button "Snap to Steps"
+              Button "Grid"
+              Button "All Physics Shapes"
+              Button "Find Command…"
+              Button "Play"
+              Button "Pause" (disabled)
+              Button "One Step" (disabled)
+          ComboBox "Player's Language" = "English (en)"
+    Pane
+      GenericContainer
+        Label "Camera" = "Camera"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Objects" (selected)
+                          Button "Close Objects"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Objects"
+                      GenericContainer
+                        Tree "Objects"
+                          GenericContainer
+                            GenericContainer
+                              TreeItem "Rules"
+                              TreeItem "Camera" (selected)
+                              TreeItem "Player"
+                              TreeItem "Floor"
+                              TreeItem "North wall"
+                              TreeItem "South wall"
+                              TreeItem "West wall"
+                              TreeItem "East wall"
+                              TreeItem "Gate wall left"
+                              TreeItem "Gate wall right"
+                              TreeItem "Door"
+                              TreeItem "Exit"
+                              TreeItem "Key"
+                              TreeItem "Guard"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "The gate"
+                              Tab "rules.luau"
+                              Button "Close rules.luau"
+                              Tab "large.bsanim" (focused) (selected)
+                              Button "Close large.bsanim"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "large.bsanim"
+                          GenericContainer
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    Form "Try it"
+                                      GenericContainer
+                                        ComboBox "Figure" = "None"
+                                    Splitter "Name column width" #39
+                                    Canvas "Figure"
+                                    GenericContainer
+                                      Button "Pause Figure"
+                                      Button "Start Over"
+                                      Label
+                                    Form "Values"
+                                      GenericContainer
+                                        GenericContainer
+                                          Slider "speed" #0
+                                          SpinButton "speed value" = "0" #0
+                                      GenericContainer
+                                        Button "Set Off hit"
+                                    Splitter "Name column width" #39
+                                    GenericContainer
+                                      GenericContainer
+                                        Button "Graph Figure" (selected)
+                                        DisclosureTriangle "Machines"
+                                        GenericContainer
+                                          Button "Add Machine"
+                                        Button "Machine body"
+                                        DisclosureTriangle "Layers"
+                                        GenericContainer
+                                          Button "Add Layer"
+                                        Button "Layer base"
+                                        DisclosureTriangle "Parameters"
+                                        GenericContainer
+                                          Button "Add Parameter"
+                                        Button "Parameter speed"
+                                        Button "Parameter hit"
+                                        DisclosureTriangle "Clips"
+                                        GenericContainer
+                                          Button "Add Clip"
+                                        Button "Clip idle"
+                                        Button "Clip walk"
+                                        DisclosureTriangle "Blend Spaces"
+                                        GenericContainer
+                                          Button "Add Blend Space"
+                                        DisclosureTriangle "Searches"
+                                        GenericContainer
+                                          Button "Add Search"
+                                    ScrollBar
+                                Splitter "Resize panel" #0.5612382292747498
+                                GenericContainer
+                                  GenericContainer
+                                    Form "Properties"
+                                      DisclosureTriangle "Movement"
+                                      GenericContainer
+                                        GenericContainer
+                                          CheckBox "Clips move it"
+                                      DisclosureTriangle "Feet on the ground"
+                                      Button "Add Foot"
+                                      DisclosureTriangle "What swings by itself"
+                                      Button "Add Strand"
+                                    Splitter "Name column width" #39
+                            Splitter "Resize panel" #0.33752819895744324
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  Label "Choose a figure on the left to try the graph." = "Choose a figure on the left to try the graph."
+                                Canvas "Machine body"
+                                Button "Transition state 0 to state 1"
+                                Button "Transition state 0 to state 10"
+                                Button "Transition state 7 to state 0"
+                                Button "Transition state 1 to state 2"
+                                Button "Transition state 1 to state 11"
+                                Button "Transition state 8 to state 1"
+                                Button "Transition state 2 to state 3"
+                                Button "Transition state 2 to state 12"
+                                Button "Transition state 9 to state 2"
+                                Button "Transition state 3 to state 4"
+                                Button "Transition state 3 to state 13"
+                                Button "Transition state 10 to state 3"
+                                Button "Transition state 4 to state 5"
+                                Button "Transition state 4 to state 14"
+                                Button "Transition state 11 to state 4"
+                                Button "Transition state 5 to state 6"
+                                Button "Transition state 5 to state 15"
+                                Button "Transition state 12 to state 5"
+                                Button "Transition state 6 to state 7"
+                                Button "Transition state 6 to state 16"
+                                Button "Transition state 13 to state 6"
+                                Button "Transition state 7 to state 8"
+                                Button "Transition state 7 to state 17"
+                                Button "Transition state 14 to state 7"
+                                Button "Transition state 8 to state 9"
+                                Button "Transition state 8 to state 18"
+                                Button "Transition state 15 to state 8"
+                                Button "Transition state 9 to state 10"
+                                Button "Transition state 9 to state 19"
+                                Button "Transition state 16 to state 9"
+                                Button "Transition state 10 to state 11"
+                                Button "Transition state 10 to state 20"
+                                Button "Transition state 17 to state 10"
+                                Button "Transition state 11 to state 12"
+                                Button "Transition state 11 to state 21"
+                                Button "Transition state 18 to state 11"
+                                Button "Transition state 12 to state 13"
+                                Button "Transition state 12 to state 22"
+                                Button "Transition state 19 to state 12"
+                                Button "Transition state 13 to state 14"
+                                Button "Transition state 13 to state 23"
+                                Button "Transition state 20 to state 13"
+                                Button "Transition state 14 to state 15"
+                                Button "Transition state 14 to state 24"
+                                Button "Transition state 21 to state 14"
+                                Button "Transition state 15 to state 16"
+                                Button "Transition state 15 to state 25"
+                                Button "Transition state 22 to state 15"
+                                Button "Transition state 16 to state 17"
+                                Button "Transition state 16 to state 26"
+                                Button "Transition state 23 to state 16"
+                                Button "Transition state 17 to state 18"
+                                Button "Transition state 17 to state 27"
+                                Button "Transition state 24 to state 17"
+                                Button "Transition state 18 to state 19"
+                                Button "Transition state 18 to state 28"
+                                Button "Transition state 25 to state 18"
+                                Button "Transition state 19 to state 20"
+                                Button "Transition state 19 to state 29"
+                                Button "Transition state 26 to state 19"
+                                Button "Transition state 20 to state 21"
+                                Button "Transition state 20 to state 30"
+                                Button "Transition state 27 to state 20"
+                                Button "Transition state 21 to state 22"
+                                Button "Transition state 21 to state 31"
+                                Button "Transition state 28 to state 21"
+                                Button "Transition state 22 to state 23"
+                                Button "Transition state 22 to state 32"
+                                Button "Transition state 29 to state 22"
+                                Button "Transition state 23 to state 24"
+                                Button "Transition state 23 to state 33"
+                                Button "Transition state 30 to state 23"
+                                Button "Transition state 24 to state 25"
+                                Button "Transition state 24 to state 34"
+                                Button "Transition state 31 to state 24"
+                                Button "Transition state 25 to state 26"
+                                Button "Transition state 25 to state 35"
+                                Button "Transition state 32 to state 25"
+                                Button "Transition state 26 to state 27"
+                                Button "Transition state 26 to state 36"
+                                Button "Transition state 33 to state 26"
+                                Button "Transition state 27 to state 28"
+                                Button "Transition state 27 to state 37"
+                                Button "Transition state 34 to state 27"
+                                Button "Transition state 28 to state 29"
+                                Button "Transition state 28 to state 38"
+                                Button "Transition state 35 to state 28"
+                                Button "Transition state 29 to state 30"
+                                Button "Transition state 29 to state 39"
+                                Button "Transition state 36 to state 29"
+                                Button "Transition state 30 to state 31"
+                                Button "Transition state 30 to state 40"
+                                Button "Transition state 37 to state 30"
+                                Button "Transition state 31 to state 32"
+                                Button "Transition state 31 to state 41"
+                                Button "Transition state 38 to state 31"
+                                Button "Transition state 32 to state 33"
+                                Button "Transition state 32 to state 42"
+                                Button "Transition state 39 to state 32"
+                                Button "Transition state 33 to state 34"
+                                Button "Transition state 33 to state 43"
+                                Button "Transition state 40 to state 33"
+                                Button "Transition state 34 to state 35"
+                                Button "Transition state 34 to state 44"
+                                Button "Transition state 41 to state 34"
+                                Button "Transition state 35 to state 36"
+                                Button "Transition state 35 to state 45"
+                                Button "Transition state 42 to state 35"
+                                Button "Transition state 36 to state 37"
+                                Button "Transition state 36 to state 46"
+                                Button "Transition state 43 to state 36"
+                                Button "Transition state 37 to state 38"
+                                Button "Transition state 37 to state 47"
+                                Button "Transition state 44 to state 37"
+                                Button "Transition state 38 to state 39"
+                                Button "Transition state 38 to state 48"
+                                Button "Transition state 45 to state 38"
+                                Button "Transition state 39 to state 40"
+                                Button "Transition state 39 to state 49"
+                                Button "Transition state 46 to state 39"
+                                Button "Transition state 40 to state 41"
+                                Button "Transition state 40 to state 50"
+                                Button "Transition state 47 to state 40"
+                                Button "Transition state 41 to state 42"
+                                Button "Transition state 41 to state 51"
+                                Button "Transition state 48 to state 41"
+                                Button "Transition state 42 to state 43"
+                                Button "Transition state 42 to state 52"
+                                Button "Transition state 49 to state 42"
+                                Button "Transition state 43 to state 44"
+                                Button "Transition state 43 to state 53"
+                                Button "Transition state 50 to state 43"
+                                Button "Transition state 44 to state 45"
+                                Button "Transition state 44 to state 54"
+                                Button "Transition state 51 to state 44"
+                                Button "Transition state 45 to state 46"
+                                Button "Transition state 45 to state 55"
+                                Button "Transition state 52 to state 45"
+                                Button "Transition state 46 to state 47"
+                                Button "Transition state 46 to state 56"
+                                Button "Transition state 53 to state 46"
+                                Button "Transition state 47 to state 48"
+                                Button "Transition state 47 to state 57"
+                                Button "Transition state 54 to state 47"
+                                Button "Transition state 48 to state 49"
+                                Button "Transition state 48 to state 58"
+                                Button "Transition state 55 to state 48"
+                                Button "Transition state 49 to state 50"
+                                Button "Transition state 49 to state 59"
+                                Button "Transition state 56 to state 49"
+                                Button "Transition state 50 to state 51"
+                                Button "Transition state 50 to state 0"
+                                Button "Transition state 57 to state 50"
+                                Button "Transition state 51 to state 52"
+                                Button "Transition state 51 to state 1"
+                                Button "Transition state 58 to state 51"
+                                Button "Transition state 52 to state 53"
+                                Button "Transition state 52 to state 2"
+                                Button "Transition state 59 to state 52"
+                                Button "Transition state 53 to state 54"
+                                Button "Transition state 53 to state 3"
+                                Button "Transition state 0 to state 53"
+                                Button "Transition state 54 to state 55"
+                                Button "Transition state 54 to state 4"
+                                Button "Transition state 1 to state 54"
+                                Button "Transition state 55 to state 56"
+                                Button "Transition state 55 to state 5"
+                                Button "Transition state 2 to state 55"
+                                Button "Transition state 56 to state 57"
+                                Button "Transition state 56 to state 6"
+                                Button "Transition state 3 to state 56"
+                                Button "Transition state 57 to state 58"
+                                Button "Transition state 57 to state 7"
+                                Button "Transition state 4 to state 57"
+                                Button "Transition state 58 to state 59"
+                                Button "Transition state 58 to state 8"
+                                Button "Transition state 5 to state 58"
+                                Button "Transition state 59 to state 0"
+                                Button "Transition state 59 to state 9"
+                                Button "Transition state 6 to state 59"
+                                Button "State state 0"
+                                Unknown
+                                Button "State state 1"
+                                Unknown
+                                Button "State state 2"
+                                Unknown
+                                Button "State state 3"
+                                Unknown
+                                Button "State state 4"
+                                Unknown
+                                Button "State state 5"
+                                Unknown
+                                Button "State state 6"
+                                Unknown
+                                Button "State state 7"
+                                Unknown
+                                Button "State state 8"
+                                Unknown
+                                Button "State state 9"
+                                Unknown
+                                Button "State state 10"
+                                Unknown
+                                Button "State state 11"
+                                Unknown
+                                Button "State state 12"
+                                Unknown
+                                Button "State state 13"
+                                Unknown
+                                Button "State state 14"
+                                Unknown
+                                Button "State state 15"
+                                Unknown
+                                Button "State state 16"
+                                Unknown
+                                Button "State state 17"
+                                Unknown
+                                Button "State state 18"
+                                Unknown
+                                Button "State state 19"
+                                Unknown
+                                Button "State state 20"
+                                Unknown
+                                Button "State state 21"
+                                Unknown
+                                Button "State state 22"
+                                Unknown
+                                Button "State state 23"
+                                Unknown
+                                Button "State state 24"
+                                Unknown
+                                Button "State state 25"
+                                Unknown
+                                Button "State state 26"
+                                Unknown
+                                Button "State state 27"
+                                Unknown
+                                Button "State state 28"
+                                Unknown
+                                Button "State state 29"
+                                Unknown
+                                Button "State state 30"
+                                Unknown
+                                Button "State state 31"
+                                Unknown
+                                Button "State state 32"
+                                Unknown
+                                Button "State state 33"
+                                Unknown
+                                Button "State state 34"
+                                Unknown
+                                Button "State state 35"
+                                Unknown
+                                Button "State state 36"
+                                Unknown
+                                Button "State state 37"
+                                Unknown
+                                Button "State state 38"
+                                Unknown
+                                Button "State state 39"
+                                Unknown
+                                Button "State state 40"
+                                Unknown
+                                Button "State state 41"
+                                Unknown
+                                Button "State state 42"
+                                Unknown
+                                Button "State state 43"
+                                Unknown
+                                Button "State state 44"
+                                Unknown
+                                Button "State state 45"
+                                Unknown
+                                Button "State state 46"
+                                Unknown
+                                Button "State state 47"
+                                Unknown
+                                Button "State state 48"
+                                Unknown
+                                Button "State state 49"
+                                Unknown
+                                Button "State state 50"
+                                Unknown
+                                Button "State state 51"
+                                Unknown
+                                Button "State state 52"
+                                Unknown
+                                Button "State state 53"
+                                Unknown
+                                Button "State state 54"
+                                Unknown
+                                Button "State state 55"
+                                Unknown
+                                Button "State state 56"
+                                Unknown
+                                Button "State state 57"
+                                Unknown
+                                Button "State state 58"
+                                Unknown
+                                Button "State state 59"
+                                Unknown
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "Project Files" (selected)
+                              Button "Close Project Files"
+                              Tab "Messages"
+                              Button "Close Messages"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "Project Files"
+                          GenericContainer
+                            GenericContainer
+                              Button "Back" (disabled)
+                              Button "Forward" (disabled)
+                              Button "Folder Above" (disabled)
+                              GenericContainer
+                                Button "More for files"
+                                TextInput "Find a file" = ""
+                                  TextRun = ""
+                                GenericContainer
+                                  Button "pictures"
+                            GenericContainer
+                              ComboBox "Kind of file" = "Any kind"
+                              ComboBox "Label" = "Any label"
+                              ComboBox "Show" = "All files"
+                              ComboBox "Sort by" = "Best match"
+                              Button "Ascending"
+                              Button "Pictures"
+                              Button "List"
+                              Slider "Picture size" #72
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    GenericContainer
+                                      GenericContainer
+                                        DisclosureTriangle "Collections"
+                                        GenericContainer
+                                          Button "New Collection from the Selected Files"
+                                        DisclosureTriangle "Saved Searches"
+                                        GenericContainer
+                                          Button "Save This Search"
+                                Splitter "Resize panel" #0.3500075340270996
+                                Tree "Folders"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      TreeItem "pictures"
+                                      TreeItem "decals"
+                                      TreeItem "effects"
+                                      TreeItem "films"
+                                      TreeItem "levels"
+                                      TreeItem "materials"
+                                      TreeItem "menus"
+                            Splitter "Resize panel" #0.19972097873687744
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  GenericContainer
+                                    Label "Project" = "Project"
+                                    Label "69 files in 16 folders" = "69 files in 16 folders"
+                                    Label "Unused files" = "Unused files"
+                                    Button "Show 8 unused files"
+                                    Label "Missing files (0)" = "Missing files (0)"
+                                    Label "Everything that is needed is there" = "Everything that is needed is there"
+                            Splitter "Resize panel" #0.33764564990997314
+                            Pane
+                              GenericContainer
+                                ListBox "Project files"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      ListBoxOption "decals"
+                                      ListBoxOption "effects"
+                                      ListBoxOption "films"
+                                      ListBoxOption "levels"
+                                      ListBoxOption "materials"
+                                      ListBoxOption "menus"
+                                      ListBoxOption "minds"
+                                      ListBoxOption "models"
+                                      ListBoxOption "rehearsals"
+                                      ListBoxOption "scripts"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                Splitter "Resize panels"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Properties" (selected)
+                          Button "Close Properties"
+                          Tab "Ground"
+                          Button "Close Ground"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Properties"
+                      GenericContainer
+                        TextInput "Filter properties" = ""
+                          TextRun = ""
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Form "Properties"
+                                DisclosureTriangle "Object"
+                                GenericContainer
+                                  TextInput "Name" = "Camera"
+                                    TextRun = "Camera"
+                                GenericContainer
+                                  TextInput "Tags" = ""
+                                    TextRun = ""
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Hidden at Start"
+                                DisclosureTriangle "Place"
+                                GenericContainer
+                                  SpinButton "Position X" = "0 m" #0
+                                  SpinButton "Position Y" = "0 m" #0
+                                  SpinButton "Position Z" = "0 m" #0
+                                GenericContainer
+                                  SpinButton "Turn X" = "0°" #0
+                                  SpinButton "Turn Y" = "0°" #0
+                                  SpinButton "Turn Z" = "0°" #0
+                                GenericContainer
+                                  SpinButton "Scale X" = "1" #1
+                                  SpinButton "Scale Y" = "1" #1
+                                  SpinButton "Scale Z" = "1" #1
+                                DisclosureTriangle "Camera"
+                                GenericContainer
+                                  SpinButton "Height of view" = "60°" #60
+                                GenericContainer
+                                  SpinButton "Sees from" = "0.1 m" #0.1
+                                GenericContainer
+                                  SpinButton "Sees to" = "1000 m" #1000
+                                GenericContainer
+                                  GenericContainer
+                                    ComboBox "Is sharp" = "Everywhere"
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Used at start"
+                                GenericContainer
+                                  Button "Remove Camera"
+                                DisclosureTriangle "Script"
+                                GenericContainer
+                                  ComboBox "Script file" = "scripts/camera.luau"
+                                  GenericContainer
+                                    Button "Clear Script file"
+                                GenericContainer
+                                  Button "Reset Script file"
+                                GenericContainer
+                                  Button "Edit Script"
+                                GenericContainer
+                                  Button "Remove Script"
+                                DisclosureTriangle "Values"
+                                GenericContainer
+                                  TextInput "New value" = ""
+                                    TextRun = ""
+                                DisclosureTriangle "Add Part"
+                                GenericContainer
+                                  Button "Add part"
+                                GenericContainer
+                                  ComboBox "Model" = "None"
+                                GenericContainer
+                                  ComboBox "Effect" = "None"
+                                GenericContainer
+                                  ComboBox "Decal" = "None"
+                                GenericContainer
+                                  ComboBox "Sound" = "None"
+                                GenericContainer
+                                  ComboBox "Sound bank" = "None"
+                                GenericContainer
+                                  ComboBox "Cutscene" = "None"
+                                GenericContainer
+                                  ComboBox "Mind" = "None"
+                              Splitter "Name column width" #36
+            Splitter "Resize panels"
+            Splitter "Resize panels"

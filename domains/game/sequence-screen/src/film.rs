@@ -1,6 +1,7 @@
 //! What is being made: a sequence whose roles are shared between steps, so that
 //! a step takes only as much memory as it changes.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -375,7 +376,9 @@ impl Film {
         let values = values.enumerate().flat_map(|(value, def)| {
             (0..def.parts.len()).map(move |part| CurveId::Value { role, value, part })
         });
-        moves.chain(values).collect()
+        let mut all = Vec::with_capacity(9 + 4);
+        all.extend(moves.chain(values));
+        all
     }
 
     pub fn curves(&self) -> impl Iterator<Item = CurveId> {
@@ -418,36 +421,36 @@ impl Film {
     }
 
     /// What an item says of itself.
-    pub fn words(&self, item: Item) -> Option<String> {
+    pub fn words(&self, item: Item) -> Option<Cow<'_, str>> {
         let role = self.roles.get(item.role);
         Some(match item.kind {
-            Kind::Clip => role?.clips.get(item.at)?.clip.clone(),
+            Kind::Clip => Cow::from(&role?.clips.get(item.at)?.clip),
             Kind::Hold => {
                 let hold = role?.holds.get(item.at)?;
                 match &hold.joint {
-                    Some(joint) => format!("{} · {joint}", hold.to),
-                    None => hold.to.clone(),
+                    Some(joint) => format!("{} · {joint}", hold.to).into(),
+                    None => Cow::from(&hold.to),
                 }
             }
             Kind::Cut => {
                 let camera = self.own.cuts.get(item.at)?.camera.as_deref();
-                camera.unwrap_or("the game's camera").to_owned()
+                camera.unwrap_or("the game's camera").into()
             }
-            Kind::Shot => stem(&self.own.shots.get(item.at)?.sequence).to_owned(),
+            Kind::Shot => stem(&self.own.shots.get(item.at)?.sequence).into(),
             Kind::Sound => {
                 let sound = self.own.sounds.get(item.at)?;
                 match &sound.event {
-                    Some(event) => event.clone(),
-                    None => stem(&sound.sound).to_owned(),
+                    Some(event) => Cow::from(event),
+                    None => stem(&sound.sound).into(),
                 }
             }
-            Kind::Mark => self.own.marks.get(item.at)?.name.clone(),
+            Kind::Mark => Cow::from(&self.own.marks.get(item.at)?.name),
             // One in the files of the languages shows its key.
             Kind::Line => {
                 let text = &self.own.lines.get(item.at)?.text;
-                words::taken_apart(text).map_or_else(|| text.clone(), |(key, _)| key)
+                words::taken_apart(text).map_or(Cow::from(text), |(key, _)| key.into())
             }
-            Kind::Note => self.own.notes.get(item.at)?.text.clone(),
+            Kind::Note => Cow::from(&self.own.notes.get(item.at)?.text),
         })
     }
 

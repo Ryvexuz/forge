@@ -1,5 +1,6 @@
 //! The level editor, used through mouse and keyboard only.
 
+use std::collections::HashMap;
 use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +17,7 @@ use live_link::level_document::{
 };
 use reflect::command::Loose;
 use studio_ui::accesskit::Role;
-use studio_ui::egui::{RawInput, ViewportId, ViewportInfo};
+use studio_ui::egui::{Id, LayerId, RawInput, ViewportId, ViewportInfo};
 use studio_ui::harness::Harness;
 use studio_ui::{Key, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use viewport_tools::Mode;
@@ -164,6 +165,29 @@ fn everything_shows_and_every_control_has_a_name() {
         assert_eq!(h.unnamed_controls().len(), 0, "{:?}", h.unnamed_controls());
     }
     assert!(!h.state.screen.session().editor.is_dirty());
+}
+
+/// Panels keep the place that they get in the first run of the screen, so that one has to be right.
+#[test]
+fn the_view_has_its_place_from_the_first_run_on() {
+    let folder = Folder::new("first-run");
+    let screen = LevelScreen::new(Session::open(&folder.level()).unwrap());
+    let runs: Vec<HashMap<Id, Rect>> = Vec::new();
+    let mut h = Harness::new([1440.0, 860.0], (screen, runs), |ui, (screen, runs)| {
+        screen.show(ui, None);
+        runs.push(ui.ctx().viewport(|window| {
+            let widgets = window.this_pass.widgets.get_layer(LayerId::background());
+            widgets.map(|it| (it.id, it.rect)).collect()
+        }));
+    });
+    h.settle();
+    let at = h.find(Role::Canvas, "3D view").rect;
+    let runs = &h.state.1;
+    let last = runs.last().expect("shown");
+    let (id, _) = (last.iter().find(|(_, rect)| **rect == at)).expect("the view is a widget");
+    for (index, run) in runs.iter().enumerate() {
+        assert_eq!(run.get(id), Some(&at), "run {index}");
+    }
 }
 
 #[test]

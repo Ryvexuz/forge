@@ -98,7 +98,7 @@ impl Timeline {
                 None => format!("{}: reading the file…", layer.name),
                 Some(Err(error)) => format!("{}: {error}", layer.name),
                 Some(Ok(sound)) => {
-                    strip::wave(&clipped, row, sound, [0.0, f64::MAX], p.accent);
+                    (self.strip).wave(&clipped, index, row, sound, f64::MAX, p.accent);
                     layer.name.clone()
                 }
             };

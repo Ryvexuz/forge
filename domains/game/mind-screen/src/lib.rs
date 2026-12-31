@@ -399,15 +399,23 @@ impl MindScreen {
                 }
                 // They take the place of what is there, in one step.
                 self.starts = section_heading(ui, "Start From", self.starts);
-                for (name, says, text) in READY_MADE.iter().filter(|_| self.starts) {
-                    if ui.add(Button::new(name)).on_hover_text(*says).clicked() {
-                        self.document.edit(name, |mind| {
-                            *mind = MindDef::from_json(text)?;
-                            Ok(())
-                        });
-                        self.outline = Outline::default();
-                        self.chosen = vec![self.document.now().root.id];
-                    }
+                let mut taken = None;
+                if self.starts {
+                    ui.horizontal_wrapped(|ui| {
+                        for (name, says, text) in &READY_MADE {
+                            if ui.add(Button::new(name)).on_hover_text(*says).clicked() {
+                                taken = Some((name, text));
+                            }
+                        }
+                    });
+                }
+                if let Some((name, text)) = taken {
+                    self.document.edit(name, |mind| {
+                        *mind = MindDef::from_json(text)?;
+                        Ok(())
+                    });
+                    self.outline = Outline::default();
+                    self.chosen = vec![self.document.now().root.id];
                 }
                 ui.add_space(theme::space::M);
                 let weak = Palette::of(ui).text_weak;

@@ -1,0 +1,17 @@
+Window (focused)
+  GenericContainer
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            GenericContainer
+              GenericContainer
+                Label "Studio" = "Studio"
+                GenericContainer
+                  GenericContainer
+                    Label "Open" = "Open"
+                    Button "Open Level…"
+                  GenericContainer
+                    Label "New Project" = "New Project"
+                    Button "New Game"
+                    Button "Key and Door"

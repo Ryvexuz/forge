@@ -553,52 +553,85 @@ impl<'a> NumberField<'a> {
             Stroke::new(1.0, outline),
             StrokeKind::Inside,
         );
-        let mut left = rect.left() + 6.0;
-        if let Some((letter, color)) = self.axis {
-            let color = if enabled { color } else { p.text_disabled };
-            let galley = elided(ui.painter(), letter, body(), color, 12.0);
-            text_at(ui.painter(), left, rect.center().y, galley);
-            left += 14.0;
-        }
-
         let ink = if enabled { p.text } else { p.text_disabled };
         let weak = if enabled {
             p.text_weak
         } else {
             p.text_disabled
         };
-        let mut right = rect.right() - 6.0;
-        if same(values) {
-            if !self.spec.unit.shown.is_empty() {
-                let unit = elided(ui.painter(), self.spec.unit.shown, body(), weak, 40.0);
-                right -= unit.size().x;
-                text_at(ui.painter(), right, rect.center().y, unit);
-                right -= if matches!(self.spec.unit.shown, "°" | "%") {
-                    1.0
-                } else {
-                    3.0
-                };
-            }
-            let text = self.spec.text(values[0]);
-            let galley = elided(ui.painter(), text, body(), ink, right - left);
-            text_at(
-                ui.painter(),
-                right - galley.size().x,
-                rect.center().y,
-                galley,
-            );
-        } else if !values.is_empty() {
-            let galley = elided(ui.painter(), "Mixed", body(), weak, right - left);
-            text_at(
-                ui.painter(),
-                right - galley.size().x,
-                rect.center().y,
-                galley,
-            );
+        let text = same(values).then(|| self.spec.text(values[0]));
+        let shown = text.as_deref().unwrap_or("Mixed");
+        let ink = if text.is_some() { ink } else { weak };
+        let number = elided(ui.painter(), shown, body(), ink, f32::INFINITY);
+        let unit = Some(self.spec.unit.shown).filter(|unit| !unit.is_empty() && text.is_some());
+        let unit = unit.map(|unit| {
+            let gap = if matches!(unit, "°" | "%") { 1.0 } else { 3.0 };
+            (elided(ui.painter(), unit, body(), weak, 40.0), gap)
+        });
+        let unit_wide = unit.as_ref().map_or(0.0, |(unit, gap)| unit.size().x + gap);
+        let look = Fit::new(
+            rect.width(),
+            number.size().x,
+            unit_wide,
+            self.axis.is_some(),
+        );
+
+        let mut left = rect.left() + look.margin;
+        if let Some((letter, color)) = self.axis.filter(|_| look.letter > 0.0) {
+            let color = if enabled { color } else { p.text_disabled };
+            let galley = elided(ui.painter(), letter, body(), color, 12.0);
+            text_at(ui.painter(), left, rect.center().y, galley);
+            left += look.letter;
+        }
+        let mut right = rect.right() - look.margin;
+        if let Some((unit, gap)) = unit.filter(|_| look.unit) {
+            right -= unit.size().x;
+            text_at(ui.painter(), right, rect.center().y, unit);
+            right -= gap;
+        }
+        if !values.is_empty() {
+            let number = match number.size().x <= right - left {
+                true => number,
+                false => elided(ui.painter(), shown, body(), ink, right - left),
+            };
+            let left = right - number.size().x;
+            text_at(ui.painter(), left, rect.center().y, number);
         }
         if response.has_focus() {
             focus_ring(ui, rect);
         }
+    }
+}
+
+/// What a field has room for. The number matters most: in a narrow field the margins shrink and
+/// the unit goes, then the letter of the axis, and only then is the number cut short.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Fit {
+    margin: f32,
+    /// How much room the letter gets.
+    letter: f32,
+    unit: bool,
+}
+
+impl Fit {
+    fn new(width: f32, number: f32, unit: f32, axis: bool) -> Self {
+        let choices = [
+            (6.0, 14.0, true),
+            (3.0, 11.0, true),
+            (3.0, 11.0, false),
+            (3.0, 0.0, false),
+        ];
+        let choices = choices.map(|(margin, letter, unit)| Self {
+            margin,
+            letter: if axis { letter } else { 0.0 },
+            unit,
+        });
+        let fits = |fit: &Self| {
+            let unit = if fit.unit { unit } else { 0.0 };
+            2.0 * fit.margin + fit.letter + unit + number <= width
+        };
+        let last = choices[choices.len() - 1];
+        choices.into_iter().find(fits).unwrap_or(last)
     }
 }
 
@@ -636,4 +669,23 @@ pub(crate) fn same<T: PartialEq>(values: &[T]) -> bool {
     values
         .split_first()
         .is_some_and(|(first, rest)| rest.iter().all(|value| value == first))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_narrow_field_gives_up_the_unit_before_the_letter_and_both_before_the_number() {
+        let of = |width: f32| {
+            let fit = Fit::new(width, 30.0, 12.0, true);
+            (fit.margin, fit.letter > 0.0, fit.unit)
+        };
+        assert_eq!(of(100.0), (6.0, true, true));
+        assert_eq!(of(68.0), (6.0, true, true), "just fits");
+        assert_eq!(of(60.0), (3.0, true, true));
+        assert_eq!(of(50.0), (3.0, true, false));
+        assert_eq!(of(40.0), (3.0, false, false));
+        assert_eq!(of(20.0), (3.0, false, false), "the number is cut short");
+    }
 }

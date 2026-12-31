@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use foundation::json::{JsonValue, parse_json, to_json_compact};
@@ -165,15 +166,15 @@ struct Step<T> {
     label: String,
     /// Changes with the same number are one step.
     token: u64,
-    before: T,
+    before: Arc<T>,
 }
 
 pub struct Document<F: Format> {
     /// From the project folder, with `/`.
     path: String,
     file: PathBuf,
-    now: F::Content,
-    saved: F::Content,
+    now: Arc<F::Content>,
+    saved: Arc<F::Content>,
     /// The file as it was when it was last read or written here.
     text: String,
     undo: Vec<Step<F::Content>>,
@@ -195,6 +196,7 @@ impl<F: Format> Document<F> {
     pub fn open(root: &Path, path: &str) -> Result<Self, String> {
         let file = root.join(path);
         let (text, now) = read::<F>(&file)?;
+        let now = Arc::new(now);
         Ok(Self {
             path: path.to_owned(),
             file,
@@ -226,13 +228,18 @@ impl<F: Format> Document<F> {
         &self.now
     }
 
+    /// The same content to keep while the document changes. Costs nothing, unlike a copy.
+    pub fn shared(&self) -> Arc<F::Content> {
+        self.now.clone()
+    }
+
     /// Changes with every change of the content.
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.now != self.saved
+        !Arc::ptr_eq(&self.now, &self.saved) && self.now != self.saved
     }
 
     pub fn undo_label(&self) -> Option<&str> {
@@ -243,8 +250,8 @@ impl<F: Format> Document<F> {
         self.redo.last().map(|step| step.label.as_str())
     }
 
-    fn put(&mut self, next: F::Content) {
-        if next != self.now {
+    fn put(&mut self, next: Arc<F::Content>) {
+        if !Arc::ptr_eq(&next, &self.now) && next != self.now {
             self.now = next;
             self.revision += 1;
         }
@@ -268,13 +275,13 @@ impl<F: Format> Document<F> {
         token: u64,
         change: impl FnOnce(&mut F::Content) -> Result<(), F::Error>,
     ) -> bool {
-        let mut next = self.now.clone();
+        let mut next = F::Content::clone(&self.now);
         if let Err(error) = change(&mut next).and_then(|()| F::check(&next)) {
             self.problem = Some(F::words(&error));
             return false;
         }
         self.problem = None;
-        if next == self.now {
+        if next == *self.now {
             return true;
         }
         let undone = std::mem::take(&mut self.redo);
@@ -291,7 +298,7 @@ impl<F: Format> Document<F> {
                 before: self.now.clone(),
             });
         }
-        self.put(next);
+        self.put(Arc::new(next));
         if (self.undo.last()).is_some_and(|step| step.before == self.now) {
             // Dragged back to where it was.
             self.undo.pop();
@@ -388,7 +395,7 @@ impl<F: Format> Document<F> {
             now.clone_from(&next);
             Ok(())
         });
-        (self.text, self.saved) = (text, next);
+        (self.text, self.saved) = (text, Arc::new(next));
         self.changed = false;
         Ok(())
     }

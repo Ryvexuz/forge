@@ -13,7 +13,7 @@ use crate::{Chosen, free_name};
 /// `true` if the keyboard is on an emitter.
 pub fn show(ui: &mut Ui, document: &mut Document, trial: &mut Trial, chosen: &mut Chosen) -> bool {
     let mut listens = false;
-    let effect = document.now().clone();
+    let effect = document.shared();
     ui.spacing_mut().item_spacing.y = 1.0;
     ScrollArea::vertical()
         .id_salt("effect outline")

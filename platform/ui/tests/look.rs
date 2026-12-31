@@ -35,6 +35,10 @@ fn every_text_can_be_read_on_everything_it_appears_on() {
             check(theme, &format!("text on {name}"), p.text, surface, 4.5);
             check(theme, &format!("weak on {name}"), p.text_weak, surface, 4.5);
         }
+        // A button has to be seen as one on the bars and panels it stands on.
+        for (name, surface) in [("panel", p.panel), ("bar", p.bar)] {
+            check(theme, &format!("button on {name}"), p.button, surface, 1.2);
+        }
         for (name, surface) in p.resting_surfaces() {
             for (ink_name, ink) in [
                 ("disabled", p.text_disabled),
@@ -358,5 +362,38 @@ fn stamps_look_like_what_they_were_drawn_from() {
             all.image().pixels.len() / 200
         };
         assert!(different <= most, "at {scale}: {different} pixels");
+    }
+}
+
+#[test]
+fn icons_look_like_the_shapes_they_are_made_of() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let draw = |kept: bool| {
+            let app = move |ui: &mut Ui, moved: &mut f32| {
+                let painter = ui.painter();
+                for (i, icon) in Icon::ALL.iter().enumerate() {
+                    let at = pos2((i % 8) as f32 * 20.3 + 12.0, (i / 8) as f32 * 20.7 + 12.0);
+                    let place = Rect::from_center_size(at + vec2(*moved, 0.0), vec2(16.0, 16.0));
+                    let ink = Color32::from_rgb(250, 90 + i as u8, 200);
+                    if kept {
+                        icon.paint(painter, place, ink);
+                        continue;
+                    }
+                    icon.shapes(scale, place, ink, &mut |shape| {
+                        painter.add(shape);
+                    });
+                }
+            };
+            let mut h = Harness::with([180.0, 180.0], scale, Theme::Dark, 0.0, app);
+            let mut images = vec![h.image().pixels.clone()];
+            // Elsewhere, and back where they were.
+            for moved in [0.4, 0.4, 3.0, 3.0, 3.0, 0.0, 0.0] {
+                h.state = moved;
+                h.frame();
+                images.push(h.image().pixels.clone());
+            }
+            images
+        };
+        assert!(draw(true) == draw(false), "at {scale}");
     }
 }
