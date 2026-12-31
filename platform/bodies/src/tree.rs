@@ -768,8 +768,12 @@ impl Tree {
         }
         let area = Sides::of(area);
         let root = &self.nodes[0];
+        if root.is_leaf() {
+            // Next to it is nothing, and the box of nothing would overlap one without end.
+            return !root.sides().overlap(&area) || each(root.item());
+        }
         let mut left = Stack::new(0);
-        left.push(if root.is_leaf() { 0 } else { root.index() });
+        left.push(root.index());
         while let Some(pair) = left.pop() {
             for node in &self.nodes[pair as usize..][..2] {
                 if !node.sides().overlap(&area) {
