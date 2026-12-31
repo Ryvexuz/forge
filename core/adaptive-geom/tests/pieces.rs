@@ -1,4 +1,6 @@
 //! Surfaces in pieces of several sizes.
+use adaptive_geom::simpler::Unfit;
+use adaptive_geom::tree::Tree;
 use adaptive_geom::{Bound, PIECE_TRIANGLES, Pieces, Surface};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -8,6 +10,17 @@ fn reach([x, y, z]: [f32; 3]) -> f32 {
     1.0 + 0.04 * (7.0 * x).sin() * (6.0 * y).cos() + 0.01 * (31.0 * z + 17.0 * x).sin()
 }
 
+/// Who makes the pieces: meshoptimizer, or we, with vertices that stay or that move.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum By {
+    Meshopt,
+    Us,
+    UsMoving,
+}
+
+const ALL: [By; 3] = [By::Meshopt, By::Us, By::UsMoving];
+
+#[derive(Clone)]
 struct Ball {
     positions: Vec<[f32; 3]>,
     normals: Vec<[f32; 3]>,
@@ -58,16 +71,37 @@ fn ball(side: u32) -> Ball {
 }
 
 impl Ball {
-    fn pieces(&self, held: &[bool]) -> Pieces {
-        let surface = Surface {
+    fn surface<'a>(&'a self, held: &'a [bool]) -> Surface<'a> {
+        Surface {
             indices: &self.indices,
             positions: &self.positions,
             normals: &self.normals,
             uvs: &self.uvs,
             more: &[],
             held,
-        };
-        surface.pieces()
+        }
+    }
+
+    /// The pieces, and the ball with all vertices that they have.
+    fn pieces(&self, by: By, held: &[bool]) -> (Self, Pieces) {
+        let surface = self.surface(held);
+        let mut all = self.clone();
+        if by == By::Meshopt {
+            return (all, surface.pieces());
+        }
+        let Tree { pieces, new } = surface.tree(by == By::UsMoving).unwrap();
+        assert!(by == By::UsMoving || new.positions.is_empty());
+        for (i, was) in new.was.iter().enumerate() {
+            assert!((*was as usize) < self.positions.len());
+            let long: f32 = new.normals[i].iter().map(|v| v * v).sum();
+            assert!((long - 1.0).abs() < 1e-4);
+        }
+        all.positions.extend(new.positions);
+        all.normals.extend(new.normals);
+        all.uvs.extend(new.uvs);
+        assert_eq!(all.positions.len(), all.normals.len());
+        assert_eq!(all.positions.len(), all.uvs.len());
+        (all, pieces)
     }
 
     /// Edges between places that do not have as many triangles on one side as on the other.
@@ -124,8 +158,12 @@ fn from(eye: [f32; 3], allowed: f32) -> impl Fn(&Bound) -> bool {
 
 #[test]
 fn the_finest_pieces_are_the_surface() {
+    ALL.into_iter().for_each(finest_is_the_surface);
+}
+
+fn finest_is_the_surface(by: By) {
     let ball = ball(64);
-    let pieces = ball.pieces(&[]);
+    let (all, pieces) = ball.pieces(by, &[]);
     let sorted = |indices: &[u32]| {
         let mut all: Vec<[u32; 3]> = indices.as_chunks::<3>().0.to_vec();
         for t in &mut all {
@@ -147,7 +185,7 @@ fn the_finest_pieces_are_the_surface() {
             .sum();
         assert!(gap.sqrt() + piece.own.radius <= piece.next.radius + 1e-4);
         for i in &pieces.indices[piece.first as usize..][..piece.count as usize] {
-            let p = ball.positions[*i as usize];
+            let p = all.positions[*i as usize];
             let gap: f32 = (0..3).map(|k| (p[k] - piece.center[k]).powi(2)).sum();
             assert!(gap.sqrt() <= piece.radius + 1e-4);
         }
@@ -156,8 +194,12 @@ fn the_finest_pieces_are_the_surface() {
 
 #[test]
 fn no_gap_opens_between_fine_and_coarse() {
+    ALL.into_iter().for_each(no_gap_opens);
+}
+
+fn no_gap_opens(by: By) {
     let ball = ball(96);
-    let pieces = ball.pieces(&[]);
+    let (ball, pieces) = ball.pieces(by, &[]);
     assert_eq!(ball.gaps(&ball.indices), 0);
     let whole = ball.indices.len();
     // The triangles that it is made of stray too.
@@ -176,7 +218,7 @@ fn no_gap_opens_between_fine_and_coarse() {
         let far = chosen(&pieces, |b| b.error <= allowed * 2.2);
         assert!(near.len() < whole && near.len() >= far.len());
         println!(
-            "{allowed}: {} of {} triangles, {} from nearby, strays {strays}",
+            "{by:?} {allowed}: {} of {} triangles, {} from nearby, strays {strays}",
             everywhere.len() / 3,
             whole / 3,
             near.len() / 3,
@@ -188,6 +230,10 @@ fn no_gap_opens_between_fine_and_coarse() {
 
 #[test]
 fn held_vertices_stay() {
+    ALL.into_iter().for_each(held_stay);
+}
+
+fn held_stay(by: By) {
     let ball = ball(48);
     // As if another surface went on where the first of the squares ends.
     let first = 49 * 49;
@@ -198,7 +244,7 @@ fn held_vertices_stay() {
         indices: ball.indices[..48 * 48 * 6].to_vec(),
         ..ball
     };
-    let pieces = one.pieces(&held);
+    let (_, pieces) = one.pieces(by, &held);
     let least = chosen(&pieces, |b| b.error < f32::MAX);
     assert!(least.len() < one.indices.len() / 4);
     for (i, _) in held.iter().enumerate().filter(|(_, held)| **held) {
@@ -213,7 +259,75 @@ fn nothing_comes_of_nothing() {
         indices: Vec::new(),
         ..ball
     };
-    assert_eq!(empty.pieces(&[]), Pieces::default());
+    for by in ALL {
+        assert_eq!(empty.pieces(by, &[]).1, Pieces::default());
+    }
+}
+
+#[test]
+fn broken_input_is_an_error() {
+    let ball = ball(4);
+    let whole = ball.surface(&[]);
+    let unfit = |surface: Surface| surface.tree(true).unwrap_err();
+    let far = ball.positions.len() as u32;
+    let indices = [0, 1, far];
+    assert_eq!(
+        unfit(Surface {
+            indices: &indices,
+            ..whole
+        }),
+        Unfit::Index(far)
+    );
+    assert_eq!(
+        unfit(Surface {
+            normals: &ball.normals[1..],
+            ..whole
+        }),
+        Unfit::Lists
+    );
+    assert_eq!(
+        unfit(Surface {
+            uvs: &ball.uvs[1..],
+            ..whole
+        }),
+        Unfit::Lists
+    );
+    let more = [0.0; 7];
+    assert_eq!(
+        unfit(Surface {
+            more: &more,
+            ..whole
+        }),
+        Unfit::Lists
+    );
+    assert_eq!(
+        unfit(Surface {
+            held: &[true],
+            ..whole
+        }),
+        Unfit::Lists
+    );
+    // Numbers that are none do not stop it.
+    let mut torn = ball.clone();
+    for i in (0..torn.positions.len()).step_by(7) {
+        torn.positions[i] = [f32::NAN, f32::INFINITY, 0.0];
+    }
+    for moving in [false, true] {
+        let made = torn.surface(&[]).tree(moving);
+        assert!(made.is_ok());
+    }
+}
+
+#[test]
+fn any_number_of_threads_makes_the_same_tree() {
+    // More than are cut in one go.
+    let ball = ball(80);
+    let make = |threads| threads::Pool::new(threads).run(|| ball.surface(&[]).tree(true).unwrap());
+    let one = make(1);
+    assert!(one.pieces.finest > 3 * 32_768);
+    for threads in [2, 5] {
+        assert!(make(threads) == one);
+    }
 }
 
 #[test]
@@ -221,14 +335,16 @@ fn nothing_comes_of_nothing() {
 fn how_long_large_surfaces_take() {
     for side in [128, 300, 650] {
         let ball = ball(side);
-        let start = Instant::now();
-        let pieces = ball.pieces(&[]);
-        println!(
-            "{} triangles: {} pieces, {} indices in {} ms",
-            ball.indices.len() / 3,
-            pieces.all.len(),
-            pieces.indices.len(),
-            start.elapsed().as_millis()
-        );
+        for by in ALL {
+            let start = Instant::now();
+            let (_, pieces) = ball.pieces(by, &[]);
+            println!(
+                "{by:?}: {} triangles: {} pieces, {} indices in {} ms",
+                ball.indices.len() / 3,
+                pieces.all.len(),
+                pieces.indices.len(),
+                start.elapsed().as_millis()
+            );
+        }
     }
 }

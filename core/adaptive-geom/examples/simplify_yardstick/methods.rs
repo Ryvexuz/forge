@@ -1,6 +1,7 @@
 //! Everything that makes a simpler version of a model, each called as a game would call it.
 use crate::models::{Shape, V3, Vertex};
 use adaptive_geom::simpler::{TINT, TURN, Until, Whole};
+use adaptive_geom::tree::Tree;
 use adaptive_geom::{Bound, Pieces, Surface};
 use meshopt::{
     SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, simplify_with_update,
@@ -31,16 +32,21 @@ pub enum Method {
     Ours,
     /// Ours, and the vertices that are left may move.
     OursMoved,
+    /// `Surface::tree` for each material, our own pieces. The vertices stay, or may move.
+    OursPieces,
+    OursPiecesMoved,
 }
 
 impl Method {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 8] = [
         Self::Versions,
         Self::Pieces,
         Self::Whole,
         Self::Moved,
         Self::Ours,
         Self::OursMoved,
+        Self::OursPieces,
+        Self::OursPiecesMoved,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -51,6 +57,8 @@ impl Method {
             Self::Moved => "meshopt, moved",
             Self::Ours => "ours, whole",
             Self::OursMoved => "ours, moved",
+            Self::OursPieces => "ours, pieces",
+            Self::OursPiecesMoved => "ours, pieces moved",
         }
     }
 
@@ -60,7 +68,9 @@ impl Method {
         let triangles = shape.indices.len() / 3;
         match self {
             Self::Versions => triangles <= 200_000,
-            Self::Pieces => triangles >= 30_000 && shape.pose.is_empty(),
+            Self::Pieces | Self::OursPieces | Self::OursPiecesMoved => {
+                triangles >= 30_000 && shape.pose.is_empty()
+            }
             Self::Whole | Self::Moved | Self::Ours | Self::OursMoved => true,
         }
     }
@@ -160,6 +170,7 @@ fn parts(shape: &Shape) -> Vec<Part> {
 pub enum Maker<'a> {
     Versions(Vec<Part>),
     Pieces(Vec<Part>, Vec<Pieces>),
+    Trees(Vec<Part>, Vec<Pieces>, Vec<Vertex>),
     Whole(&'a Shape, bool),
     Ours(&'a Shape, bool),
 }
@@ -170,11 +181,37 @@ impl<'a> Maker<'a> {
             Method::Versions => Self::Versions(parts(shape)),
             Method::Pieces => {
                 let parts = parts(shape);
-                let made = parts
-                    .iter()
-                    .map(|p| p.surface(&p.indices).pieces())
-                    .collect();
+                let made = parts.iter().map(|p| p.surface(&p.indices).pieces());
+                let made = made.collect();
                 Self::Pieces(parts, made)
+            }
+            Method::OursPieces | Method::OursPiecesMoved => {
+                let parts = parts(shape);
+                let moving = method == Method::OursPiecesMoved;
+                let made = parts.iter().map(|p| p.surface(&p.indices).tree(moving));
+                let made: Vec<Tree> = made.map(|t| t.expect("a model that fits")).collect();
+                // All new vertices follow those of the model.
+                let mut vertices = shape.vertices.clone();
+                let mut pieces = Vec::new();
+                for (part, mut tree) in parts.iter().zip(made) {
+                    let (own, first) = (part.positions.len() as u32, vertices.len() as u32);
+                    for i in &mut tree.pieces.indices {
+                        if *i >= own {
+                            *i = *i - own + first - part.first;
+                        }
+                    }
+                    let new = &tree.new;
+                    for (i, was) in new.was.iter().enumerate() {
+                        vertices.push(Vertex {
+                            at: new.positions[i],
+                            normal: new.normals[i],
+                            uv: new.uvs[i],
+                            ..shape.vertices[(part.first + was) as usize]
+                        });
+                    }
+                    pieces.push(tree.pieces);
+                }
+                Self::Trees(parts, pieces, vertices)
             }
             Method::Whole => Self::Whole(shape, false),
             Method::Moved => Self::Whole(shape, true),
@@ -194,6 +231,13 @@ impl<'a> Maker<'a> {
                 Self::Pieces(parts, made) => {
                     with(parts, error, |i, error| standing(&made[i], error))
                 }
+                // These keep enough of the surface by themselves.
+                Self::Trees(parts, made, _) => (parts.iter().zip(made))
+                    .flat_map(|(part, made)| {
+                        let own = standing(made, error).into_iter();
+                        own.map(|i| i + part.first)
+                    })
+                    .collect(),
                 Self::Whole(..) | Self::Ours(..) => Vec::new(),
             }
         };
@@ -204,9 +248,15 @@ impl<'a> Maker<'a> {
             return whole(shape, *moved, triangles);
         }
         // How far it may stray is what these are asked for, so the number of triangles has to be found.
-        let (mut low, mut high) = (1e-6_f32, 0.128_f32);
+        // Versions end at a stated distance, and pieces are chosen for any.
+        let most = if let Self::Versions(_) = self {
+            0.128
+        } else {
+            1.0
+        };
+        let (mut low, mut high) = (1e-6_f32, most);
         let mut best = (of(high), high);
-        for _ in 0..13 {
+        for _ in 0..16 {
             let middle = (low * high).sqrt();
             let made = of(middle);
             if made.len() <= triangles * 3 {
@@ -215,9 +265,13 @@ impl<'a> Maker<'a> {
                 low = middle;
             }
         }
+        let vertices = match self {
+            Self::Trees(_, _, vertices) => Some(vertices.clone()),
+            _ => None,
+        };
         Version {
             indices: best.0,
-            vertices: None,
+            vertices,
             says: best.1,
         }
     }

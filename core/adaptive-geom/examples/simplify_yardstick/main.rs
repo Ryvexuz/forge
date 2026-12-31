@@ -1,10 +1,10 @@
 //! How good simpler versions of models are, seen from outside: what they are off from the model at the same number of
 //! triangles, what somebody sees of that where they would be shown, how long making them takes and how much memory.
 //!
-//! `simplify_yardstick quality [case…] [method=N] [out=FOLDER]`: with a folder it writes pictures side by side. With a
-//! method only that one next to what the renderer has today.
+//! `simplify_yardstick quality [case…] [method=N…] [out=FOLDER]`: with a folder it writes pictures side by side. With
+//! methods only those next to what the renderer has today.
 //! A case is one of ours or a file among the examples of the games, such as `wood/models/oak.glb`.
-//! `simplify_yardstick time [case…]`: what the renderer asks for when it loads the model. `FORGE_THREADS=1` for one thread.
+//! `simplify_yardstick time [case…] [method=N…]`: what the renderer asks for when it loads the model. `FORGE_THREADS=1` for one thread.
 //! `simplify_yardstick memory [case…]`: the most that is held on top of the model, each in a program of its own.
 //!
 //! `simplify_yardstick check`: whether the yardstick itself is right, on surfaces for which the answer is known.
@@ -33,13 +33,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut what = "quality".to_owned();
     let mut out = None;
     let mut cases = Vec::new();
-    let mut only = None;
+    let mut only: Vec<usize> = Vec::new();
     for word in std::env::args().skip(1) {
         if let Some(folder) = word.strip_prefix("out=") {
             std::fs::create_dir_all(folder)?;
             out = Some(folder.to_owned());
         } else if let Some(method) = word.strip_prefix("method=") {
-            only = Some(method.parse::<usize>()?);
+            only.push(method.parse()?);
         } else if ALL.contains(&word.as_str()) || word.ends_with(".glb") {
             cases.push(word);
         } else {
@@ -55,13 +55,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "Lengths in 1/1000 of the radius. from: from places on the model to the version, to: the other way.\n"
             );
             for case in &cases {
-                quality(&load(case)?, only, out.as_deref())?;
+                quality(&load(case)?, &only, out.as_deref())?;
             }
         }
         "time" => {
             println!("| case | triangles | what | best ms | middle ms |\n|---|--:|---|--:|--:|");
             for case in &cases {
-                time(&load(case)?, only);
+                time(&load(case)?, &only);
             }
         }
         "memory" => {
@@ -82,7 +82,10 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
         }
         "check" => check()?,
-        "held" => held(&load(&cases[0])?, Method::ALL[only.ok_or("which method?")?])?,
+        "held" => held(
+            &load(&cases[0])?,
+            Method::ALL[*only.first().ok_or("which method?")?],
+        )?,
         _ => return Err(format!("quality, time or memory, not {what}").into()),
     }
     Ok(())
@@ -103,13 +106,14 @@ fn vertices<'a>(shape: &'a Shape, version: &'a Version) -> &'a [Vertex] {
     version.vertices.as_deref().unwrap_or(&shape.vertices)
 }
 
-fn quality(shape: &Shape, only: Option<usize>, out: Option<&str>) -> Result<(), Box<dyn Error>> {
+fn quality(shape: &Shape, only: &[usize], out: Option<&str>) -> Result<(), Box<dyn Error>> {
     let count = shape.indices.len() / 3;
     let mut methods: Vec<Method> = Method::ALL.into_iter().filter(|m| m.suits(shape)).collect();
     // The first is what the renderer has today, which says how large the pictures are.
-    if let Some(only) = only {
+    if !only.is_empty() {
         let first = methods[0];
-        methods.retain(|m| *m == first || *m == Method::ALL[only]);
+        let asked = |m: &Method| only.iter().any(|i| Method::ALL.get(*i) == Some(m));
+        methods.retain(|m| *m == first || asked(m));
     }
     let makers = threads::each(methods.len(), |i| Maker::new(methods[i], shape));
     let made = threads::each(methods.len() * SHARES.len(), |i| {
@@ -326,11 +330,11 @@ fn put(image: &mut image::RgbImage, picture: &Picture, at: (usize, usize)) {
 
 /// How long each method takes: all of them in turns, at least five times, so that whatever else the computer does meets
 /// all of them.
-fn time(shape: &Shape, only: Option<usize>) {
+fn time(shape: &Shape, only: &[usize]) {
     type Work<'a> = Box<dyn Fn() -> usize + 'a>;
     let mut all: Vec<(String, Work, Vec<f64>)> = Vec::new();
     for (i, method) in Method::ALL.into_iter().enumerate() {
-        if !method.suits(shape) || only.is_some_and(|only| only != i) {
+        if !method.suits(shape) || !only.is_empty() && !only.contains(&i) {
             continue;
         }
         let name = method.name().to_owned();
@@ -372,10 +376,14 @@ fn work(shape: &Shape, method: Method) -> usize {
             };
             methods::nine(&parts)
         }
-        Method::Pieces => match Maker::new(method, shape) {
-            Maker::Pieces(_, made) => made.iter().map(|p| p.all.len()).sum(),
-            _ => 0,
-        },
+        Method::Pieces | Method::OursPieces | Method::OursPiecesMoved => {
+            match Maker::new(method, shape) {
+                Maker::Pieces(_, made) | Maker::Trees(_, made, _) => {
+                    made.iter().map(|p| p.all.len()).sum()
+                }
+                _ => 0,
+            }
+        }
         Method::Whole | Method::Moved | Method::Ours | Method::OursMoved => {
             Maker::new(method, shape)
                 .version(shape.indices.len() / 30)

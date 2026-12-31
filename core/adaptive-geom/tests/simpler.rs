@@ -337,6 +337,24 @@ fn what_is_held_stays_and_borders_stay_where_they_are() {
 }
 
 #[test]
+fn a_small_part_stays_if_something_of_it_is_held() {
+    let mut sheet = Mesh::sheet(30, |x, y| 0.1 * (5.0 * x).sin() * (5.0 * y).sin());
+    let whole = sheet.positions.len();
+    sheet.block([2.0, 0.0, 0.0], [2.01, 0.01, 0.01]);
+    // One side of it, as if something else went on there.
+    sheet.held = (sheet.positions.iter().enumerate())
+        .map(|(i, p)| i >= whole && p[0] == 2.0)
+        .collect();
+    for moving in [false, true] {
+        let made = &sheet.simpler(moving, &[count(10)])[0];
+        let all: Vec<V3> = sheet.triangles(made).into_iter().flatten().collect();
+        for (p, held) in sheet.positions.iter().zip(&sheet.held) {
+            assert!(!held || all.contains(p), "{p:?} is gone");
+        }
+    }
+}
+
+#[test]
 fn two_materials_keep_the_line_between_them() {
     let sheet = Mesh::sheet(32, |_, _| 0.0);
     let middle = |p: &V3| p[0] == 0.5;

@@ -76,7 +76,7 @@ pub struct Until {
 /// A simpler version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Simpler {
-    /// Those from the number of vertices on are new, in the order of `moved`.
+    /// Those from the number of vertices on are new, in the order of `moved`. The others are as they were.
     pub indices: Vec<u32>,
     pub moved: Moved,
     /// How far the furthest vertex of either is from the surface of the other, or somewhat more. In the middle of a
@@ -417,6 +417,8 @@ struct Island {
     area: f32,
     /// How much more surface that is than there is around a place, and what counts for as much.
     much: f32,
+    /// Whether something in it has to stay where it is, and all of it with that.
+    held: bool,
     /// If it is one of many of its kind, such as a leaf: whether it is, and those next to it that are left.
     leaf: bool,
     before: u32,
@@ -425,10 +427,14 @@ struct Island {
     off: f32,
     /// Whether it is gone, or has grown for one that is.
     thinned: bool,
+    /// Whether it is gone as a whole.
+    gone: bool,
 }
 
 /// So many small sheets of one material are leaves, and no sheet with more triangles is one.
 const CROWD: usize = 64;
+/// In a piece of a model fewer are enough.
+const FEW: usize = 8;
 const LEAF: usize = 32;
 
 struct Work<'a, const L: usize, const D: usize> {
@@ -470,6 +476,8 @@ struct Work<'a, const L: usize, const D: usize> {
     left: usize,
     /// See there.
     strays: f32,
+    /// The most that anything has cost, see [`Halved::shows`].
+    shows: f32,
     queue: BinaryHeap<Reverse<u64>>,
     /// What was too far off for the version before.
     later: Vec<Reverse<u64>>,
@@ -487,6 +495,12 @@ struct Work<'a, const L: usize, const D: usize> {
 fn thinning(reach: f32, i: u32) -> f32 {
     let chance = (i.wrapping_mul(0x9e37_79b9) >> 16) as f32 / 65536.0;
     (reach * LEAVES * (0.8 + 0.4 * chance)).powi(2)
+}
+
+/// How much can be seen of something that is off by the root of `off` and about so much surface, to the power of three. The
+/// tip of a twig that is gone shows less than a leaf of the same length, and by distance alone the leaves would go first.
+fn shown(off: f32, area: f32) -> f32 {
+    off * area.min(off).sqrt()
 }
 
 /// Goes through all places in pieces, on all cores. What each piece adds to its list is in the order of the places.
@@ -514,7 +528,8 @@ fn numbers<const K: usize>(all: &[f32], width: usize, i: usize) -> [f32; K] {
 }
 
 impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
-    fn new(of: &'a Whole<'a>) -> Self {
+    /// So many sheets have to be alike to be leaves.
+    fn new(of: &'a Whole<'a>, crowd: usize) -> Self {
         let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
         for i in of.indices {
             let p = of.positions[*i as usize];
@@ -557,6 +572,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             last: Vec::new(),
             left: 0,
             strays: 0.0,
+            shows: 0.0,
             queue: BinaryHeap::new(),
             later: Vec::new(),
             islands: Vec::new(),
@@ -599,7 +615,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         ];
         out.fill();
         out.borders();
-        out.find_islands();
+        out.find_islands(crowd);
         let best = in_pieces(count, |range, around, best: &mut Vec<Best>| {
             for a in range {
                 out.see(a, around);
@@ -803,7 +819,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         }
     }
 
-    fn find_islands(&mut self) {
+    fn find_islands(&mut self, crowd: usize) {
         let mut root: Vec<u32> = (0..self.at.len() as u32).collect();
         fn find(root: &mut [u32], mut i: u32) -> u32 {
             while root[i as usize] != i {
@@ -830,9 +846,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 boxes.push(([f32::MAX; 3], [f32::MIN; 3], [0.0; 3]));
             }
             let own = number[at] as usize;
-            let p = corners.map(|v| self.at[self.place[v as usize] as usize]);
+            let places = corners.map(|v| self.place[v as usize] as usize);
+            let p = places.map(|i| self.at[i]);
             let across = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let island = &mut self.islands[own];
+            island.held |= places.iter().any(|i| self.held[*i]);
             island.triangles.push(t as u32);
             island.left += 1;
             let double = dot3(across, across).sqrt();
@@ -865,17 +883,15 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             (island.before, island.after) = (NONE, NONE);
             // A sheet faces one way and back, and a twig every way.
             let sheet = dot3(*faces, *faces).sqrt() > 0.75 * island.area;
-            if self.of.moving && sheet && island.triangles.len() <= LEAF {
-                let v = self.corners[island.triangles[0] as usize * 3];
-                if !self.held[self.place[v as usize] as usize] {
-                    let part = self.part(v);
-                    crowds.entry(part).or_default().push(i as u32);
-                }
+            if self.of.moving && sheet && island.triangles.len() <= LEAF && !island.held {
+                let first = island.triangles[0];
+                let part = self.part(self.corners[first as usize * 3]);
+                crowds.entry(part).or_default().push(i as u32);
             }
         }
         let mut crowds: Vec<_> = crowds
             .into_iter()
-            .filter(|(_, all)| all.len() >= CROWD)
+            .filter(|(_, all)| all.len() >= crowd)
             .collect();
         crowds.sort_unstable();
         for (_, mut all) in crowds {
@@ -899,7 +915,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             self.island.push(number[root as usize]);
         }
         self.lean();
-        for (i, island) in self.islands.iter().enumerate() {
+        for (i, island) in self.islands.iter().enumerate().filter(|(_, i)| !i.held) {
             self.queue
                 .push(key(island.off * island.much, (self.at.len() + i) as u32));
         }
@@ -934,7 +950,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let (most, mut far) = (own.reach * own.reach, 0.0);
             for t in own.triangles.iter().step_by(own.triangles.len() / 8 + 1) {
                 let [p, ..] = corners(t);
-                far = grid.nearest(p, most, far, larger).max(far);
+                far = grid.nearest(p, most, far, larger).0.max(far);
                 if far >= most {
                     break;
                 }
@@ -958,6 +974,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             }
         }
         self.islands[i].thinned = self.islands[i].leaf;
+        self.islands[i].gone = true;
+        let own = &self.islands[i];
+        self.shows = self.shows.max(shown(own.off, 3.0 * own.area));
         let Island {
             leaf,
             before,
@@ -1542,6 +1561,8 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             } else {
                 self.look_around(id);
             }
+            let (off, area) = (self.best[id as usize].off, self.planes[id as usize].area);
+            self.shows = self.shows.max(shown(off, area));
             self.join(id, to);
             self.around(to);
             let leaf = self.island[id as usize];
@@ -1587,14 +1608,16 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         self.flat[b as usize] |= self.around.near.iter().any(|n| n.open() && n.out == n.back);
     }
 
-    fn version(&mut self) -> Simpler {
+    fn version(&mut self, measure: bool) -> Simpler {
         // From here on every place knows at once where it went.
         for a in 0..self.gone.len() {
             if self.gone[a] != NONE {
                 self.gone[a] = self.end(a) as u32;
             }
         }
-        self.strays = self.strays(self.strays);
+        if measure {
+            self.strays = self.strays(self.strays);
+        }
         let left = self
             .corners
             .as_chunks::<3>()
@@ -1609,21 +1632,35 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             }
         } else {
             let of = self.of;
+            let small = 1.0 / self.scale;
             let mut new = vec![NONE; self.vertex.len()];
             for v in &mut indices {
                 let i = *v as usize;
                 if new[i] == NONE {
-                    let was = self.vertex[i];
-                    new[i] = (of.positions.len() + moved.was.len()) as u32;
-                    let p = self.at[self.place[i] as usize];
-                    moved.was.push(was);
-                    moved
-                        .positions
-                        .push(std::array::from_fn(|k| p[k] * self.scale + self.low[k]));
-                    moved.lit.extend(&self.lit[i][..of.light]);
-                    moved
-                        .slid
-                        .extend(self.slid[i][..of.far].iter().map(|v| v * self.scale));
+                    let was = self.vertex[i] as usize;
+                    let place = self.place[i] as usize;
+                    // What has stayed as it was is still the same to the last bit.
+                    let stays = self.at[place] == self.was[place];
+                    let there = of.positions[self.vertex[self.first[place] as usize] as usize];
+                    let lit = &self.lit[i][..of.light];
+                    let slid = self.slid[i][..of.far].iter().map(|v| v * self.scale);
+                    let same = there == of.positions[was]
+                        && self.lit[i] == numbers(of.lit, of.light, was)
+                        && self.slid[i] == numbers::<D>(of.slid, of.far, was).map(|v| v * small);
+                    if stays && same {
+                        new[i] = was as u32;
+                    } else {
+                        new[i] = (of.positions.len() + moved.was.len()) as u32;
+                        let p = self.at[place];
+                        moved.was.push(was as u32);
+                        moved.positions.push(if stays {
+                            there
+                        } else {
+                            std::array::from_fn(|k| p[k] * self.scale + self.low[k])
+                        });
+                        moved.lit.extend(lit);
+                        moved.slid.extend(slid);
+                    }
                 }
                 *v = new[i];
             }
@@ -1653,7 +1690,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let far = |p: V3, a: u32, most: f32| {
             let near = self.walk(p, self.end(a as usize), most);
             if near > most {
-                most.max(grid.nearest(p, near, most, |_| true))
+                most.max(grid.nearest(p, near, most, |_| true).0)
             } else {
                 most
             }
@@ -1812,6 +1849,13 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     }
 }
 
+/// Fewer triangles for a piece of a model.
+pub(crate) struct Halved {
+    pub made: Simpler,
+    /// How much of that can be seen, as a length: how far off it is, or less where that is narrow.
+    pub shows: f32,
+}
+
 /// Triangles between 0 and 1 by the cells that they touch, to find the nearest.
 struct Grid {
     wide: usize,
@@ -1873,15 +1917,23 @@ impl Grid {
         p.map(|v| ((v * wide as f32) as usize).min(wide - 1))
     }
 
-    /// The square of how far the nearest triangle that counts is from a point, or `within` if none is nearer than that. One that is
-    /// near enough will do.
-    fn nearest(&self, p: V3, within: f32, enough: f32, of: impl Fn(usize) -> bool) -> f32 {
+    /// The square of how far the nearest triangle that counts is from a point, and which that is, or `within` if none is nearer
+    /// than that. One that is near enough will do.
+    fn nearest(&self, p: V3, within: f32, enough: f32, of: impl Fn(usize) -> bool) -> (f32, u32) {
         let own = Self::cell(self.wide, p);
-        let mut least = within;
+        let size = 1.0 / self.wide as f32;
+        let (mut least, mut which) = (within, NONE);
         for ring in 0..self.wide {
             // All that is further out than the cells up to here is at least this far away.
-            let sure = ring.saturating_sub(1) as f32 / self.wide as f32;
-            if sure * sure > least || least <= enough {
+            let sure = (0..3).map(|k| {
+                let low = p[k] - (own[k] + 1).saturating_sub(ring) as f32 * size;
+                let high = (own[k] + ring) as f32 * size - p[k];
+                let ends = (own[k] + 1 > ring, own[k] + ring < self.wide);
+                let low = if ends.0 { low } else { f32::INFINITY };
+                if ends.1 { low.min(high) } else { low }
+            });
+            let sure = sure.fold(f32::INFINITY, f32::min);
+            if ring > 0 && sure > 0.0 && sure * sure > least || least <= enough {
                 break;
             }
             let [x, y, z] = own.map(|c| c.saturating_sub(ring)..=(c + ring).min(self.wide - 1));
@@ -1892,13 +1944,16 @@ impl Grid {
                         let cell = (k * self.wide + j) * self.wide + i;
                         let range = self.start[cell] as usize..self.start[cell + 1] as usize;
                         for t in self.all[range].iter().filter(|t| of(**t as usize)) {
-                            least = least.min(to_triangle(p, self.triangles[*t as usize]).0);
+                            let far = to_triangle(p, self.triangles[*t as usize]).0;
+                            if far < least {
+                                (least, which) = (far, *t);
+                            }
                         }
                     }
                 }
             }
         }
-        least
+        (least, which)
     }
 }
 
@@ -2003,8 +2058,28 @@ impl Whole<'_> {
         Ok(self.versions(until))
     }
 
+    /// One version of a piece of a model that is known to fit, without how far off it is.
+    pub(crate) fn piece(&self, triangles: usize) -> Halved {
+        match (self.light, self.far) {
+            (0..=3, 0..=2) => self.halve::<3, 2>(triangles),
+            (0..=4, 0..=8) => self.halve::<4, 8>(triangles),
+            _ => self.halve::<8, 20>(triangles),
+        }
+    }
+
+    fn halve<const L: usize, const D: usize>(&self, triangles: usize) -> Halved {
+        let mut work = Work::<L, D>::new(self, FEW);
+        let error = f32::MAX;
+        work.run(Until { triangles, error });
+        Halved {
+            shows: work.shows.cbrt() * work.scale,
+            made: work.version(false),
+        }
+    }
+
     fn versions(&self, until: &[Until]) -> Vec<Simpler> {
         match (self.light, self.far) {
+            (0..=3, 0..=2) => self.with::<3, 2>(until),
             (6, 2) => self.with::<6, 2>(until),
             (0..=4, 0..=4) => self.with::<4, 4>(until),
             (0..=4, 0..=8) => self.with::<4, 8>(until),
@@ -2016,10 +2091,10 @@ impl Whole<'_> {
     }
 
     fn with<const L: usize, const D: usize>(&self, until: &[Until]) -> Vec<Simpler> {
-        let mut work = Work::<L, D>::new(self);
+        let mut work = Work::<L, D>::new(self, CROWD);
         let version = |until: &Until| {
             work.run(*until);
-            work.version()
+            work.version(true)
         };
         until.iter().map(version).collect()
     }
