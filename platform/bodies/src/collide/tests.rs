@@ -662,6 +662,7 @@ fn features_stay_while_a_box_slides_and_turns_over_another() {
                     a: 0,
                     b: 2,
                     gap: -0.001,
+                    lowest: 0.0,
                 };
             }
             convex(&ground, &b, &pose, &mut cache, &mut out);

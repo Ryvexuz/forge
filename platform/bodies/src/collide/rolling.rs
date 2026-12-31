@@ -210,6 +210,7 @@ fn again(
         a: i,
         b: j,
         gap: was,
+        lowest: f32::INFINITY,
     };
     let a_in_b = b_in_a.seen(&Pose::IDENTITY);
     let mut looks = [Look::NONE; 2];

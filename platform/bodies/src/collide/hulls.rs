@@ -47,6 +47,7 @@ pub fn hull_hull_wide<W: Wide>(
         a: on_a,
         b: on_b,
         gap,
+        ..
     } = *cache
         && again::<W>(
             a,
@@ -104,6 +105,7 @@ fn remember(cache: &mut Cache, axis: &Axis, gap: f32) {
         a: axis.a as u8,
         b: axis.b as u8,
         gap,
+        lowest: axis.gap,
     };
 }
 

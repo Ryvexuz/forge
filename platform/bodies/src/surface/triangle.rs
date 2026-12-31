@@ -607,6 +607,7 @@ fn remember(cache: &mut Cache, axis: &Axis, gap: f32) {
         a: axis.a as u8,
         b: axis.b as u8,
         gap,
+        lowest: axis.gap,
     };
 }
 
@@ -881,7 +882,8 @@ fn edge_point(t: &Triangle, hull: &Hull, axis: &Axis, out: &mut Vec<Spot>) -> bo
 fn again<W: Wide>(
     t: &Triangle,
     hull: &Hull,
-    (kind, a, b, was): (AxisKind, usize, usize, f32),
+    (kind, a, b): (AxisKind, usize, usize),
+    (was, before): (f32, f32),
     work: &mut Work,
     out: &mut Vec<Spot>,
 ) -> Option<Option<Touch>> {
@@ -894,9 +896,9 @@ fn again<W: Wide>(
             }
             let (least, flat) = on_front(t, hull, corner, work, out)?;
             // What slides over slopes has corners below the plane of a triangle all the time, but these
-            // are over the next one. Three times as much finds what tips over as well, and searches less.
-            let beside = gap < least - 3.0 * BESIDE;
-            (steady(Some(least)) && !beside).then_some(Some(Touch {
+            // are over the next one. Only one that goes down shows that it tips over an edge.
+            let tips = gap < least - BESIDE && gap < before - SLOP;
+            (steady(Some(least)) && !tips).then_some(Some(Touch {
                 flat,
                 apart: gap,
                 ..Touch::new(t.plane.normal, Part::Front)
@@ -960,9 +962,16 @@ pub fn hull<W: Wide>(
         return None;
     }
     let begin = out.len();
-    if let Cache::Axis { kind, a, b, gap } = *cache {
-        let axis = (kind, a as usize, b as usize, gap);
-        if let Some(found) = again::<W>(t, hull, axis, work, out) {
+    if let Cache::Axis {
+        kind,
+        a,
+        b,
+        gap,
+        lowest,
+    } = *cache
+    {
+        let axis = (kind, a as usize, b as usize);
+        if let Some(found) = again::<W>(t, hull, axis, (gap, lowest), work, out) {
             return found;
         }
         out.truncate(begin);

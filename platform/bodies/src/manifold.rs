@@ -112,7 +112,10 @@ pub enum Cache {
         kind: AxisKind,
         a: u8,
         b: u8,
+        /// Of the closest point.
         gap: f32,
+        /// How high the lowest corner was above the face, which may lie beside it. Only for triangles.
+        lowest: f32,
     },
     /// Which way kept a round thing and another shape apart, as parts of 32767, and what the hulls
     /// that stood in for them touched with. See `collide/rolling.rs`.

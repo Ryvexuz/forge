@@ -256,6 +256,7 @@ fn remember(cache: &mut Cache, nearest: Nearest) {
         a: a as u8,
         b: 0,
         gap: 0.0,
+        lowest: 0.0,
     };
 }
 
