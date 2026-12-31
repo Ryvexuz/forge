@@ -1,0 +1,522 @@
+//! How well noise is cleaned out of pictures, ours and Intel's Open Image Denoise.
+//!
+//! `cleaning make FOLDER [SCENE…]`: pictures of all scenes with 1, 4, 16 and 64 samples and what they
+//! look like with thousands, on the graphics card, which rests as long as it works;
+//! `cleaning judge FOLDER [SCENE…]`: cleans them in every way and says how far each is from the truth.
+//! The pictures go into `FOLDER/SCENE`, one PNG for each way;
+//! `FORGE_FILM_WAYS=atrous,intel` leaves out the other ways;
+//! `cleaning time FOLDER`: time and memory at 1920 by 1080;
+//! `cleaning compare A.png B.png`: FLIP of two pictures, as NVIDIA's program says it.
+
+use std::fs::File;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use gpu::compute_rt::{
+    GpuPathTracer, RayTracingBackend, RtRenderOptions, RtRenderOutput, RtRenderParams,
+};
+use mediaio::denoise::{
+    AovBuffer, DenoiseInput, ImageDenoiser, JointATrousDenoiser, OidnConfig, OidnDenoiser,
+    OidnDevicePreference,
+};
+use mediaio::image::{ColorTag, Image, SampleFormat};
+use mediaio::limits::DecodeLimits;
+use mediaio::png::{decode_png, encode_png};
+use mediaio::visual_eval::{EvalImage, evaluate};
+use threads::Pool;
+
+#[path = "../tests/film/mod.rs"]
+mod film;
+#[path = "../tests/film/judge.rs"]
+mod judge;
+#[path = "../tests/film/stages.rs"]
+mod stages;
+use film::V;
+use stages::{NAMES, Stage, stage};
+
+const WIDE: u32 = 960;
+const HIGH: u32 = 540;
+const SAMPLES: [u32; 4] = [1, 4, 16, 64];
+/// So many samples are the truth, and as many more each time that `make` is called again.
+const TRUTH: u32 = 4096;
+type Any = Box<dyn std::error::Error>;
+
+/// What the tracer knows of a noisy picture.
+struct Noisy {
+    /// Two pictures that each saw half of the samples; the same one twice if there was only one.
+    halves: [Vec<V>; 2],
+    color: Vec<V>,
+    albedo: Vec<V>,
+    normal: Vec<V>,
+    depth: Vec<f32>,
+}
+
+// ---------- Making them ----------
+
+fn trace(
+    tracer: &mut GpuPathTracer,
+    stage: &Stage,
+    size: (u32, u32),
+    samples: std::ops::Range<u32>,
+    seed: u32,
+) -> Result<RtRenderOutput, Any> {
+    const AT_ONCE: u32 = 2;
+    let mut at = samples.start;
+    loop {
+        let now = AT_ONCE.min(samples.end - at);
+        let last = at + now == samples.end;
+        let options = RtRenderOptions {
+            output_aovs: true,
+            readback_display: false,
+            ..RtRenderOptions::from(RtRenderParams {
+                width: size.0,
+                height: size.1,
+                samples_per_dispatch: now,
+                sample_offset: at,
+                max_bounces: stage.bounces,
+                base_seed: seed,
+                reset_accum: at == samples.start,
+                readback_hdr: last,
+                ..RtRenderParams::default()
+            })
+        };
+        let begun = Instant::now();
+        let out = tracer.render_with_options(&stage.shot.camera, &stage.shot.env, &options)?;
+        std::thread::sleep(begun.elapsed());
+        if last {
+            return Ok(out);
+        }
+        at += now;
+    }
+}
+
+fn three(all: Option<Vec<[f32; 4]>>) -> Result<Vec<V>, Any> {
+    let all = all.ok_or("the graphics card gave no picture")?;
+    Ok(all.iter().map(|c| [c[0], c[1], c[2]]).collect())
+}
+
+fn save(path: &Path, parts: &[&[f32]]) -> Result<(), Any> {
+    let mut file = BufWriter::new(File::create(path)?);
+    for part in parts {
+        for v in *part {
+            file.write_all(&v.to_le_bytes())?;
+        }
+    }
+    Ok(file.flush()?)
+}
+
+fn load(path: &Path) -> Result<Vec<f32>, Any> {
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))?
+        .read_to_end(&mut bytes)?;
+    Ok(bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
+        .collect())
+}
+
+/// The pictures that make up the truth together.
+fn truths(folder: &Path) -> Vec<PathBuf> {
+    (0..)
+        .map(|i| folder.join(format!("truth-{i}.f32")))
+        .take_while(|path| path.exists())
+        .collect()
+}
+
+fn read_truth(folder: &Path) -> Result<Vec<V>, Any> {
+    let all = truths(folder);
+    let mut sum = vec![[0.0; 3]; (WIDE * HIGH) as usize];
+    for path in &all {
+        let part = load(path)?;
+        let pixels = sum.iter_mut().zip(part.as_chunks::<3>().0);
+        pixels.for_each(|(s, c)| *s = film::add(*s, film::times(*c, 1.0 / all.len() as f32)));
+    }
+    if all.is_empty() {
+        return Err(format!("no pictures in {}", folder.display()).into());
+    }
+    Ok(sum)
+}
+
+/// What the tracer sees with so many samples: thirteen numbers for each pixel, one kind after another.
+fn look(
+    tracer: &mut GpuPathTracer,
+    stage: &Stage,
+    size: (u32, u32),
+    samples: u32,
+) -> Result<Vec<f32>, Any> {
+    let half = (samples / 2).max(1);
+    let mut halves = Vec::new();
+    for i in 0..samples / half {
+        halves.push(trace(tracer, stage, size, i * half..(i + 1) * half, 7)?);
+    }
+    let hits = |k: usize| {
+        halves[k]
+            .normal_aov
+            .as_ref()
+            .map(|n| n.iter().map(|n| n[3]).collect::<Vec<_>>())
+    };
+    let weights: Vec<Vec<f32>> = (0..halves.len()).filter_map(hits).collect();
+    let colors: Vec<Vec<V>> = halves
+        .iter_mut()
+        .map(|h| three(h.hdr_rgba32f.take()))
+        .collect::<Result<_, _>>()?;
+    let albedos: Vec<Vec<V>> = halves
+        .iter_mut()
+        .map(|h| three(h.albedo_aov.take()))
+        .collect::<Result<_, _>>()?;
+    let normals: Vec<Vec<V>> = halves
+        .iter_mut()
+        .map(|h| three(h.normal_aov.take()))
+        .collect::<Result<_, _>>()?;
+    let depths: Vec<Vec<f32>> = halves
+        .iter_mut()
+        .filter_map(|h| h.depth_aov.take())
+        .collect();
+    let n = halves.len();
+    // Normals and depths count by how often something was hit.
+    let middle = |all: &[Vec<V>], weighed: bool| -> Vec<V> {
+        (0..all[0].len())
+            .map(|p| {
+                let w = |k: usize| if weighed { weights[k][p] } else { 1.0 };
+                let sum = (0..n).fold([0.0; 3], |s, k| film::add(s, film::times(all[k][p], w(k))));
+                film::times(sum, 1.0 / (0..n).map(w).sum::<f32>().max(1e-9))
+            })
+            .collect()
+    };
+    let depth: Vec<f32> = (0..depths[0].len())
+        .map(|p| {
+            let all: f32 = (0..n).map(|k| weights[k][p]).sum();
+            (0..n).map(|k| depths[k][p] * weights[k][p]).sum::<f32>() / all.max(1e-9)
+        })
+        .collect();
+    let normal: Vec<V> = middle(&normals, true).into_iter().map(film::unit).collect();
+    Ok([
+        colors[0].as_flattened(),
+        colors[n - 1].as_flattened(),
+        middle(&albedos, false).as_flattened(),
+        normal.as_flattened(),
+        &depth,
+    ]
+    .concat())
+}
+
+fn make(folder: &Path, names: &[&str]) -> Result<(), Any> {
+    let mut tracer = GpuPathTracer::with_rt_backend(RayTracingBackend::Auto)?;
+    for name in names {
+        let Some(mut stage) = stage(name) else {
+            println!("{name}: left out, its model is not on this computer");
+            continue;
+        };
+        let to = folder.join(name);
+        std::fs::create_dir_all(&to)?;
+        let begun = Instant::now();
+        tracer.upload_scene(&mut stage.shot.scene)?;
+        tracer.set_hdri_env(stage.sky.as_ref())?;
+        for samples in SAMPLES {
+            if to.join(format!("{samples}.f32")).exists() {
+                continue;
+            }
+            let seen = look(&mut tracer, &stage, (WIDE, HIGH), samples)?;
+            save(&to.join(format!("{samples}.f32")), &[&seen])?;
+        }
+        // Other samples than those of the noisy pictures, and others each time.
+        let part = truths(&to).len() as u32;
+        let truth = trace(
+            &mut tracer,
+            &stage,
+            (WIDE, HIGH),
+            0..TRUTH,
+            1_000_003 + part,
+        )?;
+        let rays = truth.total_rays;
+        save(
+            &to.join(format!("truth-{part}.f32")),
+            &[three(truth.hdr_rgba32f)?.as_flattened()],
+        )?;
+        println!(
+            "{name}: {} triangles, {:.0} s on {}, {rays} rays in the last step",
+            stage.shot.scene.triangles.len(),
+            begun.elapsed().as_secs_f64(),
+            tracer.adapter_name(),
+        );
+    }
+    Ok(())
+}
+
+// ---------- Judging them ----------
+
+fn read_noisy(path: &Path) -> Result<Noisy, Any> {
+    let all = load(path)?;
+    let pixels = (WIDE * HIGH) as usize;
+    if all.len() != pixels * 13 {
+        return Err(format!("{} is not a picture of {WIDE} by {HIGH}", path.display()).into());
+    }
+    let part = |k: usize| {
+        all[k * pixels * 3..(k + 1) * pixels * 3]
+            .as_chunks::<3>()
+            .0
+            .to_vec()
+    };
+    let halves: [Vec<V>; 2] = [part(0), part(1)];
+    Ok(Noisy {
+        color: halves[0]
+            .iter()
+            .zip(&halves[1])
+            .map(|(a, b)| film::times(film::add(*a, *b), 0.5))
+            .collect(),
+        halves,
+        albedo: part(2),
+        normal: part(3),
+        depth: all[12 * pixels..].to_vec(),
+    })
+}
+
+/// How a screen shows it, still in linear light: so bright that the middle of the truth is a medium
+/// grey, through the same curve as our pictures of the path tracer.
+fn shown(picture: &[V], bright: f32) -> Vec<V> {
+    let curve = |x: f32| (x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14)).clamp(0.0, 1.0);
+    picture
+        .iter()
+        .map(|c| c.map(|v| curve((v * bright).max(0.0))))
+        .collect()
+}
+
+fn brightness(truth: &[V]) -> f32 {
+    let mut all: Vec<f32> = truth
+        .iter()
+        .map(|c| film::dot(*c, [0.2126, 0.7152, 0.0722]))
+        .collect();
+    all.sort_by(f32::total_cmp);
+    let logs: f64 = all.iter().map(|v| f64::from(v.max(1e-4)).ln()).sum();
+    (0.2 / (logs / all.len() as f64).exp()) as f32
+}
+
+fn picture(shown: &[V], wide: u32) -> Result<Vec<u8>, Any> {
+    let bytes = shown
+        .iter()
+        .flat_map(|c| c.map(|v| (mediaio::visual_eval::linear_to_srgb(v) * 255.0 + 0.5) as u8))
+        .collect();
+    let image = Image::new(
+        wide,
+        shown.len() as u32 / wide,
+        3,
+        SampleFormat::U8,
+        ColorTag::Srgb,
+        bytes,
+    )?;
+    Ok(encode_png(&image)?)
+}
+
+type Clean = Box<dyn Fn(&Noisy, u32) -> Result<Vec<V>, Any>>;
+
+/// A way of cleaning.
+struct Way {
+    name: &'static str,
+    clean: Clean,
+}
+
+fn with(cleaner: impl ImageDenoiser + 'static, name: &'static str) -> Way {
+    let clean = move |noisy: &Noisy, wide: u32| {
+        let beauty: Vec<f32> = noisy
+            .color
+            .iter()
+            .flat_map(|c| [c[0], c[1], c[2], 1.0])
+            .collect();
+        let out = cleaner.denoise(&DenoiseInput {
+            albedo: Some(AovBuffer::rgb32f(noisy.albedo.as_flattened())),
+            normal: Some(AovBuffer::rgb32f(noisy.normal.as_flattened())),
+            ..DenoiseInput::beauty_only(wide, noisy.color.len() as u32 / wide, &beauty)
+        })?;
+        Ok(out
+            .rgba32f
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| [c[0], c[1], c[2]])
+            .collect())
+    };
+    Way {
+        name,
+        clean: Box::new(clean),
+    }
+}
+
+fn intels(clean_aux: bool) -> Result<OidnDenoiser, Any> {
+    Ok(OidnDenoiser::discover(OidnConfig {
+        device: OidnDevicePreference::Cpu,
+        clean_aux,
+        ..OidnConfig::default()
+    })?)
+}
+
+fn ways() -> Result<Vec<Way>, Any> {
+    Ok(vec![
+        Way {
+            name: "noisy",
+            clean: Box::new(|noisy, _| Ok(noisy.color.clone())),
+        },
+        with(JointATrousDenoiser::default(), "atrous"),
+        with(intels(true)?, "intel-as-used"),
+        with(intels(false)?, "intel"),
+    ])
+}
+
+fn judge(folder: &Path, names: &[&str]) -> Result<(), Any> {
+    let mut ways = ways()?;
+    if let Ok(wanted) = std::env::var("FORGE_FILM_WAYS") {
+        ways.retain(|way| wanted.split(',').any(|name| name == way.name));
+    }
+    println!(
+        "{:22} {:>14} {:>8} {:>8} {:>8}",
+        "", "", "FLIP", "SSIM", "off by"
+    );
+    let mut sums = vec![[0.0_f64; 3]; ways.len() * SAMPLES.len()];
+    let mut scenes = 0.0;
+    for name in names {
+        let from = folder.join(name);
+        let Ok(truth) = read_truth(&from) else {
+            println!("{name}: no pictures");
+            continue;
+        };
+        scenes += 1.0;
+        let bright = brightness(&truth);
+        let seen = shown(&truth, bright);
+        std::fs::write(from.join("truth.png"), picture(&seen, WIDE)?)?;
+        let as_image = |p: &[V]| EvalImage {
+            width: WIDE,
+            height: HIGH,
+            rgba: p.iter().map(|c| [c[0], c[1], c[2], 1.0]).collect(),
+            is_linear: true,
+        };
+        let true_image = as_image(&seen);
+        let mut results = Vec::new();
+        for samples in SAMPLES {
+            let noisy = read_noisy(&from.join(format!("{samples}.f32")))?;
+            for way in &ways {
+                results.push((samples, way.name, (way.clean)(&noisy, WIDE)?));
+            }
+        }
+        let numbers = Pool::shared().each(results.len(), |i| {
+            let (samples, way, cleaned) = &results[i];
+            let shown = shown(cleaned, bright);
+            let flip = judge::mean(&judge::flip(&seen, &shown, WIDE as usize));
+            let ssim = evaluate(&true_image, &as_image(&shown)).map_or(f64::NAN, |m| m.ssim);
+            let off = judge::off_by(&truth, cleaned, 0.01 / bright);
+            let png = picture(&shown, WIDE).map_err(|e| e.to_string());
+            let written = png.and_then(|png| {
+                let to = from.join(format!("{samples}-{way}.png"));
+                std::fs::write(to, png).map_err(|e| e.to_string())
+            });
+            (written, [flip, ssim, off])
+        });
+        for (i, ((samples, way, _), (written, now))) in results.iter().zip(numbers).enumerate() {
+            written?;
+            println!(
+                "{name:10} {samples:>3} samples {way:>14} {:8.4} {:8.4} {:8.4}",
+                now[0], now[1], now[2]
+            );
+            sums[i].iter_mut().zip(now).for_each(|(s, n)| *s += n);
+        }
+    }
+    for (i, sum) in sums.iter().enumerate() {
+        let (samples, way) = (SAMPLES[i / ways.len()], ways[i % ways.len()].name);
+        let [flip, ssim, off] = sum.map(|s| s / f64::max(scenes, 1.0));
+        println!(
+            "{:10} {samples:>3} samples {way:>14} {flip:8.4} {ssim:8.4} {off:8.4}",
+            "all"
+        );
+    }
+    Ok(())
+}
+
+// ---------- Time and memory ----------
+
+/// The most memory that this program ever had, in megabytes.
+fn most_memory() -> f64 {
+    let all = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let line = all.lines().find_map(|l| l.strip_prefix("VmHWM:"));
+    line.and_then(|l| l.trim().trim_end_matches(" kB").parse::<f64>().ok())
+        .unwrap_or(f64::NAN)
+        / 1024.0
+}
+
+/// One way for each run, so that the memory is its own.
+fn time(folder: &Path, wanted: &str) -> Result<(), Any> {
+    let small = read_noisy(&folder.join("room/4.f32"))?;
+    let (wide, high) = (1920_usize, 1080_usize);
+    let larger = |p: &[V]| -> Vec<V> {
+        (0..wide * high)
+            .map(|i| p[i / wide / 2 * WIDE as usize + i % wide / 2])
+            .collect()
+    };
+    let noisy = Noisy {
+        halves: small.halves.each_ref().map(|h| larger(h)),
+        color: larger(&small.color),
+        albedo: larger(&small.albedo),
+        normal: larger(&small.normal),
+        depth: (0..wide * high)
+            .map(|i| small.depth[i / wide / 2 * WIDE as usize + i % wide / 2])
+            .collect(),
+    };
+    let before = most_memory();
+    let ways = ways()?;
+    let way = ways
+        .iter()
+        .find(|w| w.name == wanted)
+        .ok_or("no such way")?;
+    let mut times: Vec<f64> = Vec::new();
+    for _ in 0..7 {
+        let begun = Instant::now();
+        std::hint::black_box((way.clean)(&noisy, wide as u32)?);
+        times.push(begun.elapsed().as_secs_f64() * 1e3);
+    }
+    let first = times[0];
+    times.sort_by(f64::total_cmp);
+    println!(
+        "{wanted:>14}: first {first:.0} ms, best {:.0}, middle {:.0}; {:.0} MB more",
+        times[0],
+        times[3],
+        most_memory() - before
+    );
+    Ok(())
+}
+
+fn compare(a: &str, b: &str) -> Result<(), Any> {
+    let read = |path: &str| -> Result<(usize, Vec<V>), Any> {
+        let image = decode_png(&std::fs::read(path)?, &DecodeLimits::standard_4k())?;
+        let linear = |v: u8| mediaio::visual_eval::srgb_to_linear(f32::from(v) / 255.0);
+        let step = usize::from(image.channels);
+        let pixels = image
+            .data
+            .chunks_exact(step)
+            .map(|p| [0, 1, 2].map(|c| linear(p[c.min(step - 1)])));
+        Ok((image.width as usize, pixels.collect()))
+    };
+    let ((wide, a), (_, b)) = (read(a)?, read(b)?);
+    println!("FLIP {:.6}", judge::mean(&judge::flip(&a, &b, wide)));
+    Ok(())
+}
+
+fn main() -> Result<(), Any> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let folder = PathBuf::from(words.get(1).copied().unwrap_or("."));
+    let named = |from: usize| {
+        if words.len() > from {
+            words[from..].to_vec()
+        } else {
+            NAMES.to_vec()
+        }
+    };
+    match words.as_slice() {
+        ["make", _, ..] => make(&folder, &named(2)),
+        ["judge", _, ..] => judge(&folder, &named(2)),
+        ["time", _, way] => time(&folder, way),
+        ["compare", a, b] => compare(a, b),
+        _ => Err("cleaning make|judge FOLDER [SCENE…], time FOLDER WAY, or compare A B".into()),
+    }
+}
