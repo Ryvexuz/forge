@@ -10,7 +10,7 @@
 use foundation::vec::{Vec2, Vec3};
 
 use crate::build::{Grid, Triangle};
-use crate::geom::cross;
+use crate::geom::{cross, down, up};
 use crate::types::Volume;
 
 pub(crate) const NONE: u32 = u32::MAX;
@@ -272,7 +272,8 @@ impl Field {
         self.start.reserve(columns + 1);
         self.spots.reserve(columns + columns / 4);
         self.start.push(0);
-        for column in 0..columns {
+        let across = (0..self.width).flat_map(|z| (0..self.width).map(move |x| (x, z)));
+        for (column, (x, z)) in across.enumerate() {
             let range = self.piece_start[column] as usize..self.piece_start[column + 1] as usize;
             let pieces = &mut self.pieces[range];
             let before = self.spots.len();
@@ -293,9 +294,9 @@ impl Field {
                 continue;
             }
             if pieces.len() > 1 {
-                pieces.sort_unstable_by(|a, b| {
-                    let order = a.low.total_cmp(&b.low).then(a.high.total_cmp(&b.high));
-                    order.then(a.face.cmp(&b.face))
+                pieces.sort_unstable_by_key(|piece| {
+                    let height = u64::from(rank(piece.low)) << 32 | u64::from(rank(piece.high));
+                    (height, piece.face)
                 });
             }
             if let Some(earlier) = earlier.filter(|earlier| !earlier.changed[column]) {
@@ -305,10 +306,7 @@ impl Field {
                 self.start.push(self.spots.len() as u32);
                 continue;
             }
-            let middle = Vec2::new(
-                ((column % self.width) as f32 + 0.5) * self.cell,
-                ((column / self.width) as f32 + 0.5) * self.cell,
-            );
+            let middle = Vec2::new((x as f32 + 0.5) * self.cell, (z as f32 + 0.5) * self.cell);
             // The ground just below, if one could stand on it but for what lies on it.
             let mut below: Option<(f32, u32)> = None;
             let mut first = 0;
@@ -527,6 +525,12 @@ fn face_of(corners: [Vec3; 3], area: u8, grid: &Grid) -> Face {
     }
 }
 
+/// A number that is larger for a larger `v`.
+fn rank(v: f32) -> u32 {
+    let bits = v.to_bits();
+    bits ^ if bits >> 31 == 0 { 1 << 31 } else { u32::MAX }
+}
+
 /// Where one stands on a body that ends at `high`: how high, and on which face. `None` if nothing
 /// of it that is near its top can be walked on.
 fn stand(
@@ -569,10 +573,6 @@ fn stand(
 /// Cuts triangles into columns, with room that is used again for the next one.
 struct Cutter {
     width: usize,
-    /// Lowest and highest point over each column of a row, away from the lines between them.
-    cells: Vec<[f32; 2]>,
-    /// The same on the line before each column.
-    lines: Vec<[f32; 2]>,
     /// For bodies: the lowest and highest of each column, and which columns there are.
     full: Vec<[f32; 2]>,
     touched: Vec<u32>,
@@ -591,25 +591,107 @@ struct Row {
     is_ground: bool,
 }
 
+/// A piece of the outline of what is over a row, from left to right.
+#[derive(Clone, Copy, Default)]
+struct Way {
+    from: [f32; 2],
+    to: [f32; 2],
+    /// Its height at the first line between columns, and its rise per column. Not a number if it
+    /// goes along such a line.
+    level: f32,
+    rise: f32,
+}
+
+impl Way {
+    fn new(p: [f32; 2], q: [f32; 2]) -> Self {
+        let (from, to) = if p[0] <= q[0] { (p, q) } else { (q, p) };
+        let (level, rise) = if to[0] > from[0] {
+            let rise = (to[1] - from[1]) / (to[0] - from[0]);
+            (from[1] - from[0] * rise, rise)
+        } else {
+            (f32::NAN, 0.0)
+        };
+        Self {
+            from,
+            to,
+            level,
+            rise,
+        }
+    }
+}
+
+/// Adds what is over some columns of a row, from the outline of all that is over the row.
+fn cut_columns(ways: &[Way], first: usize, last: usize, row: &Row, pieces: &mut Vec<Piece>) {
+    for column in first..=last {
+        let x = column as f32;
+        // Points just outside of the columns count as on their side, those further out not.
+        let left = if column == first { x - 2.0 * SPARE } else { x };
+        let right = x + 1.0;
+        let is_in =
+            |at: f32| at >= left && (at < right || (column == last && at <= right + 2.0 * SPARE));
+        let mut range = NOTHING;
+        for way in ways {
+            for end in [way.from, way.to] {
+                if is_in(end[0]) {
+                    widen(&mut range, end[1]);
+                }
+            }
+            for line in [x, right] {
+                if way.from[0] <= line && line <= way.to[0] {
+                    widen(&mut range, way.level + way.rise * line);
+                }
+            }
+        }
+        let [low, high] = range;
+        if low > high {
+            continue;
+        }
+        let place = x + 0.5;
+        let under =
+            row.is_ground && place >= row.across[0] - SPARE && place <= row.across[1] + SPARE;
+        pieces.push(Piece {
+            column: (row.start + column) as u32,
+            low,
+            high,
+            middle: if under {
+                (row.level + row.rise * place).clamp(low, high)
+            } else {
+                f32::NAN
+            },
+            face: row.face,
+        });
+    }
+}
+
 const NOTHING: [f32; 2] = [f32::MAX, f32::MIN];
 
+#[inline]
 fn widen(range: &mut [f32; 2], y: f32) {
     range[0] = range[0].min(y);
     range[1] = range[1].max(y);
 }
 
+/// Keeps the leftmost and the rightmost point.
+#[inline]
+fn outermost(ends: &mut [[f32; 2]; 2], point: [f32; 2]) {
+    if point[0] < ends[0][0] {
+        ends[0] = point;
+    }
+    if point[0] > ends[1][0] {
+        ends[1] = point;
+    }
+}
+
 /// The columns or rows that something from `low` to `high` lies over.
 fn span(low: f32, high: f32) -> (f32, f32) {
-    let first = (low + SPARE).floor();
-    (first, first.max((high - SPARE).ceil() - 1.0))
+    let first = down(low + SPARE);
+    (first, first.max(up(high - SPARE) - 1.0))
 }
 
 impl Cutter {
     fn new(width: usize) -> Self {
         Self {
             width,
-            cells: vec![NOTHING; width],
-            lines: vec![NOTHING; width + 1],
             full: Vec::new(),
             touched: Vec::new(),
         }
@@ -652,7 +734,7 @@ impl Cutter {
         for row in front.max(0.0) as usize..=back.min(last_line) as usize {
             let (near, far) = (row as f32, row as f32 + 1.0);
             // The outline of what is over this row.
-            let mut lines = [([0.0f32; 2], [0.0f32; 2]); 5];
+            let mut ways = [Way::default(); 5];
             let mut count = 0;
             // Where the triangle crosses the two ends of the row, from left to right.
             let mut ends = [[[f32::MAX, 0.0], [f32::MIN, 0.0]]; 2];
@@ -678,22 +760,21 @@ impl Cutter {
                     [p[0], p[1]]
                 };
                 let to = if q[2] > stop { at(stop) } else { [q[0], q[1]] };
-                lines[count] = (from, to);
+                let way = Way::new(from, to);
+                ways[count] = way;
                 count += 1;
-                widen(&mut reach, from[0]);
-                widen(&mut reach, to[0]);
-                for (is_on, end, point) in [
-                    (p[2] <= near, 0, from),
-                    (q[2] == near, 0, to),
-                    (p[2] == far, 1, from),
-                    (q[2] >= far, 1, to),
-                ] {
-                    if is_on && point[0] < ends[end][0][0] {
-                        ends[end][0] = point;
-                    }
-                    if is_on && point[0] > ends[end][1][0] {
-                        ends[end][1] = point;
-                    }
+                reach = [reach[0].min(way.from[0]), reach[1].max(way.to[0])];
+                if p[2] <= near {
+                    outermost(&mut ends[0], from);
+                }
+                if q[2] == near {
+                    outermost(&mut ends[0], to);
+                }
+                if p[2] == far {
+                    outermost(&mut ends[1], from);
+                }
+                if q[2] >= far {
+                    outermost(&mut ends[1], to);
                 }
                 let half = near + 0.5;
                 if p[2] <= half && q[2] >= half && q[2] > p[2] {
@@ -702,7 +783,7 @@ impl Cutter {
             }
             for [from, to] in ends {
                 if from[0] < to[0] {
-                    lines[count] = (from, to);
+                    ways[count] = Way::new(from, to);
                     count += 1;
                 }
             }
@@ -711,7 +792,7 @@ impl Cutter {
                 continue;
             }
             let (first, last) = (first.max(0.0) as usize, last.min(last_line) as usize);
-            let lines = &lines[..count];
+            let ways = &ways[..count];
             let row_of = Row {
                 start: row * self.width,
                 face: index,
@@ -721,16 +802,16 @@ impl Cutter {
                 is_ground,
             };
             // The columns that are full from end to end need nothing but the height of the face.
-            let inner = ends[0][0][0].max(ends[1][0][0]).ceil().max(first as f32);
-            let stop = ends[0][1][0].min(ends[1][1][0]).floor();
+            let inner = up(ends[0][0][0].max(ends[1][0][0])).max(first as f32);
+            let stop = down(ends[0][1][0].min(ends[1][1][0]));
             let stop = stop.min(last as f32 + 1.0);
             if stop < inner + 1.0 || face.level.is_nan() {
-                self.cut_columns(lines, first, last, &row_of, pieces);
+                cut_columns(ways, first, last, &row_of, pieces);
                 continue;
             }
             let (inner, stop) = (inner as usize, stop as usize);
             if first < inner {
-                self.cut_columns(lines, first, inner - 1, &row_of, pieces);
+                cut_columns(ways, first, inner - 1, &row_of, pieces);
             }
             pieces.extend((inner..stop).map(|x| {
                 let y = row_of.level + row_of.rise * (x as f32 + 0.5);
@@ -743,7 +824,7 @@ impl Cutter {
                 }
             }));
             if stop <= last {
-                self.cut_columns(lines, stop, last, &row_of, pieces);
+                cut_columns(ways, stop, last, &row_of, pieces);
             }
         }
     }
@@ -783,63 +864,6 @@ impl Cutter {
             high,
             middle,
             face: index,
-        }
-    }
-
-    /// Adds what is over some columns of a row, from the outline of all that is over the row.
-    fn cut_columns(
-        &mut self,
-        lines: &[([f32; 2], [f32; 2])],
-        first: usize,
-        last: usize,
-        row: &Row,
-        pieces: &mut Vec<Piece>,
-    ) {
-        self.cells[first..=last].fill(NOTHING);
-        self.lines[first..=last + 1].fill(NOTHING);
-        // Points just outside of the columns count as on their side, those further out not.
-        let (low, high) = (first as f32 - 2.0 * SPARE, last as f32 + 1.0 + 2.0 * SPARE);
-        for &(p, q) in lines {
-            let (p, q) = if p[0] <= q[0] { (p, q) } else { (q, p) };
-            for end in [p, q] {
-                if end[0] >= low && end[0] <= high {
-                    let column = end[0].clamp(first as f32, last as f32) as usize;
-                    widen(&mut self.cells[column], end[1]);
-                }
-            }
-            let begin = p[0].ceil().max(first as f32);
-            let stop = q[0].floor().min(last as f32 + 1.0);
-            if begin <= stop && q[0] > p[0] {
-                let slope = (q[1] - p[1]) / (q[0] - p[0]);
-                let level = p[1] - p[0] * slope;
-                let begin = begin as usize;
-                let lines = &mut self.lines[begin..=stop as usize];
-                for (i, line) in lines.iter_mut().enumerate() {
-                    widen(line, level + slope * (begin + i) as f32);
-                }
-            }
-        }
-        for x in first..=last {
-            let (own, before, after) = (self.cells[x], self.lines[x], self.lines[x + 1]);
-            let low = own[0].min(before[0]).min(after[0]);
-            let high = own[1].max(before[1]).max(after[1]);
-            if low > high {
-                continue;
-            }
-            let place = x as f32 + 0.5;
-            let under =
-                row.is_ground && place >= row.across[0] - SPARE && place <= row.across[1] + SPARE;
-            pieces.push(Piece {
-                column: (row.start + x) as u32,
-                low,
-                high,
-                middle: if under {
-                    (row.level + row.rise * place).clamp(low, high)
-                } else {
-                    f32::NAN
-                },
-                face: row.face,
-            });
         }
     }
 

@@ -202,8 +202,9 @@ fn tell_times(scenes: &[Scene]) {
         let mut rng = Rng::from_seed(11);
         let filter = Filter::default();
         let mut changes = Vec::new();
+        let chooser = chooser(scene);
         for _ in 0..60 {
-            let Some(at) = mesh.random_point(&mut rng, &filter) else {
+            let Some(at) = chooser.random_point(&mut rng, &filter) else {
                 break;
             };
             let mut thing = Geometry::default();
@@ -221,7 +222,7 @@ fn tell_times(scenes: &[Scene]) {
             }
         }
         let most = changes.iter().copied().fold(0.0, f64::max);
-        let ways = way_time(scene, &mesh, &mut rng);
+        let ways = way_time(&chooser, &mesh, &mut rng);
         println!(
             "{:<18}| {tiles:5} | {one:14.1} {:7.3} | {four:9.1} | {:13.3} {most:6.3} | {ways:7.1} us | {:9.2} {:9.2} {peak:9.1} | {same}",
             scene.name,
@@ -233,15 +234,19 @@ fn tell_times(scenes: &[Scene]) {
     }
 }
 
-/// Microseconds for a way to somewhere within 30 m. The places are those that Recast's surface
-/// connects, so that every surface is asked for the same ways and none gets the harder ones for
-/// having more of them.
-fn way_time(scene: &Scene, mesh: &NavMesh, rng: &mut Rng) -> f64 {
-    let filter = Filter::default();
+/// The surface whose places crates and ways are put at: Recast's, so that every surface gets the
+/// same ones and none the harder ones for having more of them.
+fn chooser(scene: &Scene) -> NavMesh {
     let mut settings = scene.settings.clone();
     settings.method = Method::Recast;
     let mut chooser = scene.mesh_with(settings, Pool::new(4));
     chooser.rebuild();
+    chooser
+}
+
+/// Microseconds for a way to somewhere within 30 m.
+fn way_time(chooser: &NavMesh, mesh: &NavMesh, rng: &mut Rng) -> f64 {
+    let filter = Filter::default();
     let pairs: Vec<_> = (0..1000)
         .filter_map(|_| {
             let from = chooser.random_point(rng, &filter)?;

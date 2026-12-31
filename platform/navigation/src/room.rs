@@ -11,7 +11,7 @@ use foundation::vec::{Vec2, Vec3};
 
 use crate::build::{Grid, Triangle};
 use crate::field::{Earlier, Field, NONE, SIDES, inside};
-use crate::geom::{closest_on_segment, cross};
+use crate::geom::{closest_on_segment, cross, down};
 use crate::types::Volume;
 
 /// Faces are seen from heights this far apart, in metres. Which one does not depend on who else
@@ -79,10 +79,12 @@ impl Shapes {
 fn closest(corners: &[Vec2], at: Vec2) -> (f32, Vec2) {
     let count = corners.len();
     let mut best = (f32::MAX, at);
-    let (mut left, mut right, mut area) = (false, false, 0.0);
+    let (mut left, mut right) = (false, false);
     let edges = if count == 2 { 1 } else { count };
-    for i in 0..edges {
-        let (a, b) = (corners[i], corners[(i + 1) % count]);
+    // Asked for so often that the division for the rest of `i + 1` would show.
+    let after = |i: usize| corners[if i + 1 == count { 0 } else { i + 1 }];
+    for (i, &a) in corners[..edges].iter().enumerate() {
+        let b = after(i);
         let near = a.lerp(b, closest_on_segment(a, b, at));
         let away = (near - at).length_sq();
         if away < best.0 {
@@ -91,10 +93,14 @@ fn closest(corners: &[Vec2], at: Vec2) -> (f32, Vec2) {
         let side = cross(b - a, at - a);
         left |= side > 0.0;
         right |= side < 0.0;
-        area += cross(a - corners[0], b - corners[0]);
     }
-    if count > 2 && !(left && right) && area.abs() > 1.0e-6 {
-        return (0.0, at);
+    if !(left && right) && count > 2 {
+        // Within it, unless it is no more than a line.
+        let first = corners[0];
+        let parts = (0..count).map(|i| cross(corners[i] - first, after(i) - first));
+        if parts.sum::<f32>().abs() > 1.0e-6 {
+            return (0.0, at);
+        }
     }
     (best.0.sqrt(), best.1)
 }
@@ -575,16 +581,19 @@ impl Room {
     /// around it that are further from what they know. Open ground is not looked at.
     fn hand_on(&mut self, field: &Field, reach: f32) {
         let cell = field.cell;
-        let width = field.width as i32;
+        // Columns as one number each, from which both of theirs are read without a division.
+        const ROW: i32 = 1 << 16;
         // By distance, so that a place mostly knows the closest thing when its turn comes.
         let step = 0.25 * cell;
         let ring = |away: f32| (away / step) as usize;
         let mut rings: Vec<Vec<(u32, i32)>> = vec![Vec::new(); ring(reach) + 1];
-        for (column, range) in field.start.windows(2).enumerate() {
-            for spot in range[0]..range[1] {
-                let away = self.away[spot as usize];
-                if away < reach {
-                    rings[ring(away)].push((spot, column as i32));
+        for z in 0..field.width {
+            for x in 0..field.width {
+                for spot in field.column(x, z) {
+                    let away = self.away[spot];
+                    if away < reach {
+                        rings[ring(away)].push((spot as u32, x as i32 + z as i32 * ROW));
+                    }
                 }
             }
         }
@@ -612,7 +621,7 @@ impl Room {
                     NONE => after(links[turn], side),
                     slant => slant,
                 };
-                let step = |side: usize| SIDES[side].0 + SIDES[side].1 * width;
+                let step = |side: usize| SIDES[side].0 + SIDES[side].1 * ROW;
                 let (one, two) = (column + step(side), column + step(side) + step(turn));
                 // Each with how much closer the thing can be to it.
                 for (to, there, nearer) in [(links[side], one, 1.001), (slant, two, 1.416)] {
@@ -627,7 +636,7 @@ impl Room {
                         continue;
                     }
                     let away = {
-                        let (x, z) = ((there % width) as usize, (there / width) as usize);
+                        let (x, z) = ((there % ROW) as usize, (there / ROW) as usize);
                         closest(self.shapes.get(shape), field.middle(x, z)).0
                     };
                     if away < self.away[to] {
@@ -701,7 +710,7 @@ fn edges_near(
                 out
             };
             let probe = middle + out;
-            let (px, pz) = ((probe.x / cell).floor(), (probe.y / cell).floor());
+            let (px, pz) = (down(probe.x / cell), down(probe.y / cell));
             if px < 0.0 || pz < 0.0 || px >= field.width as f32 || pz >= field.width as f32 {
                 continue;
             }

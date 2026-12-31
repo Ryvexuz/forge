@@ -59,7 +59,9 @@ impl Grid {
             cell: settings.cell_size,
             cell_height: settings.cell_height,
             tile_cells: settings.tile_cells,
-            border: radius + 3,
+            // As far as what is in the way of somebody at the edge can be, and a column each for the
+            // outline beside it and for the faces that reach into that.
+            border: radius + 2,
             agent_radius: shape.radius,
             height: ((shape.height / settings.cell_height - 1.0e-3).ceil() as u16).max(3),
             climb,

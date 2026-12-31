@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use foundation::hash::Fnv1a64Hasher;
+use foundation::hash::{Fnv1a64Hasher, sum128};
 use foundation::vec::Vec3;
 
 use crate::again::{Part, Workings};
@@ -122,7 +122,7 @@ impl Sorter {
         }
         let size = self.0.tile_size();
         let margin = self.0.margin();
-        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, Fnv1a64Hasher)> = BTreeMap::new();
+        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, [u64; 2])> = BTreeMap::new();
         for (index, triangle) in geometry.triangles.iter().enumerate() {
             let mut corners = [Vec3::ZERO; 3];
             for (corner, &vertex) in corners.iter_mut().zip(triangle) {
@@ -165,11 +165,9 @@ impl Sorter {
             record[38..].copy_from_slice(&body.to_le_bytes());
             for x in first.0..=last.0 {
                 for z in first.1..=last.1 {
-                    let (triangles, hash) = tiles
-                        .entry((x, z))
-                        .or_insert_with(|| (Vec::new(), Fnv1a64Hasher::new()));
+                    let (triangles, hash) = tiles.entry((x, z)).or_default();
                     triangles.push(index as u32);
-                    hash.update(&record);
+                    *hash = sum128(&record, *hash);
                 }
             }
         }
@@ -180,7 +178,7 @@ impl Sorter {
                     coord,
                     Bucket {
                         triangles,
-                        hash: hash.finish(),
+                        hash: hash[0],
                     },
                 )
             })
