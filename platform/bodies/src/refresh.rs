@@ -17,7 +17,7 @@ use crate::shape::Shape;
 use crate::surface::{self, Surface};
 use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 
-/// Barrels and capsules that run past others faster than this, in metres per second, are looked at anew
+/// What rolls and runs past others faster than this, in metres per second, are looked at anew
 /// in each step. Slower ones are about to fall asleep.
 const ROLLS: f32 = 0.07;
 /// How many steps ahead they are looked at; see [`Soon`]. Less for what is pressed hard, which
@@ -63,7 +63,11 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     } else {
         0.0
     };
-    let rolls = rocks && pressed < STUCK && speed(bodies) > ROLLS;
+    let rolls = if rocks {
+        pressed < STUCK
+    } else {
+        leans(bodies) && free()
+    } && speed(bodies) > ROLLS;
     if contact.flags & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
         contact.flags |= flag::RECYCLED;
         follow(contact, bodies);
@@ -249,6 +253,13 @@ fn pressed(contact: &Contact, bodies: [&Body; 2], dt: f32) -> f32 {
     push * a.max(b) * dt
 }
 
+/// Whether one of them is a ball with its weight not in the middle. As it leans, its weight goes to the
+/// side of where it touches. With points from some steps ago the ground pushes it back too late, and it
+/// swings higher and higher however short the steps are.
+fn leans(bodies: [&Body; 2]) -> bool {
+    bodies.iter().any(|b| matches!(b.axle, Axle::Balls(_)))
+}
+
 /// The fastest that any place of one can run past the other.
 fn speed(bodies: [&Body; 2]) -> f32 {
     let [a, b] = bodies.map(|b| match b.kind {
@@ -263,7 +274,7 @@ fn speed(bodies: [&Body; 2]) -> f32 {
 fn takes(body: &Body, was: Quat, turn: Quat) -> Quat {
     match (body.kind, body.axle) {
         (Kind::Static, _) | (_, Axle::Ball) => Quat::IDENTITY,
-        (_, Axle::Round(_)) => {
+        (_, Axle::Round(_) | Axle::Balls(_)) => {
             let axle = was.rotate_vec(body.axle.way().unwrap_or(Vec3::Y));
             quat_between(axle, turn.rotate_vec(axle))
         }

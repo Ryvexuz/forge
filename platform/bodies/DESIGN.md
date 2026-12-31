@@ -166,6 +166,13 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   from one substep to the next, or whatever is below is squeezed.
   What rolls faster than `ROLL_TURN` gets new arms and keeps its pushes, so that a wheel still
   carries its car.
+- What touches the ground with balls keeps the part of its arm that goes from the middle of the ball
+  to the ground (`Axle::Balls`, `Tumble::core`), however its axle swings. A barrel leans over an edge,
+  so its whole arm swings.
+- A ball with its weight not in the middle gets its points anew in each step while it moves
+  (`refresh::leans`). With kept ones the ground pushes it back too late, and it swings higher and higher
+  with steps of any length. A capsule whose weight is off its line has no axle yet: its whole arm swings,
+  and it comes to rest too soon.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
   spins along itself has a hundred times the energy if the same spin comes to go across it.
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a

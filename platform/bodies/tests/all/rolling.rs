@@ -4,11 +4,11 @@ use std::sync::Arc;
 
 use crate::common::{DT, add, at, ball, cube, dynamic, floor, steps, v, world};
 use bodies::body::BodyId;
-use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle, unit};
+use bodies::math::{Mat3, Pose, Quat, Vec3, quat_from_axis_angle, unit};
 use bodies::round::Round;
-use bodies::shape::{Capsule, Shape};
+use bodies::shape::{Capsule, Mass, Shape};
 use bodies::surface::{Height, Mesh};
-use bodies::world::{NewBody, World};
+use bodies::world::{NewBody, NewCollider, Weight, World};
 
 /// With its axis along z.
 fn lying(radius: f32, half: f32) -> Shape {
@@ -130,6 +130,56 @@ fn what_stands_upright_stays_and_sleeps() {
             assert!(now.pose.way(Vec3::Y).y > 0.9999, "{:?}", now.pose);
             assert!(!now.is_awake(), "{bottom} {top}");
         }
+    }
+}
+
+/// Like a toy that rights itself: it swings as a pendulum, and nothing makes it swing farther. What is
+/// between the middle of the ball and the ground stays upright as it leans. When that leant along, and
+/// the points of some steps ago were good enough, it swung three times as far after twenty seconds.
+#[test]
+fn a_ball_with_a_low_weight_swings_like_a_pendulum() {
+    let (radius, low, inertia, lean) = (1.0f32, 0.6f32, 0.4f32, 0.3f32);
+    for (on, ground) in [("box", floor as fn(&mut World) -> BodyId), ("tiles", tiles)] {
+        let mut world = world();
+        ground(&mut world);
+        let turn = quat_from_axis_angle(Vec3::X, lean);
+        let body = NewBody {
+            may_sleep: false,
+            linear_damping: 0.0,
+            angular_damping: 0.0,
+            ..dynamic(Pose::new(v(0.3, radius, 0.3), turn))
+        };
+        let body = world.add_body(&body).unwrap();
+        let weight = Mass {
+            mass: 1.0,
+            centre: v(0.0, -low, 0.0),
+            inertia: Mat3::from_diagonal(Vec3::splat(inertia)),
+        };
+        let collider = NewCollider {
+            weight: Weight::Exact(weight),
+            ..NewCollider::new(ball(radius))
+        };
+        world.add_collider(body, &collider).unwrap();
+        let leans = |world: &World| world.body(body).unwrap().pose.way(Vec3::Y).z;
+        let (mut before, mut times) = (leans(&world), Vec::new());
+        // The farthest in the first five seconds and in the last five of twenty.
+        let mut farthest = [0f32; 4];
+        for i in 0..1200 {
+            steps(&mut world, 1);
+            let now = leans(&world);
+            if before > 0.0 && now <= 0.0 {
+                times.push((i as f32 + before / (before - now)) * DT);
+            }
+            before = now;
+            farthest[i / 300] = farthest[i / 300].max(now.asin().abs());
+        }
+        let per_second = (times.len() - 1) as f32 / (times[times.len() - 1] - times[0]);
+        // The same with steps of a two-thousandth of a second.
+        assert!((per_second - 0.5014).abs() < 0.01, "{on}: {per_second}");
+        assert!(farthest[0] < 1.01 * lean, "{on}: {farthest:?}");
+        assert!(farthest.is_sorted_by(|a, b| a >= b), "{on}: {farthest:?}");
+        // At sixty steps per second it loses a little: a fifth on a box and more than a quarter on tiles.
+        assert!(farthest[3] > 0.7 * lean, "{on}: {farthest:?}");
     }
 }
 

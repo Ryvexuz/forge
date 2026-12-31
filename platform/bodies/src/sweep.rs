@@ -98,7 +98,7 @@ impl Way {
         let round = match body.axle {
             Axle::None => false,
             Axle::Sides(_) => far,
-            Axle::Ball | Axle::Round(_) => true,
+            Axle::Ball | Axle::Round(_) | Axle::Balls(_) => true,
         };
         if round && let Some(axle) = body.axle.way() {
             let swings = swing(first.rotate_vec(axle), turn);

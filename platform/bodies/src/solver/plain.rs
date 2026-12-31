@@ -63,6 +63,9 @@ struct Touch {
 struct Pair {
     /// Of what is round, where its axle was when the step began: then its arms do not turn about that.
     axles: [Option<Vec3>; 2],
+    /// How much of an arm stays upright then, see [`super::many::Tumble::core`]: along the normal, so it is
+    /// less than zero for the second.
+    cores: [f32; 2],
     dt: f32,
     contact: u32,
     /// Places of the states, or [`NONE`].
@@ -145,11 +148,14 @@ impl Both {
     }
 
     /// Where the two bodies have taken the ends of these arms, from where each centre was.
-    fn went(&self, pair: &Pair, arms: [Vec3; 2]) -> [Vec3; 2] {
+    fn went(&self, pair: &Pair, normal: Vec3, arms: [Vec3; 2]) -> [Vec3; 2] {
         let went = |i: usize, state: &State, arm: Vec3| {
             let turned = match pair.axles[i] {
                 None => state.turn().rotate_vec(arm) - arm,
-                Some(axle) => swung(axle, state.turn().rotate_vec(axle) - axle, arm),
+                Some(axle) => {
+                    let arm = arm - normal * pair.cores[i];
+                    swung(axle, state.turn().rotate_vec(axle) - axle, arm)
+                }
             };
             state.moved + turned
         };
@@ -157,7 +163,7 @@ impl Both {
     }
 
     fn gap(&self, pair: &Pair, normal: Vec3, point: &Point) -> f32 {
-        let [a, b] = self.went(pair, point.arms);
+        let [a, b] = self.went(pair, normal, point.arms);
         let apart = b - a;
         apart.dot(normal) + point.base
     }
@@ -200,8 +206,10 @@ impl Plain {
                 let round = weights[i].flags & flag::ROUND != 0;
                 round.then(|| bodies.tumbles[states[i] as usize].axle)
             });
+            let core = |i: usize| axles[i].map_or(0.0, |_| bodies.tumbles[states[i] as usize].core);
             let mut pair = Pair {
                 axles,
+                cores: [core(0), -core(1)],
                 dt: step.dt,
                 contact: index,
                 states,
@@ -632,7 +640,7 @@ fn shorter(v: Vec3, most: f32) -> Vec3 {
 
 /// How far a contact with something round is from where it is now when half of the step is over, see
 /// `axles` in [`super::wide`].
-fn halfway(pair: &Pair, both: &Both, arms: [Vec3; 2]) -> Vec3 {
+fn halfway(pair: &Pair, both: &Both, normal: Vec3, arms: [Vec3; 2]) -> Vec3 {
     let mut far = Vec3::ZERO;
     for (i, state) in [&both.a, &both.b].into_iter().enumerate() {
         if let Some(axle) = pair.axles[i]
@@ -640,7 +648,7 @@ fn halfway(pair: &Pair, both: &Both, arms: [Vec3; 2]) -> Vec3 {
         {
             let there = axle + state.spin.cross(axle) * (0.5 * pair.dt);
             let there = there * one_over(there.length());
-            far += swung(axle, there - axle, arms[i]);
+            far += swung(axle, there - axle, arms[i] - normal * pair.cores[i]);
         }
     }
     far
@@ -693,7 +701,7 @@ fn touch(
     }
     t.middle = t.middle.map(|m| m * one_over(weights));
     t.begun = t.middle;
-    let halfway = halfway(pair, both, t.middle);
+    let halfway = halfway(pair, both, normal, t.middle);
     t.middle = t.middle.map(|m| m + halfway);
     for p in &mut t.points[..t.count] {
         (p.a, p.b) = (p.a + halfway, p.b + halfway);
@@ -723,8 +731,9 @@ impl Touch {
 
 /// Moves the points to where the first or second body has taken them, see `renew` in [`super::wide`].
 fn renew(t: &mut Touch, pair: &Pair, both: &Both, with: usize) {
+    let normal = t.normal;
     let went = |arms: [Vec3; 2]| {
-        let by = both.went(pair, arms)[with];
+        let by = both.went(pair, normal, arms)[with];
         [arms[0] + by - both.a.moved, arms[1] + by - both.b.moved]
     };
     t.middle = went(t.begun);

@@ -254,6 +254,8 @@ pub struct Turning {
     axles: [Eight3; 2],
     /// Which bodies are round, as bits.
     are: [Eight; 2],
+    /// How much of an arm along the normal does not swing with the axle, see [`super::many::Tumble::core`].
+    cores: [Eight; 2],
     /// Where the middle was when the step began. [`Touch::middle`] has it where it is halfway.
     middle: Eight3,
     // The rest is there once the arms are worked out anew: how everything was when the step began.
@@ -871,6 +873,7 @@ impl<W: Wide> Shift<W> {
         let mut between = touch.between.get();
         let (mut na, mut nb) = (a.turn_back(normal) - normal, b.turn_back(normal) - normal);
         let mut middle = frame.middle[0];
+        let mut upright = W::zero();
         if let Some(turning) = turning {
             (na, nb) = (
                 turning.swinging(0, normal, na, a),
@@ -878,10 +881,13 @@ impl<W: Wide> Shift<W> {
             );
             middle = turning.middle.get();
             between = turning.between.get();
+            let [first, second] = turning.cores.map(|v| v.get::<W>());
+            upright = na.dot(normal).mul(first).sub(nb.dot(normal).mul(second));
         }
         let slope = nb - na;
         let all = normal
             .dot(b.moved - a.moved)
+            .add(upright)
             .add(nb.dot(between))
             .add(slope.dot(middle));
         Self {
@@ -1549,7 +1555,8 @@ unsafe fn prepare_wide<W: Wide>(
                     turning.between.set(between);
                     *work.turnings.get_mut(head.first[0] as usize + t) = turning;
                     let arms = [middle, middle + between];
-                    for (arm, (axle, swing)) in arms.into_iter().zip(swings) {
+                    for (i, (axle, swing)) in swings.iter().enumerate() {
+                        let arm = arms[i] - normal * turning.cores[i].get();
                         middle = middle + swung(*axle, *swing, arm);
                     }
                 }
@@ -1770,7 +1777,7 @@ unsafe fn renew<W: Wide>(
 
             let (middle, between): (Wide3<W>, Wide3<W>) = (start.middle.get(), start.between.get());
             let moves = moved[0].moved - moved[1].moved;
-            let now = start.went(middle, between, moves, moved, with_a);
+            let now = start.went(middle, between, moves, moved, with_a, frame.normal);
             touch
                 .middle
                 .set(Wide3::pick(either, now, touch.middle.get()));
@@ -1787,7 +1794,7 @@ unsafe fn renew<W: Wide>(
                 let new = shift.all.add(shift.x.mul(x)).add(shift.y.mul(y));
                 spot.gap.set(gap.get::<W>().add(new));
                 let arm = middle + frame.along[0] * x + frame.along[1] * y;
-                let from = start.went(arm, between, moves, moved, with_a) - now;
+                let from = start.went(arm, between, moves, moved, with_a, frame.normal) - now;
                 let is = W::zero().less(spot.mass.get());
                 let x = is.and(from.dot(frame.along[0]));
                 let y = is.and(from.dot(frame.along[1]));
@@ -1825,17 +1832,25 @@ impl Turning {
         moves: Wide3<W>,
         moved: &[Moved8<W>; 2],
         with_first: W,
+        normal: Wide3<W>,
     ) -> Wide3<W> {
-        let a = arm + self.change(0, arm, &moved[0]);
-        let b = arm + self.change(1, arm + between, &moved[1]) - moves;
+        let a = arm + self.change(0, arm, &moved[0], normal);
+        let b = arm + self.change(1, arm + between, &moved[1], normal) - moves;
         Wide3::pick(with_first, a, b)
     }
 
     /// How an arm of a body that turned has changed.
     #[inline(always)]
-    fn change<W: Wide>(&self, side: usize, arm: Wide3<W>, moved: &Moved8<W>) -> Wide3<W> {
+    fn change<W: Wide>(
+        &self,
+        side: usize,
+        arm: Wide3<W>,
+        moved: &Moved8<W>,
+        normal: Wide3<W>,
+    ) -> Wide3<W> {
         let axle: Wide3<W> = self.axles[side].get();
-        let swung = swung(axle, moved.turn(axle) - axle, arm);
+        let swings = arm - normal * self.cores[side].get();
+        let swung = swung(axle, moved.turn(axle) - axle, swings);
         Wide3::pick(self.are[side].get(), swung, moved.turn(arm) - arm)
     }
 
@@ -1885,6 +1900,7 @@ fn axles<W: Wide>(
     let mut are = [[0u32; LANES]; 2];
     let mut alone = [[0u32; LANES]; 2];
     let mut ways = [[[0.0; LANES]; 3]; 2];
+    let mut cores = [[0.0; LANES]; 2];
     for side in 0..2 {
         for lane in 0..LANES {
             let place = head.states[side][lane] as usize;
@@ -1895,12 +1911,15 @@ fn axles<W: Wide>(
             if head.pushed[1 - side] >> lane & 1 == 0 {
                 alone[side][lane] = u32::MAX;
             }
+            let core = bodies.tumbles[place].core;
+            cores[side][lane] = if side == 0 { core } else { -core };
             let axle = bodies.tumbles[place].axle.to_array();
             for (to, v) in ways[side].iter_mut().zip(axle) {
                 to[lane] = v;
             }
         }
     }
+    turning.cores = cores.map(Eight);
     let mut out = [(Wide3::zero(), Wide3::zero()); 2];
     for (side, spin) in [both.a.spin, both.b.spin].into_iter().enumerate() {
         let [x, y, z] = ways[side].map(W::from_array);

@@ -139,8 +139,12 @@ impl Tangle {
             body.axle = match chance.below(6) {
                 0 => Axle::Ball,
                 1 => Axle::about(chance.way()),
+                2 => Axle::balls_about(chance.way()),
                 _ => Axle::None,
             };
+            if matches!(body.axle, Axle::Balls(_)) {
+                body.inner = 0.3;
+            }
             let about = body.axle.way().map(|way| body.pose.turn.rotate_vec(way));
             let about = about.unwrap_or_else(|| chance.way());
             body.spin += match chance.below(4) {
