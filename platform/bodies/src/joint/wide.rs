@@ -8,7 +8,7 @@ use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::joint::{Ball, Common, Hinge, Joint, JointKind, world_body};
-use crate::math::{Mat3, Quat, SINGULAR, Vec3, sin};
+use crate::math::{Mat3, PLAIN, Quat, Vec3, sin, solve_what_moves};
 use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
 
@@ -271,13 +271,47 @@ fn solve_sym3_w<W: Wide>(m: SymW<W>, rhs: Wide3<W>) -> Wide3<W> {
     let cxz = m.xy.mul(m.yz).sub(m.yy.mul(m.xz));
     let cyz = m.xy.mul(m.xz).sub(m.xx.mul(m.yz));
     let det = m.xx.mul(cxx).add(m.xy.mul(cxy)).add(m.xz.mul(cxz));
-    let ok = W::all(SINGULAR).less(det.abs());
+    let ok = W::all(PLAIN).less(det);
     let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
-    Wide3::new(
+    let x = Wide3::new(
         inv.mul(cxx.mul(rhs.x).add(cxy.mul(rhs.y)).add(cxz.mul(rhs.z))),
         inv.mul(cxy.mul(rhs.x).add(cyy.mul(rhs.y)).add(cyz.mul(rhs.z))),
         inv.mul(cxz.mul(rhs.x).add(cyz.mul(rhs.y)).add(czz.mul(rhs.z))),
-    )
+    );
+    if ok.bits() == 0xFF {
+        return x;
+    }
+    let k = [m.xx, m.xy, m.xz, m.yy, m.yz, m.zz];
+    or_what_moves(ok, x, k, rhs * near)
+}
+
+/// `x`, but in the lanes that are not `ok` what [`solve_what_moves`] says.
+#[inline(always)]
+fn or_what_moves<W: Wide>(ok: W, x: Wide3<W>, k: [W; 6], b: Wide3<W>) -> Wide3<W> {
+    let k = [
+        k[0].to_array(),
+        k[1].to_array(),
+        k[2].to_array(),
+        k[3].to_array(),
+        k[4].to_array(),
+        k[5].to_array(),
+    ];
+    let mut x = x.to_arrays();
+    lanes_that_move(ok.bits(), &mut x, &k, &b.to_arrays());
+    Wide3::from_arrays(&x)
+}
+
+#[cold]
+#[inline(never)]
+fn lanes_that_move(ok: u32, x: &mut [[f32; 8]; 3], k: &[[f32; 8]; 6], b: &[[f32; 8]; 3]) {
+    for i in (0..8).filter(|i| ok >> i & 1 == 0) {
+        let [xx, xy, xz, yy, yz, zz] = k.map(|k| k[i]);
+        let b = b.map(|b| b[i]);
+        let new = solve_what_moves([[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]], b);
+        for (x, new) in x.iter_mut().zip(new) {
+            x[i] = new;
+        }
+    }
 }
 
 #[inline(always)]
@@ -345,14 +379,18 @@ fn solve_point_w<W: Wide>(
     let cyz = kxy.mul(kxz).sub(kxx.mul(kyz));
 
     let det = kxx.mul(cxx).add(kxy.mul(cxy)).add(kxz.mul(cxz));
-    let ok = W::all(SINGULAR).less(det.abs());
+    let ok = W::all(PLAIN).less(det);
     let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
 
-    Wide3::new(
+    let x = Wide3::new(
         inv.mul(cxx.mul(rhs.x).add(cxy.mul(rhs.y)).add(cxz.mul(rhs.z))),
         inv.mul(cxy.mul(rhs.x).add(cyy.mul(rhs.y)).add(cyz.mul(rhs.z))),
         inv.mul(cxz.mul(rhs.x).add(cyz.mul(rhs.y)).add(czz.mul(rhs.z))),
-    )
+    );
+    if ok.bits() == 0xFF {
+        return x;
+    }
+    or_what_moves(ok, x, [kxx, kxy, kxz, kyy, kyz, kzz], rhs * near)
 }
 
 #[inline(always)]
@@ -360,12 +398,29 @@ fn solve2_w<W: Wide>(k00: W, k01: W, k11: W, b0: W, b1: W) -> (W, W) {
     let near = near_one(k00.add(k11));
     let (k00, k01, k11) = (k00.mul(near), k01.mul(near), k11.mul(near));
     let det = k00.mul(k11).sub(k01.mul(k01));
-    let ok = W::all(SINGULAR).less(det);
+    let ok = W::all(PLAIN).less(det);
     let inv = ok.pick(near.div(ok.pick(det, W::all(1.0))), W::zero());
-    (
-        inv.mul(k11.mul(b0).sub(k01.mul(b1))),
-        inv.mul(k00.mul(b1).sub(k01.mul(b0))),
-    )
+    let x0 = inv.mul(k11.mul(b0).sub(k01.mul(b1)));
+    let x1 = inv.mul(k00.mul(b1).sub(k01.mul(b0)));
+    if ok.bits() == 0xFF {
+        return (x0, x1);
+    }
+    let mut x = [x0.to_array(), x1.to_array()];
+    let k = [k00.to_array(), k01.to_array(), k11.to_array()];
+    let b = [b0.mul(near).to_array(), b1.mul(near).to_array()];
+    pairs_that_move(ok.bits(), &mut x, &k, &b);
+    (W::from_array(x[0]), W::from_array(x[1]))
+}
+
+/// As [`lanes_that_move`], for [`solve2_w`].
+#[cold]
+#[inline(never)]
+fn pairs_that_move(ok: u32, x: &mut [[f32; 8]; 2], k: &[[f32; 8]; 3], b: &[[f32; 8]; 2]) {
+    for i in (0..8).filter(|i| ok >> i & 1 == 0) {
+        let [k00, k01, k11] = k.map(|k| k[i]);
+        let new = solve_what_moves([[k00, k01], [k01, k11]], b.map(|b| b[i]));
+        [x[0][i], x[1][i]] = new;
+    }
 }
 
 /// Branchless 8-wide closest point on ellipse `(x/a)^2 + (y/b)^2 = 1` for exterior points.
@@ -624,7 +679,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -748,7 +803,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -848,6 +903,8 @@ pub struct HingeWide8 {
     has_low: [f32; 8],
     has_high: [f32; 8],
     friction: [f32; 8],
+    /// [`Common::least_turn`].
+    least_turn: [f32; 8],
     lower: [f32; 8],
     upper: [f32; 8],
     axial_k: [f32; 8],
@@ -885,6 +942,7 @@ impl Default for HingeWide8 {
             has_low: [0.0; 8],
             has_high: [0.0; 8],
             friction: [0.0; 8],
+            least_turn: [0.0; 8],
             lower: [-PI; 8],
             upper: [PI; 8],
             axial_k: [0.0; 8],
@@ -955,7 +1013,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -974,6 +1032,7 @@ impl HingeWide8 {
                 self.delta_centre[k][lane] = c.delta_centre.to_array()[k];
             }
             self.soft_bias[lane] = c.soft.bias;
+            self.least_turn[lane] = c.least_turn;
             self.soft_mass[lane] = c.soft.mass;
             self.soft_impulse[lane] = c.soft.impulse;
 
@@ -1058,7 +1117,8 @@ impl HingeWide8 {
 
     fn set_axis(&mut self, lane: usize, axis: Vec3, inverses: [Mat3; 2]) {
         let turned = inverses.map(|inverse| inverse * axis);
-        (self.axial_k[lane], self.axial_mass[lane]) = crate::joint::hinge::axial(axis, turned);
+        (self.axial_k[lane], self.axial_mass[lane]) =
+            crate::joint::hinge::axial(axis, turned, self.least_turn[lane]);
         let [g_a, g_b] = turned.map(Vec3::to_array);
         for (k, along) in axis.to_array().into_iter().enumerate() {
             self.axis[k][lane] = along;
@@ -1350,7 +1410,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -1369,6 +1429,7 @@ impl HingeWide8 {
                 block.delta_centre[k][lane] = c.delta_centre.to_array()[k];
             }
             block.soft_bias[lane] = c.soft.bias;
+            block.least_turn[lane] = c.least_turn;
             block.soft_mass[lane] = c.soft.mass;
             block.soft_impulse[lane] = c.soft.impulse;
 
@@ -1378,7 +1439,7 @@ impl HingeWide8 {
                 let gb = c.inv_i_b * ax;
                 let k = ax.dot(ga + gb);
                 block.axial_k[lane] = k;
-                block.axial_mass[lane] = if k > 0.0 { 1.0 / k } else { 0.0 };
+                block.axial_mass[lane] = if k > c.least_turn { 1.0 / k } else { 0.0 };
                 let mut q_b_pol = c.q_b;
                 if c.q_a.dot(q_b_pol) < 0.0 {
                     q_b_pol = -q_b_pol;
@@ -1536,6 +1597,8 @@ pub struct SwingTwistWide8 {
     twist_min: [f32; 8],
     twist_max: [f32; 8],
     friction: [f32; 8],
+    /// [`Common::least_turn`].
+    least_turn: [f32; 8],
     pub linear_impulse: [[f32; 8]; 3],
     pub swing_impulse: [f32; 8],
     pub cone_friction: [[f32; 8]; 3],
@@ -1568,6 +1631,7 @@ impl Default for SwingTwistWide8 {
             twist_min: [-PI; 8],
             twist_max: [PI; 8],
             friction: [0.0; 8],
+            least_turn: [0.0; 8],
             linear_impulse: [[0.0; 8]; 3],
             swing_impulse: [0.0; 8],
             cone_friction: [[0.0; 8]; 3],
@@ -1633,7 +1697,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -1652,6 +1716,7 @@ impl SwingTwistWide8 {
                 self.delta_centre[k][lane] = c.delta_centre.to_array()[k];
             }
             self.soft_bias[lane] = c.soft.bias;
+            self.least_turn[lane] = c.least_turn;
             self.soft_mass[lane] = c.soft.mass;
             self.soft_impulse[lane] = c.soft.impulse;
 
@@ -1856,7 +1921,7 @@ impl SwingTwistWide8 {
             let g_a = i_a.mul_vec(twist_axis);
             let g_b = i_b.mul_vec(twist_axis);
             let k = twist_axis.dot(g_a + g_b);
-            let k_ok = zero.less(k);
+            let k_ok = W::from_array(self.least_turn).less(k);
             let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
             let twist_on = has_twist.and(k_ok);
 
@@ -1975,7 +2040,7 @@ impl SwingTwistWide8 {
                 let g_a = i_a.mul_vec(swing_axis);
                 let g_b = i_b.mul_vec(swing_axis);
                 let k = swing_axis.dot(g_a + g_b);
-                let k_ok = zero.less(k);
+                let k_ok = W::from_array(self.least_turn).less(k);
                 let eff = k_ok.pick(one.div(k_ok.pick(k, one)), zero);
                 let apply_on = lane_on.and(k_ok);
 
@@ -2089,7 +2154,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, joint, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -2108,6 +2173,7 @@ impl SwingTwistWide8 {
                 block.delta_centre[k][lane] = c.delta_centre.to_array()[k];
             }
             block.soft_bias[lane] = c.soft.bias;
+            block.least_turn[lane] = c.least_turn;
             block.soft_mass[lane] = c.soft.mass;
             block.soft_impulse[lane] = c.soft.impulse;
 
@@ -2256,6 +2322,70 @@ mod tests {
                 .to_xyzw(),
             })
             .collect()
+    }
+
+    /// Matrices that give nothing in none, one, two or all directions, along the axes or anyhow.
+    #[test]
+    fn what_hardly_moves_is_solved_alike_and_never_pushed_hard() {
+        let mut dice = 1u32;
+        let mut side = || {
+            dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (dice >> 8) as f32 / (1 << 23) as f32 - 1.0
+        };
+        for round in 0..400 {
+            let all: [(Mat3, Vec3); 8] = std::array::from_fn(|lane| {
+                let turn = Quat::new(side(), side(), side(), side() + 1.1).normalize();
+                let turn = if lane % 2 == 0 { Quat::IDENTITY } else { turn };
+                let heavy = [0, 1, 2].map(|axis| {
+                    if (round + lane) >> axis & 1 == 0 {
+                        0.0
+                    } else {
+                        10f32.powf(4.0 * side() - 3.0 * (round % 3) as f32)
+                    }
+                });
+                let k = outside(turn, &Mat3::from_diagonal(Vec3::from_array(heavy)));
+                // What rounding leaves.
+                let same = |a: f32, b: f32| if lane % 4 == 3 { a } else { b };
+                let [x, y, z] = k.cols;
+                let k = Mat3::from_cols(
+                    x,
+                    Vec3::new(x.y, y.y, same(y.z, z.y)),
+                    Vec3::new(x.z, same(y.z, z.y), z.z),
+                );
+                (k, k * Vec3::new(side(), side(), side()))
+            });
+            let sym = |i: usize| match i {
+                0..3 => all.map(|(k, _)| k.cols[i].to_array()[i]),
+                3 => all.map(|(k, _)| k.cols[0].y),
+                4 => all.map(|(k, _)| k.cols[0].z),
+                _ => all.map(|(k, _)| k.cols[1].z),
+            };
+            let k = SymW::<Plain>::load(&std::array::from_fn(sym));
+            let b = [0, 1, 2].map(|i| all.map(|(_, b)| b.to_array()[i]));
+            let wide = solve_sym3_w(k, Wide3::from_arrays(&b)).to_arrays();
+            let (p, q) = solve2_w(
+                k.xx,
+                k.xy,
+                k.yy,
+                Plain::from_array(b[0]),
+                Plain::from_array(b[1]),
+            );
+            let (p, q) = (p.to_array(), q.to_array());
+            for (lane, (k, b)) in all.iter().enumerate() {
+                let one = crate::joint::swing_twist::solve_sym3_scalar(k, *b);
+                assert_eq!(one.to_array(), wide.map(|v| v[lane]), "{k:?} {b:?}");
+                let pair = crate::math::solve2(k.cols[0].x, k.cols[0].y, k.cols[1].y, [b.x, b.y]);
+                assert_eq!(pair, [p[lane], q[lane]], "{k:?} {b:?}");
+                // It came from something of length two at most, but another may do the same.
+                assert!(one.length() < 1e3, "{k:?} {b:?}: {one:?}");
+                let left = *k * one - *b;
+                let most = k.cols[0].x + k.cols[1].y + k.cols[2].z;
+                assert!(
+                    left.length() <= 0.01 * most,
+                    "{k:?} {b:?}: {left:?} is left"
+                );
+            }
+        }
     }
 
     #[test]

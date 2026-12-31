@@ -104,7 +104,7 @@ impl Gear {
         let g_a = common.inv_i_a * axis_a;
         let g_b = common.inv_i_b * (axis_b * self.ratio);
         let k = axis_a.dot(g_a) + (axis_b * self.ratio).dot(g_b);
-        if k <= 0.0 {
+        if k <= common.least_turn * (1.0 + self.ratio * self.ratio) {
             return;
         }
         let eff = 1.0 / k;
@@ -219,7 +219,7 @@ impl RackAndPinion {
         let g_a = common.inv_i_a * axis_a;
         let m_b_axis = common.inv_m_b * axis_b;
         let k = axis_a.dot(g_a) + self.ratio * self.ratio * axis_b.dot(m_b_axis);
-        if k <= 0.0 {
+        if k <= common.least_turn + common.least_move * (self.ratio * self.ratio) {
             return;
         }
         let eff = 1.0 / k;
@@ -384,7 +384,7 @@ impl Pulley {
             + r_a_n.dot(common.inv_i_a * r_a_n)
             + self.ratio * self.ratio * n_b.dot(common.inv_m_b * n_b)
             + r_b_n.dot(common.inv_i_b * r_b_n);
-        if k <= 0.0 {
+        if k <= common.least_move * (1.0 + self.ratio * self.ratio) {
             return;
         }
         let eff = 1.0 / k;
@@ -392,17 +392,10 @@ impl Pulley {
         // Lower limit: length >= min_length (only if min_length > 0).
         if self.min_length > 0.0 {
             let c = length - self.min_length;
-            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                (c * step.per_h, 1.0, 0.0)
-            } else if push {
-                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-            } else {
-                (0.0, 1.0, 0.0)
-            };
             let cdot = n_a.dot(v_a) + r_a_n.dot(w_a) + self.ratio * n_b.dot(v_b) + r_b_n.dot(w_b);
             let old = self.lower_impulse;
-            let next = (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-            let delta = next - old;
+            let delta = common.stop(step, push, eff, c, cdot + common.gives * old, old);
+            let next = old + delta;
             self.lower_impulse = next;
 
             let p_a = n_a * delta;
@@ -418,18 +411,12 @@ impl Pulley {
         // Upper limit: length <= max_length.
         {
             let c = self.max_length - length;
-            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                (c * step.per_h, 1.0, 0.0)
-            } else if push {
-                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-            } else {
-                (0.0, 1.0, 0.0)
-            };
             let cdot =
                 -(n_a.dot(v_a) + r_a_n.dot(w_a) + self.ratio * n_b.dot(v_b) + r_b_n.dot(w_b));
             let old = self.upper_impulse;
-            let next = (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-            let neg_delta = old - next;
+            let delta = common.stop(step, push, eff, c, cdot + common.gives * old, old);
+            let next = old + delta;
+            let neg_delta = -delta;
             self.upper_impulse = next;
 
             let p_a = n_a * neg_delta;

@@ -8,10 +8,11 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, JointError, Muscle, add_mat3, solve_angular_block, solve_muscle_3d,
-    solve_point_constraint, twist_angle_x, write_back,
+    Common, JointError, Muscle, add_mat3, hold_ends, solve_muscle_3d, twist_angle_x, write_back,
 };
-use crate::math::{Mat3, Quat, SINGULAR, Vec3, atan2, near_one, sin, sin_cos, unit};
+use crate::math::{
+    Mat3, PLAIN, Quat, Vec3, atan2, near_one, sin, sin_cos, solve_what_moves, solve3, unit,
+};
 use crate::step::Step;
 
 /// Threshold below which a swing or twist limit counts as locked (0.5 degrees).
@@ -247,7 +248,7 @@ impl SwingTwist {
             if self.max_motor_torque > 0.0 {
                 let target_w = quat_a.rotate_vec(self.motor_velocity);
                 let cdot = (w_b - w_a) - target_w;
-                let lambda = -solve_angular_block(&self.inv_i_sum, cdot);
+                let lambda = -solve3(&self.inv_i_sum, cdot);
                 let old = self.motor_impulse;
                 let mut next = old + lambda;
                 let max_imp = self.max_motor_torque * step.h;
@@ -334,17 +335,14 @@ impl SwingTwist {
                 (Vec3::ZERO, 1.0, 0.0)
             };
 
-            let sol = solve_point_constraint(
-                common.inv_m_a,
-                common.inv_m_b,
-                &common.inv_i_a,
-                &common.inv_i_b,
-                r_a,
-                r_b,
+            let impulse = hold_ends(
+                common,
+                [&common.inv_i_a, &common.inv_i_b],
+                [r_a, r_b],
                 cdot + bias,
+                [mass_scale, impulse_scale],
+                &mut self.linear_impulse,
             );
-            let impulse = sol * (-mass_scale) - self.linear_impulse * impulse_scale;
-            self.linear_impulse += impulse;
 
             v_a -= common.inv_m_a * impulse;
             w_a -= common.inv_i_a * r_a.cross(impulse);
@@ -391,7 +389,7 @@ impl SwingTwist {
         let g_a = common.inv_i_a * axis;
         let g_b = common.inv_i_b * axis;
         let k = axis.dot(g_a + g_b);
-        if k <= 0.0 {
+        if k <= common.least_turn {
             return;
         }
         let eff = 1.0 / k;
@@ -422,15 +420,8 @@ impl SwingTwist {
         // Lower twist limit: twist_angle >= t_min.
         if t_min > -FREE_ANGLE {
             let c = twist_angle - t_min;
-            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                (c * step.per_h, 1.0, 0.0)
-            } else if push {
-                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-            } else {
-                (0.0, 1.0, 0.0)
-            };
             let old = self.twist_lower_impulse;
-            let delta = (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
+            let delta = common.stop(step, push, eff, c, cdot, old);
             self.twist_lower_impulse = old + delta;
             cdot += k * delta;
             applied += delta;
@@ -441,15 +432,8 @@ impl SwingTwist {
         // Upper twist limit: twist_angle <= t_max.
         if t_max < FREE_ANGLE {
             let c = t_max - twist_angle;
-            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                (c * step.per_h, 1.0, 0.0)
-            } else if push {
-                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-            } else {
-                (0.0, 1.0, 0.0)
-            };
             let old = self.twist_upper_impulse;
-            let delta = (-mass_scale * eff * (-cdot + bias) - impulse_scale * old).max(-old);
+            let delta = common.stop(step, push, eff, c, -cdot, old);
             self.twist_upper_impulse = old + delta;
             applied -= delta;
         } else {
@@ -741,7 +725,7 @@ fn solve_bilateral_angle(
     let g_a = common.inv_i_a * axis;
     let g_b = common.inv_i_b * axis;
     let k = axis.dot(g_a + g_b);
-    if k <= 0.0 {
+    if k <= common.least_turn {
         return;
     }
     let eff = 1.0 / k;
@@ -779,7 +763,7 @@ pub(crate) fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
     let cxz = xy * yz - yy * xz;
     let cyz = xy * xz - xx * yz;
     let det = xx * cxx + xy * cxy + xz * cxz;
-    if det.abs() > SINGULAR {
+    if det > PLAIN {
         let inv = near / det;
         Vec3::new(
             inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
@@ -787,7 +771,8 @@ pub(crate) fn solve_sym3_scalar(m: &Mat3, rhs: Vec3) -> Vec3 {
             inv * (cxz * rhs.x + cyz * rhs.y + czz * rhs.z),
         )
     } else {
-        Vec3::ZERO
+        let k = [[xx, xy, xz], [xy, yy, yz], [xz, yz, zz]];
+        Vec3::from_array(solve_what_moves(k, (rhs * near).to_array()))
     }
 }
 
@@ -808,21 +793,14 @@ fn solve_unilateral_swing(
     let g_a = common.inv_i_a * axis;
     let g_b = common.inv_i_b * axis;
     let k = axis.dot(g_a + g_b);
-    if k <= 0.0 {
+    if k <= common.least_turn {
         return;
     }
     let eff = 1.0 / k;
-    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-        (c * step.per_h, 1.0, 0.0)
-    } else if push {
-        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-    } else {
-        (0.0, 1.0, 0.0)
-    };
     // Sign flipped on Cdot: positive (w_b - w_a) · axis increases swing violation.
     let cdot = -(*w_b - *w_a).dot(axis);
     let old = *impulse;
-    let delta = (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
+    let delta = common.stop(step, push, eff, c, cdot, old);
     *impulse = old + delta;
     *w_a += g_a * delta;
     *w_b -= g_b * delta;

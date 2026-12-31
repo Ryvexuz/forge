@@ -92,3 +92,10 @@ pub const MOST_LARGE: usize = 65_535;
 /// Colours of the constraint graph. The last one takes what fits in no other and is solved by one
 /// thread.
 pub const COLOURS: usize = 24;
+/// A joint whose ends were put apart has so many seconds to close them gently.
+pub const CLOSING_TIME: f32 = 2.0;
+/// A light link between heavy bodies whirls like a skipping rope if it hangs by balls alone, and faster than the
+/// substeps can follow. It turns at most so far in a step, in radians. Box3D holds everything to that.
+/// Heavy is what weighs so many times as much as the link.
+pub const LINK_RATIO: f32 = 4.0;
+pub const LINK_TURN: f32 = 0.25 * std::f32::consts::PI;

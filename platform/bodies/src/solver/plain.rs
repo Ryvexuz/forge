@@ -6,7 +6,7 @@
 //! shapes again. With the normal held, `gap = gap₀ + n · (moved_b − moved_a + turned_b b − turned_a a
 //! − (b − a))`, where `a` and `b` point from the centres to where they touch.
 
-use super::sym::{SMALLEST, Sym};
+use super::sym::Sym;
 use super::{
     ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
 };
@@ -811,7 +811,7 @@ fn weigh(t: &mut Touch, pair: &Pair) {
     let xy = heavy(a, b, c, d);
     let yy = masses + heavy(c, d, c, d);
     let det = xx * yy - xy * xy;
-    t.friction_mass = if det.abs() > SMALLEST {
+    t.friction_mass = if det > 0.0 {
         [yy / det, -xy / det, xx / det]
     } else {
         [0.0; 3]

@@ -16,7 +16,10 @@ pub mod wide;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::math::{Mat3, Pose, Quat, SINGULAR, Vec3, invert_or_zero, near_one, skew, unit};
+use crate::math::{
+    HELD, Mat3, PLAIN, Pose, Quat, Vec3, invert, near_one, skew, solve_what_moves, unit,
+};
+use crate::solver::HARD_HIT_SQ;
 use crate::step::{Soft, Step};
 use crate::tuning::{CLOSING_SPEED, CLOSING_TURN};
 
@@ -193,6 +196,8 @@ pub struct Joint {
     pub break_torque: f32,
     /// Optional custom `(hertz, damping)` for hard constraints. `None` uses [`Step::joint`].
     pub softness: Option<(f32, f32)>,
+    /// Its ends were put apart by somebody and not by a load, and have not come together since.
+    pub(crate) torn: bool,
     /// Where it sits in the constraint graph, if it is awake.
     pub colour: u32,
     pub place: u32,
@@ -202,6 +207,9 @@ pub struct Joint {
     /// Caller's own tag.
     pub user: u64,
 }
+
+/// See [`Common::gives`]: this part of what moves the easiest.
+const GIVES: f32 = 1e-3;
 
 /// Per-step quantities computed in [`Joint::prepare`] and read in `warm` and `solve`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -230,6 +238,16 @@ pub(crate) struct Common {
     pub fixed_rotation: bool,
     /// True when either dynamic body has at least one locked linear axis.
     pub linear_locked: bool,
+    /// A push or a turn along one axis that moves the two no faster than this is not given: see
+    /// [`HELD`]. Zero as long as none of their axes is locked.
+    pub least_move: f32,
+    pub least_turn: f32,
+    /// With an axis along which one may not move, there are places from which an end can hardly be moved
+    /// any more in some direction, only by turning about a short arm. So an end gives way a little: with this
+    /// speed for each unit it is pushed with. Zero without such an axis.
+    pub gives: f32,
+    /// See [`Joint::torn`].
+    pub torn: bool,
 }
 
 impl Default for Common {
@@ -249,6 +267,10 @@ impl Default for Common {
             spins: 0.0,
             fixed_rotation: true,
             linear_locked: false,
+            least_move: 0.0,
+            least_turn: 0.0,
+            gives: 0.0,
+            torn: false,
         }
     }
 }
@@ -318,6 +340,7 @@ impl Joint {
             break_force: f32::INFINITY,
             break_torque: f32::INFINITY,
             softness: None,
+            torn: false,
             colour: NONE,
             place: NONE,
             in_body: [NONE; 2],
@@ -331,6 +354,7 @@ impl Joint {
     pub fn prepare(&mut self, a: &Body, b: &Body, step: &Step) {
         self.common = Common::prepare(a, b, &self.frames, self.softness, step);
         // A fixed joint is moved first.
+        self.common.torn = self.torn;
         if !matches!(self.kind, JointKind::Fixed(_)) {
             let open = self.kind.open(self.common.apart(), self.common.q_a);
             self.common.ease(open, step);
@@ -429,6 +453,13 @@ impl Joint {
             JointKind::RackAndPinion(j) => j.load(inv_h),
             JointKind::Pulley(j) => j.load(inv_h),
         }
+    }
+
+    /// Whether going through it once in a substep is not enough: what it carries would make the lighter of the two
+    /// much faster in that time, as a light link does that hangs between heavy ones, or its ends are apart.
+    pub(crate) fn strains(&self, a: &Body, b: &Body, step: &Step) -> bool {
+        let push = self.load(step).0 * (step.h * a.inverse_mass.max(b.inverse_mass));
+        self.torn || push.length_sq() > HARD_HIT_SQ
     }
 
     /// Magnitude of the muscle torque held in the last substep, in newton metres (zero if the
@@ -649,6 +680,19 @@ impl Common {
         let r_b = b.pose.turn.rotate_vec(frames[1].at - b.local_centre);
         let delta_centre = b.centre - a.centre;
 
+        let trace = |m: &Mat3| m.cols[0].x + m.cols[1].y + m.cols[2].z;
+        let (turn_a, turn_b) = (trace(&inv_i_a), trace(&inv_i_b));
+        let (mut least_move, mut least_turn, mut gives) = (0.0, 0.0, 0.0);
+        if (a.flags | b.flags) & (8 | 16 | 32) != 0 {
+            least_turn = HELD * (turn_a + turn_b);
+        }
+        if linear_locked {
+            let arms = turn_a * r_a.length_sq() + turn_b * r_b.length_sq();
+            let most = a.inverse_mass + b.inverse_mass + arms;
+            least_move = HELD * most;
+            gives = GIVES * most;
+        }
+
         let soft = match softness {
             Some((hertz, damping)) if hertz > 0.0 => {
                 Soft::new(hertz.min(0.25 * step.per_h), damping, step.h)
@@ -671,18 +715,17 @@ impl Common {
             spins: a.spin.length_sq().max(b.spin.length_sq()).sqrt(),
             fixed_rotation,
             linear_locked,
+            least_move,
+            least_turn,
+            gives,
+            torn: false,
         }
     }
 
     /// As [`Common::prepare`], for joints that hold two ends together.
-    pub(crate) fn of_ends(
-        a: &Body,
-        b: &Body,
-        frames: &[Pose; 2],
-        softness: Option<(f32, f32)>,
-        step: &Step,
-    ) -> Self {
-        let mut common = Self::prepare(a, b, frames, softness, step);
+    pub(crate) fn of_ends(a: &Body, b: &Body, joint: &Joint, step: &Step) -> Self {
+        let mut common = Self::prepare(a, b, &joint.frames, joint.softness, step);
+        common.torn = joint.torn;
         common.ease(common.apart(), step);
         common
     }
@@ -697,7 +740,12 @@ impl Common {
     /// The speed with which a joint closes is taken away again at the end of a substep, but only as long
     /// as the two lie as before. If closing turns them far, what is taken away is something else than what
     /// was given: a lamp that was pulled over three metres circled at 339 m/s for ever.
+    ///
+    /// Only for what somebody put there. A joint that is open because it carries much needs all its speed.
     pub(crate) fn ease(&mut self, open: Vec3, step: &Step) {
+        if !self.torn {
+            return;
+        }
         let close = open * self.soft.bias;
         let close_sq = close.length_sq();
         let least = self.r_a.length_sq().min(self.r_b.length_sq());
@@ -725,12 +773,34 @@ impl Common {
         }
     }
 
+    /// What a limit gives on top of what it has `given`, so that the two do not go further than the `room` that
+    /// is left. It grows with `speed`, and a push of one gives a speed of one over `mass`.
+    #[inline]
+    pub(crate) fn stop(
+        &self,
+        step: &Step,
+        push: bool,
+        mass: f32,
+        room: f32,
+        speed: f32,
+        given: f32,
+    ) -> f32 {
+        let (bias, share, back) = if room > 0.0 {
+            (room * step.per_h, 1.0, 0.0)
+        } else if push {
+            (self.soft.bias * room, self.soft.mass, self.soft.impulse)
+        } else {
+            (0.0, 1.0, 0.0)
+        };
+        (-share * mass * (speed + bias) - back * given).max(-given)
+    }
+
     /// How much heavier it is to turn the two about `axis` with their ends held together, and no
     /// other turn left to them, than each about its own centre.
     pub(crate) fn times_to_turn(&self, axis: Vec3) -> f32 {
         let (shift, both, turn) = self.weights(self.r_a);
-        let free = less(&turn, &(both * invert_or_zero(&shift) * both.transpose()));
-        let held = invert_or_zero(&free);
+        let free = less(&turn, &(both * invert(&shift) * both.transpose()));
+        let held = invert(&free);
         (axis.dot(turn * axis) * axis.dot(held * axis)).max(1.0)
     }
 
@@ -738,11 +808,8 @@ impl Common {
     /// aside, than to push them at their ends, the first at `r_a`.
     pub(crate) fn times_to_shift(&self, r_a: Vec3, axis: Vec3) -> f32 {
         let (shift, both, turn) = self.weights(r_a);
-        let free = less(
-            &shift,
-            &(both.transpose() * invert_angular_block(&turn) * both),
-        );
-        let held = invert_or_zero(&free);
+        let free = less(&shift, &(both.transpose() * invert(&turn) * both));
+        let held = invert(&free);
         (axis.dot(shift * axis) * axis.dot(held * axis)).max(1.0)
     }
 
@@ -850,6 +917,28 @@ pub(crate) fn write_back(state: &mut State, v: Vec3, w: Vec3) {
     }
 }
 
+/// Pushes the two ends at `arms` so that they no longer go apart with the speed `apart`, adds that to what
+/// was `given` before and returns it. `soft` is the share of the mass and of the impulse, see [`Soft`].
+#[inline]
+pub(crate) fn hold_ends(
+    common: &Common,
+    [i_a, i_b]: [&Mat3; 2],
+    [r_a, r_b]: [Vec3; 2],
+    apart: Vec3,
+    [mass, impulse]: [f32; 2],
+    given: &mut Vec3,
+) -> Vec3 {
+    let (mut m_a, mut apart) = (common.inv_m_a, apart);
+    if common.gives > 0.0 {
+        m_a += Vec3::splat(common.gives);
+        apart += *given * common.gives;
+    }
+    let sol = solve_point_constraint(m_a, common.inv_m_b, i_a, i_b, r_a, r_b, apart);
+    let push = sol * (-mass) - *given * impulse;
+    *given += push;
+    push
+}
+
 /// Solves `K * x = rhs` for a 3D point-to-point constraint:
 /// `K = diag(mA + mB) - skew(rA) * iA * skew(rA) - skew(rB) * iB * skew(rB)`.
 #[inline]
@@ -883,8 +972,6 @@ pub(crate) fn solve_point_constraint(
     let near = near_one(kxx + kyy + kzz);
     let [kxx, kyy, kzz, kxy, kxz, kyz] = [kxx, kyy, kzz, kxy, kxz, kyz].map(|k| k * near);
 
-    // Handle partially locked linear axes (where some diagonal entries may be zero):
-    // compute 3x3 cofactor solve; if singular, fall back to solving active rows cleanly.
     let cxx = kyy * kzz - kyz * kyz;
     let cyy = kxx * kzz - kxz * kxz;
     let czz = kxx * kyy - kxy * kxy;
@@ -893,7 +980,7 @@ pub(crate) fn solve_point_constraint(
     let cyz = kxy * kxz - kxx * kyz;
 
     let det = kxx * cxx + kxy * cxy + kxz * cxz;
-    if det.abs() > SINGULAR {
+    if det > PLAIN {
         let inv = near / det;
         return Vec3::new(
             inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
@@ -903,87 +990,12 @@ pub(crate) fn solve_point_constraint(
     }
 
     let k = [[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]];
-    solve_singular_3x3(k, rhs * near)
-}
-
-#[cold]
-#[inline(never)]
-fn solve_singular_3x3(k: [[f32; 3]; 3], rhs: Vec3) -> Vec3 {
-    let r = rhs.to_array();
-    let mut out = [0.0; 3];
-    let mut active = [0usize; 3];
-    let mut n = 0;
-    for (i, row) in k.iter().enumerate() {
-        if row[i] > SINGULAR {
-            active[n] = i;
-            n += 1;
-        }
-    }
-    if n == 1 {
-        let i = active[0];
-        out[i] = r[i] / k[i][i];
-    } else if n == 2 {
-        let (i, j) = (active[0], active[1]);
-        let s = crate::math::solve2(k[i][i], k[i][j], k[j][j], [r[i], r[j]]);
-        out[i] = s[0];
-        out[j] = s[1];
-    }
-    Vec3::from_array(out)
+    Vec3::from_array(solve_what_moves(k, (rhs * near).to_array()))
 }
 
 fn less(a: &Mat3, b: &Mat3) -> Mat3 {
     let [x, y, z] = [0, 1, 2].map(|i| a.cols[i] - b.cols[i]);
     Mat3::from_cols(x, y, z)
-}
-
-/// Inverts a symmetric 3×3 angular inertia sum, or computes the pseudoinverse on the active
-/// diagonal axes when some rotation axes are locked.
-#[inline]
-pub(crate) fn invert_angular_block(inv_i_sum: &Mat3) -> Mat3 {
-    let inv = invert_or_zero(inv_i_sum);
-    if inv != Mat3::ZERO {
-        return inv;
-    }
-    invert_singular_sym(inv_i_sum.to_rows())
-}
-
-#[cold]
-#[inline(never)]
-fn invert_singular_sym(k: [[f32; 3]; 3]) -> Mat3 {
-    let mut out = [[0.0f32; 3]; 3];
-    let mut active = [0usize; 3];
-    let mut n = 0;
-    for (i, row) in k.iter().enumerate() {
-        if row[i] > SINGULAR {
-            active[n] = i;
-            n += 1;
-        }
-    }
-    if n == 1 {
-        let i = active[0];
-        out[i][i] = 1.0 / k[i][i];
-    } else if n == 2 {
-        let (i, j) = (active[0], active[1]);
-        let (k, r) = ([k[i][i], k[i][j], k[j][j]], [[1.0, 0.0], [0.0, 1.0]]);
-        let [a, b] = r.map(|r| crate::math::solve2(k[0], k[1], k[2], r));
-        (out[i][i], out[i][j]) = (a[0], a[1]);
-        (out[j][i], out[j][j]) = (b[0], b[1]);
-    }
-    Mat3::from_rows(out)
-}
-
-/// Solves a 3D symmetric angular block `(i_a + i_b) * x = rhs`, handling locked rotation axes
-/// cleanly without singular blow-up.
-#[inline]
-pub(crate) fn solve_angular_block(inv_i_sum: &Mat3, rhs: Vec3) -> Vec3 {
-    let near = near_one(inv_i_sum.cols[0].x + inv_i_sum.cols[1].y + inv_i_sum.cols[2].z);
-    let one = Mat3 {
-        cols: inv_i_sum.cols.map(|c| c * near),
-    };
-    if one.determinant().abs() > SINGULAR {
-        return crate::math::solve3(inv_i_sum, rhs);
-    }
-    solve_singular_3x3(inv_i_sum.to_rows(), rhs)
 }
 
 /// Solves a 3D rotational muscle (force-based PD controller) toward `muscle.target`, updating
@@ -1015,7 +1027,7 @@ pub(crate) fn solve_muscle_3d(
         common.inv_i_a.cols[1] + common.inv_i_b.cols[1] + Vec3::new(0.0, gamma, 0.0),
         common.inv_i_a.cols[2] + common.inv_i_b.cols[2] + Vec3::new(0.0, 0.0, gamma),
     );
-    let k_inv = invert_or_zero(&k);
+    let k_inv = invert(&k);
 
     let cdot = w[1] - w[0];
     let rhs = cdot + c * beta + *impulse * gamma;

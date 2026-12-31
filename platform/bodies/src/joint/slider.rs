@@ -3,10 +3,8 @@
 //! Follows Box3D's `prismatic_joint.c` (MIT, © Erin Catto).
 
 use crate::body::{Body, State};
-use crate::joint::{
-    Common, Drive, JointError, add_mat3, delta_quat_to_rotation, invert_angular_block, write_back,
-};
-use crate::math::{Mat3, Quat, Vec3, solve2};
+use crate::joint::{Common, Drive, JointError, add_mat3, delta_quat_to_rotation, write_back};
+use crate::math::{Mat3, Quat, Vec3, invert, solve2};
 use crate::step::{Soft, Step};
 
 const ROW_LIMIT_LOW: u8 = 1 << 0;
@@ -100,7 +98,7 @@ impl Slider {
         self.rotation_mass = if common.fixed_rotation {
             Mat3::ZERO
         } else {
-            invert_angular_block(&add_mat3(&common.inv_i_a, &common.inv_i_b))
+            invert(&add_mat3(&common.inv_i_a, &common.inv_i_b))
         };
     }
 
@@ -227,7 +225,11 @@ impl Slider {
             let ga_x = common.inv_i_a * s_ax;
             let gb_x = common.inv_i_b * s_bx;
             let ka = m_axis + s_ax.dot(ga_x) + s_bx.dot(gb_x);
-            let axial_mass = if ka > 0.0 { 1.0 / ka } else { 0.0 };
+            let axial_mass = if ka > common.least_move {
+                1.0 / (ka + common.gives)
+            } else {
+                0.0
+            };
 
             let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
             let mut cdot = v_rel.dot(axis);
@@ -269,18 +271,10 @@ impl Slider {
             if rows & ROW_LIMIT_LOW != 0 {
                 let c = translation - self.lower;
                 if c < self.spec_dist {
-                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                        (c * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let old = self.lower_impulse;
-                    let next =
-                        (old - mass_scale * axial_mass * (cdot + bias) - impulse_scale * old)
-                            .max(0.0);
-                    let delta = next - old;
+                    let delta =
+                        common.stop(step, push, axial_mass, c, cdot + common.gives * old, old);
+                    let next = old + delta;
                     self.lower_impulse = next;
                     cdot += ka * delta;
                     total_delta += delta;
@@ -292,18 +286,11 @@ impl Slider {
             if rows & ROW_LIMIT_HIGH != 0 {
                 let c = self.upper - translation;
                 if c < self.spec_dist {
-                    let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                        (c * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let old = self.upper_impulse;
-                    let next =
-                        (old - mass_scale * axial_mass * (-cdot + bias) - impulse_scale * old)
-                            .max(0.0);
-                    let neg_delta = old - next;
+                    let delta =
+                        common.stop(step, push, axial_mass, c, -cdot + common.gives * old, old);
+                    let next = old + delta;
+                    let neg_delta = -delta;
                     self.upper_impulse = next;
                     total_delta += neg_delta;
                 } else {
@@ -392,19 +379,30 @@ impl Slider {
             let kyz = myz + s_ay.dot(ga_z) + s_by.dot(gb_z);
             let kzz = mzz + s_az.dot(ga_z) + s_bz.dot(gb_z);
 
-            let sol = solve2(kyy, kyz, kzz, [cdot[0] + bias[0], cdot[1] + bias[1]]);
+            // What it turns, and what holds that: the two may not turn against each other.
+            let spins = [ga_y + gb_y, ga_z + gb_z];
+            let held = spins.map(|spin| self.rotation_mass * spin * -mass_scale);
+            let kyy = kyy + spins[0].dot(held[0]);
+            let kyz = kyz + spins[0].dot(held[1]);
+            let kzz = kzz + spins[1].dot(held[1]);
+
+            let gives = common.gives;
+            let apart = [0, 1].map(|i| cdot[i] + bias[i] + gives * self.perp_impulse[i]);
+            let sol = solve2(kyy + gives, kyz, kzz + gives, apart);
             let delta = [
                 -mass_scale * sol[0] - impulse_scale * self.perp_impulse[0],
                 -mass_scale * sol[1] - impulse_scale * self.perp_impulse[1],
             ];
             self.perp_impulse[0] += delta[0];
             self.perp_impulse[1] += delta[1];
+            let turn = held[0] * delta[0] + held[1] * delta[1];
+            self.angular_impulse += turn;
 
             let p = perp_y * delta[0] + perp_z * delta[1];
             v_a -= common.inv_m_a * p;
-            w_a -= ga_y * delta[0] + ga_z * delta[1];
+            w_a -= ga_y * delta[0] + ga_z * delta[1] + common.inv_i_a * turn;
             v_b += common.inv_m_b * p;
-            w_b += gb_y * delta[0] + gb_z * delta[1];
+            w_b += gb_y * delta[0] + gb_z * delta[1] + common.inv_i_b * turn;
         }
 
         write_back(a, v_a, w_a);

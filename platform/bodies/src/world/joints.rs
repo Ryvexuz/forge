@@ -4,6 +4,7 @@ use super::*;
 use crate::graph::List;
 use crate::joint::{Joint, JointError, JointKind};
 use crate::step::Step;
+use crate::tuning::CLOSING_TIME;
 
 /// Names a joint for as long as it exists. An old one never names a newer joint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,6 +74,7 @@ impl World {
         (joint.break_force, joint.break_torque) = (new.break_force, new.break_torque);
         joint.softness = new.softness;
         joint.user = new.user;
+        joint.torn = true;
         let old = self.free_joints.last();
         joint.generation = old.map_or(1, |&i| self.joints[i as usize].generation + 1);
         for (side, body) in bodies.into_iter().enumerate() {
@@ -90,6 +92,7 @@ impl World {
         if !new.collide && a != NONE {
             self.drop_contacts(a, |contact| contact.bodies.contains(&bodies[1]));
         }
+        self.torn.push((index, CLOSING_TIME));
         self.tie(index);
         Ok(JointId { index, generation })
     }

@@ -2,12 +2,15 @@
 //! Follows Box3D's `weld_joint.c` (MIT, © Erin Catto).
 
 use crate::body::State;
-use crate::joint::{
-    Common, JointError, add_mat3, delta_quat_to_rotation, solve_angular_block,
-    solve_point_constraint, write_back,
-};
-use crate::math::{Mat3, Quat, Vec3};
+use crate::joint::{Common, JointError, add_mat3, delta_quat_to_rotation, write_back};
+use crate::math::{Mat3, Quat, Vec3, invert, solve3};
+use crate::solver::HARD_HIT_SQ;
 use crate::step::{Soft, Step};
+
+/// What carries much is worked out this part of the way from the middle of the lighter one to where the joint is…
+const STAYS: f32 = 0.8;
+/// …if that is no further than so many times how far away on average the mass of the lighter one is.
+const NEAR: f32 = 4.0;
 
 /// Holds two bodies rigidly together, or softly when `linear_hertz` / `angular_hertz` is positive.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -23,7 +26,8 @@ pub struct Fixed {
     pub(crate) angular_impulse: Vec3,
     linear_spring: Soft,
     angular_spring: Soft,
-    inv_i_sum: Mat3,
+    /// What twist it takes to turn the two against each other.
+    angular_mass: Mat3,
     /// From where it is worked out to where the joint is.
     pin: Vec3,
 }
@@ -45,7 +49,7 @@ impl Fixed {
             angular_impulse: Vec3::ZERO,
             linear_spring: Soft::RIGID,
             angular_spring: Soft::RIGID,
-            inv_i_sum: Mat3::ZERO,
+            angular_mass: Mat3::ZERO,
             pin: Vec3::ZERO,
         }
     }
@@ -68,32 +72,52 @@ impl Fixed {
         self.angular_impulse = Vec3::ZERO;
     }
 
+    fn is_rigid(&self) -> bool {
+        self.linear_hertz == 0.0 && self.angular_hertz == 0.0
+    }
+
     /// Where a joint without any give is does not matter to the two, only to how much it twists. So
-    /// it is worked out where little turns when it pulls: near the middle of the lighter one. Far
-    /// from both, the smallest turn would be a long way.
+    /// it is worked out where little turns when it pulls: near the middle of the lighter one, if it is far
+    /// from both, where the smallest turn would be a long way.
     fn move_in(&mut self, common: &mut Common) {
         let (a, b) = (common.inv_m_a, common.inv_m_b);
         let (a, b) = (a.x.max(a.y).max(a.z), b.x.max(b.y).max(b.z));
         if a + b == 0.0 {
+            self.pin = Vec3::ZERO;
             return;
         }
         // Not across a gap between the two, or the way to the joint would grow with it.
-        let to = (common.r_a * a + common.r_b * b) * (-1.0 / (a + b));
+        let middle = (common.r_a * a + common.r_b * b) * (-1.0 / (a + b));
+        // There it yields to twists, which a light one between heavy ones cannot have: the more it carries the
+        // nearer the joint stays to where it is, unless that is far away.
+        let carries = self.linear_impulse.length_sq() * (a + b) * (a + b) / HARD_HIT_SQ;
+        let trace = |m: &Mat3| m.cols[0].x + m.cols[1].y + m.cols[2].z;
+        let turns = trace(&common.inv_i_a).max(trace(&common.inv_i_b));
+        let far = (middle.length_sq() * turns / (3.0 * (a + b))).sqrt() / NEAR;
+        let near = (2.0 - far).clamp(0.0, 1.0) * carries.min(1.0);
+        let to = middle * (1.0 - STAYS * near);
         let turned = common.q_b * common.q_a.conjugate();
         common.r_a += to;
         common.r_b += turned.rotate_vec(to);
+        // What twisted it before is another twist from here.
+        self.angular_impulse -= (self.pin + to).cross(self.linear_impulse);
         self.pin = -to;
     }
 
     /// What it needs of how hard the two are to turn, which changes when they turn far.
     pub(crate) fn weigh(&mut self, common: &Common) {
-        self.inv_i_sum = add_mat3(&common.inv_i_a, &common.inv_i_b);
+        self.angular_mass = if common.fixed_rotation {
+            Mat3::ZERO
+        } else {
+            invert(&add_mat3(&common.inv_i_a, &common.inv_i_b))
+        };
     }
 
     pub(crate) fn prepare(&mut self, common: &mut Common, step: &Step) {
-        self.pin = Vec3::ZERO;
-        if self.linear_hertz == 0.0 && self.angular_hertz == 0.0 {
+        if self.is_rigid() {
             self.move_in(common);
+        } else {
+            self.pin = Vec3::ZERO;
         }
         common.ease(common.apart(), step);
         self.weigh(common);
@@ -139,7 +163,9 @@ impl Fixed {
         let mut v_b = b.velocity;
         let mut w_b = b.spin;
 
-        // Angular constraint.
+        // How the two turn against each other, and with what share of the mass and of the impulse that is stopped.
+        let mut twist = Vec3::ZERO;
+        let mut twist_soft = [1.0, 0.0];
         if !common.fixed_rotation {
             let (quat_a, mut quat_b) = common.rotations(a, b);
             if quat_a.dot(quat_b) < 0.0 {
@@ -147,60 +173,56 @@ impl Fixed {
             }
             let rel_q = quat_a.conjugate() * quat_b;
 
-            let (bias, mass_scale, impulse_scale) = if push || self.angular_hertz > 0.0 {
+            twist = w_b - w_a;
+            if push || self.angular_hertz > 0.0 {
                 let delta_rot = delta_quat_to_rotation(rel_q, Quat::IDENTITY);
-                let c = -quat_a.rotate_vec(delta_rot);
-                (
-                    c * self.angular_spring.bias,
-                    self.angular_spring.mass,
-                    self.angular_spring.impulse,
-                )
-            } else {
-                (Vec3::ZERO, 1.0, 0.0)
-            };
+                twist -= quat_a.rotate_vec(delta_rot) * self.angular_spring.bias;
+                twist_soft = [self.angular_spring.mass, self.angular_spring.impulse];
+            }
+        }
+        let [mass, impulse] = twist_soft;
+        let turn = self.angular_mass * twist * -mass - self.angular_impulse * impulse;
+        self.angular_impulse += turn;
+        w_a -= common.inv_i_a * turn;
+        w_b += common.inv_i_b * turn;
 
-            let cdot = w_b - w_a;
-            let sol = solve_angular_block(&self.inv_i_sum, cdot + bias);
-            let impulse = sol * (-mass_scale) - self.angular_impulse * impulse_scale;
-            self.angular_impulse += impulse;
-
-            w_a -= common.inv_i_a * impulse;
-            w_b += common.inv_i_b * impulse;
+        let (r_a, r_b) = common.anchors(a, b);
+        let mut apart = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
+        let (mut mass_scale, mut impulse_scale) = (1.0, 0.0);
+        if push || self.linear_hertz > 0.0 {
+            apart += common.separation(a, b, r_a, r_b) * self.linear_spring.bias;
+            mass_scale = self.linear_spring.mass;
+            impulse_scale = self.linear_spring.impulse;
         }
 
-        // Linear point-to-point constraint.
-        {
-            let (r_a, r_b) = common.anchors(a, b);
-            let cdot = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_a));
-
-            let (bias, mass_scale, impulse_scale) = if push || self.linear_hertz > 0.0 {
-                let sep = common.separation(a, b, r_a, r_b);
-                (
-                    sep * self.linear_spring.bias,
-                    self.linear_spring.mass,
-                    self.linear_spring.impulse,
-                )
-            } else {
-                (Vec3::ZERO, 1.0, 0.0)
-            };
-
-            let sol = solve_point_constraint(
-                common.inv_m_a,
-                common.inv_m_b,
-                &common.inv_i_a,
-                &common.inv_i_b,
-                r_a,
-                r_b,
-                cdot + bias,
-            );
-            let impulse = sol * (-mass_scale) - self.linear_impulse * impulse_scale;
-            self.linear_impulse += impulse;
-
-            v_a -= common.inv_m_a * impulse;
-            w_a -= common.inv_i_a * r_a.cross(impulse);
-            v_b += common.inv_m_b * impulse;
-            w_b += common.inv_i_b * r_b.cross(impulse);
+        // How the ends go apart when they are pushed along each axis, and how that turns the two.
+        let m = common.inv_m_a + common.inv_m_b + Vec3::splat(common.gives);
+        let mut k = [Vec3::ZERO; 3];
+        let mut turns = [Vec3::ZERO; 3];
+        for (i, axis) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+            let s_a = common.inv_i_a * r_a.cross(axis);
+            let s_b = common.inv_i_b * r_b.cross(axis);
+            k[i] = m * axis + s_a.cross(r_a) + s_b.cross(r_b);
+            turns[i] = s_a + s_b;
         }
+        apart += self.linear_impulse * common.gives;
+        // What pulls the ends together also turns the two, and that is stopped at once. If the twist only heard of it
+        // the next time round, a light one between heavy ones would be thrown about. Springs do not do that.
+        let stiff = if self.is_rigid() { -mass } else { 0.0 };
+        let held = turns.map(|turn| self.angular_mass * turn * stiff);
+        for (k, held) in k.iter_mut().zip(held) {
+            *k += Vec3::new(turns[0].dot(held), turns[1].dot(held), turns[2].dot(held));
+        }
+        let sol = solve3(&Mat3::from_cols(k[0], k[1], k[2]), apart);
+        let push = sol * -mass_scale - self.linear_impulse * impulse_scale;
+        self.linear_impulse += push;
+        let turn = held[0] * push.x + held[1] * push.y + held[2] * push.z;
+        self.angular_impulse += turn;
+
+        v_a -= common.inv_m_a * push;
+        w_a -= common.inv_i_a * (r_a.cross(push) + turn);
+        v_b += common.inv_m_b * push;
+        w_b += common.inv_i_b * (r_b.cross(push) + turn);
 
         write_back(a, v_a, w_a);
         write_back(b, v_b, w_b);

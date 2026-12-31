@@ -237,6 +237,8 @@ pub struct World {
     stepping: bool,
     /// Bodies with joints that somebody put somewhere else since the last step.
     jumped: Vec<BodyId>,
+    /// Joints whose ends somebody put apart, and the seconds they still have to close gently.
+    torn: Vec<(u32, f32)>,
     /// Bodies that get up, while [`World::rouse`] is at it.
     rising: Vec<u32>,
     passing: Passing,
@@ -286,6 +288,7 @@ impl World {
             pressed: Vec::new(),
             stepping: false,
             jumped: Vec::new(),
+            torn: Vec::new(),
             rising: Vec::new(),
             passing: Passing::default(),
             broken: Vec::new(),

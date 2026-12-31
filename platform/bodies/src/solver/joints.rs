@@ -330,6 +330,13 @@ pub(super) unsafe fn prepare(
     }
 }
 
+/// The joints of these eights.
+pub(super) fn ids<'a>(work: &Work<'a>, range: Range<usize>) -> impl Iterator<Item = u32> + use<'a> {
+    let (balls, hinges, swings) = split_range(work, range);
+    let ids = work.ball_ids[balls].iter().chain(&work.hinge_ids[hinges]);
+    ids.chain(&work.swing_twist_ids[swings]).flatten().copied()
+}
+
 /// Writes accumulated impulses and axes from the wide joint packs in `range` back to `joints`.
 ///
 /// # Safety

@@ -160,6 +160,7 @@ impl World {
 
         self.set_off(dt);
         self.follow();
+        self.close_torn(dt);
         self.find_pairs(team);
         self.times.pairs = clock.lap();
         self.collide(dt, team, &mut scratch);

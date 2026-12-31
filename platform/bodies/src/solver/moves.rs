@@ -278,7 +278,7 @@ pub fn less_than_a_turn(by: Vec3) -> Vec3 {
     by * ((angle - TAU * (angle / TAU).round()) / angle)
 }
 
-fn at_most(v: Vec3, most: f32) -> Vec3 {
+pub fn at_most(v: Vec3, most: f32) -> Vec3 {
     let sq = v.length_sq();
     if sq > most * most {
         v * (most / sq.sqrt())

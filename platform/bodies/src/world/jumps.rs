@@ -7,7 +7,7 @@
 use super::*;
 use crate::joint::JointKind;
 use crate::math::quat_between;
-use crate::tuning::{JUMP_SPEED, JUMP_SPIN, JUMP_WAY, SLOP};
+use crate::tuning::{CLOSING_TIME, JUMP_SPEED, JUMP_SPIN, JUMP_WAY, SLOP};
 
 /// What hangs together by joints, without what cannot be pushed.
 struct Group {
@@ -31,7 +31,13 @@ impl World {
                     continue;
                 }
                 let group = self.group_of(start);
-                group.members.iter().for_each(|&m| seen[m as usize] = true);
+                for &member in &group.members {
+                    seen[member as usize] = true;
+                    for &joint in &self.bodies[member as usize].joints {
+                        self.joints[joint as usize].torn = true;
+                        self.torn.push((joint, CLOSING_TIME));
+                    }
+                }
                 let from = match group.holders.len() {
                     0 => {
                         let all = jumped.iter().map(|id| id.index);
@@ -49,6 +55,23 @@ impl World {
         }
         jumped.clear();
         self.jumped = jumped;
+    }
+
+    /// Joints whose ends found together are as any other from now on.
+    pub(super) fn close_torn(&mut self, dt: f32) {
+        let (joints, bodies) = (&mut self.joints, &self.bodies);
+        self.torn.retain_mut(|(joint, time)| {
+            let joint = &mut joints[*joint as usize];
+            let ends = [0, 1].map(|i| {
+                let body = bodies.get(joint.bodies[i] as usize);
+                body.map_or(Pose::IDENTITY, |b| b.pose)
+                    .then(&joint.frames[i])
+            });
+            let open = joint.kind.open(ends[1].at - ends[0].at, ends[0].turn);
+            *time -= dt;
+            joint.torn = open.length() > 2.0 * SLOP && *time > 0.0;
+            joint.torn
+        });
     }
 
     /// The body, or what hangs on it if it cannot be pushed.

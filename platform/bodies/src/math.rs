@@ -7,9 +7,51 @@ pub use foundation::vec::Vec3;
 
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-/// Threshold below which the determinant of a 2×2 or 3×3 matrix counts as singular whose diagonal is about
-/// one, see [`near_one`].
-pub(crate) const SINGULAR: f32 = 1000.0 * f32::MIN_POSITIVE;
+/// Determinants above this are far enough from zero to divide by, of a symmetric matrix whose diagonal
+/// adds up to one, see [`near_one`]. Rounding leaves some 1e-7 where there should be nothing. All others go
+/// to [`solve_what_moves`].
+pub(crate) const PLAIN: f32 = 1e-5;
+/// What moves less than this part of what moves the most is held fast: less is rounding.
+pub(crate) const HELD: f32 = 1e-5;
+
+/// Solves `k * x = b` for a symmetric `k` that gives nothing below zero and whose diagonal adds up to one, but
+/// only in the directions in which something moves: `x` is zero along the others, which are left as they are.
+/// With an axis that nobody may move along, a plain solution divides rounding by rounding.
+#[cold]
+#[inline(never)]
+pub(crate) fn solve_what_moves<const N: usize>(mut k: [[f32; N]; N], mut b: [f32; N]) -> [f32; N] {
+    let mut order = [N; N];
+    // What moves the most comes first, and is taken out of the others.
+    for turn in 0..N {
+        let mut most = (HELD, N);
+        for i in (0..N).filter(|i| !order.contains(i)) {
+            if k[i][i] > most.0 {
+                most = (k[i][i], i);
+            }
+        }
+        let (heavy, at) = most;
+        if at == N {
+            break;
+        }
+        order[turn] = at;
+        let row = k[at];
+        for i in (0..N).filter(|i| !order.contains(i)) {
+            let part = k[i][at] / heavy;
+            b[i] -= part * b[at];
+            for (to, from) in k[i].iter_mut().zip(row) {
+                *to -= part * from;
+            }
+        }
+    }
+    let mut x = [0.0; N];
+    for (turn, &at) in order.iter().enumerate().rev() {
+        if at < N {
+            let others = order[turn + 1..].iter().filter(|&&i| i < N);
+            x[at] = others.fold(b[at], |left, &i| left - k[at][i] * x[i]) / k[at][at];
+        }
+    }
+    x
+}
 
 /// Wraps `radians` into `[-π, π]`. Uses only basic operations so every processor gets the same
 /// bits.
@@ -203,48 +245,78 @@ pub fn near_one(diagonal: f32) -> f32 {
     1.0 / if diagonal > 0.0 { diagonal } else { 1.0 }
 }
 
-/// Solves a symmetric 2×2 system `[[a00, a01], [a01, a11]] * x = b`. Returns zero if singular.
+/// Solves a symmetric 2×2 system `[[a00, a01], [a01, a11]] * x = b` that gives nothing below zero, see
+/// [`solve_what_moves`].
 #[inline]
 pub fn solve2(a00: f32, a01: f32, a11: f32, b: [f32; 2]) -> [f32; 2] {
     let s = near_one(a00 + a11);
     let (a00, a01, a11) = (a00 * s, a01 * s, a11 * s);
     let det = a00 * a11 - a01 * a01;
-    if det > SINGULAR {
+    if det > PLAIN {
         let inv = s / det;
         [
             inv * (a11 * b[0] - a01 * b[1]),
             inv * (a00 * b[1] - a01 * b[0]),
         ]
     } else {
-        [0.0, 0.0]
+        solve_what_moves([[a00, a01], [a01, a11]], b.map(|b| b * s))
     }
 }
 
-/// Solves `m * x = b` for a symmetric `m` that gives nothing below zero. Returns zero if it is singular.
+/// Solves `m * x = b` for a symmetric `m` that gives nothing below zero, see [`solve_what_moves`].
 #[inline]
 pub fn solve3(m: &Mat3, b: Vec3) -> Vec3 {
     let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
     let [c0, c1, c2] = m.cols.map(|c| c * s);
     let s0 = c1.cross(c2);
     let det = c0.dot(s0);
-    if det.abs() > SINGULAR {
+    if det > PLAIN {
         let inv = s / det;
         let s1 = c2.cross(c0);
         let s2 = c0.cross(c1);
         Vec3::new(inv * s0.dot(b), inv * s1.dot(b), inv * s2.dot(b))
     } else {
-        Vec3::ZERO
+        let k = [c0, c1, c2].map(|c| c.to_array());
+        Vec3::from_array(solve_what_moves(k, (b * s).to_array()))
     }
 }
 
-/// Inverse of `m`, which has to be as in [`solve3`], or zero if it has none.
+/// Inverse of a symmetric `m` that gives nothing below zero, in the directions in which it gives something,
+/// see [`solve_what_moves`].
+#[inline]
+pub fn invert(m: &Mat3) -> Mat3 {
+    let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
+    let [c0, c1, c2] = m.cols.map(|c| c * s);
+    let r0 = c1.cross(c2);
+    let det = c0.dot(r0);
+    if det > PLAIN {
+        let inv = s / det;
+        let r1 = c2.cross(c0);
+        let r2 = c0.cross(c1);
+        Mat3::from_cols(r0 * inv, r1 * inv, r2 * inv).transpose()
+    } else {
+        let k = [c0, c1, c2].map(|c| c.to_array());
+        let [x, y, z] = invert_what_moves(k).map(|c| Vec3::from_array(c) * s);
+        Mat3::from_cols(x, y, z)
+    }
+}
+
+/// [`solve_what_moves`] for each axis.
+#[cold]
+#[inline(never)]
+pub(crate) fn invert_what_moves(k: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| solve_what_moves(k, axis))
+}
+
+/// Inverse of the inertia `m` of one body, or zero if it has none. However thin the body is, it turns about
+/// every axis.
 #[inline]
 pub fn invert_or_zero(m: &Mat3) -> Mat3 {
     let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
     let [c0, c1, c2] = m.cols.map(|c| c * s);
     let r0 = c1.cross(c2);
     let det = c0.dot(r0);
-    if det.abs() > SINGULAR {
+    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
         let inv = s / det;
         let r1 = c2.cross(c0);
         let r2 = c0.cross(c1);

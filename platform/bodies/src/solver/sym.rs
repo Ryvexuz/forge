@@ -1,6 +1,6 @@
 //! Symmetric matrices: a turned inertia needs six numbers, not nine.
 
-use crate::math::{Mat3, SINGULAR, Vec3, near_one};
+use crate::math::{Mat3, PLAIN, Vec3, invert_what_moves, near_one};
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 #[repr(C)]
@@ -70,7 +70,7 @@ impl Sym {
         }
     }
 
-    /// Zero if there is none.
+    /// In the directions in which it gives something, see [`crate::math::solve_what_moves`].
     #[inline]
     pub fn inverse(&self) -> Self {
         let near = near_one(self.xx + self.yy + self.zz);
@@ -86,8 +86,8 @@ impl Sym {
         let xy = m.xz * m.yz - m.xy * m.zz;
         let xz = m.xy * m.yz - m.xz * m.yy;
         let det = m.xx * xx + m.xy * xy + m.xz * xz;
-        if det.abs() <= SMALLEST {
-            return Self::default();
+        if det <= PLAIN {
+            return m.inverse_of_what_moves(near);
         }
         let s = near * (1.0 / det);
         Self {
@@ -99,10 +99,16 @@ impl Sym {
             zz: s * (m.xx * m.yy - m.xy * m.xy),
         }
     }
-}
 
-/// Determinants up to this are zero, of a matrix whose diagonal is about one.
-pub const SMALLEST: f32 = SINGULAR;
+    /// The inverse of what this was before it was multiplied with `near`.
+    #[cold]
+    #[inline(never)]
+    pub fn inverse_of_what_moves(&self, near: f32) -> Self {
+        let k = self.whole().cols.map(|c| c.to_array());
+        let [x, y, z] = invert_what_moves(k).map(|c| Vec3::from_array(c) * near);
+        Self::of(&Mat3::from_cols(x, y, z))
+    }
+}
 
 #[cfg(test)]
 mod tests {

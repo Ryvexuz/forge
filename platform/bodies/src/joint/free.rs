@@ -8,8 +8,8 @@ use core::f32::consts::PI;
 
 use crate::body::State;
 use crate::joint::{
-    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, solve_angular_block,
-    solve_muscle_3d, write_back,
+    Common, Drive, JointError, Muscle, add_mat3, delta_quat_to_rotation, solve_muscle_3d,
+    write_back,
 };
 use crate::math::{Mat3, Quat, Vec3, atan2, solve2, solve3, unwind};
 use crate::step::{Soft, Step};
@@ -285,7 +285,7 @@ impl Free {
                     (Vec3::ZERO, 1.0, 0.0)
                 };
                 let cdot = w_b - w_a;
-                let sol = solve_angular_block(&self.inv_i_sum, cdot + bias);
+                let sol = solve3(&self.inv_i_sum, cdot + bias);
                 let delta = sol * (-mass_scale) - self.ang_lock_impulse * impulse_scale;
                 self.ang_lock_impulse += delta;
                 w_a -= common.inv_i_a * delta;
@@ -323,7 +323,7 @@ impl Free {
                     let g_a = common.inv_i_a * axis;
                     let g_b = common.inv_i_b * axis;
                     let k = axis.dot(g_a + g_b);
-                    if k <= 0.0 {
+                    if k <= common.least_turn {
                         continue;
                     }
                     let eff = 1.0 / k;
@@ -369,17 +369,9 @@ impl Free {
                         // Lower limit.
                         {
                             let c = angles[i] - low;
-                            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                                (c * step.per_h, 1.0, 0.0)
-                            } else if push {
-                                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                            } else {
-                                (0.0, 1.0, 0.0)
-                            };
                             let cdot = (w_b - w_a).dot(axis);
                             let old = self.ang_lower_impulse[i];
-                            let delta =
-                                (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
+                            let delta = common.stop(step, push, eff, c, cdot, old);
                             self.ang_lower_impulse[i] = old + delta;
                             w_a -= g_a * delta;
                             w_b += g_b * delta;
@@ -388,17 +380,9 @@ impl Free {
                         // Upper limit.
                         {
                             let c = high - angles[i];
-                            let (bias, mass_scale, impulse_scale) = if c > 0.0 {
-                                (c * step.per_h, 1.0, 0.0)
-                            } else if push {
-                                (common.soft.bias * c, common.soft.mass, common.soft.impulse)
-                            } else {
-                                (0.0, 1.0, 0.0)
-                            };
                             let cdot = -(w_b - w_a).dot(axis);
                             let old = self.ang_upper_impulse[i];
-                            let delta =
-                                (-mass_scale * eff * (cdot + bias) - impulse_scale * old).max(-old);
+                            let delta = common.stop(step, push, eff, c, cdot, old);
                             self.ang_upper_impulse[i] = old + delta;
                             w_a += g_a * delta;
                             w_b -= g_b * delta;
@@ -423,7 +407,7 @@ impl Free {
                     let g_a = common.inv_i_a * axis;
                     let g_b = common.inv_i_b * axis;
                     let k = axis.dot(g_a + g_b);
-                    if k > 0.0 {
+                    if k > common.least_turn {
                         let (bias, mass_scale, impulse_scale) = if push {
                             (
                                 common.soft.bias * angles[i],
@@ -489,10 +473,10 @@ impl Free {
             let s_b = r_b.cross(axis);
             let m_axis = axis.dot((common.inv_m_a + common.inv_m_b) * axis);
             let k = m_axis + s_a.dot(common.inv_i_a * s_a) + s_b.dot(common.inv_i_b * s_b);
-            if k <= 0.0 {
+            if k <= common.least_move {
                 continue;
             }
-            let eff = 1.0 / k;
+            let eff = 1.0 / (k + common.gives);
             let disp = d.dot(axis);
 
             if let Some(drive) = self.linear_drive[i] {
@@ -538,23 +522,11 @@ impl Free {
                 // Lower limit: disp >= lower.
                 let c_low = disp - lower;
                 if c_low < spec {
-                    let (bias, mass_scale, impulse_scale) = if c_low > 0.0 {
-                        (c_low * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (
-                            common.soft.bias * c_low,
-                            common.soft.mass,
-                            common.soft.impulse,
-                        )
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
                     let cdot = v_rel.dot(axis);
                     let old = self.lin_lower_impulse[i];
-                    let next =
-                        (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-                    let delta = next - old;
+                    let delta = common.stop(step, push, eff, c_low, cdot + common.gives * old, old);
+                    let next = old + delta;
                     self.lin_lower_impulse[i] = next;
                     let p = axis * delta;
                     v_a -= common.inv_m_a * p;
@@ -568,23 +540,12 @@ impl Free {
                 // Upper limit: disp <= upper.
                 let c_hi = upper - disp;
                 if c_hi < spec {
-                    let (bias, mass_scale, impulse_scale) = if c_hi > 0.0 {
-                        (c_hi * step.per_h, 1.0, 0.0)
-                    } else if push {
-                        (
-                            common.soft.bias * c_hi,
-                            common.soft.mass,
-                            common.soft.impulse,
-                        )
-                    } else {
-                        (0.0, 1.0, 0.0)
-                    };
                     let v_rel = (v_b + w_b.cross(r_b)) - (v_a + w_a.cross(r_ad));
                     let cdot = -v_rel.dot(axis);
                     let old = self.lin_upper_impulse[i];
-                    let next =
-                        (old - mass_scale * eff * (cdot + bias) - impulse_scale * old).max(0.0);
-                    let neg_delta = old - next;
+                    let delta = common.stop(step, push, eff, c_hi, cdot + common.gives * old, old);
+                    let next = old + delta;
+                    let neg_delta = -delta;
                     self.lin_upper_impulse[i] = next;
                     let p = axis * neg_delta;
                     v_a -= common.inv_m_a * p;
@@ -623,7 +584,8 @@ impl Free {
                 ax[idx] = axis;
                 s_a[idx] = r_ad.cross(axis);
                 s_b[idx] = r_b.cross(axis);
-                rhs[idx] = v_rel.dot(axis) + bias_rate * d.dot(axis);
+                let gives = common.gives * self.lin_lock_impulse[locked[idx]];
+                rhs[idx] = v_rel.dot(axis) + bias_rate * d.dot(axis) + gives;
             }
 
             let m_sum = common.inv_m_a + common.inv_m_b;
@@ -636,11 +598,12 @@ impl Free {
                     kd[i][j] = val;
                     kd[j][i] = val;
                 }
+                kd[i][i] += common.gives;
             }
 
             let sol = match count {
                 1 => [
-                    if kd[0][0] > 0.0 {
+                    if kd[0][0] > common.least_move {
                         rhs[0] / kd[0][0]
                     } else {
                         0.0

@@ -23,6 +23,7 @@ mod sinking;
 mod sizes;
 mod spin;
 mod stones;
+mod structures;
 mod surfaces;
 mod thin;
 mod whole;
