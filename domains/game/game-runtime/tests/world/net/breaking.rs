@@ -13,6 +13,12 @@ function on_event(name)
     if name == "high" then world.blast(vector.create(-0.8, 2.2, 0.5), 1.2, 6000, 7) end
     if name == "low" then world.blast(vector.create(0, 0.8, 0.6), 1.9, 9000, 12) end
     if name == "all" then world.find("Wall"):shatter() end
+    -- The same two, so many centimetres to the right and further up.
+    local kind, right, up = string.match(name, "^(%a+) (%-?%d+) (%-?%d+)$")
+    if not kind then return end
+    local off = vector.create(tonumber(right) / 100, tonumber(up) / 100, 0)
+    if kind == "high" then world.blast(vector.create(-0.8, 2.2, 0.5) + off, 1.2, 6000, 7) end
+    if kind == "low" then world.blast(vector.create(0, 0.8, 0.6) + off, 1.9, 9000, 12) end
 end
 "#;
 
@@ -77,7 +83,10 @@ fn cracks(game: &mut Game) -> usize {
         .count()
 }
 
-/// How many pieces two games show in the same place, and how many are held.
+/// How many pieces two games show in the same place, and how many are held. What is held has not moved at all. A
+/// loose shard that fits its hole moves by as little as 0.05 mm before it jams, which a guest has to
+/// the next millimetre: of 24 holes such a shard was within 0.1 mm of home in 9 with our engine, and in none with
+/// Rapier, which lets go of them. In all 24 the same pieces were held for everybody, with both.
 #[track_caller]
 fn compare(server: &Game, guest: &Game, home: Vec3) -> (usize, usize, usize) {
     let (a, b) = (
@@ -88,7 +97,7 @@ fn compare(server: &Game, guest: &Game, home: Vec3) -> (usize, usize, usize) {
     let mut held = 0;
     let mut same = 0;
     for (a, b) in a.iter().zip(&b) {
-        let still = |at: &Vec3| (*at - home).length() < 1e-4;
+        let still = |at: &Vec3| *at == home;
         assert_eq!(still(a), still(b), "{a:?} {b:?}");
         held += usize::from(still(a));
         let near = (*a - *b).length() < 0.03;
@@ -136,6 +145,25 @@ fn everybody_sees_the_same_hole_and_the_same_rubble() {
     let (same, _, all) = compare(&table.server, guest, HOME);
     assert!(same + 1 >= all, "{same} of {all}");
     assert_eq!(cracks(guest), 0);
+}
+
+#[test]
+fn everybody_agrees_which_pieces_hold_wherever_it_is_hit() {
+    std::thread::scope(|all| {
+        for (right, up) in [(10, -14), (32, -14), (10, -5), (32, -5), (32, 4), (32, 13)] {
+            all.spawn(move || {
+                let name = format!("hole-{right}{up}");
+                let mut table = table(&name, HERO, &wall("chunks 24 held bottom"), 1);
+                tell(&mut table, &format!("high {right} {up}"));
+                table.wait(60);
+                tell(&mut table, &format!("low {right} {up}"));
+                table.wait(400);
+                let (same, held, all) = compare(&table.server, &table.guests[0], HOME);
+                assert!(held > 3 && held < all - 3, "{held} of {all}");
+                assert!(same + 1 >= all, "{same} of {all}");
+            });
+        }
+    });
 }
 
 #[test]
