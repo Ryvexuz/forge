@@ -494,6 +494,59 @@ fn what_is_remembered_does_not_change_the_answer_much() {
     assert!(kept > 15000, "{kept}");
 }
 
+/// Where a face was touched its points stay as they were while the other one tips over its edge, and
+/// only a corner beside the face goes down.
+#[test]
+fn what_tips_over_the_edge_of_a_face_is_noticed() {
+    let mut dice = Dice::new(21);
+    let shapes: Vec<Shape> = (odd_hulls().into_iter())
+        .chain([cube(0.5, 0.3, 0.8)])
+        .collect();
+    let least = |out: &LocalManifold| out.points().iter().fold(SPECULATIVE, |m, p| m.min(p.gap));
+    let (mut worst, mut deep) = (0f32, 0);
+    for (a, b) in shapes
+        .iter()
+        .flat_map(|a| shapes.iter().map(move |b| (a, b)))
+    {
+        for _ in 0..12 {
+            let from = dice.way();
+            let mut pose = Pose::new(Vec3::ZERO, dice.turn());
+            // As far out as they just touch.
+            let (mut near, mut far) = (0.0, 4.0);
+            for _ in 0..16 {
+                let middle = 0.5 * (near + far);
+                pose.at = from * middle;
+                if least(&touch(a, b, &pose)) < -0.002 {
+                    near = middle;
+                } else {
+                    far = middle;
+                }
+            }
+            let mut cache = Cache::Nothing;
+            let mut out = LocalManifold::default();
+            convex(a, b, &pose, &mut cache, &mut out);
+            let Some(pivot) = out.points().first().map(|p| p.at) else {
+                continue;
+            };
+            let spin = dice.way() * 0.02;
+            for _ in 0..40 {
+                let turn = crate::math::turned(Quat::IDENTITY, spin);
+                pose.at = pivot + turn.rotate_vec(pose.at - pivot);
+                pose.turn = crate::math::unit(turn * pose.turn);
+                let mut out = LocalManifold::default();
+                convex(a, b, &pose, &mut cache, &mut out);
+                let anew = least(&touch(a, b, &pose));
+                if anew < -SLOP {
+                    deep += 1;
+                    worst = worst.max(least(&out) - anew);
+                }
+            }
+        }
+    }
+    println!("{deep} deep, missed at most {worst} m");
+    assert!(deep > 5000 && worst < 0.03, "{deep} {worst}");
+}
+
 /// For balls and capsules it is even the same answer, and mostly no search is needed.
 #[test]
 fn what_a_ball_or_a_capsule_remembers_does_not_change_the_answer() {
