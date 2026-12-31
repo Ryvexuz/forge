@@ -230,6 +230,11 @@ pub struct World {
     /// the last one.
     going: Vec<(BodyId, Pose)>,
     went: Vec<BodyId>,
+    /// What [`World::press`] gives in the next step, and what it gave in the last one, by body.
+    pressing: Vec<(BodyId, Vec3, Vec3)>,
+    pressed: Vec<(BodyId, Vec3, Vec3)>,
+    /// A step goes on.
+    stepping: bool,
     /// Bodies with joints that somebody put somewhere else since the last step.
     jumped: Vec<BodyId>,
     /// Bodies that get up, while [`World::rouse`] is at it.
@@ -277,6 +282,9 @@ impl World {
             begun: Vec::new(),
             going: Vec::new(),
             went: Vec::new(),
+            pressing: Vec::new(),
+            pressed: Vec::new(),
+            stepping: false,
             jumped: Vec::new(),
             rising: Vec::new(),
             passing: Passing::default(),

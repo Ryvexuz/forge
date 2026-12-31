@@ -238,6 +238,9 @@ them, and what players could walk through after one blast may need a second one.
 - A joint closes at 15 m/s at most, and more slowly if that turns one of the two by more than a tenth of a
   radian in a substep: what it pushes over a long way is not all taken back, and what is left is energy from
   nowhere. So what hangs on something that is put elsewhere is put there with it (`world/jumps.rs`).
+- What sleeps keeps what `World::press` gave it last (`pressed`), and has it if something wakes it within a
+  step. Else a parked car that is hit fell for a step without its springs, sank by a centimetre and came
+  down hard on its tyres, and a crate that floats dropped.
 - Whatever cannot be used (a hull of points in one plane, a mass of zero) is an error when it is made,
   never a panic in a step.
 
