@@ -50,6 +50,10 @@ const OWN_OVERLAP: f32 = 0.1;
 const CUT_ABOVE: usize = 256;
 /// Things with less surface than this many times what each has of the whole tree's stay whole.
 const LEAST_CUT: f32 = 1.0;
+/// Before a cut, things with more surface than this part of their box's are taken out if one leaf holds
+/// them: walls around a room. In pieces a ray would meet them again and again, but so it meets them
+/// once, and then knows how far it can go at most.
+const LARGE: f32 = 0.25;
 /// Where there are many, a part of them tells where to split: at least so many, and at least one in
 /// [`STEP`].
 const ASK: usize = 1024;
@@ -514,6 +518,8 @@ enum Choice {
     Cut(Grid, Split),
     /// Twice the middle on this axis is less than that for the left.
     Before(usize, f32),
+    /// What has more surface than this goes to the left.
+    Large(f32),
     Halves,
 }
 
@@ -578,6 +584,11 @@ impl<S: Shapes> Builder<'_, S> {
             && let Some((grid, split)) =
                 self.choose_cut(items, bounds, split.cost * step as f32, spare)
         {
+            let large = LARGE * bounds.area();
+            let count = items.iter().filter(|item| item.0.area() > large).count();
+            if (1..=LEAF).contains(&count) {
+                return Choice::Large(large);
+            }
             return Choice::Cut(grid, split);
         }
         if split.cost.is_finite() {
@@ -661,6 +672,13 @@ impl<S: Shapes> Builder<'_, S> {
             }
             Choice::Before(axis, at) => {
                 if item.middle()[*axis] < *at {
+                    left.push(*item)
+                } else {
+                    right.push(*item)
+                }
+            }
+            Choice::Large(least) => {
+                if item.0.area() > *least {
                     left.push(*item)
                 } else {
                     right.push(*item)
