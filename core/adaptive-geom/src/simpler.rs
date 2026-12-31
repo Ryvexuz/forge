@@ -15,8 +15,8 @@ use std::collections::BinaryHeap;
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
 
-/// What each thing weighs against how far a surface is from where it was. Found by trying on nine models of all kinds, see
-/// `examples/simplify_yardstick`.
+/// What each thing weighs against how far a surface is from where it was. Found by trying on seventeen models of all kinds,
+/// see `examples/simplify_yardstick`.
 ///
 /// Where a surface ends, where two materials meet, and where only a picture or a crease does.
 const OPEN: f32 = 10.0;
@@ -30,8 +30,12 @@ const SLID: f32 = 0.03;
 /// How much a place that could be anywhere would rather be in the middle.
 const HOLD: f32 = 0.0003;
 /// What it costs to lose a part, or one of many leaves, in half of its size.
-const PART: f32 = 0.25;
+const PART: f32 = 0.3;
 const LEAVES: f32 = 1.5;
+/// A new sharp edge shows less than this times the width of what went there, in parts of the size of the face beside it. None
+/// comes where normals would turn by less than about 18 degrees.
+const CREASE: f32 = 2.0;
+const TURNED: f32 = 0.004;
 /// How much of the surface of a leaf that is gone its neighbour takes over, and how much a leaf gets back of what it lost with
 /// a corner. With all of it a crown grows beyond where it was, because large leaves reach further out and hide each other
 /// less.
@@ -73,9 +77,10 @@ pub struct Simpler {
     pub indices: Vec<u32>,
     pub moved: Moved,
     /// How far the furthest vertex of either is from the surface of the other, or somewhat more. In the middle of a
-    /// triangle it can be up to a fifth more than this. Leaves that others took the place of are not in here.
+    /// triangle it can be up to a fifth more than this. Leaves that others took the place of are not in here, nor any
+    /// other small sheets of which there are many, such as bolts.
     pub strays: f32,
-    /// The size of the largest leaf that is gone or has grown for others, or nothing.
+    /// The size of the largest of those that is gone or has grown for others, or nothing.
     pub thinned: f32,
 }
 
@@ -121,6 +126,8 @@ struct Planes {
     b: V3,
     c: f32,
     w: f32,
+    /// How much surface they stand for.
+    area: f32,
 }
 
 #[inline]
@@ -164,6 +171,7 @@ impl Planes {
             b: std::array::from_fn(|k| self.b[k] + ad[k]),
             c: self.at(d),
             w: self.w,
+            area: self.area,
         }
     }
 
@@ -171,6 +179,7 @@ impl Planes {
     fn grow(&mut self, times: f32) {
         self.b = self.b.map(|v| v * times);
         self.c *= times * times;
+        self.area *= times * times;
     }
 
     fn add(&mut self, other: &Self) {
@@ -182,6 +191,7 @@ impl Planes {
         }
         self.c += other.c;
         self.w += other.w;
+        self.area += other.area;
     }
 }
 
@@ -384,12 +394,13 @@ const NEVER: Best = Best {
 #[derive(Clone, Default)]
 struct Island {
     triangles: Vec<u32>,
+    left: u32,
     middle: V3,
     /// Half of the way across.
     reach: f32,
     /// How much surface it stands for.
     area: f32,
-    /// What its triangles weigh.
+    /// How much more surface that is than there is around a place, and what counts for as much.
     much: f32,
     /// If it is one of many of its kind, such as a leaf: whether it is, and those next to it that are left.
     leaf: bool,
@@ -449,7 +460,7 @@ struct Work<'a, const L: usize, const D: usize> {
     islands: Vec<Island>,
     /// The one that each place belongs to.
     island: Vec<u32>,
-    /// What the planes of a place weigh in the middle.
+    /// How much surface is around a place in the middle.
     usual: f32,
     around: Around,
     stuck: Vec<u32>,
@@ -680,6 +691,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let fits = (Fit::new(gl, [0.0; L], area), Fit::new(gd, [0.0; D], area));
             for k in 0..3 {
                 self.planes[place[k] as usize].add_plane(n, [0.0; 3], weight, weight);
+                self.planes[place[k] as usize].area += area;
                 let paint = &mut self.paint[v[k] as usize];
                 paint.light.add(&fits.0);
                 paint.far.add(&fits.1);
@@ -805,9 +817,9 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let across = cross3(sub3(p[1], p[0]), sub3(p[2], p[0]));
             let island = &mut self.islands[own];
             island.triangles.push(t as u32);
+            island.left += 1;
             let double = dot3(across, across).sqrt();
             island.area += 0.5 * double;
-            island.much += 3.0 * double.sqrt();
             let (lo, hi, faces) = &mut boxes[own];
             // Backs count as fronts.
             let side = if dot3(*faces, across) < 0.0 {
@@ -823,7 +835,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 }
             }
         }
-        let all: f64 = self.planes.iter().map(|p| f64::from(p.w)).sum();
+        let all: f64 = self.planes.iter().map(|p| f64::from(p.area)).sum();
         self.usual = ((all / self.at.len().max(1) as f64) as f32).max(f32::MIN_POSITIVE);
         let mut crowds: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
         for (i, (lo, hi, faces)) in boxes.iter().enumerate() {
@@ -831,7 +843,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let island = &mut self.islands[i];
             island.reach = 0.5 * dot3(across, across).sqrt();
             island.middle = std::array::from_fn(|k| 0.5 * (lo[k] + hi[k]));
-            island.much = (island.much / self.usual).sqrt();
+            island.much = (3.0 * island.area / self.usual).sqrt();
             island.off = (island.reach * PART).powi(2);
             (island.before, island.after) = (NONE, NONE);
             // A sheet faces one way and back, and a twig every way.
@@ -1051,8 +1063,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     /// Which vertex of the neighbour a vertex becomes when its place goes there, and what that costs. None of them if it
     /// stays a vertex of its own.
     fn becomes(&self, own: u32, near: &Near, pairs: &[(u32, u32)]) -> Option<(u32, f32)> {
-        if let Some(to) = self.joined(own, near, pairs) {
-            return Some((to, self.as_other(own, to)));
+        let joined = self.joined(own, near, pairs);
+        let joined = joined.map(|to| (to, self.as_other(own, to)));
+        if !self.of.moving && joined.is_some() {
+            return joined;
         }
         if self.of.moving {
             // It goes along as it is, with the numbers that fit there.
@@ -1061,7 +1075,17 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let d = sub3(self.at[near.place as usize], from);
             let light = paint.light.at(d, &paint.light.best(d, paint.w), paint.w);
             let far = paint.far.at(d, &paint.far.best(d, paint.w), paint.w);
-            return Some((NONE, light + far / paint.w * SLID));
+            let alone = light + far / paint.w * SLID;
+            let Some((to, cost)) = joined else {
+                return Some((NONE, alone));
+            };
+            // A large face next to a narrow slope, such as a rounded edge, keeps its own light when the slope goes, and a
+            // sharp edge remains. That shows only as far as the slope was wide.
+            let wide = CREASE * (dot3(d, d) / paint.w).sqrt();
+            if wide < 1.0 && cost - alone > TURNED * paint.w {
+                return Some((NONE, alone + (cost - alone) * wide));
+            }
+            return Some((to, cost));
         }
         let part = self.part(own);
         let start = self.first[near.place as usize];
@@ -1117,7 +1141,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// How much more surface than usual is around a place. The more there is, the more of it is off if the place moves.
     fn much(&self, a: u32) -> f32 {
-        (self.planes[a as usize].w / self.usual).sqrt()
+        (self.planes[a as usize].area / self.usual).sqrt()
     }
 
     /// Whether a triangle would be turned over.
@@ -1155,7 +1179,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
 
     /// Finds the best neighbour for a place to go to.
     fn find_best(&self, a: u32, around: &Around) -> Best {
-        if self.held[a as usize] || self.last_of_leaf(a, around) {
+        if self.held[a as usize] || self.last(a, around) {
             return NEVER;
         }
         let border = around.open();
@@ -1183,18 +1207,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         })
     }
 
-    /// Whether a place is a corner of all that is left of a leaf. That goes only as a whole, so that others grow for it.
-    fn last_of_leaf(&self, a: u32, around: &Around) -> bool {
-        let island = &self.islands[self.island[a as usize] as usize];
-        if !island.leaf || around.near.len() != 2 {
-            return false;
-        }
-        let own = around.near.iter().map(|n| usize::from(n.out)).sum();
-        let left = island
-            .triangles
-            .iter()
-            .filter(|t| self.corners[**t as usize * 3] != NONE);
-        left.count() <= own
+    /// Whether a place is a corner of the last triangle of an island. That goes only as a whole, for what the island is
+    /// worth. A long thin bar would vanish for its width otherwise.
+    fn last(&self, a: u32, around: &Around) -> bool {
+        let own: u32 = around.near.iter().map(|n| u32::from(n.out)).sum();
+        around.near.len() == 2 && self.islands[self.island[a as usize] as usize].left <= own
     }
 
     fn judge(&mut self, a: u32) {
@@ -1280,6 +1297,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 if there {
                     self.corners[t] = NONE;
                     self.left -= 1;
+                    self.islands[self.island[a as usize] as usize].left -= 1;
                 } else {
                     let own = self.corners[corner as usize];
                     let known = become_[..count.min(16)].iter().chain(&many);
@@ -1538,7 +1556,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let most = |all: Vec<Vec<f32>>| all.into_iter().flatten().fold(before, f32::max);
         let corner = |own: u32, most: f32| {
             let a = own as usize;
-            let still = self.gone[a] == NONE && self.at[a] == self.was[a] && self.from[a] != NONE;
+            let still = self.gone[a] == NONE && self.at[a] == self.was[a] && self.alive(a);
             if still || self.islands[self.island[a] as usize].thinned {
                 most
             } else {
@@ -1561,23 +1579,37 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 if self.islands[self.island[own[0] as usize] as usize].thinned {
                     continue;
                 }
-                let [a, b, c] = own.map(|a| self.was[a as usize]);
-                let long = [sub3(b, a), sub3(c, b), sub3(a, c)].map(|e| dot3(e, e));
-                let long = long[0].max(long[1]).max(long[2]);
+                // The first two corners at the ends of its longest edge.
+                let at = own.map(|a| self.was[a as usize]);
+                let long: V3 = std::array::from_fn(|k| {
+                    let e = sub3(at[(k + 1) % 3], at[k]);
+                    dot3(e, e)
+                });
+                let k = (0..3).max_by(|x, y| long[*x].total_cmp(&long[*y]));
+                let [first, second, third] = [0, 1, 2].map(|i| (i + k.unwrap_or(0)) % 3);
+                let ([a, b, c], long) = ([at[first], at[second], at[third]], long[first]);
                 if long.is_nan() || long < 4.0 * most {
                     continue;
                 }
-                let steps = ((long / most.max(1e-7)).sqrt() as usize / 4).clamp(1, 5);
-                let step = 1.0 / (3 * steps) as f32;
-                for i in 0..steps {
-                    for j in 0..steps - i {
-                        let (u, v) = ((3 * i + 1) as f32 * step, (3 * j + 1) as f32 * step);
-                        let w = 1.0 - u - v;
-                        let p = std::array::from_fn(|k| a[k] * w + b[k] * u + c[k] * v);
-                        let near = if w >= u && w >= v {
-                            0
+                // As close to each other as four times the distance that is known.
+                let across = cross3(sub3(b, a), sub3(c, a));
+                let steps = |far: f32| (far / most.max(1e-7)).sqrt() as usize / 4;
+                let rows = steps(dot3(across, across) / long).clamp(1, 4);
+                let along = steps(long).clamp(1, 20);
+                // The middle of the longest edge is where most is hidden, if anywhere.
+                for row in 0..rows {
+                    let up = row as f32 / rows as f32;
+                    let count = ((along as f32 * (1.0 - up)) as usize).max(1);
+                    for i in 0..count {
+                        let v = (i as f32 + 0.5) / count as f32 * (1.0 - up);
+                        let u = 1.0 - up - v;
+                        let p = std::array::from_fn(|k| a[k] * u + b[k] * v + c[k] * up);
+                        let near = if up > u && up > v {
+                            third
+                        } else if u >= v {
+                            first
                         } else {
-                            1 + usize::from(v > u)
+                            second
                         };
                         most = far(p, own[near], most);
                     }
@@ -1594,6 +1626,18 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             a = self.gone[a] as usize;
         }
         a
+    }
+
+    /// Whether a place has a triangle left. Those of a part that went as a whole are still in its list.
+    fn alive(&self, a: usize) -> bool {
+        let mut corner = self.from[a];
+        while corner != NONE {
+            if self.corners[corner as usize / 3 * 3] != NONE {
+                return true;
+            }
+            corner = self.ring[corner as usize];
+        }
+        false
     }
 
     /// The square of how far a point is from what is left around a place, going from one corner to the next as long as that

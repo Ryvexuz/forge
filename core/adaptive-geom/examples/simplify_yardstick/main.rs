@@ -3,6 +3,7 @@
 //!
 //! `simplify_yardstick quality [case…] [method=N] [out=FOLDER]`: with a folder it writes pictures side by side. With a
 //! method only that one next to what the renderer has today.
+//! A case is one of ours or a file among the examples of the games, such as `wood/models/oak.glb`.
 //! `simplify_yardstick time [case…]`: what the renderer asks for when it loads the model. `FORGE_THREADS=1` for one thread.
 //! `simplify_yardstick memory [case…]`: the most that is held on top of the model, each in a program of its own.
 //!
@@ -39,7 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
             out = Some(folder.to_owned());
         } else if let Some(method) = word.strip_prefix("method=") {
             only = Some(method.parse::<usize>()?);
-        } else if ALL.contains(&word.as_str()) {
+        } else if ALL.contains(&word.as_str()) || word.ends_with(".glb") {
             cases.push(word);
         } else {
             what = word;
@@ -323,41 +324,41 @@ fn put(image: &mut image::RgbImage, picture: &Picture, at: (usize, usize)) {
     }
 }
 
-/// How often a thing is done to find out how long it takes.
-fn often<T>(what: impl Fn() -> T) -> (f64, f64) {
-    let begin = Instant::now();
-    let mut all = Vec::new();
-    while all.len() < 3 || begin.elapsed().as_secs_f32() < 1.0 && all.len() < 15 {
-        let start = Instant::now();
-        std::hint::black_box(what());
-        all.push(start.elapsed().as_secs_f64() * 1e3);
-    }
-    all.sort_by(f64::total_cmp);
-    (all[0], all[all.len() / 2])
-}
-
+/// How long each method takes: all of them in turns, at least five times, so that whatever else the computer does meets
+/// all of them.
 fn time(shape: &Shape, only: Option<usize>) {
-    let count = shape.indices.len() / 3;
-    let wanted = |m: &Method| only.is_none_or(|only| Method::ALL[only] == *m);
-    for method in Method::ALL
-        .into_iter()
-        .filter(|m| m.suits(shape) && wanted(m))
-    {
-        let (best, middle) = often(|| work(shape, method));
-        println!(
-            "| {} | {count} | {} | {best:.1} | {middle:.1} |",
-            shape.name,
-            method.name()
-        );
-        if let Method::Ours | Method::OursMoved = method {
-            let moving = method == Method::OursMoved;
-            let (best, middle) = often(|| methods::ours_nine(shape, moving));
-            println!(
-                "| {} | {count} | {}, nine versions | {best:.1} | {middle:.1} |",
-                shape.name,
-                method.name()
-            );
+    type Work<'a> = Box<dyn Fn() -> usize + 'a>;
+    let mut all: Vec<(String, Work, Vec<f64>)> = Vec::new();
+    for (i, method) in Method::ALL.into_iter().enumerate() {
+        if !method.suits(shape) || only.is_some_and(|only| only != i) {
+            continue;
         }
+        let name = method.name().to_owned();
+        if let Method::Ours | Method::OursMoved = method {
+            let nine = move || methods::ours_nine(shape, method == Method::OursMoved);
+            all.push((format!("{name}, nine versions"), Box::new(nine), Vec::new()));
+        }
+        all.push((name, Box::new(move || work(shape, method)), Vec::new()));
+    }
+    let begin = Instant::now();
+    for round in 0..15 {
+        if round >= 5 && begin.elapsed().as_secs_f32() > 5.0 {
+            break;
+        }
+        for (_, work, took) in &mut all {
+            let start = Instant::now();
+            std::hint::black_box(work());
+            took.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let count = shape.indices.len() / 3;
+    for (what, _, mut took) in all {
+        took.sort_by(f64::total_cmp);
+        let (best, middle) = (took[0], took[took.len() / 2]);
+        println!(
+            "| {} | {count} | {what} | {best:.1} | {middle:.1} |",
+            shape.name
+        );
     }
 }
 

@@ -71,11 +71,13 @@ pub struct Look {
     pub color: [f32; 4],
     pub texture: Option<Texture>,
     pub cutoff: Option<f32>,
+    /// Whether its triangles are drawn from behind too.
+    pub both_sides: bool,
 }
 
 /// A model, all of its materials in one list of triangles, with a radius of one.
 pub struct Shape {
-    pub name: &'static str,
+    pub name: String,
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub looks: Vec<Look>,
@@ -105,6 +107,11 @@ pub fn load(name: &str) -> Result<Shape, String> {
         "nettles" => ("nettles", "wood/models/nettles.glb", 0),
         "broken" => ("broken", "wood/models/stump.glb", 0),
         "cliff" => return Ok(cliff(1000)),
+        // Any other, to see whether what was tried on these holds for those too.
+        file if file.ends_with(".glb") => {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            (name.trim_end_matches(".glb"), file, 0)
+        }
         _ => return Err(format!("no case {name}, there are {ALL:?}")),
     };
     let games =
@@ -116,13 +123,13 @@ pub fn load(name: &str) -> Result<Shape, String> {
     Ok(shape)
 }
 
-fn read(name: &'static str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
+fn read(name: &str, file: &PathBuf, mesh: usize) -> Result<Shape, String> {
     let bytes = std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))?;
     let beside = file.parent().unwrap_or(Path::new("")).to_owned();
     let open = |uri: &str| std::fs::read(beside.join(uri)).map_err(|e| format!("{uri}: {e}"));
     let document = import_gltf_file(&bytes, open).map_err(|e| format!("{e:?}"))?;
     let mut out = Shape {
-        name,
+        name: name.to_owned(),
         vertices: Vec::new(),
         indices: Vec::new(),
         looks: Vec::new(),
@@ -176,6 +183,7 @@ fn read(name: &'static str, file: &PathBuf, mesh: usize) -> Result<Shape, String
         out.looks.push(Look {
             color: material.map_or([1.0; 4], |m| m.base_color_factor),
             texture,
+            both_sides: material.is_some_and(|m| m.double_sided),
             cutoff: material
                 .filter(|m| m.alpha_mode == GlbAlphaMode::Mask)
                 .map(|m| m.alpha_cutoff),
@@ -446,13 +454,14 @@ fn cliff(side: u32) -> Shape {
         [grey, grey * 0.9, grey * 0.78, 1.0]
     };
     let mut out = Shape {
-        name: "cliff",
+        name: "cliff".to_owned(),
         vertices: rows.into_iter().flatten().collect(),
         indices,
         looks: vec![Look {
             color: [1.0; 4],
             texture: Some(Texture::new(512, 512, (0..512 * 512).map(texel).collect())),
             cutoff: None,
+            both_sides: false,
         }],
         pose: Vec::new(),
     };

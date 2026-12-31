@@ -80,6 +80,10 @@ pub fn draw(
         }
         let corners = t.map(|i| &vertices[i as usize]);
         let look = &shape.looks[corners[0].part as usize];
+        // Downwards counts up here, so what faces us turns the other way. The renderer leaves the backs out too.
+        if area > 0.0 && !look.both_sides {
+            continue;
+        }
         let level = look.texture.as_ref().map_or(0, |texture| {
             let [p, q, r] = corners.map(|v| v.uv);
             let painted = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
