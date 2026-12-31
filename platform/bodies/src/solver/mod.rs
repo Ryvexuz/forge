@@ -49,6 +49,10 @@ const LEAST_TURNED: f32 = 0.01;
 /// flat a spin. Between two loose bodies they only do if what they want differs by less than this part of
 /// it. Where it differs more that pushes less in each pass, and heaps would be squeezed more.
 const ALIKE: f32 = 0.1;
+/// Loose bodies only share a push if they met faster than this, in metres per second, in this step or in the last
+/// one, whose rest is still to be taken away. What meets slower gets no spin that anybody sees, and
+/// asking all of them costs a tenth of the time that a calm pyramid takes.
+const HARD_LANDING: f32 = 1.0;
 /// How often bounces are gone through, so that they reach through stacks.
 const BOUNCE_ROUNDS: usize = 2;
 /// Solver-local bit on [`State::flags`]: a jointed body took a hard contact impulse in this

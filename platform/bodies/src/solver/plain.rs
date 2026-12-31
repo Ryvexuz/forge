@@ -7,7 +7,9 @@
 //! − (b − a))`, where `a` and `b` point from the centres to where they touch.
 
 use super::sym::{SMALLEST, Sym};
-use super::{ALIKE, Bodies, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
+use super::{
+    ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
+};
 use crate::NONE;
 use crate::axle::across;
 use crate::body::{State, flag};
@@ -53,6 +55,8 @@ struct Touch {
     twist_mass: f32,
     twist: f32,
     rolling: Vec3,
+    /// See `Touch::alike` in [`super::wide`].
+    alike: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -518,9 +522,7 @@ fn push_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, limits: &[[f32
         let d = (limits[0][j] - limits[1][j] * speeds[j]).max(0.0) - olds[j];
         c_each[j] = d / denom;
     }
-    let fixed = pair.masses[0].min(pair.masses[1]) <= 0.0;
-    let alike = if fixed { f32::MAX } else { ALIKE };
-    let common = common_step_plain(&c_each, &olds, &active, n, alike);
+    let common = common_step_plain(&c_each, &olds, &active, n, t.alike);
 
     let (mut delta, mut more) = ([0.0f32; POINTS], [0.0f32; POINTS]);
     for j in 0..n {
@@ -697,6 +699,14 @@ fn touch(
         (p.a, p.b) = (p.a + halfway, p.b + halfway);
         p.speed = both.speed(p.a, p.b).dot(normal);
     }
+    let speeds = t.points[..t.count].iter().map(|p| -p.speed);
+    t.alike = if pair.masses[0].min(pair.masses[1]) <= 0.0 {
+        f32::MAX
+    } else if speeds.fold(m.pushes.met, f32::max) > HARD_LANDING {
+        ALIKE
+    } else {
+        0.0
+    };
     weigh(&mut t, pair);
     t
 }

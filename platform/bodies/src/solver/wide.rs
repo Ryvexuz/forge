@@ -15,7 +15,10 @@
 #[allow(unused_imports)] // Named in a comment.
 use super::plain::Plain;
 use super::sym::SMALLEST;
-use super::{ALIKE, Bodies, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
+use super::{
+    ALIKE, Bodies, HARD_LANDING, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight,
+    fetch,
+};
 use std::ops::Range;
 
 use crate::NONE;
@@ -204,6 +207,9 @@ pub struct Touch {
     twists: [Eight; 3],
     /// See [`Pushes::met`].
     met: Eight,
+    /// How far what the points want may differ for them to share a push, see [`ALIKE`]. Zero between loose
+    /// bodies that did not meet hard, so that they share none.
+    alike: Eight,
     /// The most points that a lane has.
     count: u32,
 }
@@ -574,13 +580,6 @@ struct Both<W> {
 }
 
 impl<W: Wide> Both<W> {
-    /// How far what the points of a contact want may differ for them to share a push, see [`ALIKE`].
-    #[inline(always)]
-    fn alike(&self) -> W {
-        let fixed = self.a.mass.min(self.b.mass).at_most(W::zero());
-        fixed.pick(W::all(f32::MAX), W::all(ALIKE))
-    }
-
     /// # Safety
     /// Nobody changes the bodies of `head` meanwhile.
     #[inline(always)]
@@ -776,9 +775,9 @@ fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N
     any.and(alike).and(step.max(min_cur.neg()))
 }
 
-/// Pushes at the first `N` points: first extracts the exact shared symmetric push across all active
-/// points so flat high-speed landings reach exact zero residual with bit-identical corners, then
-/// solves any asymmetric residual with a single Gauss-Seidel sweep.
+/// Pushes at the first `N` points, one after the other. Where [`Touch::alike`] allows it they first share
+/// what all of them want, so that corners which are alike get the same to the last bit and what lands flat
+/// stays flat.
 /// The new push of each is `most - part * speed`, not below zero; `limits` are these two for each.
 /// The result is the push and the turns that the bodies get from all of them, and the new pushes.
 ///
@@ -809,30 +808,31 @@ fn push_points<W: Wide, const N: usize>(
     let one = W::all(1.0);
     let half = W::all(0.5);
     let k: [W; PAIRS] = std::array::from_fn(|i| pairs[i].get());
-    let mut active = [zero; N];
-    let mut off = [zero; N];
-    let mut c_each = [zero; N];
-    for j in 0..N {
-        active[j] = zero.less(limits[1][j]);
-        off[j] = row_off::<W, N>(&k, j);
-        let denom = one.add(limits[1][j].mul(off[j])).max(half);
-        let d = limits[0][j]
-            .sub(limits[1][j].mul(speeds[j]))
-            .max(zero)
-            .sub(olds[j]);
-        c_each[j] = d.div(denom);
+    let mut bases = olds;
+    if zero.less(alike).bits() != 0 {
+        let (mut active, mut off, mut wants) = ([zero; N], [zero; N], [zero; N]);
+        for j in 0..N {
+            active[j] = zero.less(limits[1][j]);
+            off[j] = row_off::<W, N>(&k, j);
+            let denom = one.add(limits[1][j].mul(off[j])).max(half);
+            let new = limits[0][j].sub(limits[1][j].mul(speeds[j])).max(zero);
+            wants[j] = new.sub(olds[j]).div(denom);
+        }
+        let common = common_step(&wants, &olds, &active, alike);
+        for j in 0..N {
+            bases[j] = olds[j].add(active[j].and(common));
+            speeds[j] = speeds[j].add(common.mul(off[j]));
+        }
     }
-    let common = common_step(&c_each, &olds, &active, alike);
 
     let (mut news, mut delta, mut more) = ([zero; N], [zero; N], [zero; N]);
     for j in 0..N {
-        let base = olds[j].add(active[j].and(common));
-        let mut speed = speeds[j].add(common.mul(off[j]));
+        let mut speed = speeds[j];
         for i in 0..j {
             speed = speed.add(k[j * (j - 1) / 2 + i].mul(delta[i]));
         }
         let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
-        delta[j] = new.sub(base);
+        delta[j] = new.sub(bases[j]);
         more[j] = new.sub(olds[j]);
         news[j] = new;
         spots[j].push.set(new);
@@ -1012,7 +1012,6 @@ unsafe fn push_wide<W: Wide>(
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let [rate, mass, lets_go]: [W; 3] =
                 std::array::from_fn(|i| fixed.pick(soft[0][i], soft[1][i]));
-            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1030,6 +1029,7 @@ unsafe fn push_wide<W: Wide>(
                     limits[0][i] = old.sub(heavy.mul(bias).add(less.mul(old)));
                     limits[1][i] = heavy.mul(part);
                 }
+                let alike = touch.alike.get();
                 let given = match spots.len() {
                     4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike).0,
                     3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike).0,
@@ -1102,7 +1102,6 @@ unsafe fn hold_wide<W: Wide>(
             }
             let head = work.heads.get(i);
             let rubs: W = head.friction.get();
-            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1128,6 +1127,7 @@ unsafe fn hold_wide<W: Wide>(
                 }
                 let mut apart = frame.apart(&both);
                 let tilt = frame.tilt(&apart);
+                let alike = touch.alike.get();
                 let (mut given, pushed, levers) = match spots.len() {
                     4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike),
                     3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike),
@@ -1479,6 +1479,7 @@ unsafe fn prepare_wide<W: Wide>(
             );
             head.friction = Eight(friction);
             let both = Both::<W>::read(head, states, bodies.weights);
+            let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let mut turning = Turning::default();
             let swings = if head.round {
                 Some(axles(&mut turning, head, bodies, &both, step))
@@ -1503,7 +1504,7 @@ unsafe fn prepare_wide<W: Wide>(
                 let (normal, between) = (Wide3::new(nx, ny, nz), Wide3::new(bx, by, bz));
                 let pushed: [*const [f32; LANES]; LANES] =
                     manifolds.map(|m| std::ptr::from_ref(&m.pushes).cast());
-                let [fx, fy, fz, twist, rx, ry, rz, _] = W::read_columns(pushed);
+                let [fx, fy, fz, twist, rx, ry, rz, met_before] = W::read_columns(pushed);
                 let [push0, push1, push2, push3, ..] =
                     W::read_columns(pushed.map(|m| m.wrapping_add(1)));
                 let pushes = [push0, push1, push2, push3];
@@ -1586,6 +1587,9 @@ unsafe fn prepare_wide<W: Wide>(
                     speeds[p].set(speed);
                 }
                 touch.met.set(met);
+                let hard = W::all(HARD_LANDING).less(met.max(met_before));
+                let alike = hard.and(W::all(ALIKE));
+                touch.alike.set(fixed.pick(W::all(f32::MAX), alike));
 
                 if head.rolls {
                     let roll = work.rolls.get_mut(head.first[2] as usize + t);
