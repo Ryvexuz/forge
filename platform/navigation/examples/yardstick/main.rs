@@ -1,9 +1,10 @@
 //! Judges the walkable surfaces that this crate builds, from outside.
 //!
-//! `cargo run --release -p navigation --example yardstick -- [--own] [--time] [--levels DIR] [NAME…]`
+//! `cargo run --release -p navigation --example yardstick -- [--own] [--time | --rough] [--levels DIR] [NAME…]`
 //!
-//! With `--own` the surfaces are built our way, and not Recast's. Without `--time` it says how good they are, see `judge.rs`; with it how long they take. `DIR`
-//! holds levels written by `game-runtime`'s example `walk_ground`. Names choose among the places.
+//! With `--own` the surfaces are built our way, and not Recast's. It says how good they are, see
+//! `judge.rs`; with `--time` how long they take, and with `--rough` how good and how quick the rough
+//! map of each place is. `DIR` holds levels written by `game-runtime`'s example `walk_ground`. Names choose among the places.
 
 mod ground_file;
 mod judge;
@@ -15,14 +16,14 @@ use std::time::Instant;
 
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
-use navigation::{Filter, Geometry, Method, NavMesh};
+use navigation::{Filter, Geometry, Method, NavMesh, Survey};
 use threads::Pool;
 
 use judge::{Ground, Truth};
 use scenes::Scene;
 
 fn main() {
-    let mut time = false;
+    let (mut time, mut rough) = (false, false);
     let mut method = Method::Recast;
     let mut levels = None;
     let mut names = Vec::new();
@@ -30,6 +31,7 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--time" => time = true,
+            "--rough" => rough = true,
             "--own" => method = Method::Own,
             "--levels" => levels = args.next().map(PathBuf::from),
             _ => names.push(arg),
@@ -53,6 +55,8 @@ fn main() {
     }
     if time {
         tell_times(&scenes);
+    } else if rough {
+        tell_rough(&scenes);
     } else {
         tell_quality(&scenes);
     }
@@ -117,6 +121,42 @@ fn tell_quality(scenes: &[Scene]) {
             ways.longer,
             ways.longest,
             mesh.polygon_count(),
+        );
+    }
+}
+
+/// The rough maps with columns twice as wide as those of the surface, as the game asks for them.
+fn tell_rough(scenes: &[Scene]) {
+    let pool = Pool::new(4);
+    println!("{:<18}| ways   wrong | ms       a km\u{b2} | KiB", "place");
+    for scene in scenes {
+        let sources: Vec<&Geometry> = scene.sources.iter().map(|(_, all)| &**all).collect();
+        let volumes: Vec<_> = scene.volumes.iter().map(|(_, volume)| volume).collect();
+        let (low, high) = scene.range;
+        let step = scene.range_step;
+        let truth = Truth::new(&sources, &volumes, scene.shape, low, high, step, &pool);
+        let mesh = scene.mesh();
+        let surveyor = mesh.surveyor(|_| true, Filter::default());
+        let side = (high[0] - low[0]).max(high[1] - low[1]);
+        let mut best = f64::MAX;
+        let mut map = Survey::default();
+        for _ in 0..10 {
+            let started = Instant::now();
+            let cell = 2.0 * scene.settings.cell_size;
+            map = surveyor.survey(low, side, cell, &[]).unwrap();
+            best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let ways = judge::parts(&truth, &map, judge::smallest(&mesh), 400, scene.whole);
+        println!(
+            "{:<18}| {:3}/{:3} {:3}/{:3} | {:7.3} {:7.1} | {:7.1}",
+            scene.name,
+            ways.found,
+            ways.pairs,
+            ways.wrong,
+            ways.apart,
+            best,
+            best / f64::from(side * side) * 1.0e6,
+            map.bytes() as f64 / 1024.0,
         );
     }
 }

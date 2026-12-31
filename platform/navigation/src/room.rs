@@ -24,6 +24,8 @@ pub(crate) struct Room {
     /// By place of the field: metres, `f32::MAX` where nothing is near.
     pub away: Vec<f32>,
     pub nearest: Vec<u32>,
+    /// What is closest on the other side, where that may be a narrow way.
+    opposite: Vec<u32>,
     /// How far from the middle of its column a place is, in [`PARTS`] of a column.
     pub aside: Vec<[i16; 2]>,
     shapes: Shapes,
@@ -248,10 +250,11 @@ impl Room {
         let mut room = Self {
             away: vec![f32::MAX; field.spots.len()],
             nearest: vec![NONE; field.spots.len()],
+            opposite: vec![NONE; field.spots.len()],
             aside: Vec::new(),
             shapes: Shapes::new(),
         };
-        room.look_beside(field, grid, triangles, blocked);
+        room.look_beside(field, grid, reach, triangles, blocked);
         room.hand_on(field, reach + 1.5 * field.cell);
         room.aside = vec![[0; 2]; field.spots.len()];
         room
@@ -259,8 +262,16 @@ impl Room {
 
     /// Finds the way through where it is hardly wider than an agent: the middle of a column may
     /// lie just beside it, but another place in the same column is on it.
-    pub(crate) fn squeeze(&mut self, field: &Field, radius: f32) {
+    ///
+    /// On open ground the places further from the wall are enough, and the ones beside it are left
+    /// out, unless `everywhere` is set.
+    pub(crate) fn squeeze(&mut self, field: &Field, radius: f32, everywhere: bool) {
         let cell = field.cell;
+        // Places in columns side by side stay so close together that no wall fits between them.
+        let most = (radius - 0.52 * cell).min(0.48 * cell);
+        if most <= 0.0 {
+            return;
+        }
         let mut found = Vec::new();
         for z in 0..field.width {
             for x in 0..field.width {
@@ -275,21 +286,7 @@ impl Room {
                     let links = field.spots[index].links;
                     let near = [index as u32, links[0], links[1], links[2], links[3]];
                     let middle = field.middle(x, z);
-                    let mut at = middle;
-                    // Away from what is closest, and then perhaps back from what is there.
-                    for _ in 0..4 {
-                        let (away, from) = self.from(&near, at);
-                        if away >= radius {
-                            break;
-                        }
-                        let off = at - from;
-                        if away <= TOUCH {
-                            break;
-                        }
-                        let step = off * ((radius + 0.5 * TOUCH - away) / away);
-                        let most = Vec2::splat(0.48 * cell);
-                        at = (at + step).max(middle - most).min(middle + most);
-                    }
+                    let at = self.push(&near, radius, middle, most);
                     // In whole parts, as the outline is.
                     let scale = PARTS as f32 / cell;
                     let aside = [at.x - middle.x, at.y - middle.y];
@@ -297,9 +294,9 @@ impl Room {
                     let at = middle
                         + Vec2::new(f32::from(aside[0]), f32::from(aside[1])) * (1.0 / scale);
                     let there = self.from(&near, at).0;
-                    // On open ground the places further from the wall are enough.
                     let on = at + (at - middle) * (0.75 * cell / (at - middle).length().max(TOUCH));
-                    if there >= radius - 0.5 * TOUCH && self.from(&near, on).0 < radius {
+                    let is_narrow = || self.from(&near, on).0 < radius;
+                    if there >= radius - 0.5 * TOUCH && (everywhere || is_narrow()) {
                         found.push((index, aside));
                     }
                 }
@@ -311,21 +308,67 @@ impl Room {
         }
     }
 
+    /// A place up to `most` metres aside of `middle`, on both axes, that is `radius` away from what
+    /// is closest to `spots`, if there is one: goes away from what is closest, and then perhaps
+    /// back from what is there.
+    fn push(&self, spots: &[u32], radius: f32, middle: Vec2, most: f32) -> Vec2 {
+        let most = Vec2::splat(most);
+        let mut at = middle;
+        for _ in 0..4 {
+            let (away, from) = self.from(spots, at);
+            if away >= radius || away <= TOUCH {
+                break;
+            }
+            let step = (at - from) * ((radius + 0.5 * TOUCH - away) / away);
+            at = (at + step).max(middle - most).min(middle + most);
+        }
+        at
+    }
+
+    /// Whether an agent fits through between a place of a column and the one it is linked to on
+    /// a side, if they were moved in their columns: a wall may end between them.
+    pub(crate) fn fits(
+        &self,
+        field: &Field,
+        radius: f32,
+        [x, z]: [usize; 2],
+        from: usize,
+        side: usize,
+    ) -> bool {
+        let to = field.spots[from].links[side] as usize;
+        let asides = [self.aside[from], self.aside[to]];
+        if asides == [[0; 2]; 2] {
+            return true;
+        }
+        let part = field.cell / PARTS as f32;
+        let place = |[x, z]: [i16; 2]| Vec2::new(f32::from(x), f32::from(z)) * part;
+        let way = Vec2::new(SIDES[side].0 as f32, SIDES[side].1 as f32) * field.cell;
+        let between = field.middle(x, z) + (place(asides[0]) + way + place(asides[1])) * 0.5;
+        let near = [from, to].map(|spot| {
+            let links = field.spots[spot].links;
+            [spot as u32, links[0], links[1], links[2], links[3]]
+        });
+        let near = near.as_flattened();
+        // The way may bend around something there.
+        let there = self.push(near, radius, between, 0.25 * field.cell);
+        self.from(near, there).0 >= radius - TOUCH
+    }
+
     /// How far `at` is from what is closest to one of `spots`.
     pub(crate) fn from(&self, spots: &[u32], at: Vec2) -> (f32, Vec2) {
         let mut best = (f32::MAX, at);
-        for (i, &spot) in spots.iter().enumerate() {
-            if spot == NONE {
-                continue;
-            }
-            let shape = self.nearest[spot as usize];
-            let known = |&other: &u32| other != NONE && self.nearest[other as usize] == shape;
-            if shape == NONE || spots[..i].iter().any(known) {
-                continue;
-            }
-            let found = closest(self.shapes.get(shape), at);
-            if found.0 < best.0 {
-                best = found;
+        // Those beside each other mostly know the same.
+        let mut last = NONE;
+        for &spot in spots.iter().filter(|&&spot| spot != NONE) {
+            for shape in [self.nearest[spot as usize], self.opposite[spot as usize]] {
+                if shape == NONE || shape == last {
+                    continue;
+                }
+                last = shape;
+                let found = closest(self.shapes.get(shape), at);
+                if found.0 < best.0 {
+                    best = found;
+                }
             }
         }
         best
@@ -341,11 +384,25 @@ impl Room {
         }
     }
 
+    /// The closest of some shapes that is not on the side of a place where the nearest is.
+    fn across(&self, spot: usize, at: Vec2, offered: &[std::ops::Range<u32>]) -> u32 {
+        let nearest = closest(self.shapes.get(self.nearest[spot]), at).1 - at;
+        let mut best = (f32::MAX, NONE);
+        for shape in offered.iter().cloned().flatten() {
+            let (away, there) = closest(self.shapes.get(shape), at);
+            if away < best.0 && (there - at).dot(nearest) <= 0.0 {
+                best = (away, shape);
+            }
+        }
+        best.1
+    }
+
     /// Finds what is in the way beside each place from which one cannot step on.
     fn look_beside(
         &mut self,
         field: &Field,
         grid: &Grid,
+        reach: f32,
         triangles: &[Triangle],
         blocked: &[&Volume],
     ) {
@@ -364,6 +421,7 @@ impl Room {
         let mut faces = Faces::new(field.faces.len());
         let mut beside = vec![unseen.clone(); width * width];
         let mut ends = vec![unseen; width * width];
+        let mut offered = Vec::new();
         for z in 0..width {
             for x in 0..width {
                 for index in field.column(x, z) {
@@ -380,6 +438,7 @@ impl Room {
                     }
                     let at = field.middle(x, z);
                     let mut bare = [false; 4];
+                    offered.clear();
                     let mut end = |room: &mut Self, column: [usize; 2]| {
                         let seen = &mut ends[column[1] * width + column[0]];
                         if seen.y != spot.y {
@@ -393,9 +452,11 @@ impl Room {
                             };
                         }
                         room.offer(index, at, seen.shapes.clone());
-                        !seen.shapes.is_empty()
+                        seen.shapes.clone()
                     };
-                    let mut ends_here = end(self, [x, z]);
+                    let edges = end(self, [x, z]);
+                    let mut ends_here = !edges.is_empty();
+                    offered.push(edges);
                     for (side, (dx, dz)) in SIDES.into_iter().enumerate() {
                         if open(spot.links[side]) {
                             continue;
@@ -407,7 +468,9 @@ impl Room {
                             continue;
                         }
                         let (nx, nz) = (nx as usize, nz as usize);
-                        ends_here |= end(self, [nx, nz]);
+                        let edges = end(self, [nx, nz]);
+                        ends_here |= !edges.is_empty();
+                        offered.push(edges);
                         let seen = &mut beside[nz * width + nx];
                         if seen.y != spot.y {
                             let first = self.shapes.count();
@@ -419,6 +482,7 @@ impl Room {
                             };
                         }
                         self.offer(index, at, seen.shapes.clone());
+                        offered.push(seen.shapes.clone());
                         let mut found = !seen.shapes.is_empty();
                         for &(volume, shape) in &blocked {
                             if spot.y >= volume.min_y - grid.cell_height
@@ -427,6 +491,7 @@ impl Room {
                             {
                                 found = true;
                                 self.offer(index, at, shape..shape + 1);
+                                offered.push(shape..shape + 1);
                             }
                         }
                         bare[side] = !found;
@@ -439,7 +504,11 @@ impl Room {
                             let middle = at + towards;
                             let shape = self.shapes.add(&[middle - along, middle + along]);
                             self.offer(index, at, shape..shape + 1);
+                            offered.push(shape..shape + 1);
                         }
+                    }
+                    if self.away[index] < reach && self.away[index] > reach - 0.72 * field.cell {
+                        self.opposite[index] = self.across(index, at, &offered);
                     }
                 }
             }
@@ -543,8 +612,19 @@ fn edges_near(
             .corners
             .map(|at| Vec2::new(at.x - field.low[0], at.z - field.low[1]))
     };
-    for piece in field.pieces(x, z).iter().filter(|piece| near(piece)) {
-        let all = corners(piece.face);
+    // Each with the box around it. A fine model has many in one column.
+    let beside = |face: u32| {
+        let all = corners(face);
+        let slack = Vec2::splat(TOUCH);
+        let (low, high) = (
+            all[0].min(all[1]).min(all[2]),
+            all[0].max(all[1]).max(all[2]),
+        );
+        (face, all, low - slack, high + slack)
+    };
+    let own = field.pieces(x, z).iter().filter(|piece| near(piece));
+    let own: Vec<_> = own.map(|piece| beside(piece.face)).collect();
+    for &(face, all, ..) in &own {
         for i in 0..3 {
             let (a, b) = (all[i], all[(i + 1) % 3]);
             let Some((from, to)) = clip(a, b, low, high) else {
@@ -569,13 +649,25 @@ fn edges_near(
             if px < 0.0 || pz < 0.0 || px >= field.width as f32 || pz >= field.width as f32 {
                 continue;
             }
-            let height = field.height(piece.face, middle);
-            let goes_on = field.pieces(px as usize, pz as usize).iter().any(|other| {
-                near(other)
-                    && other.face != piece.face
-                    && covers(&corners(other.face), probe)
-                    && (field.height(other.face, probe) - height).abs() <= grid.max_climb + TOUCH
-            });
+            let height = field.height(face, middle);
+            let is_there = |&(other, ref corners, low, high): &(u32, [Vec2; 3], Vec2, Vec2)| {
+                probe.x >= low.x
+                    && probe.x <= high.x
+                    && probe.y >= low.y
+                    && probe.y <= high.y
+                    && other != face
+                    && (field.height(other, probe) - height).abs() <= grid.max_climb + TOUCH
+                    && covers(corners, probe)
+            };
+            let (px, pz) = (px as usize, pz as usize);
+            let goes_on = if (px, pz) == (x, z) {
+                own.iter().any(is_there)
+            } else {
+                let there = field.pieces(px, pz).iter().filter(|piece| near(piece));
+                there
+                    .map(|piece| beside(piece.face))
+                    .any(|other| is_there(&other))
+            };
             if !goes_on {
                 found(from, to);
             }

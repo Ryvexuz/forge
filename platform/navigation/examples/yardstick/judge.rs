@@ -16,7 +16,7 @@ use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 
 use foundation::vec::{Vec2, Vec3};
-use navigation::{AgentShape, Filter, Geometry, LOOSE, NavMesh, Volume};
+use navigation::{AgentShape, Filter, Geometry, LOOSE, NavMesh, Survey, Volume};
 use threads::Pool;
 
 /// Something over a column: from where to where, and the height of its middle if feet can be there.
@@ -671,19 +671,20 @@ pub struct Ways {
     pub longest: f64,
 }
 
-/// Asks for ways between `count` pairs of places and measures the first `measured` of them, for the
-/// best way takes long to find. `whole` says that the truth has all of the
-/// level, so that no way can lead around outside of it.
-pub fn ways(
-    truth: &Truth,
-    mesh: &NavMesh,
-    count: usize,
-    measured: usize,
-    whole: bool,
-    pool: &Pool,
-) -> Ways {
+/// Two places on the ground, and what is known about the way between them.
+struct Pair {
+    ends: [Place; 2],
+    at: [Vec3; 2],
+    joined: bool,
+    /// Whether there is no way, even if gaps are wider than they look.
+    apart: bool,
+}
+
+/// `count` pairs of places with some room around them, on pieces of ground of at least `least`
+/// square metres.
+fn pairs(truth: &Truth, least: f32, count: usize) -> Vec<Pair> {
     let sizes = truth.sizes();
-    let least = (smallest(mesh) / (truth.step * truth.step)) as u32;
+    let least = (least / (truth.step * truth.step)) as u32;
     let mut places = Vec::new();
     for z in 0..truth.depth {
         for x in 0..truth.width {
@@ -699,36 +700,70 @@ pub fn ways(
         }
     }
     if places.is_empty() {
-        return Ways::default();
+        return Vec::new();
     }
     let mut rng = foundation::rng::Rng::from_seed(5);
-    let pairs: Vec<_> = (0..count)
-        .map(|_| {
-            let mut one = || places[rng.gen_range_usize(places.len())];
-            (one(), one())
-        })
-        .collect();
-    let filter = Filter::default();
-    let pairs = pairs.into_iter().enumerate().collect();
-    let answers = pool.map(pairs, |(number, (from, to))| {
-        let place = |(x, z, index): (usize, usize, usize)| {
+    let pair = |_| {
+        let mut one = || places[rng.gen_range_usize(places.len())];
+        let ends = [one(), one()];
+        let at = ends.map(|(x, z, index)| {
             let at = truth.middle(x, z);
             Vec3::new(at.x, truth.floors[index].y, at.y)
-        };
-        let (start, goal) = (place(from), place(to));
-        let floor = |index: usize| &truth.floors[index];
-        let joined = floor(from.2).part == floor(to.2).part;
-        let apart = floor(from.2).slim != floor(to.2).slim;
-        let path = mesh.find_path(start, goal, &filter).ok();
+        });
+        let [from, to] = ends.map(|end| &truth.floors[end.2]);
+        Pair {
+            ends,
+            at,
+            joined: from.part == to.part,
+            apart: from.part != to.part && from.slim != to.slim,
+        }
+    };
+    (0..count).map(pair).collect()
+}
+
+/// Asks a rough map of the ground which of `count` pairs of places hang together.
+pub fn parts(truth: &Truth, map: &Survey, least: f32, count: usize, whole: bool) -> Ways {
+    let reach = truth.shape.radius + 2.0 * truth.step;
+    let mut all = Ways::default();
+    for pair in pairs(truth, least, count) {
+        let [from, to] = pair.at.map(|at| map.part_at(at, reach));
+        let found = from.is_some() && from == to;
+        if pair.joined {
+            all.pairs += 1;
+            all.found += usize::from(found);
+        } else if pair.apart && whole {
+            all.apart += 1;
+            all.wrong += usize::from(found);
+        }
+    }
+    all
+}
+
+/// Asks for ways between `count` pairs of places and measures the first `measured` of them, for the
+/// best way takes long to find. `whole` says that the truth has all of the
+/// level, so that no way can lead around outside of it.
+pub fn ways(
+    truth: &Truth,
+    mesh: &NavMesh,
+    count: usize,
+    measured: usize,
+    whole: bool,
+    pool: &Pool,
+) -> Ways {
+    let filter = Filter::default();
+    let pairs = pairs(truth, smallest(mesh), count);
+    let pairs = pairs.into_iter().enumerate().collect();
+    let answers = pool.map(pairs, |(number, pair): (usize, Pair)| {
+        let path = mesh.find_path(pair.at[0], pair.at[1], &filter).ok();
         let complete = path.filter(|path| path.complete);
-        if !joined {
-            return (false, apart, complete.is_some(), None);
+        if !pair.joined {
+            return (false, pair.apart, complete.is_some(), None);
         }
         let ratio = complete
             .as_ref()
             .filter(|_| number < measured)
             .and_then(|path| {
-                let best = truth.shortest(from, to)?;
+                let best = truth.shortest(pair.ends[0], pair.ends[1])?;
                 let flat: f32 = path
                     .points
                     .windows(2)

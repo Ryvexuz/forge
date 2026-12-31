@@ -7,9 +7,11 @@ mod judge;
 #[path = "../examples/yardstick/scenes.rs"]
 mod scenes;
 
+use std::sync::Arc;
+
 use foundation::vec::Vec3;
 use judge::Truth;
-use navigation::{AgentShape, Geometry, Method, NavMesh};
+use navigation::{AgentShape, BuildSettings, Filter, Geometry, Method, NavMesh};
 use threads::Pool;
 
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
@@ -159,6 +161,34 @@ fn reaches(truth: &Truth, mesh: &NavMesh, (low, high): ([f32; 2], [f32; 2]), lea
     let ways = judge::ways(truth, mesh, 200, 8, true, &pool);
     assert!(share(ways.found, ways.pairs) >= least.ways, "{ways:?}");
     assert!(ways.wrong == 0 && ways.longer <= least.longer, "{ways:?}");
+}
+
+/// Whether there is a way through a doorway of `width` metres from `from` on in a thin wall.
+fn is_open(from: f32, width: f32) -> bool {
+    let mut walls = Geometry::default();
+    scenes::put_box(&mut walls, v(5.95, 0.0, 0.0), v(6.05, 3.0, from));
+    scenes::put_box(&mut walls, v(5.95, 0.0, from + width), v(6.05, 3.0, 12.0));
+    let settings = BuildSettings {
+        method: Method::Own,
+        pool: Pool::one(),
+        ..BuildSettings::default()
+    };
+    let mut mesh = NavMesh::new(AgentShape::default(), settings).unwrap();
+    mesh.set_source(1, Arc::new(plane(12.0))).unwrap();
+    mesh.set_source(2, Arc::new(walls)).unwrap();
+    mesh.rebuild();
+    let path = mesh.find_path(v(3.0, 0.0, 6.0), v(9.0, 0.0, 6.0), &Filter::default());
+    path.is_ok_and(|path| path.complete)
+}
+
+#[test]
+fn a_doorway_is_open_to_who_fits_wherever_it_is() {
+    // The agent is 80 cm wide, the columns are 20.
+    for shift in 0..5 {
+        let from = 5.0 + shift as f32 * 0.043;
+        assert!(is_open(from, 0.9), "from {from}");
+        assert!(!is_open(from, 0.7), "from {from}");
+    }
 }
 
 const fn least([covered, wrong, ways, longer]: [f64; 4]) -> Least {

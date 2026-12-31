@@ -1,15 +1,14 @@
 //! A rough look at a square of ground: which of its parts hang together, and where one can go
 //! on from them into the squares beside it. It is made by the same rules as the tiles of a mesh,
-//! from the same geometry, but no polygons come of it, so wider voxels and one large square are
+//! from the same geometry, but no polygons come of it, so wider columns and one large square are
 //! cheap. With it a long way can be planned over ground that no mesh has been built for.
 
-use std::collections::BTreeSet;
-
 use foundation::vec::Vec3;
-use rerecast::CompactHeightfield;
 
-use crate::build::{Grid, Triangle, voxels};
+use crate::build::{Grid, Triangle};
+use crate::field::{Field, NONE as NOWHERE, SIDES};
 use crate::mesh::{Sorted, add_triangles};
+use crate::room::Room;
 use crate::types::{AgentShape, BuildSettings, Filter, Geometry, Volume};
 
 /// In [`Survey`]: no part.
@@ -17,10 +16,8 @@ const NONE: u16 = u16::MAX;
 /// The longest stretch of a side that counts as one way out, in metres. A longer one is several,
 /// so that a route does not have to go through the middle of a whole side.
 const STRETCH: f32 = 16.0;
-/// Voxels in a run of a row, at most, so that its height says something.
+/// Columns in a run of a row, at most, so that its height says something.
 const RUN: usize = 32;
-/// The neighbours of a voxel to the side, in Recast's order.
-const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
 
 /// Everything of a mesh that a survey needs, to be used on any thread.
 pub struct Surveyor {
@@ -63,7 +60,7 @@ pub struct Survey {
     pub ways: Vec<Way>,
     low: [f32; 2],
     cell: f32,
-    /// The runs of walkable voxels of one part, and those of each row. Rows that are alike
+    /// The runs of walkable columns of one part, and those of each row. Rows that are alike
     /// share them, as most are on open ground.
     runs: Vec<Run>,
     rows: Vec<[u32; 2]>,
@@ -144,7 +141,7 @@ impl Surveyor {
         }
     }
 
-    /// Looks at the square of `side` metres whose low corner is at `low`, with voxels of about
+    /// Looks at the square of `side` metres whose low corner is at `low`, with columns of about
     /// `cell` metres. `ground` is geometry of the square and of what is [`Surveyor::margin`]
     /// around it that the mesh does not have.
     pub fn survey(
@@ -161,29 +158,36 @@ impl Surveyor {
             ..self.settings.clone()
         };
         let mut grid = Grid::new(&self.shape, &settings);
-        // A ledge is told by the heights of the voxels on both sides of one, which are further
-        // apart on a slope the wider the voxels are. Without this, a slope that the tiles take
-        // would be no way on the map.
-        let wider = (grid.cell / self.settings.cell_size).max(1.0);
-        grid.ledge = (f32::from(grid.climb) * wider).round() as u16;
+        grid.coarse = true;
         let margin = grid.margin();
-        let corner = (low[0] - margin, low[1] - margin);
+        let corner = low.map(|v| v - margin);
         let high = [low[0] + side + margin, low[1] + side + margin];
-        let triangles = self.triangles([corner.0, corner.1], high, ground);
+        let triangles = self.triangles(corner, high, ground);
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
-        let width = across + 2 * grid.border;
+        let width = usize::from(across + 2 * grid.border);
         let mut survey = Survey {
             low,
             cell: grid.cell,
             ..Survey::default()
         };
-        if let Some(open) = voxels(corner, width, &grid, &triangles, &volumes)? {
-            self.look(&open, &grid, &mut survey);
+        let mut field = Field::new(corner, width, &grid, &triangles, &volumes);
+        let blocked: Vec<&Volume> = volumes
+            .iter()
+            .copied()
+            .filter(|volume| volume.area.is_none())
+            .collect();
+        let mut room = Room::new(&field, &grid, grid.agent_radius, &triangles, &blocked);
+        room.squeeze(&field, grid.agent_radius, true);
+        for volume in &volumes {
+            if let Some(area) = volume.area {
+                field.mark(volume, area + 1, &grid);
+            }
         }
+        self.look(&field, &room, &grid, &mut survey);
         Ok(survey)
     }
 
-    /// How far around its square a survey with voxels of `cell` metres looks.
+    /// How far around its square a survey with columns of `cell` metres looks.
     pub fn margin(&self, cell: f32) -> f32 {
         let settings = BuildSettings {
             cell_size: cell,
@@ -198,14 +202,17 @@ impl Surveyor {
         let (first, last) = (low.map(tile), high.map(tile));
         let mut triangles = Vec::new();
         let mut bodies = 0;
-        let mut found = BTreeSet::new();
+        let mut found = Vec::new();
         for source in &self.sources {
             found.clear();
             for (coord, indices) in source.within(first, last) {
                 if (first[1]..=last[1]).contains(&coord.1) {
-                    found.extend(indices.iter().copied());
+                    found.extend_from_slice(indices);
                 }
             }
+            // One that lies over several tiles is there several times.
+            found.sort_unstable();
+            found.dedup();
             add_triangles(
                 source.geometry(),
                 found.iter().copied(),
@@ -220,39 +227,43 @@ impl Surveyor {
         triangles
     }
 
-    /// Finds the parts of the voxels of a square, and the ways out of it.
-    fn look(&self, open: &CompactHeightfield, grid: &Grid, survey: &mut Survey) {
-        let (width, border) = (usize::from(open.width), usize::from(grid.border));
+    /// Finds the parts of the ground of a square, and the ways out of it.
+    fn look(&self, field: &Field, room: &Room, grid: &Grid, survey: &mut Survey) {
+        let border = usize::from(grid.border);
         let across = usize::from(grid.tile_cells);
-        let passable = |span: usize| {
-            let area = open.areas[span];
-            area.is_walkable() && self.filter.allows(area.0 - 1)
-        };
-        let beside = |x: usize, z: usize, span: usize, side: usize| {
-            let connection = open.spans[span].con(side as u8)?;
+        let passable: Vec<bool> = field
+            .spots
+            .iter()
+            .zip(&room.away)
+            .map(|(spot, &away)| {
+                spot.area != 0 && away >= grid.agent_radius && self.filter.allows(spot.area - 1)
+            })
+            .collect();
+        let beside = |x: usize, z: usize, spot: usize, side: usize| {
+            let to = field.spots[spot].links[side];
             let (dx, dz) = SIDES[side];
-            let (x, z) = ((x as i32 + dx) as usize, (z as i32 + dz) as usize);
-            let span = open.cells[z * width + x].index() as usize + usize::from(connection);
-            passable(span).then_some((x, z, span))
+            let next = [(x as i32 + dx) as usize, (z as i32 + dz) as usize];
+            let fits = to != NOWHERE
+                && passable[to as usize]
+                && room.fits(field, grid.agent_radius, [x, z], spot, side);
+            fits.then_some((next[0], next[1], to as usize))
         };
         let inside = |v: usize| (border..border + across).contains(&v);
-        let height =
-            |span: usize| open.aabb.min.y + f32::from(open.spans[span].y) * grid.cell_height;
 
-        let mut parts = vec![NONE; open.spans.len()];
+        let mut parts = vec![NONE; field.spots.len()];
         let mut count = 0;
         let mut next = Vec::new();
         for z in border..border + across {
             for x in border..border + across {
-                for span in open.cells[z * width + x].index_range() {
-                    if parts[span] != NONE || !passable(span) || count == NONE {
+                for spot in field.column(x, z) {
+                    if parts[spot] != NONE || !passable[spot] || count == NONE {
                         continue;
                     }
-                    parts[span] = count;
-                    next.push((x, z, span));
-                    while let Some((x, z, span)) = next.pop() {
+                    parts[spot] = count;
+                    next.push((x, z, spot));
+                    while let Some((x, z, spot)) = next.pop() {
                         for side in 0..4 {
-                            if let Some((x, z, to)) = beside(x, z, span, side)
+                            if let Some((x, z, to)) = beside(x, z, spot, side)
                                 && inside(x)
                                 && inside(z)
                                 && parts[to] == NONE
@@ -267,27 +278,35 @@ impl Surveyor {
             }
         }
 
+        let mut ends: Vec<usize> = Vec::new();
         for z in border..border + across {
-            // The runs of this row that can still grow, by part.
             let start = survey.runs.len();
+            // The place that each run of this row ends at.
+            ends.clear();
             for x in border..border + across {
-                for span in open.cells[z * width + x].index_range() {
-                    let part = parts[span];
+                for spot in field.column(x, z) {
+                    let part = parts[spot];
                     if part == NONE {
                         continue;
                     }
                     let along = (x - border) as u16;
-                    let grows = survey.runs[start..].iter_mut().rev().find(|run| {
-                        run.part == part && run.to == along && usize::from(along - run.from) < RUN
+                    // Ends of runs further back are not beside this place.
+                    let grows = ends.iter().rposition(|&end| {
+                        field.spots[end].links[2] == spot as u32 && parts[end] == part
                     });
-                    match grows {
-                        Some(run) => run.to += 1,
-                        None => survey.runs.push(Run {
+                    let grows = grows
+                        .filter(|&run| usize::from(along - survey.runs[start + run].from) < RUN);
+                    if let Some(run) = grows {
+                        survey.runs[start + run].to += 1;
+                        ends[run] = spot;
+                    } else {
+                        survey.runs.push(Run {
                             from: along,
                             to: along + 1,
                             part,
-                            height: height(span),
-                        }),
+                            height: field.spots[spot].y,
+                        });
+                        ends.push(spot);
                     }
                 }
             }
@@ -295,11 +314,11 @@ impl Surveyor {
         }
 
         let longest = ((STRETCH / grid.cell) as usize).max(1);
-        let climb = f32::from(grid.climb) * grid.cell_height;
         for side in 0..4 {
             // The stretches that are open: where they begin and end, their part, and the
-            // height at each voxel.
-            let mut stretches: Vec<(usize, u16, Vec<f32>)> = Vec::new();
+            // places in each column.
+            let next = if side % 2 == 0 { 1 } else { 2 };
+            let mut stretches: Vec<(usize, u16, Vec<usize>)> = Vec::new();
             for along in 0..across {
                 let (x, z) = match side {
                     0 => (border, border + along),
@@ -307,33 +326,32 @@ impl Surveyor {
                     2 => (border + across - 1, border + along),
                     _ => (border + along, border),
                 };
-                for span in open.cells[z * width + x].index_range() {
-                    let part = parts[span];
-                    if part == NONE || beside(x, z, span, side).is_none() {
+                for spot in field.column(x, z) {
+                    let part = parts[spot];
+                    if part == NONE || beside(x, z, spot, side).is_none() {
                         continue;
                     }
-                    let at = height(span);
-                    let grows = stretches.iter_mut().rev().find(|(from, other, heights)| {
-                        *other == part
-                            && from + heights.len() == along
-                            // Cut at the same places seen from either side.
-                            && along % longest != 0
-                            && heights.last().is_some_and(|last| (last - at).abs() <= climb)
+                    let grows = stretches.iter_mut().rev().find(|(_, _, places)| {
+                        // Cut at the same places seen from either side.
+                        along % longest != 0
+                            && places
+                                .last()
+                                .is_some_and(|&last| field.spots[last].links[next] == spot as u32)
                     });
                     match grows {
-                        Some((_, _, heights)) => heights.push(at),
-                        None => stretches.push((along, part, vec![at])),
+                        Some((_, _, places)) => places.push(spot),
+                        None => stretches.push((along, part, vec![spot])),
                     }
                 }
             }
-            for (from, part, heights) in stretches {
+            for (from, part, places) in stretches {
                 let line = |along: usize| {
                     let low = survey.low[usize::from(side % 2 == 0)];
                     low + along as f32 * grid.cell
                 };
-                let (from, to) = (line(from), line(from + heights.len()));
+                let (from, to) = (line(from), line(from + places.len()));
                 let middle = (from + to) * 0.5;
-                let height = heights[heights.len() / 2];
+                let height = field.spots[places[places.len() / 2]].y;
                 let far = across as f32 * grid.cell;
                 let at = match side {
                     0 => Vec3::new(survey.low[0], height, middle),

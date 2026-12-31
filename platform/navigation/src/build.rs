@@ -44,6 +44,8 @@ pub(crate) struct Grid {
     /// The highest step and the height of the agent in metres.
     pub max_climb: f32,
     pub tall: f32,
+    /// Whether several steps of a stair may lie in one column.
+    pub coarse: bool,
 }
 
 impl Grid {
@@ -62,6 +64,7 @@ impl Grid {
             min_slope_normal: libm::cosf(shape.max_slope),
             max_climb: shape.max_climb,
             tall: shape.height,
+            coarse: false,
         }
     }
 
@@ -250,9 +253,7 @@ fn own_tile(
         .filter(|volume| volume.area.is_none())
         .collect();
     let mut room = Room::new(&field, grid, grid.agent_radius, triangles, &blocked);
-    if grid.agent_radius >= grid.cell {
-        room.squeeze(&field, grid.agent_radius);
-    }
+    room.squeeze(&field, grid.agent_radius, false);
     for volume in volumes {
         if let Some(area) = volume.area {
             field.mark(volume, area + 1, grid);

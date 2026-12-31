@@ -103,7 +103,7 @@ impl Field {
         };
         field.cut_up(grid, triangles);
         field.find_spots(grid);
-        field.link(grid);
+        field.link(grid, triangles);
         for volume in volumes.iter().filter(|volume| volume.area.is_none()) {
             field.mark(volume, 0, grid);
         }
@@ -142,6 +142,13 @@ impl Field {
     fn cut_up(&mut self, grid: &Grid, triangles: &[Triangle]) {
         let mut pieces = Vec::with_capacity(self.width * self.width * 2);
         let mut cutter = Cutter::new(self.width);
+        let far = self.width as f32 * self.cell;
+        let missed = Face {
+            area: 0,
+            bank: false,
+            level: f32::NAN,
+            rise: [0.0; 2],
+        };
         for body in triangles.chunk_by(|a, b| a.solid == b.solid) {
             let begun = pieces.len();
             for triangle in body {
@@ -149,6 +156,12 @@ impl Field {
                 let corners = triangle
                     .corners
                     .map(|at| Vec3::new(at.x - self.low[0], at.y, at.z - self.low[1]));
+                let [a, b, c] = corners;
+                let (from, to) = (a.min(b).min(c), a.max(b).max(c));
+                if to.x < 0.0 || to.z < 0.0 || from.x > far || from.z > far {
+                    self.faces.push(missed);
+                    continue;
+                }
                 let face = face_of(corners, triangle.area, grid);
                 self.faces.push(face);
                 cutter.cut(corners, index, &face, self.cell, &mut pieces);
@@ -267,7 +280,7 @@ impl Field {
     }
 
     /// Joins the places from one of which one can step to the other.
-    fn link(&mut self, grid: &Grid) {
+    fn link(&mut self, grid: &Grid, triangles: &[Triangle]) {
         let half = 0.5 * self.cell;
         let (climb, tall) = (grid.max_climb + SAME, grid.tall - SAME);
         for (side, across, along) in [(2usize, 1usize, 0usize), (1, self.width, 1)] {
@@ -288,20 +301,30 @@ impl Field {
                     let there = self.start[other] as usize..self.start[other + 1] as usize;
                     if here.len() == 1 && there.len() == 1 {
                         let (a, b) = (here.start, there.start);
-                        if step(&self.spots[a], &self.spots[b]).is_some() {
+                        let is_near = step(&self.spots[a], &self.spots[b]).is_some();
+                        if is_near {
                             self.spots[a].links[side] = b as u32;
                             self.spots[b].links[back] = a as u32;
                         }
-                        continue;
+                        if is_near || !grid.coarse {
+                            continue;
+                        }
                     }
                     for a in here {
                         let from = self.spots[a];
                         let mut best = (f32::MAX, NONE);
                         for b in there.clone() {
                             let to = &self.spots[b];
-                            if let Some(step) = step(&from, to)
+                            if to.links[back] != NONE {
+                                continue;
+                            }
+                            let step = step(&from, to).or_else(|| {
+                                let ends = [(column, from.y), (other, to.y)];
+                                (grid.coarse && self.climbs(ends, grid, triangles))
+                                    .then_some((from.y - to.y).abs())
+                            });
+                            if let Some(step) = step
                                 && step < best.0
-                                && to.links[back] == NONE
                             {
                                 best = (step, b as u32);
                             }
@@ -314,6 +337,56 @@ impl Field {
                 }
             }
         }
+    }
+
+    /// Whether one can walk from the middle of a column to that of the one beside it, by smaller
+    /// steps than the columns are apart: goes along the line between them.
+    fn climbs(&self, ends: [(usize, f32); 2], grid: &Grid, triangles: &[Triangle]) -> bool {
+        /// More than there are steps in two columns.
+        const STRIDES: usize = 12;
+        let [from, to] = if ends[0].1 <= ends[1].1 {
+            ends
+        } else {
+            [ends[1], ends[0]]
+        };
+        // Steeper than any stair.
+        if to.1 - from.1 > 1.6 * self.cell + grid.max_climb {
+            return false;
+        }
+        let middle = |column: usize| self.middle(column % self.width, column / self.width);
+        let (start, way) = (middle(from.0), middle(to.0) - middle(from.0));
+        let mut y = from.1;
+        for stride in 1..=STRIDES {
+            let share = stride as f32 / STRIDES as f32;
+            let at = start + way * share;
+            let column = if share < 0.5 { from.0 } else { to.0 };
+            let range = self.piece_start[column] as usize..self.piece_start[column + 1] as usize;
+            // What is here at one place, not in all of the column.
+            let heights = self.pieces[range].iter().filter_map(|piece| {
+                let face = self.faces.get(piece.face as usize)?;
+                let corners = triangles[piece.face as usize]
+                    .corners
+                    .map(|corner| Vec2::new(corner.x - self.low[0], corner.z - self.low[1]));
+                (!face.level.is_nan() && inside(&corners, at)).then(|| (face.height(at), face.area))
+            });
+            let near = |&(height, area): &(f32, u8)| {
+                area != 0 && (height - y).abs() <= grid.max_climb + SAME
+            };
+            let Some((next, _)) = heights
+                .clone()
+                .filter(near)
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+            else {
+                return false;
+            };
+            let is_free =
+                |(height, _): (f32, u8)| height <= next + SAME || height >= next + grid.tall - SAME;
+            if !heights.clone().all(is_free) {
+                return false;
+            }
+            y = next;
+        }
+        (y - to.1).abs() <= grid.max_climb + SAME
     }
 
     /// Gives the ground in a volume another area.
@@ -486,6 +559,10 @@ impl Cutter {
         if right < 0.0 || back < 0.0 || left > last_line || front > last_line {
             return;
         }
+        if left == right && front == back {
+            pieces.push(self.whole(corners, index, face, [left, front], cell));
+            return;
+        }
         // Each edge from its near end to its far one, and how it goes on per row.
         let edges = [(a, b), (b, c), (c, a)].map(|(p, q)| {
             let (p, q) = if p[2] <= q[2] { (p, q) } else { (q, p) };
@@ -594,6 +671,44 @@ impl Cutter {
             if stop <= last {
                 self.cut_columns(lines, stop, last, &row_of, pieces);
             }
+        }
+    }
+
+    /// The piece of a triangle that is over one column only, as those of fine models are.
+    fn whole(
+        &self,
+        [a, b, c]: [[f32; 3]; 3],
+        index: u32,
+        face: &Face,
+        [x, z]: [f32; 2],
+        cell: f32,
+    ) -> Piece {
+        let low = a[1].min(b[1]).min(c[1]);
+        let high = a[1].max(b[1]).max(c[1]);
+        let mut middle = f32::NAN;
+        if face.area != 0 || face.bank {
+            // From where to where it lies over the middle of the row.
+            let half = z + 0.5;
+            let mut across = NOTHING;
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                let (p, q) = if p[2] <= q[2] { (p, q) } else { (q, p) };
+                if p[2] <= half && q[2] >= half && q[2] > p[2] {
+                    let share = (half - p[2]) / (q[2] - p[2]);
+                    widen(&mut across, p[0] + (q[0] - p[0]) * share);
+                }
+            }
+            let place = x + 0.5;
+            if place >= across[0] - SPARE && place <= across[1] + SPARE {
+                let at = Vec2::new(place * cell, half * cell);
+                middle = face.height(at).clamp(low, high);
+            }
+        }
+        Piece {
+            column: (z as usize * self.width + x as usize) as u32,
+            low,
+            high,
+            middle,
+            face: index,
         }
     }
 

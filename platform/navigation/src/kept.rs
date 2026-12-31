@@ -72,6 +72,8 @@ pub(crate) fn name(
         min_slope_normal,
         max_climb,
         tall,
+        // Only surveys have it.
+        coarse: _,
     } = *grid;
     let BuildSettings {
         // These three are in the grid.
