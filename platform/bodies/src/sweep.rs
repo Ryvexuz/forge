@@ -1216,6 +1216,8 @@ impl<'a> Mover<'a> {
         }
         let there = place.at(0.0);
         let begins = self.path.at(0.0);
+        // When the step began. Contacts know nothing of a corner that came near in an earlier part.
+        let began = Path::from(&self.way.part(0)).at(0.0);
         // What stays in front of a plane before the other does not go in.
         let (face, up) = if other.count() == 3 {
             let [a, b, c] = [0, 1, 2].map(|i| there.point(other.point(i)));
@@ -1235,7 +1237,7 @@ impl<'a> Mover<'a> {
         for i in 0..self.cloud.count() {
             let corner = self.cloud.point(i as u8);
             let in_front = |p: Place| (p.point(corner) - face).dot(up) - radii;
-            if in_front(begins) <= 1.5 * slop
+            if in_front(began) <= 1.5 * slop
                 || self.ends().all(|end| in_front(end) > -self.little())
             {
                 continue;
@@ -1245,7 +1247,7 @@ impl<'a> Mover<'a> {
             let most = first.map_or(most, |hit| hit.part);
             let hit = meet(other, place, &ball, &self.path, most.into(), gap);
             let stops = |hit: &Impact| {
-                hit.part > 0.0
+                (hit.part > 0.0 || self.part > 0)
                     && !self.goes_on(hit, other, &there)
                     && !self.is_hidden(hit, other, &there)
             };

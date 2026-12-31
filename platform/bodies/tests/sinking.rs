@@ -42,3 +42,28 @@ fn cylinders_stay_on_the_ground() {
 fn balls_stay_on_the_ground() {
     nobody_sinks(3);
 }
+
+/// About one in a thousand may get deeper than four slops into broad waves. Counted for 100,000 of each it is 21
+/// boxes and 41 capsules, in Box3D 587 and 5667. There were 727 and 262 when the sweep forgot corners
+/// that came near in an earlier part of a step and did not look how deep the ends of what spins are.
+fn hardly_any_sinks(shape: usize, generations: usize, most: usize) {
+    let wave = Wave::new(false, false);
+    let all = threads::Pool::new(3).each(generations, |number| {
+        generation(&wave, shape, 32, (4 * number + shape) as u32)
+    });
+    let mut sum = Outcome::default();
+    all.iter().for_each(|one| sum.add(one));
+    println!("{sum:?}");
+    assert_eq!((sum.through, sum.awake), (0, 0), "{sum:?}");
+    assert!(sum.deep[0] <= most, "{sum:?}");
+}
+
+#[test]
+fn hardly_any_of_many_boxes_sinks_in() {
+    hardly_any_sinks(0, 5, 5);
+}
+
+#[test]
+fn hardly_any_of_many_capsules_sinks_in() {
+    hardly_any_sinks(1, 8, 8);
+}
