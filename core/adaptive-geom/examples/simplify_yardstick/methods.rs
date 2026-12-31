@@ -1,0 +1,349 @@
+//! Everything that makes a simpler version of a model, each called as a game would call it.
+use crate::models::{Shape, V3, Vertex};
+use adaptive_geom::{Bound, Pieces, Surface};
+use meshopt::{
+    SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, simplify_with_update,
+    typed_to_bytes,
+};
+use std::collections::HashMap;
+
+/// A simpler model.
+pub struct Version {
+    pub indices: Vec<u32>,
+    /// Its vertices, if they are not those of the model.
+    pub vertices: Option<Vec<Vertex>>,
+    /// How far it says it is from the model, as part of the radius.
+    pub says: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    /// `Surface::coarser` for each material by itself, as the renderer asks for it up to 30,000 triangles.
+    Versions,
+    /// `Surface::pieces` for each material, as the renderer asks for it above that.
+    Pieces,
+    /// meshoptimizer asked for a number of triangles of the whole model, as its own tools do.
+    Whole,
+    /// The same, and it may move the vertices that are left.
+    Moved,
+}
+
+impl Method {
+    pub const ALL: [Self; 4] = [Self::Versions, Self::Pieces, Self::Whole, Self::Moved];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Versions => "meshopt, versions",
+            Self::Pieces => "meshopt, pieces",
+            Self::Whole => "meshopt, whole",
+            Self::Moved => "meshopt, moved",
+        }
+    }
+
+    /// The renderer cuts only large models that do not bend, and makes no list of versions of the largest that is not
+    /// from the one before.
+    pub fn suits(self, shape: &Shape) -> bool {
+        let triangles = shape.indices.len() / 3;
+        match self {
+            Self::Versions => triangles <= 200_000,
+            Self::Pieces => triangles >= 30_000 && shape.pose.is_empty(),
+            Self::Whole | Self::Moved => true,
+        }
+    }
+}
+
+/// One material of a model, with vertices of its own.
+pub struct Part {
+    first: u32,
+    indices: Vec<u32>,
+    positions: Vec<V3>,
+    normals: Vec<V3>,
+    uvs: Vec<[f32; 2]>,
+    more: Vec<f32>,
+    held: Vec<bool>,
+    /// Half of the longest side of the box around it.
+    reach: f32,
+}
+
+impl Part {
+    fn surface<'a>(&'a self, indices: &'a [u32]) -> Surface<'a> {
+        Surface {
+            indices,
+            positions: &self.positions,
+            normals: &self.normals,
+            uvs: &self.uvs,
+            more: &self.more,
+            held: &self.held,
+        }
+    }
+}
+
+/// What the renderer gives for the joints of a vertex, see `moves` in `gpu::scene::levels`.
+pub fn moves(v: &Vertex) -> [f32; 4] {
+    std::array::from_fn(|k| {
+        let all = v.joints.iter().zip(v.weights);
+        all.map(|(joint, weight)| {
+            let mixed = ((usize::from(*joint) * 7 + k + 1) as u32).wrapping_mul(0x9e37_79b9);
+            let even = (mixed ^ mixed >> 15).count_ones().is_multiple_of(2);
+            if even { weight } else { -weight }
+        })
+        .sum::<f32>()
+            * 0.1
+    })
+}
+
+fn parts(shape: &Shape) -> Vec<Part> {
+    let bits = |v: &Vertex| v.at.map(|c| (c + 0.0).to_bits());
+    let mut seen: HashMap<[u32; 3], (u32, bool)> = HashMap::with_capacity(shape.vertices.len());
+    for v in &shape.vertices {
+        let known = seen.entry(bits(v)).or_insert((v.part, false));
+        known.1 |= known.0 != v.part;
+    }
+    let count = shape.looks.len() as u32;
+    let mut out = Vec::new();
+    for part in 0..count {
+        let first = shape.vertices.partition_point(|v| v.part < part);
+        // Those that damage added come last, whatever their part is.
+        let of: Vec<&Vertex> = if count == 1 {
+            shape.vertices.iter().collect()
+        } else {
+            shape.vertices[first..]
+                .iter()
+                .take_while(|v| v.part == part)
+                .collect()
+        };
+        let own = shape.indices.as_chunks::<3>().0.iter();
+        let own = own.filter(|t| shape.vertices[t[0] as usize].part == part);
+        let side = |k: usize| {
+            let along = of.iter().map(|v| v.at[k]);
+            let (lo, hi) = along.fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+            hi - lo
+        };
+        let bends = !shape.pose.is_empty();
+        out.push(Part {
+            first: first as u32,
+            indices: own.flatten().map(|i| i - first as u32).collect(),
+            positions: of.iter().map(|v| v.at).collect(),
+            normals: of.iter().map(|v| v.normal).collect(),
+            uvs: of.iter().map(|v| v.uv).collect(),
+            more: if bends {
+                of.iter().flat_map(|v| moves(v)).collect()
+            } else {
+                Vec::new()
+            },
+            held: if count > 1 {
+                of.iter().map(|v| seen[&bits(v)].1).collect()
+            } else {
+                Vec::new()
+            },
+            reach: 0.5 * (0..3).map(side).fold(0.0, f32::max),
+        });
+    }
+    out
+}
+
+/// What is ready to give a version with any number of triangles.
+pub enum Maker<'a> {
+    Versions(Vec<Part>),
+    Pieces(Vec<Part>, Vec<Pieces>),
+    Whole(&'a Shape, bool),
+}
+
+impl<'a> Maker<'a> {
+    pub fn new(method: Method, shape: &'a Shape) -> Self {
+        match method {
+            Method::Versions => Self::Versions(parts(shape)),
+            Method::Pieces => {
+                let parts = parts(shape);
+                let made = parts
+                    .iter()
+                    .map(|p| p.surface(&p.indices).pieces())
+                    .collect();
+                Self::Pieces(parts, made)
+            }
+            Method::Whole => Self::Whole(shape, false),
+            Method::Moved => Self::Whole(shape, true),
+        }
+    }
+
+    /// The best that has no more triangles than that. Those that are asked how far they may stray give up where the
+    /// renderer does, and then have more.
+    pub fn version(&self, triangles: usize) -> Version {
+        let of = |error: f32| -> Vec<u32> {
+            match self {
+                Self::Versions(parts) => with(parts, error, |i, error| {
+                    parts[i].surface(&parts[i].indices).coarser(error)
+                }),
+                Self::Pieces(parts, made) => {
+                    with(parts, error, |i, error| standing(&made[i], error))
+                }
+                Self::Whole(..) => Vec::new(),
+            }
+        };
+        if let Self::Whole(shape, moved) = self {
+            return whole(shape, *moved, triangles);
+        }
+        // How far it may stray is what these are asked for, so the number of triangles has to be found.
+        let (mut low, mut high) = (1e-6_f32, 0.128_f32);
+        let mut best = (of(high), high);
+        for _ in 0..13 {
+            let middle = (low * high).sqrt();
+            let made = of(middle);
+            if made.len() <= triangles * 3 {
+                (best, high) = ((made, middle), middle);
+            } else {
+                low = middle;
+            }
+        }
+        Version {
+            indices: best.0,
+            vertices: None,
+            says: best.1,
+        }
+    }
+}
+
+/// All parts of a model. As in the renderer, none may lose more than three tenths of its surface unless all of it is
+/// smaller than what may stray.
+fn with(parts: &[Part], error: f32, of: impl Fn(usize, f32) -> Vec<u32>) -> Vec<u32> {
+    let mut out = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let mut own = error;
+        let mut made = of(i, own);
+        while own > 1e-6 && part.reach >= own && part.surface(&part.indices).left(&made) < 0.7 {
+            own *= 0.6;
+            made = of(i, own);
+        }
+        out.extend(made.iter().map(|i| i + part.first));
+    }
+    out
+}
+
+fn standing(pieces: &Pieces, error: f32) -> Vec<u32> {
+    let own = pieces
+        .all
+        .iter()
+        .filter(|p| p.stands(|b: &Bound| b.error <= error));
+    let range = |first: u32, count: u32| first as usize..(first + count) as usize;
+    own.flat_map(|p| &pieces.indices[range(p.first, p.count)])
+        .copied()
+        .collect()
+}
+
+/// With the weights that meshoptimizer's own programs have for normals, and pictures and joints as the renderer weighs
+/// them.
+fn whole(shape: &Shape, moved: bool, triangles: usize) -> Version {
+    let bends = !shape.pose.is_empty();
+    let width = if bends { 9 } else { 5 };
+    let extent = 2.0;
+    let length = lengths(shape);
+    let mut attributes: Vec<f32> = Vec::with_capacity(shape.vertices.len() * width);
+    for v in &shape.vertices {
+        attributes.extend(v.normal);
+        attributes.extend(v.uv.map(|c| c * length[v.part as usize] / extent));
+        if bends {
+            attributes.extend(moves(v).map(|m| m / extent));
+        }
+    }
+    let mut weights = vec![0.5; 3];
+    weights.resize(width, 1.0);
+    let options =
+        SimplifyOptions::ErrorAbsolute | SimplifyOptions::Permissive | SimplifyOptions::Prune;
+    let mut positions: Vec<V3> = shape.vertices.iter().map(|v| v.at).collect();
+    let mut says = 0.0;
+    if !moved {
+        let indices = simplify_with_attributes_and_locks(
+            &shape.indices,
+            &VertexDataAdapter::new(typed_to_bytes(&positions), 12, 0)
+                .expect("one after the other"),
+            &attributes,
+            &weights,
+            width * 4,
+            &vec![false; positions.len()],
+            triangles * 3,
+            f32::MAX,
+            options,
+            Some(&mut says),
+        );
+        return Version {
+            indices,
+            vertices: None,
+            says,
+        };
+    }
+    let mut indices = shape.indices.clone();
+    let count = simplify_with_update(
+        &mut indices,
+        &mut positions,
+        &mut attributes,
+        &weights,
+        width * 4,
+        None,
+        triangles * 3,
+        f32::MAX,
+        options,
+        Some(&mut says),
+    );
+    indices.truncate(count);
+    let vertices = (shape
+        .vertices
+        .iter()
+        .zip(&positions)
+        .zip(attributes.chunks(width)))
+    .map(|((v, at), more)| {
+        let long = length[v.part as usize] / extent;
+        Vertex {
+            at: *at,
+            normal: crate::models::unit([more[0], more[1], more[2]]),
+            uv: if long > 0.0 {
+                [more[3] / long, more[4] / long]
+            } else {
+                v.uv
+            },
+            ..*v
+        }
+    })
+    .collect();
+    Version {
+        indices,
+        vertices: Some(vertices),
+        says,
+    }
+}
+
+/// How long one unit of the pictures is on each material.
+pub fn lengths(shape: &Shape) -> Vec<f32> {
+    use crate::models::{cross, dot, sub};
+    let mut areas = vec![(0.0_f64, 0.0_f64); shape.looks.len()];
+    for t in shape.indices.as_chunks::<3>().0 {
+        let [a, b, c] = t.map(|i| &shape.vertices[i as usize]);
+        let across = cross(sub(b.at, a.at), sub(c.at, a.at));
+        let painted =
+            (b.uv[0] - a.uv[0]) * (c.uv[1] - a.uv[1]) - (b.uv[1] - a.uv[1]) * (c.uv[0] - a.uv[0]);
+        let to = &mut areas[a.part as usize];
+        to.0 += f64::from(dot(across, across).sqrt());
+        to.1 += f64::from(painted.abs());
+    }
+    let length = |(area, painted): &(f64, f64)| {
+        if *painted > 0.0 {
+            (area / painted).sqrt() as f32
+        } else {
+            0.0
+        }
+    };
+    areas.iter().map(length).collect()
+}
+
+/// The nine versions that the renderer makes, each from the model itself. How many indices they have in all.
+pub fn nine(parts: &[Part]) -> usize {
+    let strays = [
+        0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
+    ];
+    let of = |error: f32| {
+        let own = parts
+            .iter()
+            .map(|p| p.surface(&p.indices).coarser(error).len());
+        own.sum::<usize>()
+    };
+    strays.map(of).iter().sum()
+}

@@ -10,6 +10,7 @@ meshopt = { workspace = true }
 threads = { path = "../threads" }
 
 [dev-dependencies]
+image = { workspace = true }
 scene = { path = "../scene", default-features = false }
 
 [lints]
