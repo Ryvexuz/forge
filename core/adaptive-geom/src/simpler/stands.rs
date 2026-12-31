@@ -125,8 +125,7 @@ pub(crate) fn stands(positions: &[V3], places: &[u32], indices: &[u32]) -> (Vec<
         .chain([triangles.len() as u32]);
     let ranges: Vec<(u32, u32)> = starts.iter().copied().zip(ends).collect();
     let of = |(first, end): (u32, u32)| &sorted[first as usize..end as usize];
-    let (low, over) =
-        crate::cut::frame(triangles.iter().flatten().map(|a| positions[*a as usize]));
+    let (low, over) = crate::cut::frame(triangles.iter().flatten().map(|a| positions[*a as usize]));
     let small = over[0];
     // How far across, whether it is as flat as a leaf and has as few triangles, and how thick.
     let known = threads::each(ranges.len(), |i| {
