@@ -218,9 +218,9 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
     if contact.manifolds().is_empty() {
         return;
     }
-    let turns = [0, 1].map(|i| {
+    let back = [0, 1].map(|i| {
         let turn = bodies[i].pose.turn * contact.turns[i].conjugate();
-        takes(bodies[i], contact.turns[i], turn)
+        takes(bodies[i], contact.turns[i], turn).conjugate()
     });
     let centres = bodies[1].centre - bodies[0].centre;
     for manifold in contact.manifolds_mut() {
@@ -230,10 +230,11 @@ fn follow(contact: &mut Contact, bodies: [&Body; 2]) {
             bases,
             ..
         } = *manifold;
+        // Turning the normal back once is as good as turning every point on.
+        let [one, two] = back.map(|back| back.rotate_vec(normal));
+        let (common, other) = (centres.dot(normal) + between.dot(two), two - one);
         for (p, base) in manifold.points_mut().iter_mut().zip(bases) {
-            let b = p.a + between;
-            let apart = centres + (turns[1].mul_vec3(b) - turns[0].mul_vec3(p.a));
-            p.gap = base + apart.dot(normal);
+            p.gap = base + (common + p.a.dot(other));
         }
     }
 }
@@ -259,14 +260,14 @@ fn speed(bodies: [&Body; 2]) -> f32 {
 
 /// What `turn` does to the places where a body touches that was turned like `was` before. What is round
 /// touches right below its axle however it turns about that, so for it only what turns the axle counts.
-fn takes(body: &Body, was: Quat, turn: Quat) -> Mat3 {
+fn takes(body: &Body, was: Quat, turn: Quat) -> Quat {
     match (body.kind, body.axle) {
-        (Kind::Static, _) | (_, Axle::Ball) => Mat3::IDENTITY,
+        (Kind::Static, _) | (_, Axle::Ball) => Quat::IDENTITY,
         (_, Axle::Round(_)) => {
             let axle = was.rotate_vec(body.axle.way().unwrap_or(Vec3::Y));
-            quat_between(axle, turn.rotate_vec(axle)).to_mat3()
+            quat_between(axle, turn.rotate_vec(axle))
         }
-        _ => turn.to_mat3(),
+        _ => turn,
     }
 }
 
@@ -310,7 +311,7 @@ impl Soon {
         Self {
             poses,
             centres,
-            turns: [0, 1].map(|i| takes(bodies[i], bodies[i].pose.turn, turns[i])),
+            turns: [0, 1].map(|i| takes(bodies[i], bodies[i].pose.turn, turns[i]).to_mat3()),
             apart,
         }
     }
