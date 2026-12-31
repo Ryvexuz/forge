@@ -26,6 +26,8 @@ pub mod flag {
     pub const RESTED: u32 = 1 << 9;
     /// One of the shapes rocks, see [`crate::shape::Shape::rocks`]. Only right with [`KNOWN`].
     pub const ROCKS: u32 = 1 << 10;
+    /// Its points are those of a little later, see `Soon` in [`crate::refresh`].
+    pub const AHEAD: u32 = 1 << 11;
 }
 
 /// Contacts are many and lie scattered, so what is needed together shares lines of the cache: the

@@ -714,7 +714,8 @@ fn round_off(a: &Shape, b: &Shape, b_in_a: &Pose, looks: [Look; 2], out: &mut Lo
                 ..first
             };
             out.points[1] = LocalPoint { feature: 2, ..last };
-            out.count = if high - low > SLOP { 2 } else { 1 };
+            let short = SLOP.min(0.5 * round.half_height);
+            out.count = if high - low > short { 2 } else { 1 };
             continue;
         }
         for point in &mut out.points[..count] {

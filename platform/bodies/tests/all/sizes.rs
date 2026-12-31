@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::common::*;
 use bodies::joint::{Ball, Fixed, Free, Hinge, JointKind, Slider, SwingTwist};
 use bodies::math::{Pose, Quat, Vec3, quat_from_axis_angle};
+use bodies::round::Round;
 use bodies::shape::Shape;
 use bodies::surface::{Height, Mesh};
 use bodies::tuning::SURFACE_REST;
@@ -292,6 +293,47 @@ fn heaps_of_dice_rest_on_what_they_fall_on() {
             }
         }
     }
+}
+
+/// What rolls on over several corners in a step, or is no longer than what two points used to have to be apart.
+#[test]
+fn grains_of_any_shape_lie_on_what_they_fall_on() {
+    let mut dice = Dice(3);
+    let round: Vec<Vec3> = (0..300).map(|_| dice.way() * 0.5).collect();
+    let mut awake = 0;
+    for size in [0.003, 0.005, 0.007, 0.01] {
+        let corners: Vec<Vec3> = round.iter().map(|&p| p * size).collect();
+        let cone = Round::cone(0.4 * size, 0.5 * size, Pose::IDENTITY).unwrap();
+        let shapes = [
+            ("stone", Shape::hull(&corners).unwrap()),
+            ("cone", Shape::Round(Arc::new(cone))),
+            ("capsule", capsule(0.5 * size, 0.2 * size)),
+        ];
+        for (name, shape) in &shapes {
+            for (kind, start) in (0..3).flat_map(|kind| (0..6).map(move |start| (kind, start))) {
+                let mut dice = Dice(start);
+                let mut world = world();
+                table(&mut world, kind);
+                let place = v(0.01 * dice.side(), (2.1 + 0.9 * dice.side()) * size, 0.0);
+                let spin = v(3.0 * dice.side(), 3.0 * dice.side(), 3.0 * dice.side());
+                let thrown = NewBody {
+                    spin,
+                    ..dynamic(Pose::new(place, dice.turn()))
+                };
+                let (body, _) = add(&mut world, &thrown, shape.clone());
+                steps(&mut world, 360);
+                let pose = world.body(body).unwrap().pose;
+                let low = shape.bounds_in(&pose).min.y / size;
+                assert!(
+                    low > -0.25,
+                    "{name} of {size} m, table {kind}, start {start}: {low}"
+                );
+                awake += usize::from(world.awake().next().is_some());
+            }
+        }
+    }
+    // A capsule may still be rolling.
+    assert!(awake <= 15, "{awake} of 216 do not rest");
 }
 
 /// Masses, tables and starts.

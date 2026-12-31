@@ -373,10 +373,12 @@ impl Line {
         if leans < 0.2 {
             return;
         }
+        let long = (self.ends[1] - self.ends[0]).length_sq();
         for (i, (end, height)) in self.ends.into_iter().zip(self.heights).enumerate() {
             let far = height / leans;
             let gap = far - radius;
-            let new = known.is_none_or(|at| (end - at).length_sq() > SLOP * SLOP);
+            let new =
+                known.is_none_or(|at| (end - at).length_sq() > (SLOP * SLOP).min(0.25 * long));
             if !new || height < 0.0 {
                 continue;
             }

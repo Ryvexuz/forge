@@ -48,7 +48,9 @@ pub fn collide(
 ) {
     out.clear();
     seen.materials.clear();
+    let size = convex.bounds().max - convex.bounds().min;
     MEMORY.with_borrow_mut(|memory| {
+        memory.same = SAME.min(SAME_PART * size.x.max(size.y).max(size.z));
         if let Surface::Height(ground) = surface
             && touches_cells(ground, convex, pose, seen, memory)
         {
@@ -134,6 +136,8 @@ struct Memory {
     touches: Vec<Found>,
     planes: Vec<OnePlane>,
     flat: Vec<Flat>,
+    /// See [`SAME`].
+    same: f32,
 }
 
 /// A triangle whose box meets that of the shape.
@@ -305,6 +309,7 @@ fn touches_cells_wide<W: Wide>(
         caches,
         triangles,
         work,
+        same,
         ..
     } = memory;
     let mut tell =
@@ -353,7 +358,7 @@ fn touches_cells_wide<W: Wide>(
         }
         Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => {}
     }
-    drop_doubles(spots, touches);
+    drop_doubles(spots, touches, *same);
     match convex {
         Shape::Hull(hull) => drop_what_lies_lower(&**hull, spots, touches),
         Shape::Large(hull) => drop_what_lies_lower(&**hull, spots, touches),
@@ -413,7 +418,7 @@ fn touches_wide<W: Wide>(
             .touches
             .push(Found::new(&t, &touch, first, spots.len()));
     }
-    drop_doubles(&memory.spots, &mut memory.touches);
+    drop_doubles(&memory.spots, &mut memory.touches, memory.same);
     match convex {
         Shape::Hull(hull) => drop_what_lies_lower(&**hull, &memory.spots, &mut memory.touches),
         Shape::Large(hull) => drop_what_lies_lower(&**hull, &memory.spots, &mut memory.touches),
@@ -707,12 +712,12 @@ fn in_reach<W: Wide>(
 /// All triangles around a corner, and both at an edge, say the same if something touches it from the
 /// front of all. One of them is enough. What only one of them says stays: ends of a capsule come after
 /// the place that all have.
-fn drop_doubles(spots: &[Spot], touches: &mut Vec<Found>) {
+fn drop_doubles(spots: &[Spot], touches: &mut Vec<Found>, same: f32) {
     let mut kept = 0;
     for i in 0..touches.len() {
         let mut one = touches[i];
         let of = |f: &Found| &spots[f.first..][..f.count];
-        let near = |a: &Spot, b: &Spot| (a.at - b.at).length_sq() < SAME * SAME;
+        let near = |a: &Spot, b: &Spot| (a.at - b.at).length_sq() < same * same;
         let has = |f: &Found, a: &Spot| of(f).iter().any(|b| near(a, b));
         let mut double = false;
         for other in touches[..kept].iter().filter(|_| one.shared) {
@@ -760,6 +765,7 @@ fn join(
         planes,
         spots,
         flat,
+        same,
         ..
     } = memory;
     sort_out(touches, spots, planes, ONE_PLANE);
@@ -784,7 +790,7 @@ fn join(
                 });
             }
         }
-        reduce(flat);
+        reduce(flat, *same);
         let mut manifold = LocalManifold {
             normal: pose.way(plane.normal),
             count: flat.len(),
@@ -909,6 +915,8 @@ const MANY: usize = 12;
 /// Lengths and gaps that differ by less than this are the same, and then the lower or the earlier
 /// one counts, so that the choice stays the same from step to step.
 const SAME: f32 = 0.25 * SLOP;
+/// The same as a part of the size of the shape, whichever is less: grains lie on facets that are no larger.
+const SAME_PART: f32 = 0.02;
 /// The points that are kept may be higher than the deepest by this much, a tenth of a millimetre: on what
 /// lies flat numbers are off by less, and there the same points should stay.
 const HIGHER: f32 = 0.02 * SLOP;
@@ -921,16 +929,16 @@ fn better(score: f32, gap: f32, best: (f32, f32), same: f32) -> bool {
 
 /// Keeps the up to [`POINTS`] points that hold best: the two farthest from each other, the one
 /// farthest from the line between them, and the one farthest outside of these three.
-fn reduce(points: &mut Vec<Flat>) {
+fn reduce(points: &mut Vec<Flat>, same: f32) {
     let deepest = points.iter().copied();
     let deepest = deepest.reduce(|a, b| if b.spot.gap < a.spot.gap { b } else { a });
     if points.len() > MANY {
-        drop_inner(points);
+        drop_inner(points, same);
     }
-    let count = most_useful(points);
+    let count = most_useful(points, same);
     points.truncate(count);
     if let Some(deepest) = deepest {
-        keep_deepest(points, deepest);
+        keep_deepest(points, deepest, same);
     }
     // Corners of the shape itself keep their place in the list while it slides from one triangle to
     // the next.
@@ -969,14 +977,14 @@ fn best(
 const FEW: usize = 64;
 
 /// Moves the points that hold best to the front and says how many.
-fn most_useful(points: &mut [Flat]) -> usize {
+fn most_useful(points: &mut [Flat], same: f32) -> usize {
     let count = points.len();
     if count < 2 {
         return count;
     }
     let square = |a: &Flat, b: &Flat| (a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y);
     let area = |a: &Flat, b: &Flat, p: &Flat| (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-    let same = SAME * SAME;
+    let same = same * same;
     let mut pair = [0; 2];
     let most = if count <= FEW {
         let mut most = 0.0;
@@ -1042,7 +1050,7 @@ fn most_useful(points: &mut [Flat]) -> usize {
 }
 
 /// Takes out what lies within the eight points that are farthest in eight directions.
-fn drop_inner(points: &mut Vec<Flat>) {
+fn drop_inner(points: &mut Vec<Flat>, same: f32) {
     let along = |p: &Flat| {
         let (x, y) = (p.x, p.y);
         [x, x + y, y, y - x, -x, -x - y, -y, x - y]
@@ -1074,14 +1082,14 @@ fn drop_inner(points: &mut Vec<Flat>) {
         for k in 0..8 {
             out[k] = nx[k] * p.x + ny[k] * p.y - side[k];
         }
-        out.iter().fold(f32::MIN, |m, &o| m.max(o)) >= -SAME
+        out.iter().fold(f32::MIN, |m, &o| m.max(o)) >= -same
             || far.iter().any(|&(_, i)| Some(i) == place)
     });
 }
 
 /// If all points that were kept are above the deepest one, it joins them, or takes the place of the one that
 /// is missed least. Without it a body would sink in by as much as the others are higher.
-fn keep_deepest(points: &mut Vec<Flat>, deepest: Flat) {
+fn keep_deepest(points: &mut Vec<Flat>, deepest: Flat, same: f32) {
     let least = points.iter().fold(f32::MAX, |m, p| m.min(p.spot.gap));
     if deepest.spot.gap >= least - HIGHER {
         return;
@@ -1108,8 +1116,8 @@ fn keep_deepest(points: &mut Vec<Flat>, deepest: Flat) {
         let area = area(points);
         points[i] = old;
         // Of those that are missed as little the highest goes, whatever their order.
-        let as_well = area >= most - SAME * SAME && old.spot.gap > points[place].spot.gap;
-        if area > most + SAME * SAME || as_well {
+        let as_well = area >= most - same * same && old.spot.gap > points[place].spot.gap;
+        if area > most + same * same || as_well {
             (place, most) = (i, area);
         }
     }
@@ -1134,7 +1142,7 @@ mod tests {
             Flat { x, y, spot }
         };
         let mut points = (0..count).map(flat).collect();
-        reduce(&mut points);
+        reduce(&mut points, SAME);
         points
     }
 

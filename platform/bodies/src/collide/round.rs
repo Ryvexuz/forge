@@ -76,7 +76,7 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
             let lengths = ways.map(Vec3::length);
             let least = 0.01 * SLOP;
             if lengths.iter().all(|&l| l <= most && l > least)
-                && (ends[1] - ends[0]).length_sq() > SLOP * SLOP
+                && (ends[1] - ends[0]).length_sq() > too_short(b).min(too_short([a.a, a.b]))
                 && let Some(normal) =
                     (ways[0] * (1.0 / lengths[0]) + ways[1] * (1.0 / lengths[1])).try_normalize(0.1)
             {
@@ -104,6 +104,12 @@ pub fn capsules(a: &Capsule, b: [Vec3; 2], radius_b: f32, out: &mut LocalManifol
         }
     }
     balls(on_a, a.radius, on_b, radius_b, out);
+}
+
+/// Two points on a capsule that are nearer to each other than this, squared, hold no better than one. A short
+/// capsule has to stand on both of its ends all the same.
+fn too_short(ends: [Vec3; 2]) -> f32 {
+    (0.25 * (ends[1] - ends[0]).length_sq()).min(SLOP * SLOP)
 }
 
 /// Cuts off what of a segment is where `outside` is above zero; false if nothing is left. An end
@@ -502,7 +508,7 @@ pub fn lying(
     }
     // Standing on one end, the other is of no use before the points are found anew.
     if gaps[0].max(gaps[1]) > SPECULATIVE + RECYCLE_DISTANCE
-        || (cut[1] - cut[0]).length_sq() < SLOP * SLOP
+        || (cut[1] - cut[0]).length_sq() < too_short(ends)
     {
         return false;
     }
