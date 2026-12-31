@@ -60,14 +60,15 @@ impl Convex for Cuboid {
 pub(crate) struct Points(Vec<[[f64; 4]; 3]>);
 
 impl Points {
-    /// `None` without any.
-    pub fn new(points: &[Vec3]) -> Option<Self> {
+    /// Each multiplied by `scale`. `None` without any.
+    pub fn new(points: &[Vec3], scale: f64) -> Option<Self> {
         let last = points.last()?;
         Some(Self(
             points
                 .chunks(4)
                 .map(|four| {
-                    let p: [Vec3; 4] = std::array::from_fn(|i| *four.get(i).unwrap_or(last));
+                    let p: [Vec3; 4] =
+                        std::array::from_fn(|i| *four.get(i).unwrap_or(last) * scale);
                     [p.map(|p| p.x), p.map(|p| p.y), p.map(|p| p.z)]
                 })
                 .collect(),
@@ -298,8 +299,23 @@ pub(crate) fn meet(a: &impl Convex, b: &impl Convex, reach: f64) -> Option<Meeti
         }
         closest = now;
     }
-    let gap = closest.length();
-    let normal = closest * (-1.0 / gap);
+    let mut gap = closest.length();
+    let mut normal = closest * (-1.0 / gap);
+    if simplex.count == 3 {
+        // The face knows its direction better than a small gap between large numbers does.
+        let [p, q, r] = [0, 1, 2].map(|i| simplex.corners[i].between);
+        let (u, v) = (q - p, r - p);
+        let across = u.cross(v);
+        if across.length() > 1e-6 * u.length() * v.length() {
+            let across = across.normalized();
+            normal = if across.dot(closest) > 0.0 {
+                -across
+            } else {
+                across
+            };
+            gap = -p.dot(normal);
+        }
+    }
     (gap <= reach).then(|| Meeting {
         gap,
         on_a: simplex.sum(|c| c.a),

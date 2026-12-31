@@ -12,7 +12,7 @@ use crate::spatial::{
     ContactHit, MeshSpatialBackend, PointProjectionHit, RayCulling, RayIntersectionHit,
     SpatialBackendKind, SpatialQueryError,
 };
-use crate::tree::{Feature, Nearest, Sides, Tree};
+use crate::tree::{Feature, Nearest, Sides, Tree, power_below};
 use crate::vec3::Vec3;
 use std::sync::Arc;
 
@@ -94,8 +94,8 @@ fn angle(y: f64, x: f64) -> f64 {
 }
 
 impl Around {
-    fn new(vertices: &[Vec3], indices: &[[u32; 3]]) -> Self {
-        let mut starts = vec![0_u32; vertices.len() + 1];
+    fn new(indices: &[[u32; 3]], count: usize, corners: impl Fn(u32) -> [Vec3; 3]) -> Self {
+        let mut starts = vec![0_u32; count + 1];
         for &corner in indices.iter().flatten() {
             starts[corner as usize + 1] += 1;
         }
@@ -104,14 +104,14 @@ impl Around {
         }
         let mut free = starts.clone();
         let mut triangles = vec![0_u32; indices.len() * 3];
-        let mut normals = vec![Vec3::default(); vertices.len()];
-        for (id, corners) in indices.iter().enumerate() {
-            for &corner in corners {
+        let mut normals = vec![Vec3::default(); count];
+        for (id, places) in indices.iter().enumerate() {
+            for &corner in places {
                 let place = &mut free[corner as usize];
                 triangles[*place as usize] = id as u32;
                 *place += 1;
             }
-            let p = corners.map(|i| vertices[i as usize]);
+            let p = corners(id as u32);
             let n = (p[1] - p[0]).cross(p[2] - p[0]);
             let area = n.length();
             if !(area.is_finite() && area > 0.0) {
@@ -120,7 +120,7 @@ impl Around {
             let n = n * (1.0 / area);
             for k in 0..3 {
                 let (u, v) = (p[(k + 1) % 3] - p[k], p[(k + 2) % 3] - p[k]);
-                let sum = &mut normals[corners[k] as usize];
+                let sum = &mut normals[places[k] as usize];
                 // Twice the area is the length of all three cross products.
                 *sum = *sum + n * angle(area, u.dot(v));
             }
@@ -133,7 +133,12 @@ impl Around {
     }
 
     /// The sum of the normals on both sides of an edge.
-    fn edge(&self, a: u32, b: u32, vertices: &[Vec3], indices: &[[u32; 3]]) -> Vec3 {
+    fn edge(
+        &self,
+        [a, b]: [u32; 2],
+        indices: &[[u32; 3]],
+        corners: impl Fn(u32) -> [Vec3; 3],
+    ) -> Vec3 {
         let at = |i: u32| {
             let i = i as usize;
             &self.triangles[self.starts[i] as usize..self.starts[i + 1] as usize]
@@ -144,10 +149,9 @@ impl Around {
             (at(b), a)
         };
         few.iter()
-            .map(|&id| indices[id as usize])
-            .filter(|corners| corners.contains(&other))
-            .fold(Vec3::default(), |sum, corners| {
-                let [a, b, c] = corners.map(|i| vertices[i as usize]);
+            .filter(|&&id| indices[id as usize].contains(&other))
+            .fold(Vec3::default(), |sum, &id| {
+                let [a, b, c] = corners(id);
                 sum + (b - a).cross(c - a).normalized()
             })
     }
@@ -224,7 +228,11 @@ impl FoundationBvhSpatialBackend {
             return Err(SpatialQueryError::InvalidIndex);
         }
         let tree = Tree::new(indices.len(), &|i| indices[i].map(|i| vertices[i as usize]));
-        let around = oriented.then(|| Around::new(&vertices, &indices));
+        let around = oriented.then(|| {
+            let corners =
+                |id: u32| indices[id as usize].map(|i| vertices[i as usize] * tree.scale());
+            Around::new(&indices, vertices.len(), corners)
+        });
         Ok(Self {
             mesh: Arc::new(Triangles {
                 vertices,
@@ -257,8 +265,10 @@ impl FoundationBvhSpatialBackend {
         self.mesh.tree.bounds()
     }
 
+    /// In the unit of the tree, in which nothing is too large or too small to be squared.
     fn corners(&self, triangle: u32) -> [Vec3; 3] {
-        self.mesh.indices[triangle as usize].map(|i| self.mesh.vertices[i as usize])
+        let (mesh, scale) = (&*self.mesh, self.mesh.tree.scale());
+        mesh.indices[triangle as usize].map(|i| mesh.vertices[i as usize] * scale)
     }
 
     /// Which way the surface looks at the closest point; not one long. Zero without inside and outside.
@@ -267,12 +277,11 @@ impl FoundationBvhSpatialBackend {
         let corners = mesh.indices[nearest.triangle as usize];
         match (&mesh.around, nearest.feature) {
             (Some(around), Feature::Vertex(i)) => around.normals[corners[i] as usize],
-            (Some(around), Feature::Edge(i)) => around.edge(
-                corners[i],
-                corners[(i + 1) % 3],
-                &mesh.vertices,
-                &mesh.indices,
-            ),
+            (Some(around), Feature::Edge(i)) => {
+                around.edge([corners[i], corners[(i + 1) % 3]], &mesh.indices, |id| {
+                    self.corners(id)
+                })
+            }
             _ => {
                 let [a, b, c] = self.corners(nearest.triangle);
                 (b - a).cross(c - a)
@@ -287,7 +296,7 @@ impl FoundationBvhSpatialBackend {
                 && as_good_as_same(q.y, p.y)
                 && as_good_as_same(q.z, p.z);
         }
-        (p - q).dot(self.outward(nearest)) <= 0.0
+        ((p - q) * self.mesh.tree.scale()).dot(self.outward(nearest)) <= 0.0
     }
 
     fn hit(&self, p: Vec3, nearest: &Nearest) -> PointProjectionHit {
@@ -440,12 +449,10 @@ impl FoundationBvhSpatialBackend {
         if !finite(center) || !finite(half_extents) {
             return None;
         }
-        let half = half_extents;
-        let cuboid = Cuboid {
-            centre: center,
-            half,
-        };
-        self.contact(&cuboid, (center - half, center + half), prediction)
+        let scale = self.mesh.tree.scale();
+        let (centre, half) = (center * scale, half_extents * scale);
+        let around = (centre - half, centre + half);
+        self.contact(&Cuboid { centre, half }, around, prediction)
     }
 
     /// The same for what is stretched between some points.
@@ -457,10 +464,11 @@ impl FoundationBvhSpatialBackend {
         if !convex_points.iter().all(|p| finite(*p)) {
             return None;
         }
-        let points = Points::new(convex_points)?;
+        let points = Points::new(convex_points, self.mesh.tree.scale())?;
         self.contact(&points, points.bounds(), prediction)
     }
 
+    /// `shape` and the box around it are in the unit of the tree.
     fn contact(
         &self,
         shape: &impl Convex,
@@ -468,7 +476,8 @@ impl FoundationBvhSpatialBackend {
         prediction: f64,
     ) -> Option<ContactHit> {
         let mut best: Option<(u32, Meeting)> = None;
-        let limit = prediction.max(0.0).next_up();
+        let scale = self.mesh.tree.scale();
+        let limit = (prediction.max(0.0) * scale).next_up();
         self.mesh
             .tree
             .nearest_to_box(low, high, limit, |id, triangle, limit| {
@@ -492,29 +501,39 @@ impl FoundationBvhSpatialBackend {
             });
         best.map(|(id, meeting)| ContactHit {
             triangle_id: Some(id),
-            ..contact_hit(&meeting)
+            ..contact_hit(&meeting, 1.0 / scale)
         })
     }
 }
 
-fn contact_hit(meeting: &Meeting) -> ContactHit {
+fn contact_hit(meeting: &Meeting, unit: f64) -> ContactHit {
     ContactHit {
-        point_on_first: meeting.on_a,
-        point_on_second: meeting.on_b,
+        point_on_first: meeting.on_a * unit,
+        point_on_second: meeting.on_b * unit,
         normal_from_first: meeting.normal,
-        penetration_depth: -meeting.gap,
+        penetration_depth: -meeting.gap * unit,
         triangle_id: None,
     }
 }
 
-fn two_hulls(a: &[Vec3], b: &[Vec3]) -> Result<Meeting, SpatialQueryError> {
+/// The meeting of two hulls and the unit it is in, which is about as long as they are large.
+fn two_hulls(a: &[Vec3], b: &[Vec3]) -> Result<(Meeting, f64), SpatialQueryError> {
     if !a.iter().chain(b).all(|p| finite(*p)) {
         return Err(SpatialQueryError::NonFiniteCoordinate);
     }
-    let (Some(a), Some(b)) = (Points::new(a), Points::new(b)) else {
+    let largest = a.iter().chain(b).fold(0.0_f64, |most, p| {
+        most.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let unit = if largest > 0.0 {
+        power_below(largest).max(f64::MIN_POSITIVE)
+    } else {
+        1.0
+    };
+    let (Some(a), Some(b)) = (Points::new(a, 1.0 / unit), Points::new(b, 1.0 / unit)) else {
         return Err(SpatialQueryError::EmptyMesh);
     };
-    meet(&a, &b, f64::INFINITY).ok_or(SpatialQueryError::TopologyError)
+    let meeting = meet(&a, &b, f64::INFINITY).ok_or(SpatialQueryError::TopologyError)?;
+    Ok((meeting, unit))
 }
 
 /// How far what is stretched between `a` is from what is stretched between `b`, and the closest points of
@@ -523,8 +542,8 @@ pub fn gjk_distance_convex_hulls(
     a: &[Vec3],
     b: &[Vec3],
 ) -> Result<Option<(f64, Vec3, Vec3)>, SpatialQueryError> {
-    let meeting = two_hulls(a, b)?;
-    Ok((meeting.gap > 0.0).then_some((meeting.gap, meeting.on_a, meeting.on_b)))
+    let (at, unit) = two_hulls(a, b)?;
+    Ok((at.gap > 0.0).then_some((at.gap * unit, at.on_a * unit, at.on_b * unit)))
 }
 
 /// How far or how deep, where, and in which direction `b` gets away from `a` soonest.
@@ -532,7 +551,7 @@ pub fn gjk_epa_contact_convex_hulls(
     a: &[Vec3],
     b: &[Vec3],
 ) -> Result<ContactHit, SpatialQueryError> {
-    two_hulls(a, b).map(|meeting| contact_hit(&meeting))
+    two_hulls(a, b).map(|(meeting, unit)| contact_hit(&meeting, unit))
 }
 
 impl MeshSpatialBackend for FoundationBvhSpatialBackend {

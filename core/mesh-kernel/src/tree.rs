@@ -121,7 +121,7 @@ fn finite(v: Vec3) -> bool {
 }
 
 /// The largest power of two that is not above `x`.
-fn power_below(x: f64) -> f64 {
+pub(crate) fn power_below(x: f64) -> f64 {
     let bits = x.to_bits() & 0x7ff0_0000_0000_0000;
     if bits == 0 {
         f64::MIN_POSITIVE
@@ -419,7 +419,10 @@ impl Tree {
         let scale = if count == 0 || widest == 0.0 {
             1.0
         } else {
-            (0.5 / power_below(widest)).min(2.0_f64.powi(500) / power_below(largest))
+            (0.5 / power_below(widest))
+                .min(2.0_f64.powi(500) / power_below(largest))
+                // One divided by it has to fit, too.
+                .max(f64::MIN_POSITIVE)
         };
         let mut tree = Self {
             nodes: Vec::new(),
@@ -460,6 +463,11 @@ impl Tree {
         builder.node(all, 0);
         (tree.nodes, tree.leaves) = (builder.nodes, builder.leaves);
         tree
+    }
+
+    /// What coordinates are multiplied by in here: a power of two, so that the mesh is about one long.
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 
     /// The corners of the box around everything.
@@ -1021,7 +1029,8 @@ fn least_gap(apart: [f64; 3]) -> f64 {
 
 impl Tree {
     /// Goes through the triangles that may be nearer than `limit` to a shape in the box from `low` to
-    /// `high`, or deeper in it, the most promising first. `ask` gives the new limit.
+    /// `high`, or deeper in it, the most promising first. `ask` gives the new limit. All of it, triangles
+    /// too, is in the unit of [`Self::scale`].
     pub fn nearest_to_box(
         &self,
         low: Vec3,
@@ -1032,15 +1041,12 @@ impl Tree {
         if self.nodes.is_empty() {
             return;
         }
-        let back = 1.0 / self.scale;
-        let (low, high) = (low * self.scale, high * self.scale);
         let quick_low = axes(low - self.middle).map(|x| f64::from(down(x)));
         let quick_high = axes(high - self.middle).map(|x| f64::from(up(x)));
         let (low, high) = (axes(low), axes(high));
         let mut waiting = Waiting::new();
         let mut next = 0;
         loop {
-            let here = limit * self.scale;
             if next & LEAF == 0 {
                 let node = &self.nodes[next as usize];
                 let near = std::array::from_fn(|i| {
@@ -1049,7 +1055,7 @@ impl Tree {
                             .max(quick_low[k] - f64::from(node.high[k][i]))
                     })) - 1e-15
                 });
-                waiting.push_all(&near, &node.next, here);
+                waiting.push_all(&near, &node.next, limit);
             } else {
                 let four = &self.leaves[(next & !LEAF) as usize];
                 let [from, to] = four.bounds();
@@ -1057,14 +1063,14 @@ impl Tree {
                     let gap = least_gap(std::array::from_fn(|k| {
                         (from[k][i] - high[k]).max(low[k] - to[k][i])
                     }));
-                    if gap * back < limit {
-                        limit = ask(four.ids[i], four.triangle(i).map(|c| c * back), limit);
+                    if gap < limit {
+                        limit = ask(four.ids[i], four.triangle(i), limit);
                     }
                 }
             }
             next = loop {
                 match waiting.pop() {
-                    Some((near, child)) if near < limit * self.scale => break child,
+                    Some((near, child)) if near < limit => break child,
                     Some(_) => {}
                     None => return,
                 }
