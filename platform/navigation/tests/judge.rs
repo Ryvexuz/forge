@@ -9,7 +9,7 @@ mod scenes;
 
 use foundation::vec::Vec3;
 use judge::Truth;
-use navigation::{AgentShape, Geometry};
+use navigation::{AgentShape, Geometry, Method, NavMesh};
 use threads::Pool;
 
 fn v(x: f32, y: f32, z: f32) -> Vec3 {
@@ -121,7 +121,7 @@ fn the_judge_finds_the_shortest_way() {
     assert!((way / best - 1.0).abs() < 0.01, "{way} for {best}");
 }
 
-/// What a surface must reach, whatever builds it.
+/// What a surface must reach.
 struct Least {
     /// Share covered of the places with a tenth of a metre to spare.
     covered: f64,
@@ -132,43 +132,68 @@ struct Least {
     longer: f64,
 }
 
-fn hold(scene: &scenes::Scene, least: &Least) {
+/// Holds Recast's surface against the first and ours against the second.
+fn hold(mut scene: scenes::Scene, least: [Least; 2]) {
     let pool = Pool::one();
-    let mut mesh = scene.mesh_in(Pool::one());
-    assert!(mesh.rebuild().failed.is_empty());
     let sources: Vec<&Geometry> = scene.sources.iter().map(|(_, all)| &**all).collect();
     let (low, high) = scene.range;
     let truth = Truth::new(&sources, &[], scene.shape, low, high, 0.05, &pool);
+    for (method, least) in [Method::Recast, Method::Own].into_iter().zip(least) {
+        scene.settings.method = method;
+        let mut mesh = scene.mesh_in(Pool::one());
+        assert!(mesh.rebuild().failed.is_empty());
+        reaches(&truth, &mesh, (low, high), &least);
+    }
+}
+
+fn reaches(truth: &Truth, mesh: &NavMesh, (low, high): ([f32; 2], [f32; 2]), least: &Least) {
+    let pool = Pool::one();
     let share = |part: usize, all: usize| part as f64 / all.max(1) as f64;
-    let ground = judge::ground(&truth, &mesh, low, high, 4, &pool);
+    let ground = judge::ground(truth, mesh, low, high, 4, &pool);
     let covered = share(ground.roomy_covered, ground.roomy);
     let wrong = share(ground.empty + ground.too_close, ground.claims);
     assert!(
         covered >= least.covered && wrong <= least.wrong,
         "{ground:?}"
     );
-    let ways = judge::ways(&truth, &mesh, 200, 8, true, &pool);
+    let ways = judge::ways(truth, mesh, 200, 8, true, &pool);
     assert!(share(ways.found, ways.pairs) >= least.ways, "{ways:?}");
     assert!(ways.wrong == 0 && ways.longer <= least.longer, "{ways:?}");
 }
 
+const fn least([covered, wrong, ways, longer]: [f64; 4]) -> Least {
+    Least {
+        covered,
+        wrong,
+        ways,
+        longer,
+    }
+}
+
 macro_rules! places {
-    ($($test:ident: $scene:ident $covered:literal $wrong:literal $ways:literal $longer:literal;)*) => {
+    ($($test:ident: $scene:ident $recast:expr, $own:expr;)*) => {
         $(#[test]
         fn $test() {
-            let least = Least { covered: $covered, wrong: $wrong, ways: $ways, longer: $longer };
-            hold(&scenes::$scene(), &least);
+            hold(scenes::$scene(), [least($recast), least($own)]);
         })*
     };
 }
 
 places! {
-    doors_hardly_wider_than_the_walker: doors 0.97 0.001 0.70 1.05;
-    stairs_straight_and_winding: stairs 0.94 0.001 0.98 1.05;
-    ramps_at_the_limit: ramps 0.96 0.001 0.96 1.03;
-    ceilings_that_come_down: ceilings 0.96 0.001 0.96 1.03;
-    walls_without_thickness: thin_walls 0.94 0.002 1.0 1.05;
-    floors_over_each_other: storeys 0.97 0.001 0.98 1.05;
-    rough_ground: rough 0.93 0.006 0.96 1.06;
-    kerbs_holes_and_posts: holes 0.95 0.001 1.0 1.05;
+    doors_hardly_wider_than_the_walker:
+        doors [0.97, 0.001, 0.70, 1.05], [0.998, 0.0, 0.96, 1.02];
+    stairs_straight_and_winding:
+        stairs [0.94, 0.001, 0.98, 1.05], [0.998, 0.001, 1.0, 1.02];
+    ramps_at_the_limit:
+        ramps [0.96, 0.001, 0.96, 1.03], [0.998, 0.0, 1.0, 1.02];
+    ceilings_that_come_down:
+        ceilings [0.96, 0.001, 0.96, 1.03], [0.998, 0.0, 1.0, 1.02];
+    walls_without_thickness:
+        thin_walls [0.94, 0.002, 1.0, 1.05], [0.998, 0.0, 1.0, 1.02];
+    floors_over_each_other:
+        storeys [0.97, 0.001, 0.98, 1.05], [0.998, 0.0, 1.0, 1.03];
+    rough_ground:
+        rough [0.93, 0.006, 0.96, 1.06], [0.998, 0.001, 1.0, 1.02];
+    kerbs_holes_and_posts:
+        holes [0.95, 0.001, 1.0, 1.05], [0.998, 0.0, 1.0, 1.02];
 }

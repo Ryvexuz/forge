@@ -1,8 +1,8 @@
 //! Judges the walkable surfaces that this crate builds, from outside.
 //!
-//! `cargo run --release -p navigation --example yardstick -- [--time] [--levels DIR] [NAME…]`
+//! `cargo run --release -p navigation --example yardstick -- [--own] [--time] [--levels DIR] [NAME…]`
 //!
-//! Without `--time` it says how good they are, see `judge.rs`; with it how long they take. `DIR`
+//! With `--own` the surfaces are built our way, and not Recast's. Without `--time` it says how good they are, see `judge.rs`; with it how long they take. `DIR`
 //! holds levels written by `game-runtime`'s example `walk_ground`. Names choose among the places.
 
 mod ground_file;
@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use foundation::rng::Rng;
 use foundation::vec::Vec3;
-use navigation::{Filter, Geometry, NavMesh};
+use navigation::{Filter, Geometry, Method, NavMesh};
 use threads::Pool;
 
 use judge::{Ground, Truth};
@@ -23,12 +23,14 @@ use scenes::Scene;
 
 fn main() {
     let mut time = false;
+    let mut method = Method::Recast;
     let mut levels = None;
     let mut names = Vec::new();
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--time" => time = true,
+            "--own" => method = Method::Own,
             "--levels" => levels = args.next().map(PathBuf::from),
             _ => names.push(arg),
         }
@@ -45,6 +47,9 @@ fn main() {
         files.sort();
         files.retain(|file| wanted(&file.file_stem().unwrap().to_string_lossy()));
         scenes.extend(files.iter().map(|file| scenes::level(file)));
+    }
+    for scene in &mut scenes {
+        scene.settings.method = method;
     }
     if time {
         tell_times(&scenes);

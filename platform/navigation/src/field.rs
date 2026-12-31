@@ -1,0 +1,580 @@
+//! The ground over a square as columns: where in each of them feet can be, how much room there is
+//! above, and from which column one can step to which.
+//!
+//! Columns of voxels are Recast's way to walkable ground (Mikko Mononen, zlib licence). Here only
+//! the two flat directions are cut into squares. Heights stay as exact as the triangles are, and
+//! each place to stand knows the face that it is on. A step from one column to the next is
+//! therefore measured where they meet, which a slope of any steepness passes, and ceilings are
+//! not rounded.
+
+use foundation::vec::{Vec2, Vec3};
+
+use crate::build::{Grid, Triangle};
+use crate::geom::cross;
+use crate::types::Volume;
+
+pub(crate) const NONE: u32 = u32::MAX;
+/// The neighbours of a column to the side.
+pub(crate) const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
+/// Heights closer than this are the same, in metres.
+const SAME: f32 = 1.0e-3;
+/// Something that reaches less than this share of a column into it does not count as in it.
+const SPARE: f32 = 1.0e-3;
+
+/// What a triangle is to someone who walks.
+#[derive(Clone, Copy)]
+pub(crate) struct Face {
+    /// 0 if it cannot be walked on, or its area type and 1.
+    pub area: u8,
+    /// Whether it faces up but is too steep, and rises further than one steps up.
+    bank: bool,
+    /// Height at the low corner of the field, and how it rises per metre.
+    level: f32,
+    rise: [f32; 2],
+}
+
+impl Face {
+    fn height(&self, at: Vec2) -> f32 {
+        self.level + self.rise[0] * at.x + self.rise[1] * at.y
+    }
+}
+
+/// The part of a face, or of a full body, that is in one column.
+#[derive(Clone, Copy)]
+pub(crate) struct Piece {
+    column: u32,
+    pub low: f32,
+    pub high: f32,
+    /// Height of the face in the middle of the column, if it is there and faces up.
+    middle: f32,
+    /// [`NONE`] for the inside of a solid body.
+    pub face: u32,
+}
+
+/// A place to stand.
+#[derive(Clone, Copy)]
+pub(crate) struct Spot {
+    pub y: f32,
+    /// The lowest thing above.
+    pub top: f32,
+    /// How the ground rises per metre.
+    pub rise: [f32; 2],
+    /// Where one can step to from here on each side.
+    pub links: [u32; 4],
+    /// 0 where one cannot stand after all, or the area type and 1.
+    pub area: u8,
+}
+
+pub(crate) struct Field {
+    /// Columns along each side.
+    pub width: usize,
+    pub low: [f32; 2],
+    pub cell: f32,
+    /// `spots[start[column]..start[column + 1]]`, from the lowest on.
+    pub start: Vec<u32>,
+    pub spots: Vec<Spot>,
+    pub faces: Vec<Face>,
+    piece_start: Vec<u32>,
+    pieces: Vec<Piece>,
+}
+
+impl Field {
+    /// The ground over a square of `width` columns a side whose low corner is at `low`.
+    pub(crate) fn new(
+        low: [f32; 2],
+        width: usize,
+        grid: &Grid,
+        triangles: &[Triangle],
+        volumes: &[&Volume],
+    ) -> Self {
+        let mut field = Self {
+            width,
+            low,
+            cell: grid.cell,
+            start: Vec::new(),
+            spots: Vec::new(),
+            faces: Vec::with_capacity(triangles.len()),
+            piece_start: Vec::new(),
+            pieces: Vec::new(),
+        };
+        field.cut_up(grid, triangles);
+        field.find_spots(grid);
+        field.link(grid);
+        for volume in volumes.iter().filter(|volume| volume.area.is_none()) {
+            field.mark(volume, 0, grid);
+        }
+        field
+    }
+
+    pub(crate) fn column(&self, x: usize, z: usize) -> std::ops::Range<usize> {
+        let at = z * self.width + x;
+        self.start[at] as usize..self.start[at + 1] as usize
+    }
+
+    pub(crate) fn pieces(&self, x: usize, z: usize) -> &[Piece] {
+        let at = z * self.width + x;
+        &self.pieces[self.piece_start[at] as usize..self.piece_start[at + 1] as usize]
+    }
+
+    /// Middle of a column, from the low corner of the field, in metres.
+    pub(crate) fn middle(&self, x: usize, z: usize) -> Vec2 {
+        Vec2::new((x as f32 + 0.5) * self.cell, (z as f32 + 0.5) * self.cell)
+    }
+
+    /// Height of the plane of a face at a place counted from the low corner of the field.
+    pub(crate) fn height(&self, face: u32, at: Vec2) -> f32 {
+        self.faces[face as usize].height(at)
+    }
+
+    /// Outline of a volume, from the low corner of the field.
+    pub(crate) fn outline(&self, volume: &Volume) -> Vec<Vec2> {
+        let corners = volume.outline.iter();
+        corners
+            .map(|at| Vec2::new(at[0] - self.low[0], at[1] - self.low[1]))
+            .collect()
+    }
+
+    /// Cuts every triangle into its parts over each column.
+    fn cut_up(&mut self, grid: &Grid, triangles: &[Triangle]) {
+        let mut pieces = Vec::with_capacity(self.width * self.width * 2);
+        let mut cutter = Cutter::new(self.width);
+        for body in triangles.chunk_by(|a, b| a.solid == b.solid) {
+            let begun = pieces.len();
+            for triangle in body {
+                let index = self.faces.len() as u32;
+                let corners = triangle
+                    .corners
+                    .map(|at| Vec3::new(at.x - self.low[0], at.y, at.z - self.low[1]));
+                let face = face_of(corners, triangle.area, grid);
+                self.faces.push(face);
+                cutter.cut(corners, index, &face, self.cell, &mut pieces);
+            }
+            // The faces of a solid body leave its inside open, where the ground that it stands
+            // on would stay. Each column is full from its lowest face to its highest.
+            if body[0].solid != 0 {
+                cutter.fill(begun, &mut pieces);
+            }
+        }
+        // By column.
+        let columns = self.width * self.width;
+        let mut start = vec![0u32; columns + 1];
+        for piece in &pieces {
+            start[piece.column as usize + 1] += 1;
+        }
+        for column in 0..columns {
+            start[column + 1] += start[column];
+        }
+        let empty = Piece {
+            column: 0,
+            low: 0.0,
+            high: 0.0,
+            middle: 0.0,
+            face: NONE,
+        };
+        let mut sorted = vec![empty; pieces.len()];
+        let mut next = start.clone();
+        for piece in pieces {
+            let at = &mut next[piece.column as usize];
+            sorted[*at as usize] = piece;
+            *at += 1;
+        }
+        self.pieces = sorted;
+        self.piece_start = start;
+    }
+
+    /// Finds where in each column one can stand.
+    fn find_spots(&mut self, grid: &Grid) {
+        let columns = self.width * self.width;
+        self.start.reserve(columns + 1);
+        self.spots.reserve(columns + columns / 4);
+        self.start.push(0);
+        for column in 0..columns {
+            let range = self.piece_start[column] as usize..self.piece_start[column + 1] as usize;
+            let pieces = &mut self.pieces[range];
+            if pieces.len() > 1 {
+                pieces.sort_unstable_by(|a, b| {
+                    let order = a.low.total_cmp(&b.low).then(a.high.total_cmp(&b.high));
+                    order.then(a.face.cmp(&b.face))
+                });
+            }
+            let middle = Vec2::new(
+                ((column % self.width) as f32 + 0.5) * self.cell,
+                ((column / self.width) as f32 + 0.5) * self.cell,
+            );
+            // The ground just below, if one could stand on it but for what lies on it.
+            let mut below: Option<(f32, u32)> = None;
+            let mut first = 0;
+            while first < pieces.len() {
+                // All that touches or overlaps is one body.
+                let mut high = pieces[first].high;
+                let mut end = first + 1;
+                while end < pieces.len() && pieces[end].low <= high + SAME {
+                    high = high.max(pieces[end].high);
+                    end += 1;
+                }
+                let top = pieces.get(end).map_or(f32::MAX, |piece| piece.low);
+                let on = stand(&pieces[first..end], high, &self.faces, middle, grid);
+                // What is hardly higher than the ground below is stepped over.
+                let over = below.filter(|_| on.is_none());
+                let over = over.filter(|&(y, _)| high - y <= grid.max_climb + SAME);
+                below = on;
+                if let Some((y, face)) = on.or(over) {
+                    let face = &self.faces[face as usize];
+                    // On top of what is stepped over it is as good as flat.
+                    let (y, rise) = if on.is_some() {
+                        (y, face.rise)
+                    } else {
+                        (high, [0.0; 2])
+                    };
+                    let slack = 0.5 * self.cell * (rise[0].abs() + rise[1].abs());
+                    let feet = if high > y + slack + SAME { high } else { y };
+                    if top - feet >= grid.tall - SAME {
+                        self.spots.push(Spot {
+                            y,
+                            top,
+                            rise,
+                            links: [NONE; 4],
+                            area: face.area,
+                        });
+                    }
+                }
+                first = end;
+            }
+            self.start.push(self.spots.len() as u32);
+        }
+    }
+
+    /// Joins the places from one of which one can step to the other.
+    fn link(&mut self, grid: &Grid) {
+        let half = 0.5 * self.cell;
+        for (side, across, along) in [(2usize, 1usize, 0usize), (1, self.width, 1)] {
+            for z in 0..self.width {
+                for x in 0..self.width {
+                    if (if side == 2 { x } else { z }) + 1 == self.width {
+                        continue;
+                    }
+                    let column = z * self.width + x;
+                    let here = self.start[column] as usize..self.start[column + 1] as usize;
+                    let other = column + across;
+                    let there = self.start[other] as usize..self.start[other + 1] as usize;
+                    for a in here {
+                        let from = self.spots[a];
+                        let edge = from.y + from.rise[along] * half;
+                        let mut best = (f32::MAX, NONE);
+                        for b in there.clone() {
+                            let to = &self.spots[b];
+                            let beside = to.y - to.rise[along] * half;
+                            let step = (edge - beside).abs().min((from.y - to.y).abs());
+                            let room = from.top.min(to.top) - edge.max(beside);
+                            if step <= grid.max_climb + SAME
+                                && room >= grid.tall - SAME
+                                && step < best.0
+                                && to.links[(side + 2) % 4] == NONE
+                            {
+                                best = (step, b as u32);
+                            }
+                        }
+                        if best.1 != NONE {
+                            self.spots[a].links[side] = best.1;
+                            self.spots[best.1 as usize].links[(side + 2) % 4] = a as u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Gives the ground in a volume another area.
+    pub(crate) fn mark(&mut self, volume: &Volume, area: u8, grid: &Grid) {
+        let outline = self.outline(volume);
+        let (least, most) = outline.iter().fold(
+            (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN)),
+            |(least, most), &at| (least.min(at), most.max(at)),
+        );
+        let first = [least.x, least.y].map(|v| ((v / self.cell - 0.5).ceil().max(0.0)) as usize);
+        let end = [most.x, most.y]
+            .map(|v| ((v / self.cell + 0.5).floor().max(0.0) as usize).min(self.width));
+        for z in first[1]..end[1] {
+            for x in first[0]..end[0] {
+                if !inside(&outline, self.middle(x, z)) {
+                    continue;
+                }
+                for spot in self.column(x, z) {
+                    let spot = &mut self.spots[spot];
+                    if spot.area != 0
+                        && spot.y >= volume.min_y - grid.cell_height
+                        && spot.y <= volume.max_y + SAME
+                    {
+                        spot.area = area;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether a point is in a convex outline that runs either way.
+pub(crate) fn inside(outline: &[Vec2], at: Vec2) -> bool {
+    let (mut left, mut right) = (false, false);
+    for (i, &a) in outline.iter().enumerate() {
+        let side = cross(outline[(i + 1) % outline.len()] - a, at - a);
+        left |= side > 0.0;
+        right |= side < 0.0;
+    }
+    !(left && right)
+}
+
+fn face_of(corners: [Vec3; 3], area: u8, grid: &Grid) -> Face {
+    let [a, b, c] = corners;
+    let normal = (b - a).cross(c - a);
+    let length = normal.length();
+    // Upright ones have no height of their own at a place.
+    if length <= 1.0e-12 || normal.y / length <= 0.01 {
+        return Face {
+            area: 0,
+            bank: false,
+            level: 0.0,
+            rise: [0.0; 2],
+        };
+    }
+    let rise = [-normal.x / normal.y, -normal.z / normal.y];
+    let walked = normal.y / length > grid.min_slope_normal;
+    let tall = a.y.max(b.y).max(c.y) - a.y.min(b.y).min(c.y);
+    Face {
+        area: if walked { area + 1 } else { 0 },
+        bank: !walked && tall > grid.max_climb + SAME,
+        level: a.y - rise[0] * a.x - rise[1] * a.z,
+        rise,
+    }
+}
+
+/// Where one stands on a body that ends at `high`: how high, and on which face. `None` if nothing
+/// of it that is near its top can be walked on.
+fn stand(
+    pieces: &[Piece],
+    high: f32,
+    faces: &[Face],
+    middle: Vec2,
+    grid: &Grid,
+) -> Option<(f32, u32)> {
+    let least = high - grid.max_climb - SAME;
+    let mut best: Option<(f32, u32)> = None;
+    let mut bank = f32::MIN;
+    // On the highest face that is under the middle.
+    for piece in pieces {
+        let near = piece.middle >= least || piece.high >= high - SAME;
+        if !near || piece.middle.is_nan() {
+            continue;
+        }
+        if faces[piece.face as usize].bank {
+            bank = bank.max(piece.middle);
+        } else if best.is_none_or(|(y, _)| piece.middle > y) {
+            best = Some((piece.middle, piece.face));
+        }
+    }
+    if bank > best.map_or(f32::MIN, |(y, _)| y + SAME) {
+        return None;
+    }
+    if best.is_some() {
+        return best;
+    }
+    // Or on what of the highest face is closest to the middle.
+    let walked = pieces.iter().filter(|piece| {
+        piece.face != NONE && faces[piece.face as usize].area != 0 && piece.high >= least
+    });
+    let piece = walked.max_by(|a, b| a.high.total_cmp(&b.high).then(b.face.cmp(&a.face)))?;
+    let face = &faces[piece.face as usize];
+    Some((face.height(middle).clamp(piece.low, piece.high), piece.face))
+}
+
+/// Cuts triangles into columns, with room that is used again for the next one.
+struct Cutter {
+    width: usize,
+    /// Lowest and highest point over each column of a row, away from the lines between them.
+    cells: Vec<[f32; 2]>,
+    /// The same on the line before each column.
+    lines: Vec<[f32; 2]>,
+    /// For bodies: the lowest and highest of each column, and which columns there are.
+    full: Vec<[f32; 2]>,
+    touched: Vec<u32>,
+}
+
+const NOTHING: [f32; 2] = [f32::MAX, f32::MIN];
+
+fn widen(range: &mut [f32; 2], y: f32) {
+    range[0] = range[0].min(y);
+    range[1] = range[1].max(y);
+}
+
+/// The columns or rows that something from `low` to `high` lies over.
+fn span(low: f32, high: f32) -> (f32, f32) {
+    let first = (low + SPARE).floor();
+    (first, first.max((high - SPARE).ceil() - 1.0))
+}
+
+impl Cutter {
+    fn new(width: usize) -> Self {
+        Self {
+            width,
+            cells: vec![NOTHING; width],
+            lines: vec![NOTHING; width + 1],
+            full: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    fn cut(
+        &mut self,
+        corners: [Vec3; 3],
+        index: u32,
+        face: &Face,
+        cell: f32,
+        pieces: &mut Vec<Piece>,
+    ) {
+        // Flat directions in columns, heights in metres.
+        let scale = 1.0 / cell;
+        let corners = corners.map(|at| [at.x * scale, at.y, at.z * scale]);
+        let [a, b, c] = corners;
+        let last_line = self.width as f32 - 1.0;
+        let (left, right) = span(a[0].min(b[0]).min(c[0]), a[0].max(b[0]).max(c[0]));
+        let (front, back) = span(a[2].min(b[2]).min(c[2]), a[2].max(b[2]).max(c[2]));
+        if right < 0.0 || back < 0.0 || left > last_line || front > last_line {
+            return;
+        }
+        // Each edge from its near end to its far one.
+        let edges =
+            [(a, b), (b, c), (c, a)].map(|(p, q)| if p[2] <= q[2] { (p, q) } else { (q, p) });
+        for row in front.max(0.0) as usize..=back.min(last_line) as usize {
+            let (near, far) = (row as f32, row as f32 + 1.0);
+            // The outline of what is over this row.
+            let mut lines = [([0.0f32; 2], [0.0f32; 2]); 5];
+            let mut count = 0;
+            // Where the triangle crosses the two ends of the row, from left to right.
+            let mut ends = [[[f32::MAX, 0.0], [f32::MIN, 0.0]]; 2];
+            // And its middle.
+            let mut across = NOTHING;
+            for (p, q) in edges {
+                if q[2] < near - 2.0 * SPARE || p[2] > far + 2.0 * SPARE {
+                    continue;
+                }
+                let along = q[2] - p[2];
+                let at = |z: f32| {
+                    let t = if along > 0.0 { (z - p[2]) / along } else { 0.0 };
+                    let t = t.clamp(0.0, 1.0);
+                    [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]
+                };
+                let from = if p[2] < near { at(near) } else { [p[0], p[1]] };
+                let to = if q[2] > far { at(far) } else { [q[0], q[1]] };
+                lines[count] = (from, to);
+                count += 1;
+                for (is_on, end, point) in [
+                    (p[2] <= near, 0, from),
+                    (q[2] == near, 0, to),
+                    (p[2] == far, 1, from),
+                    (q[2] >= far, 1, to),
+                ] {
+                    if is_on && point[0] < ends[end][0][0] {
+                        ends[end][0] = point;
+                    }
+                    if is_on && point[0] > ends[end][1][0] {
+                        ends[end][1] = point;
+                    }
+                }
+                let half = near + 0.5;
+                if p[2] <= half && q[2] >= half && along > 0.0 {
+                    widen(&mut across, at(half)[0]);
+                }
+            }
+            for [from, to] in ends {
+                if from[0] < to[0] {
+                    lines[count] = (from, to);
+                    count += 1;
+                }
+            }
+            let lines = &lines[..count];
+            let mut reach = NOTHING;
+            for (from, to) in lines {
+                widen(&mut reach, from[0]);
+                widen(&mut reach, to[0]);
+            }
+            let (first, last) = span(reach[0], reach[1]);
+            if last < 0.0 || first > last_line || count == 0 {
+                continue;
+            }
+            let (first, last) = (first.max(0.0) as usize, last.min(last_line) as usize);
+            self.cells[first..=last].fill(NOTHING);
+            self.lines[first..=last + 1].fill(NOTHING);
+            for &(p, q) in lines {
+                let (p, q) = if p[0] <= q[0] { (p, q) } else { (q, p) };
+                for end in [p, q] {
+                    let column = end[0].clamp(first as f32, last as f32) as usize;
+                    // Beyond the field it counts on the lines alone.
+                    if end[0] >= first as f32 - 2.0 * SPARE
+                        && end[0] <= last as f32 + 1.0 + 2.0 * SPARE
+                    {
+                        widen(&mut self.cells[column], end[1]);
+                    }
+                }
+                let begin = p[0].ceil().max(first as f32);
+                let stop = q[0].floor().min(last as f32 + 1.0);
+                if begin <= stop && q[0] > p[0] {
+                    let slope = (q[1] - p[1]) / (q[0] - p[0]);
+                    let level = p[1] - p[0] * slope;
+                    let begin = begin as usize;
+                    let lines = &mut self.lines[begin..=stop as usize];
+                    for (i, line) in lines.iter_mut().enumerate() {
+                        widen(line, level + slope * (begin + i) as f32);
+                    }
+                }
+            }
+            let z = (near + 0.5) * cell;
+            for x in first..=last {
+                let (own, before, after) = (self.cells[x], self.lines[x], self.lines[x + 1]);
+                let low = own[0].min(before[0]).min(after[0]);
+                let high = own[1].max(before[1]).max(after[1]);
+                if low > high {
+                    continue;
+                }
+                let place = x as f32 + 0.5;
+                let under = (face.area != 0 || face.bank)
+                    && place >= across[0] - SPARE
+                    && place <= across[1] + SPARE;
+                let middle = if under {
+                    (face.level + face.rise[0] * place * cell + face.rise[1] * z).clamp(low, high)
+                } else {
+                    f32::NAN
+                };
+                pieces.push(Piece {
+                    column: (row * self.width + x) as u32,
+                    low,
+                    high,
+                    middle,
+                    face: index,
+                });
+            }
+        }
+    }
+
+    /// Fills the body whose pieces begin at `begun`.
+    fn fill(&mut self, begun: usize, pieces: &mut Vec<Piece>) {
+        self.full.resize(self.width * self.width, NOTHING);
+        for piece in &pieces[begun..] {
+            let range = &mut self.full[piece.column as usize];
+            if *range == NOTHING {
+                self.touched.push(piece.column);
+            }
+            widen(range, piece.low);
+            widen(range, piece.high);
+        }
+        for column in self.touched.drain(..) {
+            let [low, high] = std::mem::replace(&mut self.full[column as usize], NOTHING);
+            pieces.push(Piece {
+                column,
+                low,
+                high,
+                middle: f32::NAN,
+                face: NONE,
+            });
+        }
+    }
+}

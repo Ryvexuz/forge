@@ -10,9 +10,13 @@ use rerecast::{
 };
 
 use crate::erode::erode;
+use crate::field::Field;
 use crate::geom::{cross, flat};
+use crate::outline::{Frame, Outlines, UNIT};
+use crate::polygons::{Relief, surface};
+use crate::room::Room;
 use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
-use crate::types::{AgentShape, BuildSettings, Volume};
+use crate::types::{AgentShape, BuildSettings, Method, Volume};
 
 /// A triangle with the area type it gives to the ground on it.
 #[derive(Clone, Copy)]
@@ -37,6 +41,9 @@ pub(crate) struct Grid {
     /// How far apart in height the neighbours of a voxel can be before it is a ledge.
     pub ledge: u16,
     pub min_slope_normal: f32,
+    /// The highest step and the height of the agent in metres.
+    pub max_climb: f32,
+    pub tall: f32,
 }
 
 impl Grid {
@@ -53,6 +60,8 @@ impl Grid {
             climb,
             ledge: climb,
             min_slope_normal: libm::cosf(shape.max_slope),
+            max_climb: shape.max_climb,
+            tall: shape.height,
         }
     }
 
@@ -179,6 +188,9 @@ pub(crate) fn build_tile(
     let origin_z = coord.1 as f32 * grid.tile_size();
     let corner = (origin_x - grid.margin(), origin_z - grid.margin());
     let width = grid.tile_cells + 2 * grid.border;
+    if settings.method == Method::Own {
+        return own_tile([origin_x, origin_z], grid, settings, triangles, volumes);
+    }
     let Some(mut open) = voxels(corner, width, grid, triangles, volumes)? else {
         return Ok(TileData::default());
     };
@@ -216,6 +228,56 @@ pub(crate) fn build_tile(
     )
     .map_err(|error| error.to_string())?;
     Ok(convert(&polygons, &detail, grid, (origin_x, origin_z)))
+}
+
+/// The surface of a tile whose low corner is at `origin`, by our own stages.
+fn own_tile(
+    origin: [f32; 2],
+    grid: &Grid,
+    settings: &BuildSettings,
+    triangles: &[Triangle],
+    volumes: &[&Volume],
+) -> Result<TileData, String> {
+    let width = usize::from(grid.tile_cells + 2 * grid.border);
+    let low = origin.map(|v| v - grid.margin());
+    let mut field = Field::new(low, width, grid, triangles, volumes);
+    if field.spots.is_empty() {
+        return Ok(TileData::default());
+    }
+    let blocked: Vec<&Volume> = volumes
+        .iter()
+        .copied()
+        .filter(|volume| volume.area.is_none())
+        .collect();
+    let mut room = Room::new(&field, grid, grid.agent_radius, triangles, &blocked);
+    if grid.agent_radius >= grid.cell {
+        room.squeeze(&field, grid.agent_radius);
+    }
+    for volume in volumes {
+        if let Some(area) = volume.area {
+            field.mark(volume, area + 1, grid);
+        }
+    }
+    // How each side of a line may differ from the outline: hardly any of it may go through what
+    // is in the way, while a little free ground is no great loss.
+    let stray = settings.max_simplification_error * UNIT as f32;
+    let frame = Frame {
+        border: usize::from(grid.border),
+        cells: usize::from(grid.tile_cells),
+        radius: grid.agent_radius,
+        least: usize::from(settings.min_region_cells),
+        into: 0.15 * stray,
+        cut: 0.7 * stray,
+        off: 0.5 * stray,
+        between: 0.6 * stray,
+    };
+    let relief = Relief {
+        error: settings.detail_max_error,
+        spacing: settings.detail_sample_distance,
+        step: grid.max_climb + grid.cell_height,
+    };
+    let outlines = Outlines::new(&field, &room, &frame);
+    surface(&field, &outlines, &frame, &relief, origin)
 }
 
 /// The faces of a solid body leave its inside open, where the ground that it stands on would

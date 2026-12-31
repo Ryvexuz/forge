@@ -37,6 +37,14 @@ impl Default for AgentShape {
     }
 }
 
+/// Whose way of finding the ground that can be walked on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Method {
+    #[default]
+    Recast,
+    Own,
+}
+
 /// How finely a surface is built.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BuildSettings {
@@ -61,6 +69,7 @@ pub struct BuildSettings {
     pub detail_sample_distance: f32,
     /// How far the surface may stray from the voxels, in metres.
     pub detail_max_error: f32,
+    pub method: Method,
     /// Who builds tiles. The result does not depend on it.
     pub pool: Pool,
 }
@@ -77,6 +86,7 @@ impl Default for BuildSettings {
             max_simplification_error: 1.3,
             detail_sample_distance: 1.2,
             detail_max_error: 0.1,
+            method: Method::default(),
             pool: Pool::one(),
         }
     }

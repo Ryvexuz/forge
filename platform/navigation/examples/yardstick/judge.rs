@@ -37,6 +37,8 @@ pub struct Floor {
     /// The floors beside it, or [`NONE`].
     beside: [u32; 4],
     pub part: u32,
+    /// The part for an agent that is slimmer by as much as cannot be told here.
+    slim: u32,
 }
 
 const NONE: u32 = u32::MAX;
@@ -217,29 +219,43 @@ impl Truth {
         }
     }
 
-    /// Numbers the stretches of ground on which the agent can stand and that hang together.
+    /// Numbers the stretches of ground on which the agent can stand and that hang together, and
+    /// those for a slimmer one.
     fn name_parts(&mut self) {
+        let radius = self.shape.radius;
+        for (index, part) in self.parts(radius).into_iter().enumerate() {
+            self.floors[index].part = part;
+        }
+        // Both sides of a gap can look narrower by a column.
+        for (index, part) in self.parts(radius - 1.5 * self.step).into_iter().enumerate() {
+            self.floors[index].slim = part;
+        }
+    }
+
+    fn parts(&self, radius: f32) -> Vec<u32> {
+        let mut parts = vec![NONE; self.floors.len()];
         let mut next = Vec::new();
         let mut count = 0;
         for first in 0..self.floors.len() {
-            if self.floors[first].part != NONE || !self.stands(first) {
+            if parts[first] != NONE || self.floors[first].clear < radius {
                 continue;
             }
-            self.floors[first].part = count;
+            parts[first] = count;
             next.push(first);
             while let Some(index) = next.pop() {
                 for beside in self.floors[index].beside {
                     if beside != NONE
-                        && self.floors[beside as usize].part == NONE
-                        && self.stands(beside as usize)
+                        && parts[beside as usize] == NONE
+                        && self.floors[beside as usize].clear >= radius
                     {
-                        self.floors[beside as usize].part = count;
+                        parts[beside as usize] = count;
                         next.push(beside as usize);
                     }
                 }
             }
             count += 1;
         }
+        parts
     }
 
     fn stands(&self, index: usize) -> bool {
@@ -473,6 +489,7 @@ fn strip_floors(
                 clear: f32::MAX,
                 beside: [NONE; 4],
                 part: NONE,
+                slim: NONE,
             });
         }
         found.sort_by(|a, b| b.y.total_cmp(&a.y));
@@ -646,7 +663,7 @@ pub struct Ways {
     /// Pairs of places with a way between them, and how many of them the surface connects.
     pub pairs: usize,
     pub found: usize,
-    /// Pairs without a way, and how many of them the surface connects nevertheless.
+    /// Pairs without a way, even if gaps are wider than they look, and how many of them the surface connects nevertheless.
     pub apart: usize,
     pub wrong: usize,
     /// The length of the ways found against the best: on the average, and the worst.
@@ -699,11 +716,13 @@ pub fn ways(
             Vec3::new(at.x, truth.floors[index].y, at.y)
         };
         let (start, goal) = (place(from), place(to));
-        let joined = truth.floors[from.2].part == truth.floors[to.2].part;
+        let floor = |index: usize| &truth.floors[index];
+        let joined = floor(from.2).part == floor(to.2).part;
+        let apart = floor(from.2).slim != floor(to.2).slim;
         let path = mesh.find_path(start, goal, &filter).ok();
         let complete = path.filter(|path| path.complete);
         if !joined {
-            return (false, complete.is_some(), None);
+            return (false, apart, complete.is_some(), None);
         }
         let ratio = complete
             .as_ref()
@@ -720,15 +739,15 @@ pub fn ways(
                     .sum();
                 (best > 1.0).then(|| f64::from(flat / best))
             });
-        (true, complete.is_some(), ratio)
+        (true, false, complete.is_some(), ratio)
     });
     let mut all = Ways::default();
     let mut ratios = 0;
-    for (joined, complete, ratio) in answers {
+    for (joined, apart, complete, ratio) in answers {
         if joined {
             all.pairs += 1;
             all.found += usize::from(complete);
-        } else if whole {
+        } else if apart && whole {
             all.apart += 1;
             all.wrong += usize::from(complete);
         }

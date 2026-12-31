@@ -35,6 +35,11 @@ const VERSION: u64 = {
     let mut sum = 0xcbf2_9ce4_8422_2325;
     sum = mixed(sum, include_str!("build.rs"));
     sum = mixed(sum, include_str!("erode.rs"));
+    sum = mixed(sum, include_str!("field.rs"));
+    sum = mixed(sum, include_str!("room.rs"));
+    sum = mixed(sum, include_str!("outline.rs"));
+    sum = mixed(sum, include_str!("net.rs"));
+    sum = mixed(sum, include_str!("polygons.rs"));
     sum = mixed(sum, include_str!("geom.rs"));
     sum = mixed(sum, include_str!("tile.rs"));
     sum = mixed(sum, include_str!("save.rs"));
@@ -65,6 +70,8 @@ pub(crate) fn name(
         climb,
         ledge,
         min_slope_normal,
+        max_climb,
+        tall,
     } = *grid;
     let BuildSettings {
         // These three are in the grid.
@@ -77,6 +84,7 @@ pub(crate) fn name(
         max_simplification_error,
         detail_sample_distance,
         detail_max_error,
+        method,
         // The tiles are the same with any number of threads.
         pool: _,
     } = settings;
@@ -89,6 +97,8 @@ pub(crate) fn name(
         cell_height,
         agent_radius,
         min_slope_normal,
+        max_climb,
+        tall,
         *max_edge_length,
         *max_simplification_error,
         *detail_sample_distance,
@@ -96,6 +106,7 @@ pub(crate) fn name(
     ] {
         all.f32(value);
     }
+    all.u8(*method as u8);
     for value in [
         tile_cells,
         border,

@@ -9,10 +9,10 @@ use threads::Pool;
 
 use crate::mesh::NavMesh;
 use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
-use crate::types::{AREA_COUNT, AgentShape, BuildSettings, Error, Link, usable_point};
+use crate::types::{AREA_COUNT, AgentShape, BuildSettings, Error, Link, Method, usable_point};
 
 const MAGIC: &[u8; 4] = b"FGNV";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 const HEADER: usize = 16;
 const DIGEST: usize = 32;
 
@@ -110,6 +110,7 @@ impl NavMesh {
         ] {
             out.f32(value);
         }
+        out.u8(settings.method as u8);
         out.u32(self.coords.len() as u32);
         for &coord in self.coords.keys() {
             let Some(tile) = self.tile(coord) else {
@@ -170,6 +171,11 @@ impl NavMesh {
             max_simplification_error: input.f32()?,
             detail_sample_distance: input.f32()?,
             detail_max_error: input.f32()?,
+            method: match input.u8()? {
+                0 => Method::Recast,
+                1 => Method::Own,
+                _ => return Err(Error::Load("an unknown way of building")),
+            },
             pool,
         };
         let mut mesh = NavMesh::new(shape, settings)?;
