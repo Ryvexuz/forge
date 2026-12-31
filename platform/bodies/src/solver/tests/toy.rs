@@ -386,7 +386,7 @@ pub fn solve_plainly(solving: Solving) {
         colours.iter().for_each(|c| c.warm(&mut states));
         colours.iter_mut().for_each(|c| c.push(&mut states, step));
         for (place, state) in states.iter_mut().enumerate() {
-            moves::advance(state, step, tumbles[place].axle);
+            moves::advance(state, step, tumbles[place].axle, false);
             if state.flags & flag::AFRESH != 0 {
                 let before = &mut before[place];
                 let before = [&mut before.velocity, &mut before.spin];

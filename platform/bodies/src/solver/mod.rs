@@ -22,13 +22,13 @@ use threads::Pool;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::contact::Contact;
+use crate::contact::{Contact, flag as contact_flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
 use crate::shared::Shared;
 use crate::step::Step;
-use crate::tuning::{SLOP, SURFACE_REST};
+use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
 pub(crate) use moves::{free, free_to_turn, short_way, swing};
@@ -484,7 +484,8 @@ impl Run<'_> {
                 Stage::Advance => {
                     let (tumbles, before) =
                         (self.tumbles.part(start, len), self.before.part(start, len));
-                    if many::advance(states, tumbles, before, self.step) {
+                    let in_heap = |i: usize| self.in_heap(self.awake[start + i]);
+                    if many::advance(states, tumbles, before, self.step, &in_heap) {
                         let all = range.zip(states).zip(before).zip(tumbles);
                         for (((place, state), before), tumble) in all {
                             if state.flags & flag::AFRESH != 0 {
@@ -507,6 +508,22 @@ impl Run<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether a body touches something that can be pushed and is held by others.
+    fn in_heap(&self, index: u32) -> bool {
+        // SAFETY: only [`Stage::Begin`] and [`Stage::End`] change what is read of a body here, and only
+        // [`Stage::Store`] a contact.
+        let solid = |body: u32| unsafe {
+            let contacts = self.bodies.get(body as usize).contacts.iter();
+            let contacts = contacts.map(|&c| self.contacts.get(c as usize));
+            contacts.filter(|c| c.is_solid())
+        };
+        solid(index).any(|contact| {
+            let other = contact.bodies[usize::from(contact.bodies[0] == index)];
+            let fixed = contact.flags & contact_flag::FIXED != 0;
+            !fixed && solid(other).nth(HEAP - 1).is_some()
+        })
     }
 
     /// Asks for a body that is needed soon.

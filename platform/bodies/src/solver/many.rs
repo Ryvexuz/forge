@@ -251,12 +251,14 @@ fn turn_by<W: Wide>(turn: Turn8<W>, v: Wide3<W>) -> Wide3<W> {
 on_widest! {
     /// Moves and turns bodies for one substep. What a limit or a locked axis takes from how they
     /// move is noted in `before`, as it was not taken by contacts. Those that turned far get
-    /// [`flag::TURNS`] and keep it until the step ends; says whether one has it.
+    /// [`flag::TURNS`] and keep it until the step ends; says whether one has it. `in_heap` is asked by the
+    /// place of a body, see [`turns`].
     pub fn advance(
         states: &mut [State],
         tumbles: &[Tumble],
         before: &mut [Before],
         step: &Step,
+        in_heap: &dyn Fn(usize) -> bool,
     ) -> bool = advance_wide;
 }
 
@@ -266,6 +268,7 @@ fn advance_wide<W: Wide>(
     tumbles: &[Tumble],
     before: &mut [Before],
     step: &Step,
+    in_heap: &dyn Fn(usize) -> bool,
 ) -> bool {
     let (h, half) = (W::all(step.h), W::all(0.5));
     let spins = most_spins(step);
@@ -273,7 +276,8 @@ fn advance_wide<W: Wide>(
     let far = W::all(FAR_TURN * FAR_TURN);
     let mut turn_far = 0;
     let all = states.chunks_mut(LANES).zip(before.chunks_mut(LANES));
-    for ((states, before), tumbles) in all.zip(tumbles.chunks(LANES)) {
+    for (eight_of, ((states, before), tumbles)) in all.zip(tumbles.chunks(LANES)).enumerate() {
+        let in_heap = |i: usize| in_heap(LANES * eight_of + i);
         for (state, before) in states.iter_mut().zip(&mut *before) {
             let locked = state.flags & flag::LOCKED;
             if locked != 0 {
@@ -308,7 +312,7 @@ fn advance_wide<W: Wide>(
                 }
                 let (velocity, spin) = (state.velocity, state.spin);
                 limit(state, step, tumbles[i].axle);
-                if turns(state, step, tumbles[i].axle) & flag::AFRESH == 0 {
+                if turns(state, step, tumbles[i].axle, || in_heap(i)) & flag::AFRESH == 0 {
                     // Otherwise it goes on from there, see `moves::renew`.
                     before.velocity += state.velocity - velocity;
                     before.spin += state.spin - spin;
@@ -353,7 +357,7 @@ fn advance_wide<W: Wide>(
         if turn != 0 {
             for (i, state) in states.iter_mut().enumerate() {
                 if turn >> i & 1 != 0 {
-                    state.flags |= turns(state, step, tumbles[i].axle);
+                    state.flags |= turns(state, step, tumbles[i].axle, || in_heap(i));
                     turn_far |= state.flags & flag::TURNS;
                 }
             }
@@ -432,7 +436,7 @@ mod tests {
                     let push = push * times as f32;
                     state.velocity += free(push, locked);
                     state.spin += free(push, locked >> 3);
-                    moves::advance(state, &step, tumbles[i].axle);
+                    moves::advance(state, &step, tumbles[i].axle, i % 2 == 1);
                     renew(i, state, &mut before);
                     gained[i] = state.spin - before.spin;
                 }
@@ -450,7 +454,7 @@ mod tests {
                             state.velocity += free(push, locked);
                             state.spin += free(push, locked >> 3);
                         }
-                        advance(&mut many, &tumbles, &mut before, &step);
+                        advance(&mut many, &tumbles, &mut before, &step, &|i| i % 2 == 1);
                         for (i, (state, before)) in many.iter_mut().zip(&mut before).enumerate() {
                             renew(i, state, before);
                         }
@@ -477,7 +481,7 @@ mod tests {
                     let locked = state[0].flags & flag::LOCKED;
                     state[0].velocity += free(push, locked);
                     state[0].spin += free(push, locked >> 3);
-                    advance(state, &tumbles[one], note, &step);
+                    advance(state, &tumbles[one], note, &step, &|_| i % 2 == 1);
                     renew(i, &mut state[0], &mut note[0]);
                 }
             }

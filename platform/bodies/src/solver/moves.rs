@@ -11,7 +11,8 @@ use crate::math::{Mat3, Vec3, outside, unit};
 use crate::math::{Quat, atan2, quat_between, turned};
 use crate::step::Step;
 use crate::tuning::{
-    FAR_TURN, MOST_JOINTED_TURN, MOST_SPEED, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR,
+    FAR_TURN, FAR_TURN_IN_HEAP, MOST_JOINTED_TURN, MOST_SPEED, MOST_SPIN, MOST_TURN, ROLL_TURN,
+    SIDES_BLUR,
 };
 
 /// What changes how fast a body is in every substep, the same in all of them. Rows like the first
@@ -178,7 +179,7 @@ fn solve(m: &Mat3, b: Vec3) -> Vec3 {
 
 /// Moves and turns for one substep. `axle` is where that of the body was when the step began.
 #[cfg(test)]
-pub fn advance(state: &mut State, step: &Step, axle: Vec3) {
+pub fn advance(state: &mut State, step: &Step, axle: Vec3, in_heap: bool) {
     let locked = state.flags & flag::LOCKED;
     if locked != 0 {
         state.velocity = free(state.velocity, locked);
@@ -188,7 +189,7 @@ pub fn advance(state: &mut State, step: &Step, axle: Vec3) {
     state.moved += state.velocity * step.h;
     let q = turned(state.turn(), less_than_a_turn(state.spin * step.h));
     state.turned = [q.x, q.y, q.z, q.w];
-    state.flags |= turns(state, step, axle);
+    state.flags |= turns(state, step, axle, || in_heap);
 }
 
 /// The fastest spin of what is not round, without and with joints.
@@ -196,8 +197,9 @@ pub fn most_spins(step: &Step) -> [f32; 2] {
     [MOST_TURN * step.per_h, MOST_JOINTED_TURN / step.dt].map(|most| most.min(MOST_SPIN))
 }
 
-/// [`flag::TURNS`] and [`flag::AFRESH`], if they are for how it moves now.
-pub fn turns(state: &State, step: &Step, axle: Vec3) -> u32 {
+/// [`flag::TURNS`] and [`flag::AFRESH`], if they are for how it moves now. `in_heap` tells
+/// whether it touches something that others hold.
+pub fn turns(state: &State, step: &Step, axle: Vec3, in_heap: impl FnOnce() -> bool) -> u32 {
     if state.flags & flag::DYNAMIC == 0 {
         return 0;
     }
@@ -210,8 +212,10 @@ pub fn turns(state: &State, step: &Step, axle: Vec3) -> u32 {
         let most = ROLL_TURN / step.dt;
         rolls = (state.spin - swing).length_sq() > most * most;
     }
-    let far = FAR_TURN * step.per_h;
-    if swing.length_sq() > far * far {
+    let far = |turn: f32| swing.length_sq() > (turn * step.per_h) * (turn * step.per_h);
+    // Joints push a limb as well, and give it energy if they do not know how it lies now.
+    let jointed = state.flags & flag::JOINTED != 0;
+    if far(FAR_TURN) && (jointed || far(FAR_TURN_IN_HEAP) || !in_heap()) {
         flag::TURNS | flag::AFRESH
     } else if rolls {
         flag::TURNS

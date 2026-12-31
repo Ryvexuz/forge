@@ -237,6 +237,59 @@ fn what_falls_spinning_on_the_floor_gains_nothing() {
     assert!(worst < 0.03, "{worst}");
 }
 
+/// In a corner two things push at once, and one or two boxes that lie loose are pushed themselves. In a heap
+/// pushes are kept from one substep to the next although arms are not what they were, and that must not
+/// happen where something falls that spins fast and is nearly alone.
+#[test]
+fn what_falls_spinning_into_a_corner_or_on_something_loose_gains_little() {
+    let mut dice = Dice(5);
+    let shapes = [
+        cube(v(0.6, 0.02, 0.02)),
+        cube(v(0.3, 0.3, 0.02)),
+        capsule(0.3, 0.05),
+    ];
+    let mut worst = [[0f32; 4]; 3];
+    for i in 0..720 {
+        let (loose, fast) = (i % 3, i / 3 % 4);
+        let mut world = restless(v(0.0, -9.81, 0.0));
+        floor(&mut world);
+        let mut ids = Vec::new();
+        if loose > 0 {
+            for x in [0.0, 0.36].into_iter().take(loose) {
+                let below = dynamic(at(x, 0.15, 0.0));
+                ids.push(put(
+                    &mut world,
+                    &below,
+                    cube(v(0.35 / loose as f32, 0.15, 0.5)),
+                ));
+            }
+        } else {
+            let wall = NewBody {
+                pose: at(-1.0, 1.0, 0.0),
+                ..NewBody::default()
+            };
+            put(&mut world, &wall, cube(v(0.5, 2.0, 5.0)));
+        }
+        let body = NewBody {
+            velocity: v(if loose == 0 { -3.0 } else { 0.0 }, -5.0, 0.0),
+            spin: dice.way().normalize() * [24.0, 45.0, 100.0, 370.0][fast],
+            ..dynamic(Pose::new(v(0.2, 1.1, 0.0), dice.turn()))
+        };
+        ids.push(put(&mut world, &body, shapes[i / 12 % 3].clone()));
+        let energy = |world: &World| ids.iter().map(|&id| energy(world, id, 9.81)).sum::<f32>();
+        let begun = energy(&world);
+        let mut least = begun;
+        for _ in 0..180 {
+            steps(&mut world, 1);
+            let now = energy(&world);
+            worst[loose][fast] = worst[loose][fast].max((now - least) / begun);
+            least = least.min(now);
+        }
+    }
+    println!("gained at most {worst:?} of what it had");
+    assert!(worst.as_flattened().iter().all(|&w| w < 0.05), "{worst:?}");
+}
+
 /// A wheel on a hinge that makes eighty turns in a second.
 #[test]
 fn a_wheel_spins_in_its_fork() {

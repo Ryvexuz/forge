@@ -152,6 +152,8 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   each, and its contacts push from nothing (`flag::AFRESH`): then every push can only take energy.
   Joints keep their pushes but take the inertia of now too (`Joint::weigh`). With that of before, a
   push across a thin limb is partly one along it, and energy comes from nowhere.
+  In a heap, what has no joints keeps all as it is up to `FAR_TURN_IN_HEAP`: there pushes have to add up
+  from one substep to the next, or whatever is below is squeezed.
   What rolls faster than `ROLL_TURN` gets new arms and keeps its pushes, so that a wheel still
   carries its car.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
