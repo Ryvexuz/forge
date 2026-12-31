@@ -32,6 +32,11 @@ const STUCK: f32 = 0.1;
 /// What turns farther in a step, in radians, touches with other corners at its end. It is the turn from which on
 /// points are not kept either, see [`RECYCLE_TURN`].
 const TIPS: f32 = 0.175;
+/// Deeper than this, in metres, and deeper than they could have come in a step, two were put into each other…
+const LEAST_PLACED: f32 = 0.01;
+/// …and leave each other by this part of what is left in a second, but at least so fast, in metres per second.
+const PLACED_RATE: f32 = 2.0;
+const PLACED_SPEED: f32 = 0.2;
 /// Which triangles touch changes all the time, so an old manifold is known by where it points.
 const SAME_WAY: f32 = 0.995;
 
@@ -82,7 +87,11 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     } else {
         leans(bodies) && free()
     } && speed(bodies) > ROLLS;
-    if old & flag::KNOWN != 0 && !rolls && hardly_moved(contact, &b_in_a, bodies) {
+    if old & flag::KNOWN != 0
+        && contact.placed == 0.0
+        && !rolls
+        && hardly_moved(contact, &b_in_a, bodies)
+    {
         if known != old | flag::RECYCLED {
             contact.flags = old | flag::RECYCLED;
         }
@@ -124,6 +133,40 @@ pub fn refresh(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body;
     }
     if touching != was_touching {
         contact.flags |= if touching { flag::BEGAN } else { flag::ENDED };
+        contact.placed = if touching && contact.is_solid() {
+            let deep = -least - came(bodies);
+            if deep > LEAST_PLACED { deep } else { 0.0 }
+        } else {
+            0.0
+        };
+    }
+    if contact.placed > 0.0 {
+        leave_gently(contact, -least, dt);
+    }
+}
+
+/// How far any place of one can have come towards the other in the last step.
+fn came(bodies: [&Body; 2]) -> f32 {
+    let [a, b] = bodies.map(|b| {
+        let turn = b.pose.turn * b.last_turn.conjugate();
+        let turned = 2.0 * Vec3::new(turn.x, turn.y, turn.z).length() * b.outer;
+        (b.centre - b.last_centre, turned)
+    });
+    (b.0 - a.0).length() + a.1 + b.1
+}
+
+/// Two that were put into each other are not driven apart like what sinks in, or whatever is jammed between
+/// walls would be shot out. They get no deeper, and leave each other slowly.
+fn leave_gently(contact: &mut Contact, deep: f32, dt: f32) {
+    let placed = contact.placed;
+    let less = (placed * PLACED_RATE).max(PLACED_SPEED) * dt;
+    contact.placed = (placed.min(deep) - less).max(0.0);
+    let placed = contact.placed;
+    for manifold in contact.manifolds_mut() {
+        for (point, base) in manifold.points.iter_mut().zip(&mut manifold.bases) {
+            point.gap += placed;
+            *base += placed;
+        }
     }
 }
 
