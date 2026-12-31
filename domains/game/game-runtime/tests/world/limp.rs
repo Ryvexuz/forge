@@ -688,10 +688,19 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
     assert!(mean(&blow, 1) < 0.65 * mean(&blow, 0));
     assert!(mean(&late, 1) > mean(&late, 0) + 0.12);
     // Then they do not go on with it: they lie there and stir as little as the others, who also
-    // play somebody who stands.
-    wait(&mut game, 200);
-    let lie = heads(&game);
-    wait(&mut game, 60);
+    // play somebody who stands. That moves a head off where it lay for once, so they get some
+    // seconds to find their place. Then none of the six seconds that the animation takes moves them.
+    wait(&mut game, 380);
+    for second in 0..6 {
+        let lie = heads(&game);
+        wait(&mut game, 60);
+        let stirs: Vec<f32> = (lie.iter().zip(&heads(&game)))
+            .map(|(was, now)| (*was - *now).length())
+            .collect();
+        // Or by less than anybody sees.
+        let few = (1.3 * mean(&stirs, 0)).max(0.005);
+        assert!(mean(&stirs, 1) < few, "{second}: {stirs:?}");
+    }
     let now = heads(&game);
     // Whoever lies on the pack on their back has their head a bit higher.
     assert!(now.iter().all(|head| head.y < 0.6), "{now:?}");
@@ -699,12 +708,6 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
         let hips = game.world().joint_place(n + 200, "hips").unwrap();
         assert!(hips.translation.y < 0.3, "{hips:?}");
     }
-    let stirs: Vec<f32> = (lie.iter().zip(&now))
-        .map(|(was, now)| (*was - *now).length())
-        .collect();
-    // Or by less than anybody sees.
-    let few = (1.3 * mean(&stirs, 0)).max(0.005);
-    assert!(mean(&stirs, 1) < few, "{stirs:?}");
 }
 
 #[test]
