@@ -29,7 +29,7 @@ use crate::math::Vec3;
 use crate::shared::Shared;
 use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
-use crate::tuning::{BOUNCE_SPEED, MOST_MANIFOLDS, POINTS, SPECULATIVE};
+use crate::tuning::{BOUNCE_SPEED, MOST_MANIFOLDS, PASSES, POINTS, SPECULATIVE};
 
 pub const LANES: usize = 8;
 
@@ -251,6 +251,8 @@ pub struct Touch {
     /// How far what the points want may differ for them to share a push, see [`ALIKE`]. Zero between loose
     /// bodies that did not meet hard, so that they share none.
     alike: Eight,
+    /// Which lanes are of two loose bodies that met hard, as bits.
+    hard: Eight,
     /// The most points that a lane has.
     count: u32,
 }
@@ -834,7 +836,7 @@ fn push_points<W: Wide, const N: usize>(
     tilt: Wide3<W>,
     spots: &mut [Spot],
     limits: &[[W; POINTS]; 2],
-    alike: W,
+    [alike, hard]: [W; 2],
 ) -> (Wide3<W>, [W; N]) {
     let zero = W::zero();
     let mut speeds = [zero; N];
@@ -879,9 +881,28 @@ fn push_points<W: Wide, const N: usize>(
         }
         let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
         delta[j] = new.sub(bases[j]);
-        more[j] = new.sub(olds[j]);
         news[j] = new;
-        spots[j].push.set(new);
+    }
+    // A single pass gives the first points of a hard blow too much, so that what follows would hang on
+    // their order.
+    if hard.bits() != 0 {
+        for pass in 0..PASSES {
+            for i in 0..N {
+                let j = if pass % 2 == 0 { N - 1 - i } else { i };
+                let mut speed = speeds[j];
+                for (i, &more) in delta.iter().enumerate().filter(|&(i, _)| i != j) {
+                    let (high, low) = (i.max(j), i.min(j));
+                    speed = speed.add(k[high * (high - 1) / 2 + low].mul(more));
+                }
+                let new = limits[0][j].sub(limits[1][j].mul(speed)).max(zero);
+                news[j] = hard.pick(new, news[j]);
+                delta[j] = news[j].sub(bases[j]);
+            }
+        }
+    }
+    for j in 0..N {
+        more[j] = news[j].sub(olds[j]);
+        spots[j].push.set(news[j]);
     }
     (sum_levers(spots, &more), news)
 }
@@ -1088,7 +1109,7 @@ unsafe fn push_wide<W: Wide>(
                     limits[0][i] = old.sub(heavy.mul(bias).add(less.mul(old)));
                     limits[1][i] = heavy.mul(part);
                 }
-                let alike = touch.alike.get();
+                let alike = [touch.alike.get(), touch.hard.get()];
                 let given = match spots.len() {
                     4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike).0,
                     3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike).0,
@@ -1110,7 +1131,7 @@ fn hold_points<W: Wide, const N: usize>(
     tilt: Wide3<W>,
     spots: &mut [Spot],
     limits: &[[W; POINTS]; 2],
-    alike: W,
+    alike: [W; 2],
 ) -> (Wide3<W>, W, W) {
     let (given, news) = push_points::<W, N>(pairs, tilt, spots, limits, alike);
     let (mut pushed, mut levers) = (W::zero(), W::zero());
@@ -1186,7 +1207,7 @@ unsafe fn hold_wide<W: Wide>(
                 }
                 let mut apart = frame.apart(&both);
                 let tilt = frame.tilt(&apart);
-                let alike = touch.alike.get();
+                let alike = [touch.alike.get(), touch.hard.get()];
                 let (mut given, pushed, levers) = match spots.len() {
                     4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike),
                     3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike),
@@ -1658,6 +1679,7 @@ unsafe fn prepare_wide<W: Wide>(
                 let hard = W::all(HARD_LANDING).less(met.max(met_before));
                 let alike = hard.and(W::all(ALIKE));
                 touch.alike.set(fixed.pick(W::all(f32::MAX), alike));
+                touch.hard.set(fixed.pick(zero, hard));
 
                 if head.rolls {
                     let roll = work.rolls.get_mut(head.first[2] as usize + t);

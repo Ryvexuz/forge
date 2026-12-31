@@ -17,7 +17,7 @@ use crate::contact::Contact;
 use crate::manifold::Pushes;
 use crate::math::{Vec3, square};
 use crate::step::{Soft, Step};
-use crate::tuning::{BOUNCE_SPEED, POINTS, SPECULATIVE};
+use crate::tuning::{BOUNCE_SPEED, PASSES, POINTS, SPECULATIVE};
 
 #[derive(Debug, Clone, Copy, Default)]
 struct Point {
@@ -55,8 +55,9 @@ struct Touch {
     twist_mass: f32,
     twist: f32,
     rolling: Vec3,
-    /// See `Touch::alike` in [`super::wide`].
+    /// See `Touch::alike` and `Touch::hard` in [`super::wide`].
     alike: f32,
+    hard: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -562,8 +563,25 @@ fn push_points_plain(pair: &Pair, both: &mut Both, t: &mut Touch, limits: &[[f32
         }
         let new = (limits[0][j] - limits[1][j] * speed).max(0.0);
         delta[j] = new - base;
-        more[j] = new - olds[j];
         t.points[j].push = new;
+    }
+    let passes = if t.hard { PASSES } else { 0 };
+    for pass in 0..passes {
+        for i in 0..n {
+            let j = if pass % 2 == 0 { n - 1 - i } else { i };
+            let base = olds[j] + if active[j] { common } else { 0.0 };
+            let mut speed = speeds[j] + common * off[j];
+            for i in (0..n).filter(|&i| i != j) {
+                let (high, low) = (i.max(j), i.min(j));
+                speed += pairs[high * (high - 1) / 2 + low] * delta[i];
+            }
+            let new = (limits[0][j] - limits[1][j] * speed).max(0.0);
+            delta[j] = new - base;
+            t.points[j].push = new;
+        }
+    }
+    for j in 0..n {
+        more[j] = t.points[j].push - olds[j];
     }
     apply_point_pushes(pair, both, t, &more);
 }
@@ -736,9 +754,11 @@ fn touch(
         p.speed = both.speed(p.a, p.b).dot(normal);
     }
     let speeds = t.points[..t.count].iter().map(|p| -p.speed);
-    t.alike = if pair.masses[0].min(pair.masses[1]) <= 0.0 {
+    let fixed = pair.masses[0].min(pair.masses[1]) <= 0.0;
+    t.hard = !fixed && speeds.fold(m.pushes.met, f32::max) > HARD_LANDING;
+    t.alike = if fixed {
         f32::MAX
-    } else if speeds.fold(m.pushes.met, f32::max) > HARD_LANDING {
+    } else if t.hard {
         ALIKE
     } else {
         0.0

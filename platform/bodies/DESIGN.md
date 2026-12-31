@@ -247,6 +247,11 @@ them, and what players could walk through after one blast may need a second one.
   So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
   that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
   with fixed things always do.
+- **Crashes.** After one pass the first points have pushed too much. Two cars that met a little askew then spun
+  by 0.52 or 0.88 radians per second, by which corner was listed first. So the points of loose bodies that
+  met faster than `HARD_LANDING` are gone through `PASSES` times more, to and fro, after which both orders
+  give the same within a tenth. Against fixed things it changes nothing for the better: as many things
+  sink into the ground, and one that tumbles against a sheet gets deeper into it.
 - **Blows on what has joints.** Where contacts push a body with joints hard in a substep, its joints and
   those at most three joints away are gone through three times more (`solver/struck.rs`). That is also so for a
   limb at rest that carries more than eight times its weight. Without it a thin arm under a heavy trunk
