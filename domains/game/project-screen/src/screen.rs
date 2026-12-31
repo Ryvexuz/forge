@@ -594,7 +594,10 @@ impl ProjectScreen {
         }
         let color = Palette::of(ui).text_weak;
         let label = RichText::new(parts.join("   ·   ")).color(color);
-        ui.add(studio_ui::egui::Label::new(label).truncate());
+        let inside = Frame::new().inner_margin(Margin::symmetric(theme::space::S as i8, 0));
+        inside.show(ui, |ui| {
+            ui.add(studio_ui::egui::Label::new(label).truncate())
+        });
         self.open_row(listed, opened?)
     }
 

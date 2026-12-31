@@ -317,9 +317,13 @@ fn pictures_are_named_from_the_folder_of_the_effect() {
     }
     let problem = h.state.trial().problem.clone().unwrap();
     assert!(problem.contains("textures/broken one.png"), "{problem}");
-    // The particles go on as dots.
-    h.wait(0.5);
-    assert!(count(&h) > 0);
+    // The particles go on as dots. The dust is gone after a second and comes again half a second
+    // later. How far it is by now depends on how long the picture took.
+    let comes = (0..20).any(|_| {
+        h.wait(0.1);
+        count(&h) > 0
+    });
+    assert!(comes);
     fill(&mut h, Role::SpinButton, "Columns", "4");
     choose(&mut h, "Shows images", "At a Rate");
     h.click(Role::Button, "Reset Picture");

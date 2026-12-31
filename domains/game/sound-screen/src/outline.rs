@@ -1,5 +1,6 @@
 //! The list of everything in a bank.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use game_audio::{ConcurrencyRule, NamedConcurrencyGroup, ParamDef, PlaylistMode, SyncPoint};
@@ -10,6 +11,7 @@ use game_runtime::world::{
 };
 use studio_ui::controls::parts::{heading, line};
 use studio_ui::controls::search::fuzzy_match;
+use studio_ui::controls::table::natural_order;
 use studio_ui::controls::text::TextField;
 use studio_ui::egui::{Popup, PopupCloseBehavior};
 use studio_ui::{Icon, Response, ScrollArea, Ui};
@@ -88,7 +90,7 @@ pub fn show(
         .hint("Find")
         .icon(Icon::Search)
         .show(ui, query);
-    let bank = document.now().clone();
+    let bank = document.shared();
     let mut list = List {
         document,
         trial,
@@ -132,9 +134,16 @@ fn choose(ui: &Ui, button: &Response, title: &str, sounds: Sounds<'_>) -> Option
     found
 }
 
+/// What an open heading shows, the way people sort names: `step 9` before `step 10`.
+fn in_order<T>(open: bool, all: &BTreeMap<String, T>) -> Vec<(&String, &T)> {
+    let mut all: Vec<_> = all.iter().filter(|_| open).collect();
+    all.sort_by(|(a, _), (b, _)| natural_order(a, b));
+    all
+}
+
 fn events(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank, sounds: Sounds<'_>) {
     let (open, button) = heading(ui, "Events", "Add Event");
-    for (name, event) in bank.events.events.iter().filter(|_| open) {
+    for (name, event) in in_order(open, &bank.events.events) {
         if !list.finds(name) {
             continue;
         }
@@ -168,7 +177,7 @@ fn events(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank, sounds: Sounds<'_>
 
 fn segments(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank, sounds: Sounds<'_>) {
     let (open, button) = heading(ui, "Music", "Add Music");
-    for (name, segment) in bank.music.segments.iter().filter(|_| open) {
+    for (name, segment) in in_order(open, &bank.music.segments) {
         if !list.finds(name) {
             continue;
         }
@@ -240,7 +249,7 @@ fn transitions(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
 
 fn playlists(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
     let (open, button) = heading(ui, "Playlists", "Add Playlist");
-    for (name, playlist) in bank.music.playlists.iter().filter(|_| open) {
+    for (name, playlist) in in_order(open, &bank.music.playlists) {
         if !list.finds(name) {
             continue;
         }
@@ -273,7 +282,7 @@ fn playlists(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
 
 fn states(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
     let (open, button) = heading(ui, "Music States", "Add Music State");
-    for (name, state) in bank.music.states.iter().filter(|_| open) {
+    for (name, state) in in_order(open, &bank.music.states) {
         if !list.finds(name) {
             continue;
         }
@@ -301,7 +310,7 @@ fn states(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
 
 fn snapshots(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
     let (open, button) = heading(ui, "Mixer Snapshots", "Add Snapshot");
-    for name in bank.snapshots.keys().filter(|_| open) {
+    for (name, _) in in_order(open, &bank.snapshots) {
         if !list.finds(name) {
             continue;
         }
@@ -329,7 +338,7 @@ fn snapshots(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
 
 fn parameters(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
     let (open, button) = heading(ui, "Parameters", "Add Parameter");
-    for (name, def) in bank.events.params.iter().filter(|_| open) {
+    for (name, def) in in_order(open, &bank.events.params) {
         if !list.finds(name) {
             continue;
         }
@@ -356,7 +365,7 @@ fn parameters(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
 
 fn limits(ui: &mut Ui, list: &mut List<'_>, bank: &SoundBank) {
     let (open, button) = heading(ui, "Limits", "Add Limit");
-    for (name, def) in bank.events.concurrency_groups.iter().filter(|_| open) {
+    for (name, def) in in_order(open, &bank.events.concurrency_groups) {
         if !list.finds(name) {
             continue;
         }

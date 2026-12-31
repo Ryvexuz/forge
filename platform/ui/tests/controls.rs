@@ -1152,3 +1152,53 @@ fn the_dots_of_a_board_look_like_single_squares() {
         }
     }
 }
+
+/// The pointer rests for a while before a tip comes, so it is not worth a second run of the frame.
+#[test]
+fn a_tip_comes_without_a_second_run_of_a_frame() {
+    let mut h = Harness::new([300.0, 200.0], 0, |ui, runs| {
+        *runs += 1;
+        let _ = ui.add(Button::icon_only(Icon::Plus, "Add Something"));
+    });
+    h.move_to(h.find(Role::Button, "Add Something").rect.center());
+    let without = h.image().clone();
+    for _ in 0..90 {
+        let before = h.state;
+        h.frame();
+        assert_eq!(h.state - before, 1);
+    }
+    assert!(without != *h.image(), "the tip shows");
+}
+
+#[test]
+fn names_in_a_property_grid_stay_beside_their_controls() {
+    let mut h = Harness::new([320.0, 200.0], 0.0, |ui, value| {
+        PropertyGrid::new("Properties").show(ui, |rows| {
+            let mut values = [*value];
+            let _ = rows.number("Reach", &mut values, NumberSpec::default(), None);
+            *value = values[0];
+        });
+    });
+    let names = |h: &mut Harness<f64>, width: f32| {
+        h.resize([width, 200.0]);
+        h.settle();
+        h.find(Role::SpinButton, "Reach").rect.left()
+    };
+    assert!(names(&mut h, 900.0) <= 212.0, "near in a wide panel");
+    let narrow = names(&mut h, 230.0);
+    assert!((80.0..=108.0).contains(&narrow), "{narrow}");
+    // Three numbers beside each other need the room more than the names do.
+    let tiny = names(&mut h, 180.0);
+    assert!(tiny <= 180.0 * 0.36 + 10.0, "{tiny}");
+    let narrow = names(&mut h, 230.0);
+    // Where somebody put the line, it stays.
+    let line = h.find(Role::Splitter, "Name column width").rect.center();
+    h.drag(line, line + vec2(30.0, 0.0));
+    let moved = h.find(Role::SpinButton, "Reach").rect.left();
+    // The first step of the pointer only shows that it is no click.
+    assert!(
+        (26.0..=31.0).contains(&(moved - narrow)),
+        "{narrow} to {moved}"
+    );
+    assert_eq!(names(&mut h, 230.0), moved);
+}

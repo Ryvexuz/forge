@@ -157,7 +157,8 @@ impl SequenceScreen {
     // --- The sequence ------------------------------------------------------
 
     fn sequence_rows(&mut self, rows: &mut Rows<'_, '_>) {
-        let own = self.document.now().own.clone();
+        let film = self.document.shared();
+        let own = &film.own;
         let (roles, keys) = (self.film().roles.len(), self.film().keys());
         rows.section("Sequence", |rows| {
             let clock = self.times();
@@ -177,20 +178,13 @@ impl SequenceScreen {
                 .decimals(0, 3)
                 .speed(0.1);
             let now = f64::from(own.frames);
-            document.number(
-                rows,
-                "Frames per Second",
-                spec,
-                Some(30.0),
-                now,
-                |film, to| {
-                    film.own.frames = to as f32;
-                },
-            );
+            document.number(rows, "Frames/s", spec, Some(30.0), now, |film, to| {
+                film.own.frames = to as f32;
+            });
             let ends = [
-                (Ends::Back, "Everything Goes Back"),
-                (Ends::Stay, "Everything Stays"),
-                (Ends::Again, "It Begins Again"),
+                (Ends::Back, "Goes Back"),
+                (Ends::Stay, "Stays"),
+                (Ends::Again, "Begins Again"),
             ];
             let at = ends.iter().position(|(ends, _)| *ends == own.ends);
             document.choice(
@@ -207,13 +201,8 @@ impl SequenceScreen {
             let [r, g, b] = own.fade_color.map(to_linear);
             let mut values = [[r, g, b, 1.0]];
             let black = Some([0.0, 0.0, 0.0, 1.0]);
-            let edit = rows.color(
-                "Colour of the Fade",
-                &mut values,
-                ColorSpec::default(),
-                black,
-            );
-            document.apply("Colour of the Fade", edit, |film| {
+            let edit = rows.color("Fade To", &mut values, ColorSpec::default(), black);
+            document.apply("Fade To", edit, |film| {
                 let [r, g, b, _] = values[0];
                 film.own.fade_color = [r, g, b].map(to_srgb);
                 Ok(())

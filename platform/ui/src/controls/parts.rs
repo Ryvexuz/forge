@@ -13,10 +13,12 @@ use crate::theme::{Palette, RADIUS, body, size, small};
 pub fn line(ui: &mut Ui, icon: Icon, kind: &str, name: &str, tail: &str, on: bool) -> Response {
     let size = vec2(ui.available_width(), size::CONTROL);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let label = format!("{kind} {name}");
-    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{kind} {name}")));
     ui.ctx()
         .accesskit_node_builder(response.id, |node| node.set_selected(on));
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let p = Palette::of(ui);
     let painter = ui.painter().with_clip_rect(rect);
     let ink = if on { p.on_selection } else { p.text };

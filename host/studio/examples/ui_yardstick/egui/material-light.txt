@@ -105,7 +105,7 @@ Window
                                           GenericContainer
                                             GenericContainer
                                               CheckBox "Night"
-                                        Splitter "Name column width" #36
+                                        Splitter "Name column width" #39
                                         Button "Open Its Nodes"
                                         Button "Make an Instance of This"
                                 Splitter "Resize panel" #0.4499775767326355
@@ -123,12 +123,14 @@ Window
                                       GenericContainer
                                         GenericContainer
                                           ColorWell "tint" = "#F9E1CB"
-                                      Button "tint as Before"
+                                      GenericContainer
+                                        Button "Reset tint"
                                       GenericContainer
                                         GenericContainer
                                           Slider "scale" #1.6666666
                                           SpinButton "scale value" = "1.6667" #1.6666666
-                                      Button "scale as Before"
+                                      GenericContainer
+                                        Button "Reset scale"
                                       GenericContainer
                                         GenericContainer
                                           Slider "relief" #1
@@ -137,7 +139,8 @@ Window
                                         GenericContainer
                                           Slider "moves" #1
                                           SpinButton "moves value" = "1" #1
-                                      Button "moves as Before"
+                                      GenericContainer
+                                        Button "Reset moves"
                                       GenericContainer
                                         GenericContainer
                                           Slider "along" #0
@@ -153,7 +156,8 @@ Window
                                         GenericContainer
                                           Slider "turn" #1
                                           SpinButton "turn value" = "1" #1
-                                      Button "turn as Before"
+                                      GenericContainer
+                                        Button "Reset turn"
                                       GenericContainer
                                         GenericContainer
                                           Slider "each_hue" #0.012
@@ -182,7 +186,7 @@ Window
                                         GenericContainer
                                           Slider "edge" #0.03
                                           SpinButton "edge value" = "0.03" #0.03
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #40
                                 ScrollBar
                             Splitter "Resize panel" #0.3386920690536499
                             Pane
@@ -240,13 +244,13 @@ Window
                                       GenericContainer
                                         SpinButton "Length" = "300 s" #300
                                       GenericContainer
-                                        SpinButton "Frames per Second" = "30" #30
+                                        SpinButton "Frames/s" = "30" #30
                                       GenericContainer
                                         GenericContainer
-                                          ComboBox "At the End" = "Everything Goes Back"
+                                          ComboBox "At the End" = "Goes Back"
                                       GenericContainer
                                         GenericContainer
-                                          ColorWell "Colour of the Fade" = "#000000"
+                                          ColorWell "Fade To" = "#000000"
                                       Label "12 roles, 1188 keys" = "12 roles, 1188 keys"
                                     Splitter "Name column width" #36
                             Splitter "Resize panel" #0.26769477128982544
@@ -522,7 +526,7 @@ Window
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

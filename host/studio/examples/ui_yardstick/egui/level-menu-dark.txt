@@ -200,7 +200,8 @@ Window (focused)
                                       ListBoxOption "models"
                                       ListBoxOption "rehearsals"
                                       ListBoxOption "scripts"
-                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
                 Splitter "Resize panels"
             GenericContainer
               GenericContainer
@@ -248,7 +249,7 @@ Window (focused)
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

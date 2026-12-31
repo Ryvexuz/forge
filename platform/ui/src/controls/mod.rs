@@ -28,6 +28,7 @@ pub mod search;
 pub mod sides;
 pub mod slider;
 mod sorting;
+pub mod status;
 pub mod table;
 pub mod text;
 pub mod toast;

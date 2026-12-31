@@ -149,6 +149,10 @@ pub fn context_menu(
         Popup::open_id(ctx, popup);
         ctx.data_mut(|data| data.insert_temp(entered, false));
     }
+    // Most things have no open menu, and need nothing more.
+    if !response.secondary_clicked() && !Popup::is_id_open(ctx, popup) {
+        return None;
+    }
     let menu = Popup::context_menu(response);
     // The place of a click is remembered. Without one the menu was opened with
     // the keyboard: it goes below the control and takes the keyboard.

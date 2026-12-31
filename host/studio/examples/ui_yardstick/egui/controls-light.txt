@@ -173,7 +173,7 @@ Window
                                   GenericContainer
                                     TextInput "use" = "e, pad:west"
                                       TextRun = "e, pad:west"
-                                Splitter "Name column width" #36
+                                Splitter "Name column width" #24
                             ScrollBar
                 GenericContainer
                   GenericContainer
@@ -227,13 +227,13 @@ Window
                                       GenericContainer
                                         SpinButton "Length" = "300 s" #300
                                       GenericContainer
-                                        SpinButton "Frames per Second" = "30" #30
+                                        SpinButton "Frames/s" = "30" #30
                                       GenericContainer
                                         GenericContainer
-                                          ComboBox "At the End" = "Everything Goes Back"
+                                          ComboBox "At the End" = "Goes Back"
                                       GenericContainer
                                         GenericContainer
-                                          ColorWell "Colour of the Fade" = "#000000"
+                                          ColorWell "Fade To" = "#000000"
                                       Label "12 roles, 1188 keys" = "12 roles, 1188 keys"
                                     Splitter "Name column width" #36
                             Splitter "Resize panel" #0.26769477128982544
@@ -509,7 +509,7 @@ Window
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

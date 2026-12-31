@@ -15,11 +15,11 @@ use studio_ui::egui::text::{LayoutJob, TextWrapping};
 use studio_ui::egui::{Popup, StrokeKind, UiBuilder, WidgetInfo};
 use studio_ui::{
     Align2, Color32, CursorIcon, Icon, Id, Key, Modifiers, Palette, PointerButton, Pos2, Rect,
-    Response, Sense, Shape, Stroke, Ui, Vec2, accesskit, pos2, theme, vec2,
+    Response, Sense, Stroke, Ui, Vec2, accesskit, pos2, theme, vec2,
 };
 
 use crate::film::{CurveId, Film, Kind, is_color, is_switch};
-use crate::lanes::{color_of, keep_arrows};
+use crate::lanes::{color_of, diamond, keep_arrows};
 use crate::ops;
 use crate::rows::{HEIGHT, Row, RowId, roles_in};
 use crate::ruler::Grab;
@@ -187,13 +187,13 @@ impl SequenceScreen {
         let numbers = Rect::from_x_y_ranges(right - VALUE..=right, area.y_range());
         self.list.values = Some(numbers);
         let pointer = over.filter(|_| back.contains_pointer());
-        for at in self.visible_rows(area) {
-            let row = self.layout.rows[at].clone();
+        let rows = self.layout.rows.clone();
+        for row in &rows[self.visible_rows(area)] {
             let top = area.top() + row.top - self.lanes.scroll;
             let rect = Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), HEIGHT));
             let whole = rect.with_max_y(top + row.height());
             let hovered = pointer.is_some_and(|at| whole.contains(at));
-            let found = self.show_track(ui, &row, rect, whole, hovered, around);
+            let found = self.show_track(ui, row, rect, whole, hovered, around);
             picked = picked.or(found);
         }
         if let Some(goal) = self.goal(ui, area) {
@@ -411,21 +411,14 @@ impl SequenceScreen {
             let next = times.partition_point(|time| *time < at);
             let here = times.get(next) == Some(&at);
             let c = place.center();
-            let points = [
-                vec2(0.0, -4.5),
-                vec2(4.5, 0.0),
-                vec2(0.0, 4.5),
-                vec2(-4.5, 0.0),
-            ];
             let fill = if here { p.accent } else { Color32::TRANSPARENT };
             let edge = match (here, strong) {
                 (true, _) => p.accent,
                 (_, true) => p.text_weak,
                 _ => p.text_disabled.gamma_multiply(0.6),
             };
-            let points = points.map(|by| c + by).to_vec();
             let line = Stroke::new(1.0, edge);
-            ui.painter().add(Shape::convex_polygon(points, fill, line));
+            ui.painter().add(diamond(c, 4.5, fill, line));
             if clicked {
                 self.click_track(Some(row.id.clone()), false, false);
                 picked = Some("key");

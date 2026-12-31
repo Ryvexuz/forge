@@ -23,6 +23,7 @@ pub mod gpu_screens;
 pub mod harness;
 pub mod icons;
 pub mod input;
+pub mod kept;
 pub mod lines;
 pub mod loading;
 pub mod memory;

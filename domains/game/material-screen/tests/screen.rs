@@ -508,7 +508,7 @@ fn an_instance_only_has_values() {
     assert_ne!(shown(&h), usual);
     let after = h.state.trial().loaded().unwrap().compiled.text.clone();
     assert_eq!(before, after, "instances share their shader");
-    h.click(Role::Button, &format!("{name} as Before"));
+    h.click(Role::Button, &format!("Reset {name}"));
     h.frame();
     assert_eq!(shown(&h), usual);
     h.click(Role::Button, "Open Its Nodes");

@@ -1,6 +1,8 @@
 //! What lies on the tracks, over time.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
+use std::f32::consts::{FRAC_PI_4, SQRT_2};
 use std::sync::Arc;
 
 use live_link::level_document::AssetKind;
@@ -8,6 +10,7 @@ use sequence::{Blend, ClipDef, Ease, Fill, RoleTrack, Track};
 use studio_ui::controls::drag;
 use studio_ui::controls::menu::context_menu;
 use studio_ui::controls::property::AssetDrag;
+use studio_ui::egui::epaint::RectShape;
 use studio_ui::egui::{EventFilter, Painter, StrokeKind, WidgetInfo};
 use studio_ui::{
     Align2, Color32, CursorIcon, Icon, Id, Key, Palette, PointerButton, Pos2, Rect, Response,
@@ -880,23 +883,25 @@ impl SequenceScreen {
             |ui: &mut Ui, rect: Rect, id: Id, on: bool, text: &dyn Fn() -> (String, String)| {
                 let rect = rect.intersect(area);
                 let response = ui.interact(rect, id, Sense::hover());
+                let said = OnceCell::new();
+                let text = || said.get_or_init(text);
                 response.widget_info(|| {
                     let role = accesskit::Role::ListBoxOption;
-                    WidgetInfo::selected(role, true, on, text().0)
+                    WidgetInfo::selected(role, true, on, &text().0)
                 });
                 ui.ctx().accesskit_node_builder(id, |node| {
-                    node.set_value(text().1);
+                    node.set_value(text().1.as_str());
                     node.set_selected(on);
                     node.add_action(accesskit::Action::Click);
                 });
                 let action = accesskit::Action::Click;
                 ui.input(|input| input.has_accesskit_action_request(id, action))
             };
-        for at in self.visible_rows(area) {
-            let row = self.layout.rows[at].clone();
+        let rows = self.layout.rows.clone();
+        for row in &rows[self.visible_rows(area)] {
             let items: Vec<Item> = row.id.items(self.film()).collect();
             for item in items {
-                let Some(block) = self.block(area, &row, item) else {
+                let Some(block) = self.block(area, row, item) else {
                     continue;
                 };
                 let on = self.chosen.items.contains(&item);
@@ -1009,8 +1014,8 @@ impl SequenceScreen {
             painter.rect_filled(inside, 0.0, p.accent.gamma_multiply(tint));
         }
 
-        for at in self.visible_rows(area) {
-            let row = self.layout.rows[at].clone();
+        let rows = self.layout.rows.clone();
+        for row in &rows[self.visible_rows(area)] {
             let top = area.top() + row.top - self.lanes.scroll;
             let whole =
                 Rect::from_min_size(pos2(area.left(), top), vec2(area.width(), row.height()));
@@ -1029,9 +1034,9 @@ impl SequenceScreen {
                 0.35
             };
             if row.id.kind().is_some() {
-                self.paint_items(ui, &painter, area, &row, strength, hover);
+                self.paint_items(ui, &painter, area, row, strength, hover);
             } else {
-                self.paint_keys(p, &painter, area, &row, strength, hover);
+                self.paint_keys(p, &painter, area, row, strength, hover);
             }
             let film = self.document.now();
             if row.id.is_locked(film) == Some(true)
@@ -1177,7 +1182,7 @@ impl SequenceScreen {
                 let words = self.film().words(item).unwrap_or_default();
                 let middle = Align2::LEFT_CENTER;
                 // Over a picture of a sound, letters need something behind them.
-                let galley = inside.layout_no_wrap(words, theme::small(), text);
+                let galley = inside.layout_no_wrap(words.into_owned(), theme::small(), text);
                 let place = middle.anchor_size(pos2(x, rect.center().y), galley.size());
                 if item.kind == Kind::Sound {
                     inside.rect_filled(place.expand(1.0), 2.0, fill.gamma_multiply(0.75));
@@ -1358,11 +1363,10 @@ impl SequenceScreen {
         };
         let (skipped, fade) = (f64::from(sound.start), sound.fade);
         let ends = sound.length.is_some();
-        let folder = crate::paths::folder(self.document.path());
-        let Some(path) = crate::paths::place(folder, &sound.sound) else {
+        let Some(Some(path)) = self.layout.heard.get(&sound.sound) else {
             return;
         };
-        let Some(Ok(sound)) = self.library.get(ui.ctx(), &path) else {
+        let Some(Ok(sound)) = self.library.get(ui.ctx(), path) else {
             return;
         };
         let clock = self.times();
@@ -1515,6 +1519,14 @@ fn in_view<'a>(
     &times[first..last.max(first)]
 }
 
+/// A square that stands on a corner, `size` from the middle to each corner.
+pub(crate) fn diamond(at: Pos2, size: f32, fill: Color32, line: Stroke) -> RectShape {
+    let square = Rect::from_center_size(at, Vec2::splat(size * SQRT_2));
+    RectShape::new(square, 0.0, fill, line, StrokeKind::Middle)
+        .with_round_to_pixels(false)
+        .with_angle(FRAC_PI_4)
+}
+
 /// A key: round is smooth, a diamond is linear, a square holds, and a drop is by
 /// hand. Several at once are a small diamond.
 fn paint_key(
@@ -1528,17 +1540,9 @@ fn paint_key(
     let size = if small { KEY - 1.0 } else { KEY };
     let line = Stroke::new(1.0, edge);
     let shape = |points: Vec<Pos2>| Shape::convex_polygon(points, ink, line);
-    let diamond = || {
-        vec![
-            at + vec2(0.0, -size),
-            at + vec2(size, 0.0),
-            at + vec2(0.0, size),
-            at + vec2(-size, 0.0),
-        ]
-    };
     match way.map(Way::of) {
         None | Some(Way::Linear) => {
-            painter.add(shape(diamond()));
+            painter.add(diamond(at, size, ink, line));
         }
         Some(Way::Smooth) => {
             painter.circle(at, size - 0.5, ink, line);

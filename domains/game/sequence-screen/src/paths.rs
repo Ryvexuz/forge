@@ -3,17 +3,25 @@
 /// The path in the project that `written` means in a sequence in `folder`.
 /// `None` if it leaves the project.
 pub fn place(folder: &str, written: &str) -> Option<String> {
-    let mut parts: Vec<&str> = folder.split('/').filter(|part| !part.is_empty()).collect();
+    let mut path = String::with_capacity(folder.len() + 1 + written.len());
+    let add = |path: &mut String, name: &str| {
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+    };
+    for part in folder.split('/').filter(|part| !part.is_empty()) {
+        add(&mut path, part);
+    }
     for part in written.split('/') {
         match part {
             "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            name => parts.push(name),
+            ".." if path.is_empty() => return None,
+            ".." => path.truncate(path.rfind('/').unwrap_or(0)),
+            name => add(&mut path, name),
         }
     }
-    Some(parts.join("/"))
+    Some(path)
 }
 
 /// The opposite of [`place`].

@@ -22,6 +22,7 @@ use studio_ui::controls::dialog::{Answer, Dialog};
 use studio_ui::controls::dock::{Dock, DockContent, Layout};
 use studio_ui::controls::menu::{Menu, menu_bar};
 use studio_ui::controls::palette::CommandPalette;
+use studio_ui::controls::status::status_line;
 use studio_ui::controls::text::TextField;
 use studio_ui::controls::toast::{ToastKind, Toasts};
 use studio_ui::controls::toolbar::toolbar;
@@ -1013,19 +1014,7 @@ impl LevelScreen {
                 }
             });
         });
-        let status = RichText::new(self.status()).color(p.text_weak);
-        let status = egui::WidgetText::from(status).into_galley(
-            ui,
-            None,
-            ui.available_width() - 2.0 * 4.0,
-            egui::TextStyle::Body,
-        );
-        // A panel at the bottom gets its place before its content. Without its height, 3 points for
-        // each margin and 1 for the line above it, the first frame would have other heights than all
-        // later ones, and panels that begin with a share of the height would keep a wrong one.
-        let height = status.size().y + 2.0 * 3.0 + 1.0;
-        let line = Panel::bottom("level status").frame(bar(3));
-        line.default_size(height).show(ui, |ui| ui.label(status));
+        status_line(ui, "level status", self.status());
         picked
     }
 

@@ -123,7 +123,7 @@ Window
                                       GenericContainer
                                         GenericContainer
                                           CheckBox "Ground"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #39
                                     GenericContainer
                                       GenericContainer
                                         Button "Effect Settings"
@@ -253,7 +253,7 @@ Window
                                       GenericContainer
                                         SpinButton "Soft edge" = "0 m" #0
                                       Button "Add to Emitter"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #40
                                 ScrollBar
                             Splitter "Resize panel" #0.3386920690536499
                             Pane
@@ -319,13 +319,13 @@ Window
                                       GenericContainer
                                         SpinButton "Length" = "300 s" #300
                                       GenericContainer
-                                        SpinButton "Frames per Second" = "30" #30
+                                        SpinButton "Frames/s" = "30" #30
                                       GenericContainer
                                         GenericContainer
-                                          ComboBox "At the End" = "Everything Goes Back"
+                                          ComboBox "At the End" = "Goes Back"
                                       GenericContainer
                                         GenericContainer
-                                          ColorWell "Colour of the Fade" = "#000000"
+                                          ColorWell "Fade To" = "#000000"
                                       Label "12 roles, 1188 keys" = "12 roles, 1188 keys"
                                     Splitter "Name column width" #36
                             Splitter "Resize panel" #0.26769477128982544
@@ -601,7 +601,7 @@ Window
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

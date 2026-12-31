@@ -880,7 +880,7 @@ fn instance_value(
 ) {
     let name = known.name.as_str();
     let is_given = def.values.contains_key(name);
-    match &known.kind {
+    let reset = rows.inherited(is_given, |rows| match &known.kind {
         ParameterKind::Picture(now) => {
             // The path of the other file is from the project folder here.
             let own = def.values.get(name).and_then(Value::text);
@@ -907,8 +907,8 @@ fn instance_value(
             });
             work.document.apply(name, edit, set);
         }
-    }
-    if is_given && button(rows, &format!("{name} as Before")) {
+    });
+    if reset {
         work.document.edit(
             &format!("{name} as Before"),
             given(|def| {

@@ -14,6 +14,7 @@ use std::sync::Arc;
 use studio_ui::controls::button::Button;
 use studio_ui::controls::choice::choice;
 use studio_ui::controls::sides::{Side, Sides};
+use studio_ui::controls::status::status_line;
 use studio_ui::controls::table::{Column, Table, TableState};
 use studio_ui::controls::text::TextField;
 use studio_ui::document::Contents;
@@ -45,6 +46,8 @@ pub const ENDING: &str = words::ENDING;
 
 /// Problems of an import that are told one by one.
 const TOLD: usize = 5;
+/// Points for all that stands beside the search.
+const BESIDE_SEARCH: f32 = 408.0;
 
 /// What the properties show.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -127,7 +130,7 @@ impl WordsScreen {
         let new = |id, title: &str| Command::new(id, "Texts", title);
         Ok(Self {
             root: root.to_owned(),
-            book: (document.revision(), Arc::new(document.now().clone())),
+            book: (document.revision(), document.shared()),
             document,
             checker: Checker::new(level),
             view: View::default(),
@@ -359,6 +362,7 @@ impl WordsScreen {
                 if self.document.now().is_empty() {
                     self.begin(ui);
                 } else {
+                    self.count(ui);
                     self.table(ui, &languages, &mut next);
                 }
             });
@@ -378,7 +382,7 @@ impl WordsScreen {
         if self.book.0 == revision {
             return false;
         }
-        self.book = (revision, Arc::new(self.document.now().clone()));
+        self.book = (revision, self.document.shared());
         let book = &self.book.1;
         let there = match &self.chosen {
             Chosen::Nothing => true,
@@ -507,9 +511,9 @@ impl WordsScreen {
             ui.horizontal_wrapped(|ui| {
                 let id = Id::unique("words search");
                 let _ = TextField::new("Find")
-                    .hint("Find in keys and texts")
+                    .hint("Find key or text")
                     .icon(Icon::Search)
-                    .width(220.0)
+                    .width((ui.available_width() - BESIDE_SEARCH).clamp(130.0, 220.0))
                     .id(id)
                     .show(ui, &mut self.view.search);
                 if find {
@@ -538,17 +542,24 @@ impl WordsScreen {
                         asked = Some(Question::Import { file });
                     }
                 });
-                let count = self.listed.keys.len();
-                let text = match self.checker.is_busy() {
-                    true => format!("{count} texts, looking…"),
-                    false => format!("{count} texts"),
-                };
-                ui.label(RichText::new(text).color(p.text_weak));
             });
         });
         if let Some(question) = asked {
             self.ask(question);
         }
+    }
+
+    /// How many texts the table shows, below it.
+    fn count(&self, ui: &mut Ui) {
+        let count = self.listed.keys.len();
+        let mut text = match count {
+            1 => "1 text".to_owned(),
+            _ => format!("{count} texts"),
+        };
+        if self.checker.is_busy() {
+            text += "   ·   looking…";
+        }
+        status_line(ui, "count of texts", text);
     }
 
     // --- Questions ---------------------------------------------------------

@@ -5,7 +5,8 @@
 //! back to the system at the end of every frame and gets them again, page by page and emptied, in
 //! the next. In a full graph that took more time than all the rest of the frame.
 
-/// How much free memory stays, in bytes. A frame of a full screen takes 3 to 9 MB.
+/// How much free memory stays, in bytes. A frame of a full screen takes 3 to 9 MB. With 8 MB a full
+/// graph keeps 9 MB less, but the largest frames get all of their memory anew again.
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const STAYS: std::ffi::c_int = 16 << 20;
 

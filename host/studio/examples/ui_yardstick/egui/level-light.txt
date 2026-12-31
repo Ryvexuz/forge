@@ -170,7 +170,8 @@ Window (focused)
                                       ListBoxOption "models"
                                       ListBoxOption "rehearsals"
                                       ListBoxOption "scripts"
-                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
                 Splitter "Resize panels"
             GenericContainer
               GenericContainer

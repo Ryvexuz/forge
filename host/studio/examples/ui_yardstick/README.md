@@ -140,3 +140,26 @@ The end of the project screen differs from run to run by as much as that.
 A menu opens in frame 1 and not 2. The pictures are the same but for number fields in narrow
 panels, whose letter and number lay over each other: `script-125` and `sound-150` in `egui/` are
 the new ones.
+
+## With less asked for in each frame, later on 31 December 2026
+
+Before (6e9cd063) and after in turns, 5 to 16 runs, best of each. The other agents built meanwhile, so
+the worst frames of level and sequence say little.
+
+| Screen | Case | middle | worst | allocations |
+|---|---|---|---|---|
+| sound | nothing happens | 0.47 → 0.20 | 0.69 → 0.24 | 2,324 → 1,134 |
+| | drag a number | 0.68 → 0.41 | 0.89 → 0.60 | 6,480 → 5,286 |
+| graph | nothing happens | 0.51 → 0.42 | 0.61 → 0.55 | 5,329 → 2,467 |
+| | zoom | 1.75 → 1.68 | 3.72 → 3.60 | 7,739 → 4,876 |
+| sequence | nothing happens | 0.94 → 0.85 | 2.82 → 2.17 | 6,333 → 2,642 |
+| | playing | 0.94 → 0.85 | 3.09 → 4.48 | 7,690 → 4,043 |
+| level | nothing happens | 0.82 → 0.79 | 2.65 → 1.66 | 2,081 → 1,870 |
+| | drag a number | 0.87 → 0.88 | 2.70 → 2.92 | 2,222 → 2,028 |
+| project | scroll fast | 1.06 → 1.09 | 1.85 → 2.18 | 4,197 → 4,339 |
+| | pointer over files, a tip opens | 0.34 → 0.34 | 0.70 → 0.40 | 1,793 → 2,205 |
+| script | typing | 0.14 → 0.15 | 0.22 → 0.22 | 738 → 737 |
+
+Memory is as before. All pictures but those of the start page in the dark changed, for the reasons in
+`platform/ui/DESIGN.md` under "How it looks"; `egui/` has the new ones. The effect
+screen writes how long its particles took, so its two pictures can differ in that number.

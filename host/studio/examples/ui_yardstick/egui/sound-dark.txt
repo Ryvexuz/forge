@@ -110,7 +110,7 @@ Window
                                       GenericContainer
                                         GenericContainer
                                           ComboBox "Mixer" = "None"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #39
                                     TextInput "Find in bank" = ""
                                       TextRun = ""
                                     GenericContainer
@@ -120,6 +120,14 @@ Window
                                           Button "Add Event"
                                         Button "Event event 0" (selected)
                                         Button "Event event 1"
+                                        Button "Event event 2"
+                                        Button "Event event 3"
+                                        Button "Event event 4"
+                                        Button "Event event 5"
+                                        Button "Event event 6"
+                                        Button "Event event 7"
+                                        Button "Event event 8"
+                                        Button "Event event 9"
                                         Button "Event event 10"
                                         Button "Event event 11"
                                         Button "Event event 12"
@@ -130,7 +138,6 @@ Window
                                         Button "Event event 17"
                                         Button "Event event 18"
                                         Button "Event event 19"
-                                        Button "Event event 2"
                                         Button "Event event 20"
                                         Button "Event event 21"
                                         Button "Event event 22"
@@ -141,7 +148,6 @@ Window
                                         Button "Event event 27"
                                         Button "Event event 28"
                                         Button "Event event 29"
-                                        Button "Event event 3"
                                         Button "Event event 30"
                                         Button "Event event 31"
                                         Button "Event event 32"
@@ -152,7 +158,6 @@ Window
                                         Button "Event event 37"
                                         Button "Event event 38"
                                         Button "Event event 39"
-                                        Button "Event event 4"
                                         Button "Event event 40"
                                         Button "Event event 41"
                                         Button "Event event 42"
@@ -163,7 +168,6 @@ Window
                                         Button "Event event 47"
                                         Button "Event event 48"
                                         Button "Event event 49"
-                                        Button "Event event 5"
                                         Button "Event event 50"
                                         Button "Event event 51"
                                         Button "Event event 52"
@@ -174,7 +178,6 @@ Window
                                         Button "Event event 57"
                                         Button "Event event 58"
                                         Button "Event event 59"
-                                        Button "Event event 6"
                                         Button "Event event 60"
                                         Button "Event event 61"
                                         Button "Event event 62"
@@ -185,7 +188,6 @@ Window
                                         Button "Event event 67"
                                         Button "Event event 68"
                                         Button "Event event 69"
-                                        Button "Event event 7"
                                         Button "Event event 70"
                                         Button "Event event 71"
                                         Button "Event event 72"
@@ -196,8 +198,6 @@ Window
                                         Button "Event event 77"
                                         Button "Event event 78"
                                         Button "Event event 79"
-                                        Button "Event event 8"
-                                        Button "Event event 9"
                                         DisclosureTriangle "Music"
                                         GenericContainer
                                           Button "Add Music"
@@ -296,7 +296,7 @@ Window
                                       GenericContainer
                                         Button "Remove A layer by danger"
                                       Button "Add Curve"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #40
                                 ScrollBar
                             Splitter "Resize panel" #0.3386920690536499
                             Pane
@@ -397,7 +397,8 @@ Window
                                       ListBoxOption "models"
                                       ListBoxOption "rehearsals"
                                       ListBoxOption "scripts"
-                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
                 Splitter "Resize panels"
             GenericContainer
               GenericContainer
@@ -445,7 +446,7 @@ Window
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

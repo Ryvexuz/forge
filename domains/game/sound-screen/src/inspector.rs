@@ -161,7 +161,7 @@ impl Work<'_> {
 
 pub fn show(ui: &mut Ui, work: &mut Work<'_>) {
     let chosen = work.chosen.clone();
-    let bank = work.document.now().clone();
+    let bank = work.document.shared();
     ScrollArea::vertical()
         .id_salt("bank properties")
         .auto_shrink([false, false])

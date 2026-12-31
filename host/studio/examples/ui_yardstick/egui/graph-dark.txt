@@ -95,7 +95,7 @@ Window
                                     Form "Try it"
                                       GenericContainer
                                         ComboBox "Figure" = "None"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #39
                                     Canvas "Figure"
                                     GenericContainer
                                       Button "Pause Figure"
@@ -108,7 +108,7 @@ Window
                                           SpinButton "speed value" = "0" #0
                                       GenericContainer
                                         Button "Set Off hit"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #39
                                     GenericContainer
                                       GenericContainer
                                         Button "Graph Figure" (selected)
@@ -149,7 +149,7 @@ Window
                                       Button "Add Foot"
                                       DisclosureTriangle "What swings by itself"
                                       Button "Add Strand"
-                                    Splitter "Name column width" #36
+                                    Splitter "Name column width" #39
                             Splitter "Resize panel" #0.33752819895744324
                             Pane
                               GenericContainer
@@ -542,7 +542,8 @@ Window
                                       ListBoxOption "models"
                                       ListBoxOption "rehearsals"
                                       ListBoxOption "scripts"
-                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
                 Splitter "Resize panels"
             GenericContainer
               GenericContainer
@@ -590,7 +591,7 @@ Window
                                   SpinButton "Scale Z" = "1" #1
                                 DisclosureTriangle "Camera"
                                 GenericContainer
-                                  SpinButton "Height of view °" = "60" #60
+                                  SpinButton "Height of view" = "60°" #60
                                 GenericContainer
                                   SpinButton "Sees from" = "0.1 m" #0.1
                                 GenericContainer

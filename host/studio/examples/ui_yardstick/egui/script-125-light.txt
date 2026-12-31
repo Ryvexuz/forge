@@ -172,7 +172,8 @@ Window
                                       ListBoxOption "levels"
                                       ListBoxOption "materials"
                                       ListBoxOption "menus"
-                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                                GenericContainer
+                                  Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
                 Splitter "Resize panels"
             GenericContainer
               GenericContainer
@@ -317,7 +318,7 @@ Window
                                 Button "Remove pickup.wav"
                               GenericContainer
                                 ComboBox "Add" = "None"
-                            Splitter "Name column width" #36
+                            Splitter "Name column width" #39
                         ScrollBar
             Splitter "Resize panels"
             Splitter "Resize panels"

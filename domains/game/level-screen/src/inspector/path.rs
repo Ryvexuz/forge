@@ -242,12 +242,7 @@ fn points(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, id: u64) {
         });
     }
     let mut roll = [tidy(point.roll)];
-    let edit = rows.number(
-        "Leans right °",
-        &mut roll,
-        degrees(-360.0, 360.0),
-        Some(0.0),
-    );
+    let edit = rows.number("Leans right", &mut roll, degrees(-360.0, 360.0), Some(0.0));
     work.apply("Lean Path", edit, |_, parts| {
         each(parts, &mut |point| point.roll = roll[0] as f32);
     });
@@ -501,7 +496,7 @@ fn one_row(rows: &mut Rows<'_, '_>, work: &mut Work<'_>, index: usize) {
     work.number(rows, "Up", length(), Some(0.0), |c| {
         Some(&mut row(c, index)?.up)
     });
-    work.number(rows, "Turned °", degrees(-360.0, 360.0), Some(0.0), |c| {
+    work.number(rows, "Turned", degrees(-360.0, 360.0), Some(0.0), |c| {
         Some(&mut row(c, index)?.turn)
     });
     work.number(rows, "Size", size(), Some(1.0), |c| {

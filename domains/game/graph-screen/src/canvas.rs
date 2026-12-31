@@ -245,8 +245,9 @@ impl Canvas {
         let back = ui.interact(area, id, Sense::click_and_drag());
         let title = format!("Machine {name}");
         back.widget_info(|| WidgetInfo::labeled(accesskit::Role::Canvas, true, &title));
-        let machine = document.now().machine(name)?.clone();
-        let mut places = places(&machine);
+        let graph = document.shared();
+        let machine = graph.machine(name)?;
+        let mut places = places(machine);
         if self.framed.as_deref() != Some(name) {
             self.framed = Some(name.to_owned());
             self.drag = None;
@@ -260,7 +261,7 @@ impl Canvas {
         // Arrows are below states, and their handles get clicks before the
         // canvas does.
         let mut handles = Vec::new();
-        for arrow in self.arrows(area, &machine, &places) {
+        for arrow in self.arrows(area, machine, &places) {
             let size = Vec2::splat((16.0 * self.zoom()).clamp(8.0, 20.0));
             let handle = Rect::from_center_size(arrow.middle, size);
             let id = id.with(("transition", arrow.index));
@@ -360,7 +361,7 @@ impl Canvas {
             });
         }
         let over = |at: Pos2| boxes.iter().position(|(rect, ..)| rect.contains(at));
-        self.dragged(ui, area, at, &machine, &over, document, name, chosen);
+        self.dragged(ui, area, at, machine, &over, document, name, chosen);
         if let Some(now) = document.now().machine(name) {
             places = self::places(now);
         }
@@ -371,7 +372,7 @@ impl Canvas {
             painter.rect_filled(area, 0.0, p.field);
             self.board.dots(&painter, area, p, GRID * 4.0);
             // Moved states take their arrows along at once.
-            let arrows = self.arrows(area, &machine, &places);
+            let arrows = self.arrows(area, machine, &places);
             for (arrow, (_, response)) in arrows.iter().zip(&handles) {
                 let transition = &machine.transitions[arrow.index];
                 let look = Look {
@@ -569,7 +570,9 @@ impl Canvas {
             () if look.hovered || look.focused => p.text,
             () => p.text_weak,
         };
+        // Far away, thick lines would hide the states.
         let width = if look.on { 2.5 } else { 1.5 };
+        let width = width * self.zoom().clamp(0.5, 1.0);
         painter.line_segment(arrow.line, Stroke::new(width, color));
         let size = (7.0 * self.zoom()).clamp(3.5, 9.0);
         let (way, side) = (arrow.way * size, arrow.way.rot90() * size * 0.8);
