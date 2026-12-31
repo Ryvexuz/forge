@@ -56,6 +56,8 @@ pub mod flag {
     pub const PASSES: u32 = 1 << 17;
     /// Has sides and moves less than [`crate::tuning::SLOW`], so that it may soon rest on them.
     pub const SLOW: u32 = 1 << 18;
+    /// For the solver: it touches with balls and is round about nothing, see [`Axle::OnBalls`].
+    pub const ON_BALLS: u32 = 1 << 19;
     /// For the solver: it turned so far in a substep, other than about its axle, that its inertia is
     /// worked out anew and what touches it pushes from the beginning. Only together with
     /// [`TURNS`].

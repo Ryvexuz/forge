@@ -256,8 +256,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   so its whole arm swings.
 - A ball with its weight not in the middle gets its points anew in each step while it moves
   (`refresh::leans`). With kept ones the ground pushes it back too late, and it swings higher and higher
-  with steps of any length. A capsule whose weight is off its line has no axle yet: its whole arm swings,
-  and it comes to rest too soon.
+  with steps of any length. A capsule whose weight is off its line is round about nothing, but keeps the
+  part of its arm below the line all the same (`Axle::OnBalls`). Its points are not looked for two steps
+  ahead as those of other capsules (`refresh::Soon`), which would take its swing away.
 - Whoever puts a body into another turn, as `sweep` does, has to turn its spin with it. A stick that
   spins along itself has a hundred times the energy if the same spin comes to go across it.
 - `Body::whole_turns` counts what `last_turn` and `pose` do not tell. `sweep::Way` cuts the way of a

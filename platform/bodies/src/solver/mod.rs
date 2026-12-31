@@ -200,7 +200,7 @@ impl Clock {
 struct Bodies<'a> {
     states: &'a [State],
     weights: &'a [Weight],
-    /// Those of bodies with [`flag::ROUND`].
+    /// Those of bodies with [`flag::ROUND`] or [`flag::ON_BALLS`].
     tumbles: &'a [Tumble],
     places: &'a [u32],
 }
@@ -434,7 +434,7 @@ impl Run<'_> {
                         *state = new.0;
                         *self.weights.get_mut(place) = new.1;
                         *self.drives.get_mut(place) = new.2;
-                        if state.flags & (flag::GYROSCOPIC | flag::ROUND) != 0 {
+                        if state.flags & (flag::GYROSCOPIC | flag::ROUND | flag::ON_BALLS) != 0 {
                             *self.tumbles.get_mut(place) = Tumble::of(body);
                         }
                         *self.places.get_mut(index) = place as u32;
@@ -632,8 +632,9 @@ pub fn solve(solving: Solving) {
     for (place, &index) in (count..).zip(resting) {
         let (mut state, mut weight, _) = moves::begin(&bodies[index as usize], step);
         // Nobody writes what is not dynamic, and what stays does not spin.
-        state.flags &= !(flag::DYNAMIC | flag::ROUND);
-        weight.flags &= !(flag::DYNAMIC | flag::ROUND);
+        let moves = flag::DYNAMIC | flag::ROUND | flag::ON_BALLS;
+        state.flags &= !moves;
+        weight.flags &= !moves;
         (states[place], weights[place]) = (state, weight);
         places[index as usize] = place as u32;
     }

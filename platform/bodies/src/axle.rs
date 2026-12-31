@@ -18,6 +18,9 @@ pub enum Axle {
     /// not in the middle. What is between the line and the ground stays upright however the line
     /// swings, while a barrel leans over an edge.
     Balls(Way),
+    /// Round about nothing, but it touches the ground with balls, as a capsule does whose weight is not on its
+    /// line. What is between the middle of a ball and the ground stays upright however the body turns.
+    OnBalls,
     /// A hull with so many sides that it is nearly round. While it turns slowly it still has sides to
     /// lie on.
     Sides(Way),
@@ -84,7 +87,14 @@ enum Of {
 impl Axle {
     /// What all of these shapes are round about, if they have one line in common and it goes through
     /// `centre`.
-    pub fn of<'a>(shapes: impl Iterator<Item = &'a Shape>, centre: Vec3) -> Self {
+    pub fn of<'a>(shapes: impl Iterator<Item = &'a Shape> + Clone, centre: Vec3) -> Self {
+        match Self::round(shapes.clone(), centre) {
+            Self::None if on_balls(shapes) => Self::OnBalls,
+            axle => axle,
+        }
+    }
+
+    fn round<'a>(shapes: impl Iterator<Item = &'a Shape>, centre: Vec3) -> Self {
         let (mut all, mut balls) = (None, true);
         for shape in shapes {
             balls &= matches!(shape, Shape::Sphere(_) | Shape::Capsule(_));
@@ -122,7 +132,7 @@ impl Axle {
     /// Its direction in the space of the body, zero for a ball.
     pub fn way(self) -> Option<Vec3> {
         match self {
-            Self::None => None,
+            Self::None | Self::OnBalls => None,
             Self::Ball => Some(Vec3::ZERO),
             Self::Round(way) | Self::Balls(way) | Self::Sides(way) => Some(way.get()),
         }
@@ -141,6 +151,18 @@ impl Axle {
 /// `v` without what goes along `way`, which has length one.
 pub fn across(v: Vec3, way: Vec3) -> Vec3 {
     v - way * way.dot(v)
+}
+
+/// Whether all of them are balls and capsules of one radius.
+fn on_balls<'a>(shapes: impl Iterator<Item = &'a Shape>) -> bool {
+    let mut one = None;
+    let mut radii = shapes.map(|shape| match shape {
+        Shape::Sphere(s) => Some(s.radius),
+        Shape::Capsule(c) => Some(c.radius),
+        _ => None,
+    });
+    radii.all(|radius| radius.is_some_and(|radius| *one.get_or_insert(radius) == radius))
+        && one.is_some()
 }
 
 fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
@@ -267,7 +289,7 @@ mod tests {
         let cube = hull(Hull::cube(Vec3::splat(0.5)).unwrap());
         assert_eq!(Axle::of([&cube].into_iter(), Vec3::ZERO), Axle::None);
         assert_eq!(of(&[&wheel(8)]), Axle::None);
-        assert_eq!(of(&[&pill(Vec3::X * 0.1)]), Axle::None);
+        assert_eq!(of(&[&pill(Vec3::X * 0.1)]), Axle::OnBalls);
         assert_eq!(of(&[&drum, &cube]), Axle::None);
         assert_eq!(of(&[]), Axle::None);
     }

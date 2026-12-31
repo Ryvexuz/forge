@@ -98,7 +98,7 @@ impl Way {
         // A hull that turns by less than that still has corners to look at.
         let far = body.whole_turns != 0 || turn.w.abs() < COS_HALF_SWEEP_TURN;
         let round = match body.axle {
-            Axle::None => false,
+            Axle::None | Axle::OnBalls => false,
             Axle::Sides(_) => far,
             Axle::Ball | Axle::Round(_) | Axle::Balls(_) => true,
         };
