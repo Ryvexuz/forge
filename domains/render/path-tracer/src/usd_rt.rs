@@ -1871,6 +1871,14 @@ impl PreparedRtScene {
 // Linear RGBA pixels, elapsed milliseconds, selected denoiser and selection reason.
 type DenoisedFrame = (Vec<[f32; 4]>, f64, String, String);
 
+/// What helps to clean a picture.
+struct Aux<'a> {
+    albedo: Option<&'a [[f32; 4]]>,
+    normal: Option<&'a [[f32; 4]]>,
+    /// Whether they are without noise themselves.
+    clean: bool,
+}
+
 /// Persistent rendering session caching GPU device/pipelines, uploaded scene/BLAS/TLAS,
 /// baked `65^3` ACES2/Khronos LUTs, and persistent `OidnDenoiser` CUDA/CPU device + filter buffers
 /// across warm renders.
@@ -2013,8 +2021,7 @@ impl RenderSession {
         width: u32,
         height: u32,
         beauty_rgba32f: &[[f32; 4]],
-        albedo_rgba32f: Option<&[[f32; 4]]>,
-        normal_rgba32f: Option<&[[f32; 4]]>,
+        aux: Aux<'_>,
         mode: DenoiserMode,
     ) -> Result<DenoisedFrame, String> {
         let px = (width as usize)
@@ -2036,8 +2043,8 @@ impl RenderSession {
         }
 
         let beauty_flat = beauty_rgba32f.as_flattened();
-        let albedo_flat = albedo_rgba32f.map(<[[f32; 4]]>::as_flattened);
-        let normal_flat = normal_rgba32f.map(<[[f32; 4]]>::as_flattened);
+        let albedo_flat = aux.albedo.map(<[[f32; 4]]>::as_flattened);
+        let normal_flat = aux.normal.map(<[[f32; 4]]>::as_flattened);
         let input = DenoiseInput {
             width,
             height,
@@ -2065,7 +2072,7 @@ impl RenderSession {
             DenoiserMode::OidnCuda => {
                 let d = self.get_or_init_oidn(OidnDevicePreference::Cuda)?;
                 let out = d
-                    .denoise(&input)
+                    .denoise_with_aux(&input, aux.clean)
                     .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
                 (
                     out.rgba32f,
@@ -2076,7 +2083,7 @@ impl RenderSession {
             DenoiserMode::OidnCpu => {
                 let d = self.get_or_init_oidn(OidnDevicePreference::Cpu)?;
                 let out = d
-                    .denoise(&input)
+                    .denoise_with_aux(&input, aux.clean)
                     .map_err(|e| format!("OIDN 2.5.1 CPU denoise failed: {e}"))?;
                 (
                     out.rgba32f,
@@ -2087,7 +2094,7 @@ impl RenderSession {
             DenoiserMode::OidnDetail => {
                 let d = self.get_or_init_oidn(OidnDevicePreference::Cuda)?;
                 let mut out = d
-                    .denoise(&input)
+                    .denoise_with_aux(&input, aux.clean)
                     .map_err(|e| format!("OIDN 2.5.1 CUDA denoise failed: {e}"))?;
                 restore_detail_over_oidn(
                     width,
@@ -2138,7 +2145,7 @@ impl RenderSession {
                         };
                         let res = self
                             .get_or_init_oidn(pref)
-                            .and_then(|d| d.denoise(&input).map_err(|e| e.to_string()));
+                            .and_then(|d| d.denoise_with_aux(&input, aux.clean).map_err(|e| e.to_string()));
                         match res {
                             Ok(mut out) => {
                                 if input.albedo.is_some() || input.normal.is_some() {
@@ -2197,6 +2204,8 @@ impl RenderSession {
     ) -> Result<RtJobOutput, String> {
         let aspect = f64::from(params.width.max(1)) / f64::from(params.height.max(1));
         let rt_cam: RtCamera = scene.camera.to_rt_camera(aspect);
+        // Behind a lens each sample sees another point, so what is out of focus has noise there too.
+        let clean_aux = rt_cam.aperture_radius == 0.0;
 
         let effective_denoiser = params.effective_denoiser_mode();
         let need_aovs = params.output_aovs || effective_denoiser != DenoiserMode::None;
@@ -2308,8 +2317,11 @@ impl RenderSession {
                         out.width,
                         out.height,
                         &raw_hdr,
-                        albedo_aov.as_deref(),
-                        normal_aov.as_deref(),
+                        Aux {
+                            albedo: albedo_aov.as_deref(),
+                            normal: normal_aov.as_deref(),
+                            clean: clean_aux,
+                        },
                         effective_denoiser,
                     )?;
                     let t_disp = std::time::Instant::now();
@@ -2430,8 +2442,11 @@ impl RenderSession {
                         out.width,
                         out.height,
                         &raw_hdr,
-                        albedo_aov.as_deref(),
-                        normal_aov.as_deref(),
+                        Aux {
+                            albedo: albedo_aov.as_deref(),
+                            normal: normal_aov.as_deref(),
+                            clean: clean_aux,
+                        },
                         effective_denoiser,
                     )?;
                     (denoised_hdr, Some(raw_hdr), d_ms, used, reason)
