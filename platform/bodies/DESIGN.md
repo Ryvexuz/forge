@@ -180,6 +180,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
   stopped where it meets the ground, or it would come out on the wrong side of a thin triangle.
+- A limb that meets something takes all that hangs together with it back to that moment, or the joints
+  would open. If it lay there already it does not: one under a heavy trunk is stopped in every step, and
+  the figure would stand still in time, weigh nothing and glide. It is lifted by what the limb went in.
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of

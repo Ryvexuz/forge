@@ -12,7 +12,7 @@ use crate::axle::Axle;
 use crate::body::{Body, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
-use crate::contact::Contact;
+use crate::contact::{self, Contact};
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::hidden::{Around, Floors};
 use crate::joint::Joint;
@@ -559,16 +559,27 @@ struct Share {
 pub struct Scratch {
     shares: Vec<Share>,
     stops: Vec<Stop>,
-    /// Jointed neighbours rewound together with a stopped limb.
-    rewound: Vec<u32>,
-    queue: Vec<u32>,
+    /// What moved together with a limb.
+    moved: Vec<u32>,
+    lifts: Vec<Lift>,
+    group: Vec<u32>,
 }
 
 impl Scratch {
-    /// Dynamic bodies rewound alongside a stopped jointed limb in the last [`stop_fast`] call.
-    pub fn rewound(&self) -> &[u32] {
-        &self.rewound
+    /// What the last [`stop_fast`] moved because something it hangs together with met something.
+    pub fn moved(&self) -> &[u32] {
+        &self.moved
     }
+}
+
+/// How far from a plane the middle of a limb has to stay.
+#[derive(Debug, Clone)]
+struct Lift {
+    body: u32,
+    /// In the body.
+    middle: Vec3,
+    least: f32,
+    normal: Vec3,
 }
 
 /// So many bodies go to a thread at once.
@@ -626,6 +637,8 @@ pub struct Stopping<'a> {
 ///
 /// What a body touches already does not stop it, or nothing could slide along the ground; contacts take
 /// care of that. But the middle of a shape never gets to the other side of anything.
+///
+/// What hangs together on joints stays together: see [`lies_on`].
 pub fn stop_fast<'s>(
     stopping: Stopping,
     keep: impl Fn(&[Body], u32, u32) -> bool + Sync,
@@ -665,73 +678,118 @@ pub fn stop_fast<'s>(
         }
     });
     scratch.stops.clear();
-    scratch.rewound.clear();
+    scratch.moved.clear();
+    scratch.lifts.clear();
     for share in shares {
         scratch.stops.extend_from_slice(&share.stops);
     }
-    let has_jointed = scratch
-        .stops
-        .iter()
-        .any(|stop| !bodies[stop.body as usize].joints.is_empty());
-    if !has_jointed {
-        for stop in &scratch.stops {
-            put_back(&mut bodies[stop.body as usize], stop.part, step, true);
-        }
-    } else {
-        for i in 0..scratch.stops.len() {
-            let stop = scratch.stops[i];
-            if bodies[stop.body as usize].joints.is_empty() {
-                put_back(&mut bodies[stop.body as usize], stop.part, step, true);
-                continue;
-            }
-            if bodies[stop.body as usize].flags & flag::STOPPED != 0 {
-                continue;
-            }
-            // Rewind the whole connected dynamic joint group to the earliest stop in it so a
-            // stopped limb is never put back to an earlier instant than its parent.
-            scratch.queue.clear();
-            scratch.queue.push(stop.body);
-            let mut head = 0;
-            while head < scratch.queue.len() {
-                let cur = scratch.queue[head];
-                head += 1;
-                for &j_idx in &bodies[cur as usize].joints {
-                    let pair = joints[j_idx as usize].bodies;
-                    let other = if pair[0] == cur { pair[1] } else { pair[0] };
-                    if other != NONE
-                        && bodies[other as usize].kind == Kind::Dynamic
-                        && bodies[other as usize].is_awake()
-                        && !scratch.queue.contains(&other)
-                    {
-                        scratch.queue.push(other);
-                    }
-                }
-            }
-            let mut min_part = stop.part;
-            for other in &scratch.stops {
-                if scratch.queue.contains(&other.body) {
-                    min_part = min_part.min(other.part);
-                }
-            }
-            for &b in &scratch.queue {
-                let stopped = scratch.stops.iter().any(|s| s.body == b);
-                put_back(&mut bodies[b as usize], min_part, step, stopped);
-                if !stopped {
-                    scratch.rewound.push(b);
-                }
-            }
+    let Scratch {
+        stops,
+        moved,
+        lifts,
+        group,
+        ..
+    } = scratch;
+    let stops = &*stops;
+    for stop in stops {
+        if lies_on(stop, bodies, contacts) {
+            let body = &bodies[stop.body as usize];
+            let middle = middle_of(&colliders[stop.collider as usize].shape);
+            lifts.push(Lift {
+                body: stop.body,
+                middle,
+                least: Way::of(body).at(stop.part).point(middle).dot(stop.normal),
+                normal: stop.normal,
+            });
         }
     }
+    for i in 0..stops.len() {
+        let stop = stops[i];
+        if bodies[stop.body as usize].joints.is_empty() {
+            put_back(&mut bodies[stop.body as usize], stop.part, step);
+            bodies[stop.body as usize].flags |= flag::STOPPED;
+            continue;
+        }
+        let done = bodies[stop.body as usize].flags & flag::STOPPED != 0;
+        if done || lies_on(&stop, bodies, contacts) {
+            continue;
+        }
+        // All that hangs together goes back to the first moment at which any of it met something, or
+        // the joints between what is put back and what is not would open.
+        hanging_together(stop.body, bodies, joints, group);
+        let mut part = stop.part;
+        for other in stops {
+            if group.contains(&other.body) && !lies_on(other, bodies, contacts) {
+                part = part.min(other.part);
+                bodies[other.body as usize].flags |= flag::STOPPED;
+            }
+        }
+        for &body in &*group {
+            put_back(&mut bodies[body as usize], part, step);
+        }
+        moved.extend_from_slice(group);
+    }
+    for lift in &*lifts {
+        let now = bodies[lift.body as usize].pose.point(lift.middle);
+        let by = lift.least - now.dot(lift.normal);
+        if by <= 0.0 {
+            continue;
+        }
+        hanging_together(lift.body, bodies, joints, group);
+        for &body in &*group {
+            let body = &mut bodies[body as usize];
+            body.pose.at += lift.normal * by;
+            body.centre += lift.normal * by;
+        }
+        moved.extend_from_slice(group);
+    }
     // What hangs on a joint never pokes, so each of these lies where it was when it struck.
-    for stop in scratch.stops.iter().filter(|stop| stop.pokes) {
+    for stop in stops.iter().filter(|stop| stop.pokes) {
         let against = &bodies[colliders[stop.against as usize].body as usize];
         let speed = against.velocity + against.spin.cross(stop.point - against.centre);
         hold_up(&mut bodies[stop.body as usize], stop, speed);
     }
-    &scratch.stops
+    stops
 }
 
-fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
+/// Whether a limb touched what stopped it before the step already. Then it is not put back in time: one
+/// with much weight on it is stopped in every step, and a figure put back in every step would stand
+/// still in time and weigh nothing, so it would glide over the ground as over ice. Instead the figure is
+/// lifted by as much as the middle of the limb went in.
+fn lies_on(stop: &Stop, bodies: &[Body], contacts: &[Contact]) -> bool {
+    let body = &bodies[stop.body as usize];
+    let pair = [stop.collider, stop.against];
+    !body.joints.is_empty()
+        && body.contacts.iter().any(|&index| {
+            let contact = &contacts[index as usize];
+            contact.flags & contact::flag::TOUCHING != 0
+                && pair.iter().all(|one| contact.colliders.contains(one))
+        })
+}
+
+/// All bodies that move and that joints tie to this one, itself first.
+fn hanging_together(body: u32, bodies: &[Body], joints: &[Joint], group: &mut Vec<u32>) {
+    group.clear();
+    group.push(body);
+    let mut next = 0;
+    while next < group.len() {
+        let one = group[next];
+        next += 1;
+        for &joint in &bodies[one as usize].joints {
+            let [a, b] = joints[joint as usize].bodies;
+            let other = if a == one { b } else { a };
+            if other != NONE
+                && bodies[other as usize].kind == Kind::Dynamic
+                && bodies[other as usize].is_awake()
+                && !group.contains(&other)
+            {
+                group.push(other);
+            }
+        }
+    }
+}
+
+fn put_back(body: &mut Body, part: f32, step: &Step) {
     let way = Way::of(body);
     let then = body.pose.turn;
     body.pose = way.at(part);
@@ -741,9 +799,6 @@ fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
     body.spin = free(spin, (body.flags & flag::LOCKED) >> 3);
     body.centre = way.whole.centre(part);
     body.whole_turns = 0;
-    if stopped {
-        body.flags |= flag::STOPPED;
-    }
     let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
