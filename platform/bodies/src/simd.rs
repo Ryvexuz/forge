@@ -129,6 +129,13 @@ impl<W: Wide> Wide3<W> {
     }
 }
 
+/// [`crate::math::near_one`] in every lane.
+#[inline(always)]
+pub(crate) fn near_one<W: Wide>(diagonal: W) -> W {
+    let one = W::all(1.0);
+    one.div(W::zero().less(diagonal).pick(diagonal, one))
+}
+
 impl<W: Wide> std::ops::Add for Wide3<W> {
     type Output = Self;
     #[inline(always)]

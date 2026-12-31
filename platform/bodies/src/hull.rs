@@ -2,13 +2,14 @@
 //! Mass and the half-edges follow Box3D's `hull.c` (MIT, © Erin Catto).
 
 mod build;
-mod pieces;
+mod large;
 #[cfg(test)]
 mod tests;
 
 use foundation::vec::DVec3;
 
-pub use pieces::Pieces;
+pub use large::Large;
+pub(crate) use large::MOST_SIDES;
 
 use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos};
 use crate::shape::ShapeError;
@@ -245,7 +246,7 @@ impl Hull {
     }
 
     fn with_at_most(points: &[Vec3], most: usize) -> Result<Self, ShapeError> {
-        let (corners, faces) = build::build(points, most.min(MOST_HULL))?;
+        let (corners, faces) = build::build(points, most.min(MOST_HULL), 0.0)?;
         let small = |around: &Vec<usize>| around.iter().map(|&i| i as u8).collect();
         Self::from_faces(corners, &faces.iter().map(small).collect::<Vec<_>>())
     }

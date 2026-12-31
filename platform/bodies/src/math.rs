@@ -7,8 +7,9 @@ pub use foundation::vec::Vec3;
 
 use core::f32::consts::{FRAC_PI_2, FRAC_PI_4, PI, TAU};
 
-/// Threshold below which a 2×2 or 3×3 determinant counts as singular.
-const SINGULAR: f32 = 1000.0 * f32::MIN_POSITIVE;
+/// Threshold below which the determinant of a 2×2 or 3×3 matrix counts as singular whose diagonal is about
+/// one, see [`near_one`].
+pub(crate) const SINGULAR: f32 = 1000.0 * f32::MIN_POSITIVE;
 
 /// Wraps `radians` into `[-π, π]`. Uses only basic operations so every processor gets the same
 /// bits.
@@ -194,12 +195,22 @@ pub fn quat_between(from: Vec3, to: Vec3) -> Quat {
     }
 }
 
+/// What brings a matrix with that much on its diagonal near to one, so that its determinant is neither too
+/// small nor too large for a number. What a turn weighs goes with the fifth power of the size: a
+/// die has 10⁻⁷ kg m², a grain 10⁻¹¹ and a ship 10¹³, and a determinant has the third power of that.
+#[inline]
+pub fn near_one(diagonal: f32) -> f32 {
+    1.0 / if diagonal > 0.0 { diagonal } else { 1.0 }
+}
+
 /// Solves a symmetric 2×2 system `[[a00, a01], [a01, a11]] * x = b`. Returns zero if singular.
 #[inline]
 pub fn solve2(a00: f32, a01: f32, a11: f32, b: [f32; 2]) -> [f32; 2] {
+    let s = near_one(a00 + a11);
+    let (a00, a01, a11) = (a00 * s, a01 * s, a11 * s);
     let det = a00 * a11 - a01 * a01;
     if det > SINGULAR {
-        let inv = 1.0 / det;
+        let inv = s / det;
         [
             inv * (a11 * b[0] - a01 * b[1]),
             inv * (a00 * b[1] - a01 * b[0]),
@@ -209,16 +220,15 @@ pub fn solve2(a00: f32, a01: f32, a11: f32, b: [f32; 2]) -> [f32; 2] {
     }
 }
 
-/// Solves `m * x = b`. Returns zero if `m` is singular.
+/// Solves `m * x = b` for a symmetric `m` that gives nothing below zero. Returns zero if it is singular.
 #[inline]
 pub fn solve3(m: &Mat3, b: Vec3) -> Vec3 {
-    let c0 = m.cols[0];
-    let c1 = m.cols[1];
-    let c2 = m.cols[2];
+    let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
+    let [c0, c1, c2] = m.cols.map(|c| c * s);
     let s0 = c1.cross(c2);
     let det = c0.dot(s0);
     if det.abs() > SINGULAR {
-        let inv = 1.0 / det;
+        let inv = s / det;
         let s1 = c2.cross(c0);
         let s2 = c0.cross(c1);
         Vec3::new(inv * s0.dot(b), inv * s1.dot(b), inv * s2.dot(b))
@@ -227,16 +237,15 @@ pub fn solve3(m: &Mat3, b: Vec3) -> Vec3 {
     }
 }
 
-/// Inverse of `m`, or zero if singular.
+/// Inverse of `m`, which has to be as in [`solve3`], or zero if it has none.
 #[inline]
 pub fn invert_or_zero(m: &Mat3) -> Mat3 {
-    let c0 = m.cols[0];
-    let c1 = m.cols[1];
-    let c2 = m.cols[2];
+    let s = near_one(m.cols[0].x + m.cols[1].y + m.cols[2].z);
+    let [c0, c1, c2] = m.cols.map(|c| c * s);
     let r0 = c1.cross(c2);
     let det = c0.dot(r0);
     if det.abs() > SINGULAR {
-        let inv = 1.0 / det;
+        let inv = s / det;
         let r1 = c2.cross(c0);
         let r2 = c0.cross(c1);
         Mat3::from_cols(r0 * inv, r1 * inv, r2 * inv).transpose()
@@ -556,6 +565,18 @@ mod tests {
         let inv = invert_or_zero(&m);
         assert!((m * inv).approx_eq(Mat3::IDENTITY, 1e-5));
         assert_eq!(invert_or_zero(&Mat3::ZERO), Mat3::ZERO);
+        // From grains to ships.
+        for e in -30..=30 {
+            let size = 10f32.powi(e);
+            let of =
+                |m: &Mat3, by: f32| Mat3::from_cols(m.cols[0] * by, m.cols[1] * by, m.cols[2] * by);
+            let large = of(&m, size);
+            let back = invert_or_zero(&large);
+            assert!(of(&back, size).approx_eq(inv, 1e-5), "10^{e}: {back:?}");
+            assert!((solve3(&large, b) * size).approx_eq(s, 1e-5), "10^{e}");
+            let two = solve2(4.0 * size, size, 3.0 * size, [5.0, 4.0]);
+            assert!((two[0] * size - x[0]).abs() < 1e-5, "10^{e}: {two:?}");
+        }
 
         let a = Vec3::new(1.0, 2.0, 3.0).normalize();
         let c = Vec3::new(-2.0, 1.0, 0.5).normalize();

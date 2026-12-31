@@ -15,6 +15,7 @@ pub mod cast;
 pub mod collide;
 pub mod collider;
 pub mod contact;
+mod depth;
 pub mod distance;
 mod eights;
 pub mod events;

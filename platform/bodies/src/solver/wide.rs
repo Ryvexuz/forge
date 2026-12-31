@@ -27,7 +27,7 @@ use crate::contact::Contact;
 use crate::manifold::{Manifold, Point, Pushes};
 use crate::math::Vec3;
 use crate::shared::Shared;
-use crate::simd::{Wide, Wide3, on_widest};
+use crate::simd::{Wide, Wide3, near_one, on_widest};
 use crate::step::Step;
 use crate::tuning::{BOUNCE_SPEED, MOST_MANIFOLDS, POINTS, SPECULATIVE};
 
@@ -159,19 +159,28 @@ impl<W: Wide> Sym8<W> {
     /// Zero where there is none.
     #[inline(always)]
     fn inverse(&self) -> Self {
+        let near = near_one(self.xx.add(self.yy).add(self.zz));
+        let m = Self {
+            xx: self.xx.mul(near),
+            xy: self.xy.mul(near),
+            xz: self.xz.mul(near),
+            yy: self.yy.mul(near),
+            yz: self.yz.mul(near),
+            zz: self.zz.mul(near),
+        };
         let less = |a: W, b: W, c: W, d: W| a.mul(b).sub(c.mul(d));
-        let xx = less(self.yy, self.zz, self.yz, self.yz);
-        let xy = less(self.xz, self.yz, self.xy, self.zz);
-        let xz = less(self.xy, self.yz, self.xz, self.yy);
-        let det = Wide3::new(self.xx, self.xy, self.xz).dot(Wide3::new(xx, xy, xz));
-        let s = one_over(det, W::all(SMALLEST).less(det.abs()));
+        let xx = less(m.yy, m.zz, m.yz, m.yz);
+        let xy = less(m.xz, m.yz, m.xy, m.zz);
+        let xz = less(m.xy, m.yz, m.xz, m.yy);
+        let det = Wide3::new(m.xx, m.xy, m.xz).dot(Wide3::new(xx, xy, xz));
+        let s = near.mul(one_over(det, W::all(SMALLEST).less(det.abs())));
         Self {
             xx: s.mul(xx),
             xy: s.mul(xy),
             xz: s.mul(xz),
-            yy: s.mul(less(self.xx, self.zz, self.xz, self.xz)),
-            yz: s.mul(less(self.xy, self.xz, self.xx, self.yz)),
-            zz: s.mul(less(self.xx, self.yy, self.xy, self.xy)),
+            yy: s.mul(less(m.xx, m.zz, m.xz, m.xz)),
+            yz: s.mul(less(m.xy, m.xz, m.xx, m.yz)),
+            zz: s.mul(less(m.xx, m.yy, m.xy, m.xy)),
         }
     }
 }
@@ -1507,7 +1516,7 @@ unsafe fn prepare_wide<W: Wide>(
                     head.pushed[side] |= u8::from(has & flag::DYNAMIC != 0) << lane;
                     flags |= has;
                 }
-                head.round |= flags & flag::ROUND != 0;
+                head.round |= flags & (flag::ROUND | flag::ON_BALLS) != 0;
                 if flags & flag::STOPPED != 0 {
                     // What was stopped on its way in stands a hair off, so that it is not thrown back.
                     least[lane] = STOPPED_GAP;
@@ -1593,9 +1602,9 @@ unsafe fn prepare_wide<W: Wide>(
                     turning.between.set(between);
                     *work.turnings.get_mut(head.first[0] as usize + t) = turning;
                     let arms = [middle, middle + between];
-                    for (i, (axle, swing)) in swings.iter().enumerate() {
+                    for (i, (axle, swing, by)) in swings.iter().enumerate() {
                         let arm = arms[i] - normal * turning.cores[i].get();
-                        middle = middle + swung(*axle, *swing, arm);
+                        middle = middle + swung(*axle, *swing, arm) + turned_by(*by, arm);
                     }
                 }
                 touch.normal.set(normal);
@@ -1931,7 +1940,7 @@ impl Turning {
         let axle: Wide3<W> = self.axles[side].get();
         let swings = arm - normal * self.cores[side].get();
         let swung = swung(axle, moved.turn(axle) - axle, swings);
-        Wide3::pick(self.are[side].get(), swung, moved.turn(arm) - arm)
+        Wide3::pick(self.are[side].get(), swung, moved.turn(swings) - swings)
     }
 
     /// The other way round: how the direction `n` has changed as the body sees it, which is `v` for what is
@@ -1961,8 +1970,17 @@ fn swung<W: Wide>(axle: Wide3<W>, by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
     by * along.sub(more) - axle * more.add(more) - (axle + axle + by) * bent
 }
 
+/// See [`super::plain::turned_by`].
+#[inline(always)]
+fn turned_by<W: Wide>(by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
+    let there = arm + by.cross(arm);
+    let sq = there.dot(there);
+    let long = arm.dot(arm).mul(one_over(sq, W::zero().less(sq)));
+    there * long.sqrt() - arm
+}
+
 /// Fills in the axles of `turning`. Gives the axles and how far their ends will have swung
-/// halfway through the step, zero for what is not round.
+/// halfway through the step, zero for what is not round, and how far a body on balls turns until then.
 ///
 /// Arms from halfway push a body in the right direction on average. With those from the beginning a
 /// top sinks, as its weight always pulls it over to where it leaned before. But both bodies of a
@@ -1975,7 +1993,7 @@ fn axles<W: Wide>(
     bodies: &Bodies,
     both: &Both<W>,
     step: &Step,
-) -> [(Wide3<W>, Wide3<W>); 2] {
+) -> [(Wide3<W>, Wide3<W>, Wide3<W>); 2] {
     let half = W::all(0.5 * step.dt);
     let mut are = [[0u32; LANES]; 2];
     let mut alone = [[0u32; LANES]; 2];
@@ -1984,13 +2002,14 @@ fn axles<W: Wide>(
     for side in 0..2 {
         for lane in 0..LANES {
             let place = head.states[side][lane] as usize;
-            if bodies.weights[place].flags & flag::ROUND == 0 {
+            let flags = bodies.weights[place].flags;
+            if flags & (flag::ROUND | flag::ON_BALLS) == 0 {
                 continue;
             }
-            are[side][lane] = u32::MAX;
-            if head.pushed[1 - side] >> lane & 1 == 0
-                && bodies.weights[place].flags & flag::JOINTED == 0
-            {
+            if flags & flag::ROUND != 0 {
+                are[side][lane] = u32::MAX;
+            }
+            if head.pushed[1 - side] >> lane & 1 == 0 && flags & flag::JOINTED == 0 {
                 alone[side][lane] = u32::MAX;
             }
             let core = bodies.tumbles[place].core;
@@ -2002,7 +2021,7 @@ fn axles<W: Wide>(
         }
     }
     turning.cores = cores.map(Eight);
-    let mut out = [(Wide3::zero(), Wide3::zero()); 2];
+    let mut out = [(Wide3::zero(), Wide3::zero(), Wide3::zero()); 2];
     for (side, spin) in [both.a.spin, both.b.spin].into_iter().enumerate() {
         let [x, y, z] = ways[side].map(W::from_array);
         let axle = Wide3::new(x, y, z);
@@ -2012,7 +2031,16 @@ fn axles<W: Wide>(
         let sq = there.dot(there);
         let there = there * one_over(sq.sqrt(), W::zero().less(sq));
         let alone = W::from_array(alone[side].map(f32::from_bits));
-        out[side] = (axle, Wide3::pick(alone, there - axle, Wide3::zero()));
+        let round = turning.are[side].get::<W>();
+        out[side] = (
+            axle,
+            Wide3::pick(alone, there - axle, Wide3::zero()),
+            Wide3::pick(
+                round,
+                Wide3::zero(),
+                Wide3::pick(alone, spin * half, Wide3::zero()),
+            ),
+        );
     }
     out
 }

@@ -66,6 +66,8 @@ pub const POINTS: usize = 4;
 pub const MOST_MANIFOLDS: usize = 8;
 /// Corners, faces and edges that a hull may have, so that their indices fit into a byte.
 pub const MOST_HULL: usize = 128;
+/// Edges of a large hull, so that the numbers of its corners and faces fit into two bytes.
+pub const MOST_LARGE: usize = 65_535;
 /// Colours of the constraint graph. The last one takes what fits in no other and is solved by one
 /// thread.
 pub const COLOURS: usize = 24;

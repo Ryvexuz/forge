@@ -60,12 +60,15 @@ fn axle(body: &Body, step: &Step) -> Option<Vec3> {
 /// The body as the substeps need it.
 pub fn begin(body: &Body, step: &Step) -> (State, Weight, Drive) {
     let dynamic = body.kind == Kind::Dynamic;
-    let mut flags = body.flags & !(flag::DYNAMIC | flag::ROUND);
+    let mut flags = body.flags & !(flag::DYNAMIC | flag::ROUND | flag::ON_BALLS);
     if dynamic {
         flags |= flag::DYNAMIC;
     }
     if body.axle != Axle::None && axle(body, step).is_some() {
         flags |= flag::ROUND;
+    }
+    if body.axle == Axle::OnBalls {
+        flags |= flag::ON_BALLS;
     }
     if !body.joints.is_empty() {
         flags |= flag::JOINTED;

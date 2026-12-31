@@ -4,10 +4,10 @@
 //! graph changes (not on every step). Leftover joints (< 8), joints with drives/muscles/locks not
 //! covered by the wide form, other joint kinds, and the overflow colour stay one at a time.
 
-use std::mem::MaybeUninit;
+use std::mem::{MaybeUninit, offset_of};
 use std::ops::Range;
 
-use super::{Before, HIT, Weight};
+use super::{Before, Weight};
 use crate::NONE;
 use crate::body::{Body, State, flag};
 use crate::graph::{Graph, OVERFLOW};
@@ -28,9 +28,27 @@ struct Meta {
     pushed: [u8; 2],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Kind {
+    Ball,
+    Hinge,
+    SwingTwist,
+    /// One that is not in an eight.
+    #[default]
+    Single,
+}
+
+/// Where a joint is in its colour.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Slot {
+    pub kind: Kind,
+    lane: u8,
+    eight: u32,
+}
+
 /// Wide packs and scalar leftovers of one colour.
 #[derive(Debug, Default)]
-struct Colour {
+pub(super) struct Colour {
     ball_ids: Vec<[u32; 8]>,
     hinge_ids: Vec<[u32; 8]>,
     swing_twist_ids: Vec<[u32; 8]>,
@@ -44,14 +62,14 @@ struct Colour {
 }
 
 impl Colour {
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         self.ball_ids.clear();
         self.hinge_ids.clear();
         self.swing_twist_ids.clear();
         self.scalar.clear();
     }
 
-    fn resize_blocks(&mut self) {
+    pub(super) fn resize_blocks(&mut self) {
         self.balls
             .resize_with(self.ball_ids.len(), BallWide8::default);
         self.ball_meta.resize(self.ball_ids.len(), Meta::default());
@@ -65,11 +83,36 @@ impl Colour {
             .resize(self.swing_twist_ids.len(), Meta::default());
     }
 
-    fn wide_len(&self) -> usize {
+    pub(super) fn wide_len(&self) -> usize {
         self.ball_ids.len() + self.hinge_ids.len() + self.swing_twist_ids.len()
     }
 
-    fn work(&mut self) -> Work<'_> {
+    pub(super) fn is_empty(&self) -> bool {
+        self.wide_len() + self.scalar.len() == 0
+    }
+
+    /// Puts a joint into the first free lane of its kind.
+    pub(super) fn take(&mut self, joint: u32, kind: Kind) {
+        let ids = match kind {
+            Kind::Ball => &mut self.ball_ids,
+            Kind::Hinge => &mut self.hinge_ids,
+            Kind::SwingTwist => &mut self.swing_twist_ids,
+            Kind::Single => return self.scalar.push(joint),
+        };
+        let last = ids
+            .last_mut()
+            .and_then(|ids| ids.iter_mut().find(|id| **id == NONE));
+        match last {
+            Some(free) => *free = joint,
+            None => {
+                let mut new = [NONE; 8];
+                new[0] = joint;
+                ids.push(new);
+            }
+        }
+    }
+
+    pub(super) fn work(&mut self) -> Work<'_> {
         Work {
             scalar: &self.scalar,
             ball_ids: &self.ball_ids,
@@ -89,7 +132,9 @@ impl Colour {
 #[derive(Debug, Default)]
 pub(super) struct Store {
     version: u64,
-    colours: Vec<Colour>,
+    pub(super) colours: Vec<Colour>,
+    /// By joint. Only of those that are in a colour.
+    slots: Vec<Slot>,
     tmp_ball: Vec<u32>,
     tmp_hinge: Vec<u32>,
     tmp_swing_twist: Vec<u32>,
@@ -110,6 +155,12 @@ pub(super) struct Work<'a> {
     swing_twist_meta: Shared<'a, Meta>,
 }
 
+impl Work<'_> {
+    pub(super) fn wide_len(&self) -> usize {
+        self.ball_ids.len() + self.hinge_ids.len() + self.swing_twist_ids.len()
+    }
+}
+
 impl Store {
     /// Re-groups joints into eights per colour only when the graph's joint version changed.
     pub(super) fn sync(&mut self, graph: &Graph, joints: &[Joint], bodies: &[Body]) {
@@ -119,6 +170,8 @@ impl Store {
         }
         self.version = version;
         self.colours.resize_with(OVERFLOW, Colour::default);
+        self.slots.clear();
+        self.slots.resize(joints.len(), Slot::default());
         let world = world_body();
         for (c_idx, colour) in graph.colours()[..OVERFLOW].iter().enumerate() {
             let dst = &mut self.colours[c_idx];
@@ -156,6 +209,17 @@ impl Store {
                 &mut dst.scalar,
             );
             dst.resize_blocks();
+            for (kind, ids) in [
+                (Kind::Ball, &dst.ball_ids),
+                (Kind::Hinge, &dst.hinge_ids),
+                (Kind::SwingTwist, &dst.swing_twist_ids),
+            ] {
+                for (eight, ids) in (0..).zip(ids) {
+                    for (lane, &joint) in (0..).zip(ids) {
+                        self.slots[joint as usize] = Slot { kind, lane, eight };
+                    }
+                }
+            }
         }
     }
 
@@ -167,9 +231,10 @@ impl Store {
         self.colours[colour].wide_len()
     }
 
-    pub(super) fn works(&mut self) -> [Work<'_>; OVERFLOW] {
+    pub(super) fn works(&mut self) -> ([Work<'_>; OVERFLOW], &[Slot]) {
         let mut iter = self.colours.iter_mut();
-        std::array::from_fn(|_| iter.next().map_or(Work::default(), Colour::work))
+        let works = std::array::from_fn(|_| iter.next().map_or(Work::default(), Colour::work));
+        (works, &self.slots)
     }
 }
 
@@ -377,7 +442,6 @@ unsafe fn scatter_vw_before<W: Wide>(
     pushed: u8,
     v: Wide3<W>,
     w: Wide3<W>,
-    mark: u32,
 ) {
     if pushed == 0 {
         return;
@@ -402,7 +466,6 @@ unsafe fn scatter_vw_before<W: Wide>(
                 let new_w = Vec3::new(wx[i], wy[i], wz[i]);
                 state.velocity = new_v;
                 state.spin = new_w;
-                state.flags |= mark;
                 let b = before.get_mut(p);
                 b.velocity += new_v - old_v;
                 b.spin += new_w - old_w;
@@ -429,8 +492,8 @@ unsafe fn warm_balls_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = b.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -453,8 +516,8 @@ unsafe fn warm_hinges_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = h.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -477,8 +540,8 @@ unsafe fn warm_swings_k<W: Wide>(
             let (_, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (_, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) = s.warm_step(v_a, w_a, v_b, w_b, q_a, q_b);
-            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a, 0);
-            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b, 0);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -569,46 +632,6 @@ pub(super) struct Pass {
     pub per_h: f32,
     /// Whether what has come apart is pulled together too.
     pub push: bool,
-    /// Only the joints of which a body is [`HIT`]. The other one is so too then, so that the next pass reaches
-    /// further.
-    pub hit: bool,
-}
-
-/// The lanes with a joint of which a body is [`HIT`].
-///
-/// # Safety
-/// Nobody writes to the bodies of `meta` meanwhile.
-#[inline(always)]
-unsafe fn hits(states: Shared<'_, State>, meta: &Meta) -> u8 {
-    let mut hits = 0;
-    for lane in 0..8 {
-        // SAFETY: the caller promises it.
-        let [a, b] = meta
-            .places
-            .map(|side| unsafe { states.get(side[lane] as usize) }.flags);
-        hits |= u8::from((a | b) & HIT != 0) << lane;
-    }
-    hits
-}
-
-/// Gives some lanes of a pack of joints back what they `were`.
-///
-/// # Safety
-/// `T` is nothing but rows of eight numbers, of four bytes each.
-unsafe fn put_back<T>(pack: &mut T, was: &T, lanes: u8) {
-    type Row = [MaybeUninit<u32>; 8];
-    const { assert!(size_of::<T>().is_multiple_of(size_of::<Row>())) };
-    let (pack, was) = (
-        std::ptr::from_mut(pack).cast::<Row>(),
-        std::ptr::from_ref(was).cast::<Row>(),
-    );
-    for row in 0..size_of::<T>() / size_of::<Row>() {
-        for lane in (0..8).filter(|lane| lanes >> lane & 1 != 0) {
-            // SAFETY: the caller promises that both are such rows. What only fills them up at the end
-            // may be anything.
-            unsafe { (*pack.add(row))[lane] = (*was.add(row))[lane] };
-        }
-    }
 }
 
 #[inline(always)]
@@ -624,28 +647,15 @@ unsafe fn solve_balls_k<W: Wide>(
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
             let m = *meta.get(i);
-            let (which, mark) = if pass.hit {
-                (hits(states, &m), HIT)
-            } else {
-                (0xFF, 0)
-            };
-            if which == 0 {
-                continue;
-            }
             let b = balls.get_mut(i);
-            let was = (which != 0xFF).then(|| b.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
             let (mv_b, q_b) = gather_pose::<W>(states, &m.places[1]);
             let (v_a, w_a, v_b, w_b) =
                 b.solve_step(v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.push);
-            if let Some(was) = &was {
-                put_back(b, was, !which);
-            }
-            let pushed = m.pushed.map(|lanes| lanes & which);
-            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
-            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -663,16 +673,7 @@ unsafe fn solve_hinges_k<W: Wide>(
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
             let m = *meta.get(i);
-            let (which, mark) = if pass.hit {
-                (hits(states, &m), HIT)
-            } else {
-                (0xFF, 0)
-            };
-            if which == 0 {
-                continue;
-            }
             let h = hinges.get_mut(i);
-            let was = (which != 0xFF).then(|| h.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -680,12 +681,8 @@ unsafe fn solve_hinges_k<W: Wide>(
             let (v_a, w_a, v_b, w_b) = h.solve_step(
                 v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.per_h, pass.push,
             );
-            if let Some(was) = &was {
-                put_back(h, was, !which);
-            }
-            let pushed = m.pushed.map(|lanes| lanes & which);
-            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
-            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -703,16 +700,7 @@ unsafe fn solve_swings_k<W: Wide>(
         // SAFETY: caller guarantees exclusive access to pack `i` and its dynamic bodies.
         unsafe {
             let m = *meta.get(i);
-            let (which, mark) = if pass.hit {
-                (hits(states, &m), HIT)
-            } else {
-                (0xFF, 0)
-            };
-            if which == 0 {
-                continue;
-            }
             let s = swings.get_mut(i);
-            let was = (which != 0xFF).then(|| s.clone());
             let (v_a, w_a) = gather_vw::<W>(states, &m.places[0]);
             let (v_b, w_b) = gather_vw::<W>(states, &m.places[1]);
             let (mv_a, q_a) = gather_pose::<W>(states, &m.places[0]);
@@ -720,12 +708,8 @@ unsafe fn solve_swings_k<W: Wide>(
             let (v_a, w_a, v_b, w_b) = s.solve_step(
                 v_a, w_a, v_b, w_b, mv_a, q_a, mv_b, q_b, pass.per_h, pass.push,
             );
-            if let Some(was) = &was {
-                put_back(s, was, !which);
-            }
-            let pushed = m.pushed.map(|lanes| lanes & which);
-            scatter_vw_before(states, before, &m.places[0], pushed[0], v_a, w_a, mark);
-            scatter_vw_before(states, before, &m.places[1], pushed[1], v_b, w_b, mark);
+            scatter_vw_before(states, before, &m.places[0], m.pushed[0], v_a, w_a);
+            scatter_vw_before(states, before, &m.places[1], m.pushed[1], v_b, w_b);
         }
     }
 }
@@ -853,6 +837,166 @@ pub(super) unsafe fn solve(
                 before,
                 pass,
             );
+        }
+    }
+}
+
+/// Fills eights with joints that are in other ones too, as these are now.
+///
+/// # Safety
+/// Nobody else uses the eights in `range`, and nobody writes to `all` meanwhile.
+pub(super) unsafe fn gather(near: Work<'_>, range: Range<usize>, all: &Work<'_>, slots: &[Slot]) {
+    let (balls, hinges, swings) = split_range(&near, range);
+    // SAFETY: the caller promises it.
+    unsafe {
+        gather_of(near.ball_ids, near.balls, all.balls, balls.clone(), slots);
+        gather_metas(near.ball_ids, near.ball_meta, all.ball_meta, balls, slots);
+        gather_of(
+            near.hinge_ids,
+            near.hinges,
+            all.hinges,
+            hinges.clone(),
+            slots,
+        );
+        gather_metas(
+            near.hinge_ids,
+            near.hinge_meta,
+            all.hinge_meta,
+            hinges,
+            slots,
+        );
+        let ids = near.swing_twist_ids;
+        gather_of(
+            ids,
+            near.swing_twists,
+            all.swing_twists,
+            swings.clone(),
+            slots,
+        );
+        gather_metas(
+            ids,
+            near.swing_twist_meta,
+            all.swing_twist_meta,
+            swings,
+            slots,
+        );
+    }
+}
+
+/// Gives back what was pushed since [`gather`]. It comes last in each eight, and nothing before it
+/// changes.
+///
+/// # Safety
+/// Nobody else uses these joints in either place.
+pub(super) unsafe fn put_back(near: Work<'_>, range: Range<usize>, all: &Work<'_>, slots: &[Slot]) {
+    let (balls, hinges, swings) = split_range(&near, range);
+    // SAFETY: the caller promises it.
+    unsafe {
+        let from = offset_of!(BallWide8, linear_impulse);
+        put_back_of(near.ball_ids, near.balls, all.balls, balls, slots, from);
+        let from = offset_of!(HingeWide8, linear_impulse);
+        put_back_of(near.hinge_ids, near.hinges, all.hinges, hinges, slots, from);
+        let from = offset_of!(SwingTwistWide8, linear_impulse);
+        let ids = near.swing_twist_ids;
+        put_back_of(
+            ids,
+            near.swing_twists,
+            all.swing_twists,
+            swings,
+            slots,
+            from,
+        );
+    }
+}
+
+/// The lanes of an eight that have a joint, and where that is otherwise.
+fn lanes<'a>(ids: &'a [u32; 8], slots: &'a [Slot]) -> impl Iterator<Item = (usize, Slot)> + 'a {
+    let joints = ids.iter().take_while(|&&joint| joint != NONE);
+    joints.map(|&joint| slots[joint as usize]).enumerate()
+}
+
+/// # Safety
+/// As for [`gather`].
+unsafe fn gather_of<T>(
+    ids: &[[u32; 8]],
+    near: Shared<'_, T>,
+    all: Shared<'_, T>,
+    range: Range<usize>,
+    slots: &[Slot],
+) {
+    for i in range {
+        for (lane, slot) in lanes(&ids[i], slots) {
+            // SAFETY: the caller promises it.
+            unsafe {
+                let from = all.place(slot.eight as usize);
+                copy_lane(near.place(i), lane, from, slot.lane as usize, 0);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// As for [`put_back`].
+unsafe fn put_back_of<T>(
+    ids: &[[u32; 8]],
+    near: Shared<'_, T>,
+    all: Shared<'_, T>,
+    range: Range<usize>,
+    slots: &[Slot],
+    from: usize,
+) {
+    for i in range {
+        for (lane, slot) in lanes(&ids[i], slots) {
+            // SAFETY: the caller promises it. Others may write to other lanes of the same eight.
+            unsafe {
+                let to = all.place(slot.eight as usize);
+                copy_lane(to, slot.lane as usize, near.place(i), lane, from);
+            }
+        }
+    }
+}
+
+/// # Safety
+/// As for [`gather`].
+unsafe fn gather_metas(
+    ids: &[[u32; 8]],
+    near: Shared<'_, Meta>,
+    all: Shared<'_, Meta>,
+    range: Range<usize>,
+    slots: &[Slot],
+) {
+    for i in range {
+        let mut meta = Meta::default();
+        for (lane, slot) in lanes(&ids[i], slots) {
+            // SAFETY: the caller promises it.
+            let from = unsafe { all.get(slot.eight as usize) };
+            for side in 0..2 {
+                // What is read in lanes without a joint must be of nobody else, so that is the first's.
+                let last = if lane == 0 { 8 } else { lane + 1 };
+                meta.places[side][lane..last].fill(from.places[side][slot.lane as usize]);
+                meta.pushed[side] |= (from.pushed[side] >> slot.lane & 1) << lane;
+            }
+        }
+        // SAFETY: as above.
+        unsafe { *near.get_mut(i) = meta };
+    }
+}
+
+/// Copies what a lane of an eight has from byte `first` on into a lane of another.
+///
+/// # Safety
+/// Nobody else uses these lanes meanwhile. `T` is nothing but rows of eight numbers of four bytes each, and one
+/// of them begins at `first`.
+#[inline(always)]
+unsafe fn copy_lane<T>(to: *mut T, to_lane: usize, from: *const T, from_lane: usize, first: usize) {
+    type Number = MaybeUninit<u32>;
+    const { assert!(size_of::<T>().is_multiple_of(size_of::<[Number; 8]>())) };
+    for row in (first..size_of::<T>()).step_by(size_of::<[Number; 8]>()) {
+        // SAFETY: the caller promises that there are such numbers. What only fills an eight up at its
+        // end may be anything.
+        unsafe {
+            let number = *from.byte_add(row).cast::<Number>().add(from_lane);
+            *to.byte_add(row).cast::<Number>().add(to_lane) = number;
         }
     }
 }

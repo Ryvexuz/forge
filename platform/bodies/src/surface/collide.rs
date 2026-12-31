@@ -13,6 +13,7 @@ use super::seams::{Ground, Seams, Verdict};
 use super::triangle::{self, Between, Part, Spot, Touch, Triangle, Work, is_own_corner, level};
 use crate::collider::Material;
 use crate::contact::SurfaceContact;
+use crate::distance::Cloud;
 use crate::hull::Hull;
 use crate::manifold::{Cache, LocalManifold, LocalPoint};
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, square};
@@ -52,7 +53,7 @@ pub fn collide(
         {
             // What is round has been looked at from where it is, but as the ground is turned.
             let turn = match convex {
-                Shape::Hull(_) => pose.turn,
+                Shape::Hull(_) | Shape::Large(_) => pose.turn,
                 _ => Quat::IDENTITY,
             };
             return join(memory, &Pose::new(pose.at, turn), surface, seen, out);
@@ -247,6 +248,7 @@ fn touches_cells_wide<W: Wide>(
     };
     let area = match convex {
         Shape::Hull(hull) => boxed(hull.bounds, pose).expand(SPECULATIVE),
+        Shape::Large(hull) => boxed(hull.bounds, pose).expand(SPECULATIVE),
         _ => Aabb {
             min: pose.at + ends[0].min(ends[1]) - Vec3::splat(radius) - more,
             max: pose.at + ends[0].max(ends[1]) + Vec3::splat(radius) + more,
@@ -259,7 +261,7 @@ fn touches_cells_wide<W: Wide>(
         return true;
     }
     let turn = match convex {
-        Shape::Hull(_) => Some(pose.turn.to_mat3().transpose()),
+        Shape::Hull(_) | Shape::Large(_) => Some(pose.turn.to_mat3().transpose()),
         _ => None,
     };
     let Some(patch) = Patch::new::<W>(ground, &area, pose.at, turn.as_ref()) else {
@@ -293,19 +295,24 @@ fn touches_cells_wide<W: Wide>(
             let touch = capsule_on(&t, &seams, ends, radius, spots);
             tell(&t, touch, first, spots);
         }),
-        Shape::Hull(hull) => {
+        Shape::Hull(_) | Shape::Large(_) => {
             // Which way kept it from each triangle is all that is remembered. Both lists rise.
             caches.clear();
             triangles.clear();
             let mut old = seen.caches.iter().peekable();
-            patch.each_in::<W>(&hull.bounds.expand(SPECULATIVE), |t| triangles.push(t));
+            let bounds = convex.bounds().expand(SPECULATIVE);
+            patch.each_in::<W>(&bounds, |t| triangles.push(t));
             // In a loop of its own: within what `each_in` calls, wide instructions would each be a call.
             for t in triangles.iter() {
                 while old.next_if(|(number, _)| *number < t.number).is_some() {}
                 let known = old.next_if(|(number, _)| *number == t.number);
                 let mut cache = known.map_or(Cache::Nothing, |known| known.1);
                 let first = spots.len();
-                let touch = hull_on::<W, _>(t, &seams, hull, &mut cache, work, spots);
+                let touch = match convex {
+                    Shape::Hull(h) => hull_on::<W, _, _>(t, &seams, &**h, &mut cache, work, spots),
+                    Shape::Large(h) => hull_on::<W, _, _>(t, &seams, &**h, &mut cache, work, spots),
+                    _ => None,
+                };
                 tell(t, touch, first, spots);
                 if cache != Cache::Nothing {
                     caches.push((t.number, cache));
@@ -319,8 +326,10 @@ fn touches_cells_wide<W: Wide>(
         Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => {}
     }
     drop_doubles(spots, touches);
-    if let Shape::Hull(hull) = convex {
-        drop_what_lies_lower(hull, spots, touches);
+    match convex {
+        Shape::Hull(hull) => drop_what_lies_lower(&**hull, spots, touches),
+        Shape::Large(hull) => drop_what_lies_lower(&**hull, spots, touches),
+        _ => {}
     }
     true
 }
@@ -349,7 +358,8 @@ fn touches_wide<W: Wide>(
         let touch = match convex {
             Shape::Sphere(s) => ball_on(&t, &seams, s.centre, s.radius, spots),
             Shape::Capsule(c) => capsule_on(&t, &seams, [c.a, c.b], c.radius, spots),
-            Shape::Hull(h) => hull_on::<W, _>(&t, &seams, h, cache, work, spots),
+            Shape::Hull(h) => hull_on::<W, _, _>(&t, &seams, &**h, cache, work, spots),
+            Shape::Large(h) => hull_on::<W, _, _>(&t, &seams, &**h, cache, work, spots),
             // Two surfaces never touch, and a hull stands in for what is round.
             Shape::Round(_) | Shape::Mesh { .. } | Shape::Height(_) => None,
         };
@@ -362,8 +372,10 @@ fn touches_wide<W: Wide>(
             .push(Found::new(&t, &touch, first, spots.len()));
     }
     drop_doubles(&memory.spots, &mut memory.touches);
-    if let Shape::Hull(hull) = convex {
-        drop_what_lies_lower(hull, &memory.spots, &mut memory.touches);
+    match convex {
+        Shape::Hull(hull) => drop_what_lies_lower(&**hull, &memory.spots, &mut memory.touches),
+        Shape::Large(hull) => drop_what_lies_lower(&**hull, &memory.spots, &mut memory.touches),
+        _ => {}
     }
 }
 
@@ -416,18 +428,76 @@ pub(super) fn capsule_on<G: Ground>(
     triangle::capsule_ends(t, ends, radius, spots)
 }
 
+/// What a hull of either kind says about one triangle.
+pub(super) trait OnTriangle {
+    /// Where it touches the triangle, see [`triangle::hull`].
+    fn touch<W: Wide>(
+        &self,
+        t: &Triangle,
+        cache: &mut Cache,
+        work: &mut Work,
+        spots: &mut Vec<Spot>,
+    ) -> Option<Touch>;
+
+    /// The part of it above the triangle, whatever way is the shortest.
+    fn on_front<W: Wide>(
+        &self,
+        t: &Triangle,
+        cache: &mut Cache,
+        work: &mut Work,
+        spots: &mut Vec<Spot>,
+    ) -> Option<Touch>;
+
+    fn cloud(&self) -> Cloud<'_>;
+
+    /// How far up its lowest corner is.
+    fn lowest_along(&self, up: Vec3) -> f32;
+}
+
+impl OnTriangle for Hull {
+    #[inline(always)]
+    fn touch<W: Wide>(
+        &self,
+        t: &Triangle,
+        cache: &mut Cache,
+        work: &mut Work,
+        spots: &mut Vec<Spot>,
+    ) -> Option<Touch> {
+        triangle::hull::<W>(t, self, cache, work, spots)
+    }
+
+    #[inline(always)]
+    fn on_front<W: Wide>(
+        &self,
+        t: &Triangle,
+        cache: &mut Cache,
+        work: &mut Work,
+        spots: &mut Vec<Spot>,
+    ) -> Option<Touch> {
+        triangle::hull_on_front::<W>(t, self, cache, work, spots)
+    }
+
+    fn cloud(&self) -> Cloud<'_> {
+        Cloud::hull(self)
+    }
+
+    fn lowest_along(&self, up: Vec3) -> f32 {
+        self.corners[self.support(-up)].dot(up)
+    }
+}
+
 /// The same for a hull.
 #[inline(always)]
-fn hull_on<W: Wide, G: Ground>(
+fn hull_on<W: Wide, G: Ground, H: OnTriangle>(
     t: &Triangle,
     seams: &Seams<'_, G>,
-    h: &Hull,
+    h: &H,
     cache: &mut Cache,
     work: &mut Work,
     spots: &mut Vec<Spot>,
 ) -> Option<Touch> {
     let first = spots.len();
-    let touch = triangle::hull::<W>(t, h, cache, work, spots);
+    let touch = h.touch::<W>(t, cache, work, spots);
     touch.and_then(|touch| {
         let touch = straighten(t, touch, &mut spots[first..]);
         let verdict = match touch.part {
@@ -443,7 +513,7 @@ fn hull_on<W: Wide, G: Ground>(
             Verdict::Keep => Some(touch),
             Verdict::Front => {
                 spots.truncate(first);
-                triangle::hull_on_front::<W>(t, h, cache, work, spots)
+                h.on_front::<W>(t, cache, work, spots)
             }
             Verdict::Leave | Verdict::Drop => {
                 spots.truncate(first);
@@ -461,7 +531,7 @@ fn hull_on<W: Wide, G: Ground>(
             return front;
         }
         let count = spots.len();
-        let nearest = triangle::hull_nearest(t, h, spots)
+        let nearest = triangle::hull_nearest(t, &h.cloud(), spots)
             .filter(|_| spots[count].gap < least - 0.1 * SLOP)
             .map(|n| straighten(t, n, &mut spots[count..]))
             .filter(|n| seams.judge(t, n.part, n.normal).0 == Verdict::Keep);
@@ -589,12 +659,12 @@ fn drop_doubles(spots: &[Spot], touches: &mut Vec<Found>) {
 
 /// If the hull stands flat on a triangle, then others that lie lower than that and want to push it
 /// in another direction are ones that it only seems to reach.
-fn drop_what_lies_lower(hull: &Hull, spots: &[Spot], touches: &mut Vec<Found>) {
+fn drop_what_lies_lower(hull: &impl OnTriangle, spots: &[Spot], touches: &mut Vec<Found>) {
     let Some(found) = touches.iter().find(|f| f.flat) else {
         return;
     };
     let up = found.front;
-    let bottom = hull.corners[hull.support(-up)].dot(up);
+    let bottom = hull.lowest_along(up);
     let gap = least(&spots[found.first..][..found.count]);
     let bottom = bottom.min(bottom - gap + 0.25 * SLOP);
     touches.retain(|f| {

@@ -150,7 +150,9 @@ impl World {
 
     fn rise_too(&mut self, index: u32, rising: &mut Vec<u32>) {
         let body = self.bodies.get(index as usize);
-        if body.is_some_and(|body| body.kind == Kind::Dynamic && !body.is_awake()) {
+        if let Some(body) = body.filter(|b| b.kind == Kind::Dynamic && !b.is_awake()) {
+            // A joint that was only just made leads to another island.
+            self.islands.set_awake(body.island, true);
             self.rise(index);
             rising.push(index);
         }

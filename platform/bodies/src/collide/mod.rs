@@ -8,12 +8,17 @@
 mod axis;
 mod clip;
 mod hulls;
+pub(crate) mod large;
+#[cfg(test)]
+pub(crate) mod large_tests;
 pub(crate) mod rolling;
 mod round;
 #[cfg(test)]
 pub(crate) mod tests;
 
 pub(crate) use hulls::{BESIDE, opposite_face};
+
+use large::Solid;
 
 use crate::manifold::{Cache, Feature, LocalManifold, LocalPoint};
 use crate::math::{Pose, Vec3};
@@ -56,8 +61,53 @@ pub fn convex(a: &Shape, b: &Shape, b_in_a: &Pose, cache: &mut Cache, out: &mut 
         (Shape::Round(a), Shape::Sphere(b)) => {
             rolling::round_sphere(a, b_in_a.point(b.centre), b.radius, out);
         }
-        (Shape::Round(_), Shape::Round(_) | Shape::Hull(_) | Shape::Capsule(_))
-        | (Shape::Hull(_), Shape::Round(_)) => rolling::rolling(a, b, b_in_a, cache, out),
+        (Shape::Large(a), Shape::Large(b)) => {
+            let solids = (Solid::Large(a), Solid::Large(b));
+            large::solids(
+                solids.0,
+                solids.1,
+                b_in_a,
+                hulls::Prefer::Points,
+                cache,
+                out,
+            );
+        }
+        (Shape::Large(a), Shape::Hull(b)) => {
+            let solids = (Solid::Large(a), Solid::Hull(b));
+            large::solids(
+                solids.0,
+                solids.1,
+                b_in_a,
+                hulls::Prefer::Points,
+                cache,
+                out,
+            );
+        }
+        (Shape::Hull(a), Shape::Large(b)) => {
+            let solids = (Solid::Hull(a), Solid::Large(b));
+            large::solids(
+                solids.0,
+                solids.1,
+                b_in_a,
+                hulls::Prefer::Points,
+                cache,
+                out,
+            );
+        }
+        (Shape::Large(a), Shape::Capsule(b)) => {
+            let ends = [b_in_a.point(b.a), b_in_a.point(b.b)];
+            large::capsule(a, ends, b.radius, cache, out);
+        }
+        (Shape::Large(a), Shape::Sphere(b)) => {
+            large::capsule(a, [b_in_a.point(b.centre); 2], b.radius, cache, out);
+        }
+        (
+            Shape::Round(_),
+            Shape::Round(_) | Shape::Hull(_) | Shape::Large(_) | Shape::Capsule(_),
+        )
+        | (Shape::Hull(_) | Shape::Large(_), Shape::Round(_)) => {
+            rolling::rolling(a, b, b_in_a, cache, out)
+        }
         // The caller has mixed up the order.
         _ => {}
     }

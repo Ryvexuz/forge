@@ -19,6 +19,7 @@ mod limbs;
 mod rolling;
 mod scenes;
 mod sinking;
+mod sizes;
 mod spin;
 mod stones;
 mod surfaces;

@@ -4,10 +4,11 @@ use std::sync::Arc;
 
 use super::tests::ground;
 use super::{Height, Mesh, Surface, collide, normal};
+use crate::collide::large_tests::{large, stone};
 use crate::contact::SurfaceContact;
-use crate::distance::{Cloud, distance};
+use crate::distance::{Cloud, Ends, distance};
 use crate::hull::Hull;
-use crate::manifold::{Cache, LocalManifold, LocalPoint};
+use crate::manifold::{LocalManifold, LocalPoint};
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle};
 use crate::shape::{Capsule, Shape, Sphere};
 use crate::tree::tests::Dice;
@@ -39,6 +40,9 @@ fn bodies() -> Vec<Shape> {
         ball(0.4),
         capsule(Vec3::X * 0.6, 0.3),
         capsule(Vec3::Y * 0.6, 0.3),
+        large(&cube(0.5, 0.5, 0.5)),
+        large(&cube(1.7, 0.03, 0.1)),
+        stone(1000, &mut crate::collide::tests::Dice::new(4)),
     ]
 }
 
@@ -76,7 +80,7 @@ fn gap(surface: &Surface, body: &Shape, pose: &Pose) -> f32 {
     surface.near(&area, &mut near);
     near.into_iter().fold(f32::MAX, |least, t| {
         let triangle = Cloud::triangle(surface.corners(t));
-        least.min(distance(&triangle, &cloud, pose, &mut Cache::Nothing).gap)
+        least.min(distance(&triangle, &cloud, pose, &mut Ends::default()).gap)
     })
 }
 
@@ -84,6 +88,10 @@ fn gap(surface: &Surface, body: &Shape, pose: &Pose) -> f32 {
 fn lowest(body: &Shape, turn: Quat) -> f32 {
     match body {
         Shape::Hull(h) => {
+            let heights = h.corners.iter().map(|&c| turn.rotate_vec(c).y);
+            heights.fold(f32::MAX, f32::min)
+        }
+        Shape::Large(h) => {
             let heights = h.corners.iter().map(|&c| turn.rotate_vec(c).y);
             heights.fold(f32::MAX, f32::min)
         }
@@ -223,13 +231,13 @@ fn a_box_of_triangles_is_a_box() {
             let mut pose = Pose::new(dice.vec(1.0).normalize() * 4.0, turn);
             let wanted = dice.range(0.0005, 0.01);
             for _ in 0..80 {
-                let apart = distance(&solid, &cloud, &pose, &mut Cache::Nothing);
+                let apart = distance(&solid, &cloud, &pose, &mut Ends::default());
                 if apart.gap <= wanted + 1e-4 {
                     break;
                 }
                 pose.at -= apart.normal * (0.7 * (apart.gap - wanted) + 1e-5);
             }
-            let apart = distance(&solid, &cloud, &pose, &mut Cache::Nothing);
+            let apart = distance(&solid, &cloud, &pose, &mut Ends::default());
             if !(0.0002..0.012).contains(&apart.gap) {
                 continue;
             }
@@ -347,7 +355,7 @@ fn a_scale_is_the_same_as_other_corners() {
                     pose.at.y -= up * (gap - 0.01).min(0.3);
                 }
                 let (one, two) = (touch(&a, &body, &pose), touch(&b, &body, &pose));
-                let tell = || format!("{scale:?} {body:?} {pose:?}\n{one:#?}\n{two:#?}");
+                let tell = || format!("{scale:?} {:?} {pose:?}\n{one:?}\n{two:?}", body.bounds());
                 assert_eq!(one.is_empty(), two.is_empty(), "{}", tell());
                 if one.is_empty() {
                     continue;
@@ -403,9 +411,16 @@ fn small_things_feel_the_same_on_heights_and_on_a_mesh() {
         // Too long for the few cells.
         capsule(Vec3::X * 1.8, 0.2),
     ];
+    let more = [
+        large(&cube(0.3, 0.2, 0.4)),
+        stone(300, &mut crate::collide::tests::Dice::new(4)),
+    ];
     let (mut touching, mut different) = (0, 0);
-    for i in 0..32_000 {
-        let body = &bodies[i % bodies.len()];
+    for i in 0..40_000usize {
+        let body = match i.checked_sub(32_000) {
+            None => &bodies[i % bodies.len()],
+            Some(i) => &more[i % more.len()],
+        };
         let turn = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 3.0));
         let at = Vec3::new(dice.range(-10.0, 10.0), 0.0, dice.range(-9.0, 9.0));
         // From well inside to just above.
@@ -426,7 +441,7 @@ fn small_things_feel_the_same_on_heights_and_on_a_mesh() {
         let same = one.len() == two.len() && one.iter().all(|m| has(&two, m));
         // Where it meets too many planes, some become one, and whose normal they get depends on the order
         // of the triangles. How deep it is in does not.
-        let is_round = i % bodies.len() < 4;
+        let is_round = i < 32_000 && i % bodies.len() < 4;
         different += usize::from(!same);
         let (deep, too) = (least(&one), least(&two));
         assert!(
@@ -497,10 +512,18 @@ fn what_is_lowest_is_never_left_out() {
     let shape = mesh(&vertices, &triangles);
     let surface = Surface::of(&shape).unwrap();
     let cylinder = Shape::Hull(Arc::new(Hull::cylinder(0.4, 0.3, 16).unwrap()));
-    let bodies = [cube(0.5, 0.5, 0.5), cube(0.9, 0.1, 0.3), cylinder];
+    let long = cube(0.9, 0.1, 0.3);
+    let bodies = [
+        cube(0.5, 0.5, 0.5),
+        long.clone(),
+        cylinder.clone(),
+        large(&long),
+        large(&cylinder),
+        stone(1000, &mut crate::collide::tests::Dice::new(4)),
+    ];
     let mut wrong = 0f32;
-    for step in 0..20_000 {
-        let body = &bodies[step % 3];
+    for step in 0..40_000 {
+        let body = &bodies[step % bodies.len()];
         let lean = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 0.3));
         let turn = lean * quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3));
         let above = dice.range(-0.008, 0.012);

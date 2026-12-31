@@ -32,7 +32,7 @@ impl Tumble {
             turn: body.pose.turn.to_xyzw(),
             inertia: Sym::of(&body.local_inertia),
             axle: (body.axle.way()).map_or(Vec3::ZERO, |way| body.pose.turn.rotate_vec(way)),
-            core: if matches!(body.axle, Axle::Balls(_)) {
+            core: if matches!(body.axle, Axle::Balls(_) | Axle::OnBalls) {
                 body.inner
             } else {
                 0.0

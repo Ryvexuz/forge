@@ -16,7 +16,7 @@ pub mod wide;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::math::{Mat3, Pose, Quat, Vec3, invert_or_zero, skew, unit};
+use crate::math::{Mat3, Pose, Quat, SINGULAR, Vec3, invert_or_zero, near_one, skew, unit};
 use crate::step::{Soft, Step};
 
 pub use ball::Ball;
@@ -772,6 +772,9 @@ pub(crate) fn solve_point_constraint(
     let kxz = (az.y * r_a.z - az.z * r_a.y) + (bz.y * r_b.z - bz.z * r_b.y);
     let kyz = (az.z * r_a.x - az.x * r_a.z) + (bz.z * r_b.x - bz.x * r_b.z);
 
+    let near = near_one(kxx + kyy + kzz);
+    let [kxx, kyy, kzz, kxy, kxz, kyz] = [kxx, kyy, kzz, kxy, kxz, kyz].map(|k| k * near);
+
     // Handle partially locked linear axes (where some diagonal entries may be zero):
     // compute 3x3 cofactor solve; if singular, fall back to solving active rows cleanly.
     let cxx = kyy * kzz - kyz * kyz;
@@ -782,8 +785,8 @@ pub(crate) fn solve_point_constraint(
     let cyz = kxy * kxz - kxx * kyz;
 
     let det = kxx * cxx + kxy * cxy + kxz * cxz;
-    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
-        let inv = 1.0 / det;
+    if det.abs() > SINGULAR {
+        let inv = near / det;
         return Vec3::new(
             inv * (cxx * rhs.x + cxy * rhs.y + cxz * rhs.z),
             inv * (cxy * rhs.x + cyy * rhs.y + cyz * rhs.z),
@@ -791,7 +794,8 @@ pub(crate) fn solve_point_constraint(
         );
     }
 
-    solve_singular_3x3([[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]], rhs)
+    let k = [[kxx, kxy, kxz], [kxy, kyy, kyz], [kxz, kyz, kzz]];
+    solve_singular_3x3(k, rhs * near)
 }
 
 #[cold]
@@ -802,7 +806,7 @@ fn solve_singular_3x3(k: [[f32; 3]; 3], rhs: Vec3) -> Vec3 {
     let mut active = [0usize; 3];
     let mut n = 0;
     for (i, row) in k.iter().enumerate() {
-        if row[i] > 1000.0 * f32::MIN_POSITIVE {
+        if row[i] > SINGULAR {
             active[n] = i;
             n += 1;
         }
@@ -842,7 +846,7 @@ fn invert_singular_sym(k: [[f32; 3]; 3]) -> Mat3 {
     let mut active = [0usize; 3];
     let mut n = 0;
     for (i, row) in k.iter().enumerate() {
-        if row[i] > 1000.0 * f32::MIN_POSITIVE {
+        if row[i] > SINGULAR {
             active[n] = i;
             n += 1;
         }
@@ -852,14 +856,10 @@ fn invert_singular_sym(k: [[f32; 3]; 3]) -> Mat3 {
         out[i][i] = 1.0 / k[i][i];
     } else if n == 2 {
         let (i, j) = (active[0], active[1]);
-        let det = k[i][i] * k[j][j] - k[i][j] * k[i][j];
-        if det > 1000.0 * f32::MIN_POSITIVE {
-            let inv = 1.0 / det;
-            out[i][i] = k[j][j] * inv;
-            out[j][j] = k[i][i] * inv;
-            out[i][j] = -k[i][j] * inv;
-            out[j][i] = -k[i][j] * inv;
-        }
+        let (k, r) = ([k[i][i], k[i][j], k[j][j]], [[1.0, 0.0], [0.0, 1.0]]);
+        let [a, b] = r.map(|r| crate::math::solve2(k[0], k[1], k[2], r));
+        (out[i][i], out[i][j]) = (a[0], a[1]);
+        (out[j][i], out[j][j]) = (b[0], b[1]);
     }
     Mat3::from_rows(out)
 }
@@ -868,8 +868,11 @@ fn invert_singular_sym(k: [[f32; 3]; 3]) -> Mat3 {
 /// cleanly without singular blow-up.
 #[inline]
 pub(crate) fn solve_angular_block(inv_i_sum: &Mat3, rhs: Vec3) -> Vec3 {
-    let det = inv_i_sum.determinant();
-    if det.abs() > 1000.0 * f32::MIN_POSITIVE {
+    let near = near_one(inv_i_sum.cols[0].x + inv_i_sum.cols[1].y + inv_i_sum.cols[2].z);
+    let one = Mat3 {
+        cols: inv_i_sum.cols.map(|c| c * near),
+    };
+    if one.determinant().abs() > SINGULAR {
         return crate::math::solve3(inv_i_sum, rhs);
     }
     solve_singular_3x3(inv_i_sum.to_rows(), rhs)
