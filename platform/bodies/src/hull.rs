@@ -2,10 +2,13 @@
 //! Mass and the half-edges follow Box3D's `hull.c` (MIT, © Erin Catto).
 
 mod build;
+mod pieces;
 #[cfg(test)]
 mod tests;
 
 use foundation::vec::DVec3;
+
+pub use pieces::Pieces;
 
 use crate::math::{Aabb, Mat3, Pose, Vec3, boxed, sin_cos};
 use crate::shape::ShapeError;
@@ -238,8 +241,13 @@ impl Hull {
     /// corners, faces or edges, it keeps the points that matter most and lies a little inside of the
     /// others.
     pub fn of(points: &[Vec3]) -> Result<Self, ShapeError> {
-        let (corners, faces) = build::build(points)?;
-        Self::from_faces(corners, &faces)
+        Self::with_at_most(points, MOST_HULL)
+    }
+
+    fn with_at_most(points: &[Vec3], most: usize) -> Result<Self, ShapeError> {
+        let (corners, faces) = build::build(points, most.min(MOST_HULL))?;
+        let small = |around: &Vec<usize>| around.iter().map(|&i| i as u8).collect();
+        Self::from_faces(corners, &faces.iter().map(small).collect::<Vec<_>>())
     }
 
     /// An upright prism around the y axis with its corners on a circle. It rolls in steps; a shape
@@ -445,46 +453,13 @@ impl Hull {
 
     /// Volume, centre, inertia and [`Self::inner`], from a tetrahedron on each triangle of its faces.
     fn weigh(&mut self) -> Result<(), ShapeError> {
-        // The first corner as the tip makes them small, which keeps precision far from zero.
-        let tip = DVec3::from(self.corners[0]);
-        let corner = |e: u8| DVec3::from(self.corners[self.edges[e as usize].from as usize]) - tip;
-        let mut volume = 0.0;
-        let mut centre = DVec3::ZERO;
-        let (mut squares, mut products) = (DVec3::ZERO, DVec3::ZERO);
-        let turned = |v: DVec3| DVec3::new(v.y, v.z, v.x);
-        for &first in &self.faces {
-            let mut edge = self.edges[first as usize].next;
-            let a = corner(first);
-            while self.edges[edge as usize].next != first {
-                let next = self.edges[edge as usize].next;
-                let (b, c) = (corner(edge), corner(next));
-                let six = a.dot(b.cross(c));
-                let sum = a + b + c;
-                volume += six;
-                centre += sum * six;
-                for p in [a, b, c, sum] {
-                    squares += p * p * six;
-                    products += p * turned(p) * six;
-                }
-                edge = next;
-            }
-        }
-        if volume.is_nan() || volume <= 0.0 {
-            return Err(ShapeError::TooThin);
-        }
-        let centre = centre * (0.25 / volume);
-        volume /= 6.0;
-        // Moved from the tip to the centre.
-        let squares = squares * (1.0 / 120.0) - centre * centre * volume;
-        let products = products * (1.0 / 120.0) - centre * turned(centre) * volume;
-        let (xy, yz, zx) = (-products.x as f32, -products.y as f32, -products.z as f32);
-        self.volume = volume as f32;
-        self.centre = Vec3::from(centre + tip);
-        self.inertia = Mat3::from_cols(
-            Vec3::new((squares.y + squares.z) as f32, xy, zx),
-            Vec3::new(xy, (squares.x + squares.z) as f32, yz),
-            Vec3::new(zx, yz, (squares.x + squares.y) as f32),
-        );
+        let corner = |e: u8| self.corners[self.edges[e as usize].from as usize];
+        let faces = self
+            .faces
+            .iter()
+            .map(|&first| self.around(first).map(corner));
+        let (volume, centre, inertia) = weigh(self.corners[0], faces)?;
+        (self.volume, self.centre, self.inertia) = (volume, centre, inertia);
         self.inner = self
             .planes
             .iter()
@@ -495,6 +470,52 @@ impl Hull {
             Err(ShapeError::TooThin)
         }
     }
+}
+
+/// Volume, centre and inertia for a density of one of the solid with these corners around its faces, one of
+/// which is `tip`: from a tetrahedron on each triangle.
+fn weigh(
+    tip: Vec3,
+    faces: impl Iterator<Item = impl Iterator<Item = Vec3>>,
+) -> Result<(f32, Vec3, Mat3), ShapeError> {
+    // A corner as the tip makes them small, which keeps precision far from zero.
+    let tip = DVec3::from(tip);
+    let mut volume = 0.0;
+    let mut centre = DVec3::ZERO;
+    let (mut squares, mut products) = (DVec3::ZERO, DVec3::ZERO);
+    let turned = |v: DVec3| DVec3::new(v.y, v.z, v.x);
+    for face in faces {
+        let mut around = face.map(|p| DVec3::from(p) - tip);
+        let (Some(a), Some(mut b)) = (around.next(), around.next()) else {
+            return Err(ShapeError::Broken);
+        };
+        for c in around {
+            let six = a.dot(b.cross(c));
+            let sum = a + b + c;
+            volume += six;
+            centre += sum * six;
+            for p in [a, b, c, sum] {
+                squares += p * p * six;
+                products += p * turned(p) * six;
+            }
+            b = c;
+        }
+    }
+    if volume.is_nan() || volume <= 0.0 {
+        return Err(ShapeError::TooThin);
+    }
+    let centre = centre * (0.25 / volume);
+    volume /= 6.0;
+    // Moved from the tip to the centre.
+    let squares = squares * (1.0 / 120.0) - centre * centre * volume;
+    let products = products * (1.0 / 120.0) - centre * turned(centre) * volume;
+    let (xy, yz, zx) = (-products.x as f32, -products.y as f32, -products.z as f32);
+    let inertia = Mat3::from_cols(
+        Vec3::new((squares.y + squares.z) as f32, xy, zx),
+        Vec3::new(xy, (squares.x + squares.z) as f32, yz),
+        Vec3::new(zx, yz, (squares.x + squares.y) as f32),
+    );
+    Ok((volume as f32, Vec3::from(centre + tip), inertia))
 }
 
 /// Thinner than this cannot be simulated: half a side, in metres.

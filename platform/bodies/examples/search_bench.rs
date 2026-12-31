@@ -12,6 +12,7 @@
 
 use std::hint::black_box;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 use bodies::body::{Body, Kind};
@@ -510,15 +511,35 @@ fn pool(threads: usize) -> Pool {
     }
 }
 
-/// Finds the new pairs, wanted or not, and says how many they are and how many seconds the trees took
-/// after that. In a step of the world one thread builds them while the others look at contacts.
-fn find(broad: &mut Broad, pool: &Pool, wanted: bool) -> (usize, f64) {
-    let count = together(pool, true, &mut Marks::default(), |team| {
-        broad.pairs(team, |_, _| wanted).len()
+/// Finds the new pairs, wanted or not, and says how many they are and how many seconds that and the trees
+/// took. In a step of the world the threads are together already, and one of them builds the trees while
+/// the others look at contacts.
+fn find(broad: &mut Broad, pool: &Pool, wanted: bool) -> (usize, [f64; 2]) {
+    let (count, pairs) = together(pool, true, &mut Marks::default(), |team| {
+        // Until all have come, or no longer than a thread takes to wake up.
+        let (come, begun) = (AtomicUsize::new(0), Instant::now());
+        team.each(team.size(), |_| {
+            come.fetch_add(1, Relaxed);
+            while come.load(Relaxed) < pool.size() && begun.elapsed().as_micros() < 200 {
+                std::hint::spin_loop();
+            }
+        });
+        let begun = Instant::now();
+        let count = broad.pairs(team, |_, _| wanted).len();
+        (count, begun.elapsed().as_secs_f64())
     });
     let begun = Instant::now();
     broad.renew(|_| ());
-    (count, begun.elapsed().as_secs_f64())
+    (count, [pairs, begun.elapsed().as_secs_f64()])
+}
+
+/// As a world does with each pair it makes a contact of: they are not found again.
+fn tie(broad: &mut Broad, tied: &mut Vec<(u32, u32)>) {
+    for i in 0..broad.found().len() {
+        let (a, b) = broad.found()[i];
+        broad.tie([a, b]);
+        tied.push((a, b));
+    }
 }
 
 fn pairs(input: &Input) {
@@ -527,6 +548,8 @@ fn pairs(input: &Input) {
         let mut space = fill(input);
         let begun = Instant::now();
         let (first, _) = find(&mut space.broad, &pool, true);
+        let mut tied = Vec::new();
+        tie(&mut space.broad, &mut tied);
         let first_ms = begun.elapsed().as_secs_f64() * 1e3;
         let mut speeds: Vec<Vec3> = input.falling.iter().map(|f| f.velocity).collect();
         let (mut found, mut left) = (0, 0);
@@ -544,13 +567,25 @@ fn pairs(input: &Input) {
             let begun = Instant::now();
             (space.broad).set_all(&boxes);
             let set = begun.elapsed();
-            let (new, trees) = find(&mut space.broad, &pool, true);
-            let all = begun.elapsed();
+            let (new, [mut pairs, trees]) = find(&mut space.broad, &pool, true);
+            let begun = Instant::now();
+            tie(&mut space.broad, &mut tied);
+            pairs += begun.elapsed().as_secs_f64();
             found += new;
-            parts[0].push(set.as_secs_f64());
-            parts[1].push((all - set).as_secs_f64() - trees);
+            let set = set.as_secs_f64();
+            parts[0].push(set);
+            parts[1].push(pairs);
             parts[2].push(trees);
-            parts[3].push(all.as_secs_f64());
+            parts[3].push(set + pairs + trees);
+            // Those that part are none any more. In a world the contacts notice that.
+            tied.retain(|&(a, b)| {
+                let [one, two] = [a, b].map(|c| space.colliders[c as usize].fat);
+                let near = one.overlaps(two);
+                if !near {
+                    space.broad.untie([a, b]);
+                }
+                near
+            });
         }
         let [set, pairs, trees, all] = parts.map(|times| best_and_middle(times, 1e-3));
         println!(

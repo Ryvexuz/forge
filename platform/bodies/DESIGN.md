@@ -235,11 +235,21 @@ half a metre):
 
 `Broad` has one tree for what stands and one for what moves. A ray has to wait for memory more than it
 has to calculate, so for what stands there is a second tree, only for rays (`eights.rs`): eight boxes in
-a node, each side in one byte, all of them compared at once, and the nearest child first. It is made in
-the step after somebody has asked for enough rays to pay for it (8 to 30 ms for 100,000 bodies), and then
-follows whatever is added or taken away. Many rays at once (`Space::rays`) go through it 32 together, and
-while one waits for memory the next one goes on. Both ways find the same, which a test compares with
-asking every body.
+a node, each side in one byte, all of them compared at once, and the nearest child first. It is made once
+somebody has asked for enough rays to pay for it. No step waits for that: a few thousand leaves are
+copied in each, a free thread builds beside the game, and then the tree catches up with what came, went
+and moved meanwhile, 64 of them in a step. For 100,000 bodies that is about 50 steps, and the longest of
+them takes 0.36 ms. Until then rays go through the old tree, and which one it is changes no bit of an
+answer: of two that are hit at the same distance the lower number is given. A saved world takes the
+new tree along, or begins it again if it was not ready. Many rays at once (`Space::rays`) go through the new tree 32 together, and while one
+waits for memory the next one goes on. A test compares both ways with asking every body.
+
+New pairs are looked for by holding branches against each other, as in Box3D. A third of these boxes
+meet, and no processor guesses which: each time it is wrong it could have looked at five more. So the
+search has no branch that depends on it. It writes down every pair of nodes in each list it may belong to
+and moves on in a list only if it does (`List` in `broad.rs`). All of a thread's starts lie on one stack
+instead of one after the other, which has the same reason. The order in which pairs are found does not
+matter, as they are sorted in the end.
 
 The wide kernels must have no calls in them: a closure is not compiled for AVX2 with the function around
 it, and every call then moves all registers to memory and back. So they are plain loops and functions
@@ -256,10 +266,10 @@ clock of this computer jumps between two speeds, which changes all of them alike
 | Many rays, each, 1 thread (µs) | 0.60, 0.60 | | |
 | Many rays, each, 6 threads (µs) | 0.13, 0.13 | | |
 | Ray onto a mesh (µs) | 0.57, 0.68 | 0.78, 0.80 | 1.36, 1.38 |
-| New pairs of 10,000 that move, 1 thread (ms) | 0.95, 1.25 | 0.82, 1.19 | |
-| New pairs, 6 threads (ms) | 0.37, 0.51 | 0.21, 0.28 | |
-| Trees after that, on one thread beside the contacts (ms) | 0.49, 0.51 | 0.55, 0.59 | |
-| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.56, 1.80 | 1.36, 1.61 | 3.80, 4.71 |
+| New pairs of 10,000 that move, 1 thread (ms) | 0.68, 0.91 | 0.75, 1.00 | |
+| New pairs, 6 threads that are at work already (ms) | 0.19, 0.25 | 0.20, 0.26 | |
+| Trees after that, on one thread beside the contacts (ms) | 0.47, 0.50 | 0.55, 0.59 | |
+| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.29, 1.57 | 1.51, 1.88 | 3.80, 4.71 |
 | Distance of two shapes, again (ns) | 83, 84 | 101, 101 | 340, 340 |
 | Distance, never asked before (ns) | 156, 157 | 159, 159 | |
 | Two boxes, again and new (ns) | 93, 93 and 191, 193 | 135, 136 and 243, 247 | 256, 261 |
@@ -294,6 +304,10 @@ they roll. The solver keeps normals and levers for a whole step; with old ones a
 energy, with later ones it loses some and comes to rest. On straight ways neither is so. On a surface a
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
 the slopes under it look.
+
+A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
+that fill it, by planes through its middle, for one body: its outside stays exact, and it costs a step
+more than one hull. Give the mass of the whole to one collider and `Weight::Density(0.0)` to the others.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 

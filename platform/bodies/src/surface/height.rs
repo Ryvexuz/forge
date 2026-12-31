@@ -281,24 +281,28 @@ impl Height {
             return [f32::NAN; 8];
         }
         let row = row as usize;
+        // Loops and no closures: within wide instructions each closure can become a call.
+        let mut heights = [f32::NAN; 8];
         if column < 0 || column as usize + 8 > wide {
-            return std::array::from_fn(|i| {
-                let column = column + i as i64;
-                let inside = (0..wide as i64).contains(&column);
-                let height = inside.then(|| self.at(column as usize, row)).flatten();
-                height.unwrap_or(f32::NAN)
-            });
+            for (column, height) in (column..).zip(&mut heights) {
+                if (0..wide as i64).contains(&column) {
+                    *height = self.at(column as usize, row).unwrap_or(f32::NAN);
+                }
+            }
+            return heights;
         }
         let column = column as usize;
         let numbers = self.heights[row * wide + column..].first_chunk::<8>();
         let numbers = numbers.unwrap_or(&[HOLE; 8]);
         let (one, two) = (self.block(column, row), self.block(column + 7, row));
         let here = SIDE - column % SIDE;
-        std::array::from_fn(|i| {
+        for (i, (height, &number)) in heights.iter_mut().zip(numbers).enumerate() {
             let block = if i < here { one } else { two };
-            let height = block.base + block.step * f32::from(numbers[i]);
-            if numbers[i] == HOLE { f32::NAN } else { height }
-        })
+            if number != HOLE {
+                *height = block.base + block.step * f32::from(number);
+            }
+        }
+        heights
     }
 
     #[inline(always)]
