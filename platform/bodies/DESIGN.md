@@ -73,10 +73,10 @@ An island is split only when a part of it could sleep, those that waited longest
 ## How fast and how good it is
 
 30 December 2026, engine of commit `55bbae7d`, on the six-core laptop with four sub-steps like Box3D.
-Milliseconds for a step: the best run, with the middle one in brackets. Ours and Box3D ran nine or ten times
-in turns, Jolt and Rapier two or three times and partly some hours earlier. The computer was busy with other work all the time (load 6
-to 23), so all of these are higher than on an idle one, and differences below a tenth say nothing. "Worst" is the
-slowest step, in the run where that was fastest. The scenes and the judge are in
+Milliseconds for a step: the best run, with the middle one in brackets. Ours and Box3D ran nine or ten
+times in turns, Jolt and Rapier two or three times and partly some hours earlier. The computer was busy
+with other work all the time (load 6 to 23), so all of these are higher than on an idle one, and
+differences below a tenth say nothing. "Worst" is the slowest step, in the run where that was fastest. The scenes and the judge are in
 `../game-physics/bench`; `compare.py` there makes such a table.
 
 | Scene | Engine | 6 threads: median | p99 | worst | 1 thread: median | p99 | worst | MB |
@@ -109,7 +109,7 @@ slowest step, in the run where that was fastest. The scenes and the judge are in
 The pile is asleep for most of its time, so its mean says more than its median. Its worst step, and that of
 the pyramid, is the first one, in which all contacts are new and most memory is touched for the first
 time. Ragdolls are the scene in which ours have slower steps than Box3D: while they land their joints are
-gone through three times more, which halves how far they are pulled apart. Nothing leaves the world in other
+gone through three times more, so that a hard landing pulls them less apart. Nothing leaves the world in other
 scenes than the column, a stack of 1 km that falls over in every engine.
 
 | Scene | Measured | ours | Box3D | Jolt | Rapier |
