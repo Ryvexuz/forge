@@ -57,6 +57,76 @@ nothing until something wakes it. In a big heap that something stirs, that never
 An island is split only when a part of it could sleep, those that waited longest first and at most
 `SPLIT` bodies in a step. With `rest_alone` only islands with joints need it.
 
+## How fast and how good it is
+
+30 December 2026, engine of commit `587ba967`, on the six-core laptop with four sub-steps like Box3D.
+Milliseconds for a step: the best of three runs (of two for Jolt and Rapier), with the middle one in
+brackets. Builds and a game were running too, so what counts is the best run, and engines next to each
+other, which took turns. "Worst" is the slowest step, in the run where that was fastest. The scenes
+and the judge are in `../game-physics/bench`; `compare.py` there makes such a table.
+
+| Scene | Engine | 6 threads: median | p99 | worst | 1 thread: median | p99 | worst | MB |
+|---|---|---|---|---|---|---|---|---|
+| column | ours | 0.27 (0.27) | 0.50 (0.51) | 1.7 | 0.45 (0.48) | 0.75 (1.40) | 1.8 | 6 |
+| column | Box3D | 0.26 (0.26) | 0.33 (0.35) | 1.4 | 0.38 (0.42) | 0.67 (0.80) | 1.9 | 4 |
+| column | Jolt | 0.74 (1.31) | 0.90 (2.56) | 2.6 | 1.68 (1.89) | 2.10 (2.75) | 3.7 | 4 |
+| column | Rapier | 0.54 (0.59) | 0.73 (2.17) | 3.5 | 0.88 (1.08) | 1.17 (1.70) | 5.9 | 10 |
+| pyramid | ours | 0.54 (0.60) | 0.64 (1.79) | 6.4 | 1.12 (2.07) | 1.83 (4.36) | 9.2 | 9 |
+| pyramid | Box3D | 0.62 (0.76) | 0.81 (0.94) | 5.3 | 1.23 (1.93) | 3.83 (4.91) | 11.5 | 8 |
+| pyramid | Jolt | 2.10 (3.05) | 2.33 (6.15) | 4.1 | 5.09 (6.14) | 8.20 (12.42) | 10.6 | 7 |
+| pyramid | Rapier | 1.46 (3.78) | 2.00 (13.31) | 13.3 | 4.49 (5.12) | 7.00 (14.74) | 26.1 | 22 |
+| rain | ours | 3.09 (4.28) | 5.56 (6.24) | 11.4 | 6.33 (6.36) | 10.40 (11.97) | 16.8 | 51 |
+| rain | Box3D | 1.92 (2.38) | 3.68 (5.19) | 6.3 | 6.25 (7.15) | 10.18 (12.06) | 10.9 | 37 |
+| rain | Jolt | 16.86 (17.85) | 24.17 (26.93) | 24.3 | 79.56 (80.23) | 169.32 (174.45) | 172.5 | 35 |
+| rain | Rapier | 5.91 (7.19) | 7.48 (17.95) | 14.0 | 20.93 (29.47) | 24.52 (43.36) | 26.4 | 66 |
+| hulls | ours | 0.40 (0.43) | 1.80 (1.84) | 2.3 | 1.02 (1.47) | 3.66 (5.45) | 4.3 | 12 |
+| hulls | Box3D | 0.50 (0.58) | 1.21 (1.34) | 1.8 | 1.03 (1.64) | 3.76 (6.64) | 4.1 | 10 |
+| hulls | Jolt | 1.47 (1.52) | 2.51 (2.70) | 2.6 | 3.75 (3.87) | 10.04 (11.76) | 13.7 | 7 |
+| hulls | Rapier | 1.27 (1.28) | 2.93 (3.05) | 4.0 | 5.15 (5.35) | 12.99 (14.01) | 14.2 | 29 |
+| ragdolls | ours | 0.43 (0.44) | 0.76 (0.81) | 1.9 | 0.91 (0.92) | 1.31 (1.35) | 1.6 | 7 |
+| ragdolls | Box3D | 0.46 (0.46) | 0.61 (0.62) | 1.1 | 1.24 (1.24) | 1.62 (1.64) | 1.7 | 5 |
+| ragdolls | Jolt | 0.46 (0.50) | 0.51 (0.57) | 0.5 | 1.50 (1.93) | 1.82 (2.31) | 2.2 | 4 |
+| ragdolls | Rapier | 0.75 (0.84) | 1.51 (2.15) | 4.9 | 1.61 (2.13) | 2.65 (3.48) | 4.9 | 11 |
+| pile | ours | mean 0.21 (0.22) | 1.41 (1.43) | 9.0 | mean 0.37 (0.67) | 2.88 (4.66) | 10.9 | 13 |
+| pile | Box3D | mean 0.23 (0.23) | 1.07 (1.08) | 5.9 | mean 0.53 (0.70) | 3.47 (4.89) | 13.4 | 10 |
+| pile | Jolt | mean 0.49 (0.50) | 1.95 (2.19) | 3.6 | mean 0.91 (1.21) | 4.46 (5.67) | 6.1 | 6 |
+| pile | Rapier | mean 0.52 (0.55) | 2.37 (2.64) | 10.7 | mean 0.85 (1.62) | 4.11 (10.75) | 16.0 | 21 |
+
+The pile is asleep for most of its time, so its mean says more than its median. Nothing leaves the world in
+other scenes than the column, a stack of 1 km that falls over in every engine.
+
+| Scene | Measured | ours | Box3D | Jolt | Rapier |
+|---|---|---|---|---|---|
+| column | overlap, most / at the end, mm | 926 / 3 | 829 / 21 | 841 / 20 | 564 / 1 |
+| column | bodies that left the world | 24 | 87 | 9 | 78 |
+| pyramid | overlap | 0.8 / 0.8 | 0.8 / 0.8 | 2.6 / 2.6 | 0.8 / 0.8 |
+| pyramid | drift in 10 s, mm | 6.4 | 5.8 | 9.0 | 6.8 |
+| rain | overlap | 218 / 23 | 212 / 20 | 210 / 67 | 273 / 21 |
+| hulls | overlap | 257 / 154 | 192 / 95 | 267 / 70 | 230 / 44 |
+| pile | overlap | 124 / 74 | 124 / 87 | 124 / 84 | 124 / 61 |
+| ragdolls | overlap | 74 / 10 | 61 / 7 | 86 / 22 | 70 / 11 |
+| ragdolls | widest joint gap, mm | 30.9 | 55.6 | 55.0 | 79.9 |
+
+The widest overlap and the widest gap of one run are luck. In 16 copies of the scene in which everything
+starts up to a centimetre elsewhere, the widest overlap of hulls is 284 mm on average, for a moment while
+they fall, and 113 mm at the end. Box3D has 232 and 110: ours are pressed deeper into each other when they
+land, and in both engines a few stay stuck in each other, more than in Jolt and Rapier. The widest joint
+gap of ragdolls is 48 mm on average (Box3D: 62).
+
+**Many threads.** With one thread the 10,000 boxes of `rain` cost as much as in Box3D. With six ours
+are 2.0 times as fast and Box3D's 3.3 times. Where a mean step goes, in ms:
+
+| Threads | pairs | collide | solve | finish | boxes | settle | sweep | sleep |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 1.09 | 1.68 | 2.86 | 0.32 | 0.10 | 0.04 | 0.08 | 0.01 |
+| 6 | 0.73 | 0.83 | 0.99 | 0.09 | 0.10 | 0.04 | 0.05 | 0.01 |
+
+Of `pairs` with six threads two thirds are the search through the trees. That and `collide` gain least.
+
+**Single bodies that rest.** 10,000 boxes in a yard, ten of which are shaken all the time
+(`examples/stirred.rs`, six threads): 0.30 ms for a step and 272 bodies awake, instead of 4.13 ms and
+9,724. The untouched heap is asleep after 571 steps; without `rest_alone` it was not after 900.
+
 ## Rules of the whole crate
 
 - The same bits for any number of threads and on any processor. Nothing depends on which thread was
