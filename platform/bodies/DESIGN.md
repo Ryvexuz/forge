@@ -219,12 +219,12 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of
-half a metre):
+half a metre; the first two rows on a processor that was slowed down by other work, for all alike):
 
 | | ours | Box3D | Parry |
 |---|---|---|---|
-| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 8.9, 12.3, 5.3, 1.6 | 11.1, 14.3, 6.5, 1.9 | |
-| The same over a mesh (ms) | 11.5, 14.8, 8.8, 3.1 | 14.9, 16.5, 7.9, 3.4 | |
+| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 12.7, 16.4, 8.0, 2.0 | 14.2, 17.1, 8.8, 2.4 | |
+| The same over a mesh (ms) | 15.2, 18.3, 11.1, 3.0 | 16.9, 19.6, 10.6, 4.6 | |
 | One contact with heights, again: box, cylinder, capsule, ball (µs) | 4.6, 6.4, 2.0, 0.67 | | 9.6, 27.3, 7.0, 2.3 |
 | One contact with a mesh, again (µs) | 5.9, 7.5, 2.7, 1.3 | | 9.3, 28.8, 7.0, 2.0 |
 | Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
