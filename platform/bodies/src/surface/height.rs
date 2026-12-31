@@ -503,7 +503,8 @@ impl Height {
                     } else {
                         let meets = |one: f32| {
                             let all = [one, b, c];
-                            let apart = all.iter().all(|&h| h > high) || all.iter().all(|&h| h < low);
+                            let apart =
+                                all.iter().all(|&h| h > high) || all.iter().all(|&h| h < low);
                             !(one + b + c).is_nan() && !apart
                         };
                         [meets(a), meets(d)]
