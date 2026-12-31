@@ -14,6 +14,17 @@ use std::collections::BinaryHeap;
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
+fn tick(name: &str) {
+    use std::cell::Cell;
+    thread_local! {static T: Cell<Option<std::time::Instant>> = const { Cell::new(None) };}
+    let now = std::time::Instant::now();
+    T.with(|t| {
+        if let Some(b) = t.get() {
+            eprint!("{name} {:.1} ", (now - b).as_secs_f64() * 1e3);
+        }
+        t.set(Some(now));
+    });
+}
 
 /// What each thing weighs against how far a surface is from where it was. Found by trying on seventeen models of all kinds,
 /// see `examples/simplify_yardstick`.
@@ -298,6 +309,18 @@ impl<const K: usize> Fit<K> {
         out.max(0.0)
     }
 
+    /// The same with the numbers that fit best there.
+    #[inline]
+    fn least(&self, p: V3, w: f32) -> f32 {
+        let mut more = 0.0;
+        for k in 0..K {
+            let there = self.g[0][k] * p[0] + self.g[1][k] * p[1] + self.g[2][k] * p[2] + self.h[k];
+            more += there * there;
+        }
+        let out = dot3(form(&self.a, p), p) + 2.0 * dot3(self.b, p) + self.c;
+        (out - more / w).max(0.0)
+    }
+
     fn from(&self, d: V3, e: &[f32; K], w: f32) -> Self {
         let ad = form(&self.a, d);
         let mut out = *self;
@@ -553,6 +576,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             around: Around::default(),
             stuck: Vec::new(),
         };
+        tick("other");
         // Vertices and their places, numbered as the triangles come to them.
         let mut known = vec![NONE; of.positions.len()];
         let mut places: FxHashMap<[u32; 3], u32> =
@@ -585,15 +609,20 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             };
             out.vertex.len()
         ];
+        tick("verts");
         out.fill();
+        tick("fill");
         out.borders();
+        tick("borders");
         out.find_islands();
+        tick("islands");
         let best = in_pieces(count, |range, around, best: &mut Vec<Best>| {
             for a in range {
                 out.see(a, around);
                 best.push(out.find_best(a, around));
             }
         });
+        tick("judge");
         out.best = best.concat();
         let first = (0..).zip(&out.best).filter(|(_, best)| best.to != NONE);
         out.queue.extend(first.map(|(a, best)| key(best.cost, a)));
@@ -918,12 +947,11 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 let other = &self.islands[j];
                 other.reach > own.reach || other.reach == own.reach && j > i
             };
-            // From some of its corners. As far as half of its size is all that counts.
+            // From a few of its corners. As far as half of its size is all that counts.
             let (most, mut far) = (own.reach * own.reach, 0.0);
-            for t in own.triangles.iter().step_by(own.triangles.len() / 24 + 1) {
-                for p in corners(t) {
-                    far = grid.nearest(p, most, far, larger).max(far);
-                }
+            for t in own.triangles.iter().step_by(own.triangles.len() / 8 + 1) {
+                let [p, ..] = corners(t);
+                far = grid.nearest(p, most, far, larger).max(far);
                 if far >= most {
                     break;
                 }
@@ -1119,21 +1147,23 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             return joined;
         }
         if self.of.moving {
-            // It goes along as it is, with the numbers that fit there.
             let paint = &self.paint[own as usize];
             let from = self.at[self.place[own as usize] as usize];
             let d = sub3(self.at[near.place as usize], from);
-            let light = paint.light.at(d, &paint.light.best(d, paint.w), paint.w);
-            let far = paint.far.at(d, &paint.far.best(d, paint.w), paint.w);
-            let alone = light + far / paint.w * SLID;
+            // What it costs to go along as it is, with the numbers that fit there.
+            let alone =
+                || paint.light.least(d, paint.w) + paint.far.least(d, paint.w) / paint.w * SLID;
             let Some((to, cost)) = joined else {
-                return Some((NONE, alone));
+                return Some((NONE, alone()));
             };
             // A large face next to a narrow slope, such as a rounded edge, keeps its own light when the slope goes, and a
             // sharp edge remains. That shows only as far as the slope was wide.
             let wide = CREASE * (dot3(d, d) / paint.w).sqrt();
-            if wide < 1.0 && cost - alone > TURNED * paint.w {
-                return Some((NONE, alone + (cost - alone) * wide));
+            if wide < 1.0 && cost > TURNED * paint.w {
+                let alone = alone();
+                if cost - alone > TURNED * paint.w {
+                    return Some((NONE, alone + (cost - alone) * wide));
+                }
             }
             return Some((to, cost));
         }
@@ -1163,15 +1193,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         pairs.iter().find(to).map(|(_, to)| *to)
     }
 
-    /// What it costs to move a place to a neighbour. The neighbours have to be known.
-    fn cost(&self, a: u32, near: &Near, pairs: &[(u32, u32)]) -> f32 {
-        let d = sub3(self.at[near.place as usize], self.at[a as usize]);
-        let planes = &self.planes[a as usize];
-        let mut cost = if planes.w > 0.0 {
-            planes.at(d) / planes.w
-        } else {
-            0.0
-        };
+    /// What it costs to move a place to a neighbour, of which its planes are known already. No longer exact when it is `most`
+    /// or more.
+    fn cost(&self, a: u32, near: &Near, pairs: &[(u32, u32)], planes: f32, most: f32) -> f32 {
+        let mut cost = planes;
         let first = self.first[a as usize];
         let mut own = first;
         loop {
@@ -1183,7 +1208,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 cost += more;
             }
             own = self.also[own as usize];
-            if own == first {
+            if own == first || cost >= most {
                 return cost;
             }
         }
@@ -1233,28 +1258,40 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             return NEVER;
         }
         let border = around.open();
-        let mut costs: [(f32, f32, u32); 24] = [(f32::INFINITY, f32::INFINITY, NONE); 24];
+        let planes = &self.planes[a as usize];
+        let over = if planes.w > 0.0 { 1.0 / planes.w } else { 0.0 };
+        let mut all = [(0.0, 0); 24];
         let mut count = 0;
-        for near in &around.near {
-            if border && !near.open() {
-                continue;
-            }
-            let off = self.cost(a, near, &around.pairs);
-            if off.is_finite() && count < costs.len() {
-                // Where nothing else decides, the shortest way.
+        for (i, near) in (0..).zip(&around.near) {
+            if (!border || near.open()) && count < all.len() {
                 let d = sub3(self.at[near.place as usize], self.at[a as usize]);
-                costs[count] = (off + 1e-7 * dot3(d, d), off, near.place);
+                all[count] = (planes.at(d) * over, i);
                 count += 1;
             }
         }
-        let costs = &mut costs[..count];
-        costs.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.2.cmp(&y.2)));
-        let good = costs.iter().find(|(_, _, to)| !self.turns(a, *to));
-        good.map_or(NEVER, |(cost, off, to)| Best {
-            off: *off,
-            cost: *cost * self.much(a),
-            to: *to,
-        })
+        // The rest only adds to that, so all after the best one are worse.
+        let all = &mut all[..count];
+        all.sort_unstable_by(|x, y| x.0.total_cmp(&y.0).then(x.1.cmp(&y.1)));
+        let (mut least, mut best) = (f32::INFINITY, NEVER);
+        for (planes, i) in all {
+            if *planes >= least {
+                break;
+            }
+            let near = &around.near[*i as usize];
+            // Where nothing else decides, the shortest way.
+            let d = sub3(self.at[near.place as usize], self.at[a as usize]);
+            let short = 1e-7 * dot3(d, d);
+            let off = self.cost(a, near, &around.pairs, *planes, least - short);
+            if off + short < least && !self.turns(a, near.place) {
+                least = off + short;
+                best = Best {
+                    off,
+                    cost: least * self.much(a),
+                    to: near.place,
+                };
+            }
+        }
+        best
     }
 
     /// Whether a place is a corner of the last triangle of an island. That goes only as a whole, for what the island is
@@ -1500,22 +1537,27 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 continue;
             }
             // Something around it has changed since.
+            let mut to = to;
             if self.stale[id as usize] {
-                self.judge(id);
-                continue;
-            }
-            if off > limit {
+                self.look_around(id);
+                let best = self.find_best(id, &self.around);
+                self.stale[id as usize] = false;
+                self.best[id as usize] = best;
+                if best.to == NONE {
+                    continue;
+                }
+                let own = key(best.cost, id);
+                // Smaller keys are the greater ones here.
+                if best.off > limit || self.queue.peek().is_some_and(|next| *next > own) {
+                    self.queue.push(own);
+                    continue;
+                }
+                to = best.to;
+            } else if off > limit {
                 self.later.push(Reverse(top));
                 continue;
-            }
-            if self.gone[to as usize] != NONE || self.turns(id, to) {
-                self.judge(id);
-                continue;
-            }
-            self.look_around(id);
-            if self.around.find(to).is_none() {
-                self.judge(id);
-                continue;
+            } else {
+                self.look_around(id);
             }
             self.join(id, to);
             self.around(to);
@@ -1563,6 +1605,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
     }
 
     fn version(&mut self) -> Simpler {
+        tick("loop");
         // From here on every place knows at once where it went.
         for a in 0..self.gone.len() {
             if self.gone[a] != NONE {
@@ -1570,6 +1613,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             }
         }
         self.strays = self.strays(self.strays);
+        tick("strays");
         let left = self
             .corners
             .as_chunks::<3>()
@@ -1654,8 +1698,15 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let triangles = self.of.indices.as_chunks::<3>().0;
         let inside = most(in_pieces(triangles.len(), |range, _, out| {
             let mut most = corners;
-            for t in &triangles[range.start as usize..range.end as usize] {
-                let own = t.map(|i| self.spot[i as usize]);
+            for i in range.start as usize..range.end as usize {
+                let own = triangles[i].map(|i| self.spot[i as usize]);
+                let same = |a: u32| {
+                    self.gone[a as usize] == NONE && self.at[a as usize] == self.was[a as usize]
+                };
+                // It is still there.
+                if self.corners[i * 3] != NONE && own.into_iter().all(same) {
+                    continue;
+                }
                 if self.islands[self.island[own[0] as usize] as usize].thinned {
                     continue;
                 }
