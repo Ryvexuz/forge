@@ -15,9 +15,10 @@ path = "src/bin/replay_probe.rs"
 [dependencies]
 bodies = { path = "../../../platform/bodies" }
 foundation = { path = "../../../core/foundation" }
-rapier3d = { workspace = true }
 
 [dev-dependencies]
+# To compare with, in examples/backends.rs.
+rapier3d = { workspace = true }
 
 [lints]
 workspace = true

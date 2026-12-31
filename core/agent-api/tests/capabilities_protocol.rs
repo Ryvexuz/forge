@@ -35,7 +35,7 @@ fn capability_registry_v1_covers_all_domains_and_roundtrips_json() {
         ("code_intel.analyze", "tree_sitter_cst"),
         ("code_intel.analyze", "tree_sitter_index"),
         ("nodegraph.execute_wasm", "wasmi_sandbox"),
-        ("physics.rigid_body", "rapier3d"),
+        ("physics.rigid_body", "rigid_bodies"),
         ("physics.rigid_body", "builtin_pgs"),
         ("physics.soft_body", "nedo_soft_body"),
         ("physics.soft_body", "pure_xpbd"),
@@ -331,7 +331,7 @@ fn invoke_backend_preflights_validates_backends_and_rejects_layer0_mock() {
         "be-1",
         AgentOperation::InvokeBackend {
             capability_id: "physics.rigid_body".into(),
-            backend_id: Some("rapier3d".into()),
+            backend_id: Some("rigid_bodies".into()),
             action: "step_drop".into(),
             params: BTreeMap::new(),
         },
@@ -366,18 +366,18 @@ fn invoke_backend_preflights_validates_backends_and_rejects_layer0_mock() {
     let mut metrics = BTreeMap::new();
     metrics.insert("final_y_m".into(), 0.75);
     let mut details = BTreeMap::new();
-    details.insert("solver".into(), "Rapier3d".into());
+    details.insert("solver".into(), "Bodies".into());
     let rep = BackendExecutionReport {
         capability_id: "physics.rigid_body".into(),
-        backend_id: "rapier3d".into(),
-        provider: "rapier3d 0.36.1".into(),
+        backend_id: "rigid_bodies".into(),
+        provider: "Broadsword bodies".into(),
         maturity: BackendMaturity::Integrated,
         action: "step_drop".into(),
         metrics,
         details,
         output_uri: None,
         is_software_fallback: false,
-        backend_label: "rapier3d 0.36.1".into(),
+        backend_label: "Broadsword bodies".into(),
     };
     let ok_resp = AgentResponse::ok("be-ok", ResponsePayload::BackendCompleted(rep));
     let roundtrip = AgentResponse::from_json(&ok_resp.to_json().unwrap()).unwrap();

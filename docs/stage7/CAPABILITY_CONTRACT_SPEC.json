@@ -2875,13 +2875,13 @@
             "summary": "Deterministic f64 SAP broadphase + GJK/EPA + sequential-impulse PGS solver"
           },
           {
-            "crate_path": "domains/physics/rigid-body::rapier_backend",
-            "id": "rapier3d",
+            "crate_path": "domains/physics/rigid-body::own_backend",
+            "id": "rigid_bodies",
             "is_default": false,
-            "license": "Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "rapier3d 0.36.1",
-            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+            "provider": "Broadsword bodies",
+            "summary": "Sweep broadphase + SAT/GJK narrowphase + substepped f32 solver with TriMesh support, stops for fast bodies, and sleep"
           }
         ],
         "domain": "physics",
@@ -2935,7 +2935,7 @@
           "max_samples_per_pixel": 0,
           "max_timeout_ms": 60000
         },
-        "summary": "Step rigid-body dynamics, joints, and TriMesh/convex collisions via Rapier3d or BuiltinPgs.",
+        "summary": "Step rigid-body dynamics, joints, and TriMesh/convex collisions via our own bodies engine or BuiltinPgs.",
         "supported_features": [
           "rigid_step",
           "trimesh_collision",
@@ -3096,20 +3096,20 @@
             "reject_non_positive_dt"
           ]
         },
-        "rapier3d": {
+        "rigid_bodies": {
           "actions": [
             "step_drop"
           ],
           "backend": {
-            "crate_path": "domains/physics/rigid-body::rapier_backend",
-            "id": "rapier3d",
+            "crate_path": "domains/physics/rigid-body::own_backend",
+            "id": "rigid_bodies",
             "is_default": false,
-            "license": "Apache-2.0",
+            "license": "FirstParty",
             "maturity": "integrated",
-            "provider": "rapier3d 0.36.1",
-            "summary": "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support"
+            "provider": "Broadsword bodies",
+            "summary": "Sweep broadphase + SAT/GJK narrowphase + substepped f32 solver with TriMesh support, stops for fast bodies, and sleep"
           },
-          "backend_id": "rapier3d",
+          "backend_id": "rigid_bodies",
           "capability_id": "physics.rigid_body",
           "domain": "physics",
           "error_codes": [

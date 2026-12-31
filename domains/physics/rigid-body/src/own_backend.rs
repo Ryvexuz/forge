@@ -6,13 +6,13 @@
 use std::sync::Arc;
 
 use bodies::body::Kind;
-use bodies::collider::{ColliderId, Material};
+use bodies::collider::Material;
 use bodies::hull::Hull;
 use bodies::joint::{Ball, Distance, Hinge, JointKind as Hold};
 use bodies::math::{Mat3, Pose, Quat as Turn, Vec3 as Small, quat_between};
 use bodies::shape::{Capsule, Mass, Shape as Form, Sphere};
 use bodies::surface::Mesh;
-use bodies::tuning::MOST_SPEED;
+use bodies::tuning::MOST_HULL;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, Weight, World};
 
 use crate::body::{Body, BodyArena, BodyId, BodyKind, Shape};
@@ -71,17 +71,6 @@ fn above_zero(x: f64, what: &str) -> Result<f32, PhysicsError> {
     })
 }
 
-fn speed(v: Vec3, what: &str) -> Result<Small, PhysicsError> {
-    let small = vector(v, what)?;
-    if small.length() <= MOST_SPEED {
-        return Ok(small);
-    }
-    Err(PhysicsError::OutOfBand {
-        field: what.to_string(),
-        detail: format!("nothing moves faster than {MOST_SPEED} m/s in this engine"),
-    })
-}
-
 fn large(v: Small) -> Vec3 {
     Vec3::new(f64::from(v.x), f64::from(v.y), f64::from(v.z))
 }
@@ -92,15 +81,18 @@ fn refused(what: &str) -> impl Fn(bodies::world::Error) -> PhysicsError + '_ {
     }
 }
 
-fn hull(vertices: &[Vec3]) -> Result<Form, PhysicsError> {
-    let points: Result<Vec<Small>, _> = vertices.iter().map(|&v| vector(v, "hull corner")).collect();
-    let hull = Hull::of(&points?).map_err(|error| refused("hull")(error.into()))?;
-    Ok(Form::Hull(Arc::new(hull)))
+/// One, or several that fill it if it has more corners than the engine takes in one.
+fn hull(vertices: &[Vec3]) -> Result<Vec<Form>, PhysicsError> {
+    let points: Result<Vec<Small>, _> =
+        vertices.iter().map(|&v| vector(v, "hull corner")).collect();
+    let pieces = Hull::pieces(&points?, MOST_HULL).map_err(|e| refused("hull")(e.into()))?;
+    let form = |hull| Form::Hull(Arc::new(hull));
+    Ok(pieces.hulls.into_iter().map(form).collect())
 }
 
-/// The shape, and where in its body it lies.
-fn form(shape: &Shape) -> Result<Form, PhysicsError> {
-    match shape {
+/// What the shape is made of.
+fn forms(shape: &Shape) -> Result<Vec<Form>, PhysicsError> {
+    let one = match shape {
         Shape::Box { half_extents: h } => {
             let half = Small::new(
                 above_zero(h.x, "box half_extents.x")?,
@@ -108,34 +100,34 @@ fn form(shape: &Shape) -> Result<Form, PhysicsError> {
                 above_zero(h.z, "box half_extents.z")?,
             );
             let cube = Hull::cube(half).map_err(|error| refused("box")(error.into()))?;
-            Ok(Form::Hull(Arc::new(cube)))
+            Form::Hull(Arc::new(cube))
         }
-        Shape::Sphere { radius } => Ok(Form::Sphere(Sphere {
+        Shape::Sphere { radius } => Form::Sphere(Sphere {
             centre: Small::ZERO,
             radius: above_zero(*radius, "sphere radius")?,
-        })),
+        }),
         Shape::Capsule {
             half_height,
             radius,
         } => {
             let up = Small::Y * above_zero(*half_height, "capsule half_height")?;
-            Ok(Form::Capsule(Capsule {
+            Form::Capsule(Capsule {
                 a: -up,
                 b: up,
                 radius: above_zero(*radius, "capsule radius")?,
-            }))
+            })
         }
-        Shape::Tetrahedron { vertices } => hull(vertices),
-        Shape::ConvexHull { vertices } => hull(vertices),
+        Shape::Tetrahedron { vertices } => return hull(vertices),
+        Shape::ConvexHull { vertices } => return hull(vertices),
         Shape::TriMesh { vertices, indices } => {
             let points: Result<Vec<Small>, _> =
                 vertices.iter().map(|&v| vector(v, "mesh corner")).collect();
             let mesh = Mesh::two_sided(&points?, indices, &[])
                 .map_err(|error| refused("mesh")(error.into()))?;
-            Ok(Form::Mesh {
+            Form::Mesh {
                 mesh: Arc::new(mesh),
                 scale: Small::ONE,
-            })
+            }
         }
         // The engine has no endless shape: a block whose upper side is the plane.
         Shape::Plane { .. } => {
@@ -146,9 +138,10 @@ fn form(shape: &Shape) -> Result<Form, PhysicsError> {
                 })
                 .collect();
             let block = Hull::of(&corners).map_err(|error| refused("plane")(error.into()))?;
-            Ok(Form::Hull(Arc::new(block)))
+            Form::Hull(Arc::new(block))
         }
-    }
+    };
+    Ok(vec![one])
 }
 
 fn pose(body: &Body) -> Result<Pose, PhysicsError> {
@@ -181,6 +174,7 @@ impl OwnBackend {
         let config = Config {
             gravity: vector(gravity, "gravity")?,
             substeps: SUBSTEPS,
+            most_speed: number(settings.rigid31_vel_abs_max, "rigid31_vel_abs_max")?,
             ..Config::default()
         };
         Ok(Self {
@@ -189,18 +183,9 @@ impl OwnBackend {
         })
     }
 
-    /// How often it solves in a step, and whether what is fast is stopped at what stands in its way. The
-    /// engine takes both only at its beginning, so there may be no bodies yet.
-    pub fn set_up(&mut self, change: impl FnOnce(&mut Config)) -> Result<(), PhysicsError> {
-        if !self.entries.is_empty() {
-            return Err(PhysicsError::InvalidBody {
-                detail: "the engine is set up before the first body is added".to_string(),
-            });
-        }
-        let mut config = self.world.config().clone();
-        change(&mut config);
-        self.world = World::new(config).map_err(refused("world"))?;
-        Ok(())
+    /// Whether what is fast is stopped at what stands in its way.
+    pub fn set_sweep(&mut self, sweep: bool) {
+        self.world.set_sweep(sweep);
     }
 
     pub fn insert_body(&mut self, body: &Body) -> Result<(), PhysicsError> {
@@ -213,7 +198,7 @@ impl OwnBackend {
             pose: pose(body)?,
             ..NewBody::default()
         };
-        let mut weight = Weight::Density(0.0);
+        let mut weight = None;
         if let BodyKind::Dynamic {
             mass,
             inertia_local: i,
@@ -227,23 +212,25 @@ impl OwnBackend {
                 });
             }
             new.kind = Kind::Dynamic;
-            new.velocity = speed(body.linear_velocity, "body velocity")?;
+            new.velocity = vector(body.linear_velocity, "body velocity")?;
             new.spin = vector(body.angular_velocity, "body spin")?;
-            weight = Weight::Exact(Mass {
+            weight = Some(Mass {
                 mass,
                 centre: Small::ZERO,
                 inertia: Mat3::from_diagonal(inertia),
             });
         }
-        let part = NewCollider {
-            weight,
+        // The first part has the whole weight.
+        let part = |form| NewCollider {
+            weight: weight.take().map_or(Weight::Density(0.0), Weight::Exact),
             material,
-            ..NewCollider::new(form(&body.shape)?)
+            ..NewCollider::new(form)
         };
+        let parts: Vec<NewCollider> = forms(&body.shape)?.into_iter().map(part).collect();
         let own = if body.active {
             let own = self.world.add_body(&new).map_err(refused("body"))?;
-            let added: Result<ColliderId, _> = self.world.add_collider(own, &part);
-            if let Err(error) = added {
+            let mut added = parts.iter().map(|part| self.world.add_collider(own, part));
+            if let Some(error) = added.find_map(Result::err) {
                 self.world.remove_body(own).map_err(refused("body"))?;
                 return Err(refused("body")(error));
             }
@@ -350,7 +337,7 @@ impl OwnBackend {
         velocity: Vec3,
         spin: Vec3,
     ) -> Result<(), PhysicsError> {
-        let (velocity, spin) = (speed(velocity, "velocity")?, vector(spin, "spin")?);
+        let (velocity, spin) = (vector(velocity, "velocity")?, vector(spin, "spin")?);
         let Some(own) = self.find(id)? else {
             return Ok(());
         };

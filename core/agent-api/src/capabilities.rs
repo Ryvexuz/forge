@@ -1040,7 +1040,7 @@ impl CapabilityRegistry {
         reg.register(CapabilityDescriptor {
             id: "physics.rigid_body".into(),
             domain: CapabilityDomain::Physics,
-            summary: "Step rigid-body dynamics, joints, and TriMesh/convex collisions via Rapier3d or BuiltinPgs.".into(),
+            summary: "Step rigid-body dynamics, joints, and TriMesh/convex collisions via our own bodies engine or BuiltinPgs.".into(),
             supported_formats: vec_str(&["bsbody", "trimesh", "json"]),
             supported_features: vec_str(&[
                 "rigid_step",
@@ -1064,12 +1064,12 @@ impl CapabilityRegistry {
                     true,
                 ),
                 backend(
-                    "rapier3d",
-                    "rapier3d 0.36.1",
-                    "Apache-2.0",
-                    "domains/physics/rigid-body::rapier_backend",
+                    "rigid_bodies",
+                    "Broadsword bodies",
+                    "FirstParty",
+                    "domains/physics/rigid-body::own_backend",
                     BackendMaturity::Integrated,
-                    "BVH broadphase + Parry narrowphase + impulse PGS/CCD rigid-body solver with TriMesh support",
+                    "Sweep broadphase + SAT/GJK narrowphase + substepped f32 solver with TriMesh support, stops for fast bodies, and sleep",
                     false,
                 ),
             ],

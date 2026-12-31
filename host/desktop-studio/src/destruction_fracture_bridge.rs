@@ -57,7 +57,7 @@ use destruction::joints::{add_weld_joint, connected_components, evaluate_joint_f
 use destruction::voronoi::{ConvexCell, Vec3 as DVec3, fracture_box_voronoi};
 use rigid_body::body::{BodyDesc, BodyId, Shape};
 use rigid_body::joints::JointKind;
-use rigid_body::rapier_backend::RigidBackend;
+use rigid_body::step::RigidBackend;
 use rigid_body::settings::Rigid31Settings;
 use rigid_body::step::World as RigidWorld;
 use rigid_body::{Quat as RbQuat, Vec3 as RbVec3};

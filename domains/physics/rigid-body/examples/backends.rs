@@ -1,4 +1,5 @@
-//! The yardstick for what steps a [`World`]: every engine gets the same scenes through the same door.
+//! The yardstick for what steps a rigid-body world: our two solvers and Rapier get the same scenes
+//! through the same door.
 //!
 //! `backends answers` says how far each is from what mechanics says, less is better. The scenes have
 //! answers that can be written down: a fall, a bounce, a slide, a pendulum, a spinning body.
@@ -11,17 +12,76 @@
 use std::path::Path;
 use std::time::Instant;
 
-use rigid_body::body::{BodyDesc, BodyId, BodyKind};
+use rigid_body::body::{BodyArena, BodyDesc, BodyId, BodyKind};
 use rigid_body::joints::JointKind;
 use rigid_body::settings::Rigid31Settings;
-use rigid_body::step::World;
 use rigid_body::{PhysicsError, Quat, RigidBackend, Vec3};
 
-const ENGINES: [(&str, RigidBackend); 3] = [
-    ("exact", RigidBackend::BuiltinPgs),
-    ("Rapier", RigidBackend::Rapier3d),
-    ("ours", RigidBackend::Own),
+#[path = "../tests/rapier/mod.rs"]
+mod rapier;
+
+const ENGINES: [(&str, Engine); 3] = [
+    ("exact", Engine::Ours(RigidBackend::BuiltinPgs)),
+    ("Rapier", Engine::Rapier),
+    ("ours", Engine::Ours(RigidBackend::Bodies)),
 ];
+
+#[derive(Clone, Copy)]
+enum Engine {
+    Ours(RigidBackend),
+    Rapier,
+}
+
+/// One world, whoever steps it.
+enum World {
+    Ours(Box<rigid_body::step::World>),
+    Rapier(Box<rapier::RapierWorld>),
+}
+
+impl World {
+    fn arena(&self) -> &BodyArena {
+        match self {
+            Self::Ours(world) => &world.arena,
+            Self::Rapier(world) => &world.arena,
+        }
+    }
+
+    fn add_body(&mut self, body: &BodyDesc) -> Any<BodyId> {
+        match self {
+            Self::Ours(world) => world.add_body(body),
+            Self::Rapier(world) => world.add_body(body),
+        }
+    }
+
+    fn add_joint(&mut self, joint: JointKind) -> Any<()> {
+        match self {
+            Self::Ours(world) => world.add_joint(joint).map(|_| ()),
+            Self::Rapier(world) => world.add_joint(joint),
+        }
+    }
+
+    fn stop_when_fast(&mut self, body: BodyId) -> Any<()> {
+        match self {
+            Self::Ours(world) => world.set_body_ccd(body, true),
+            Self::Rapier(world) => world.set_body_ccd(body, true),
+        }
+    }
+
+    fn is_body_sleeping(&self, body: BodyId) -> Any<bool> {
+        match self {
+            Self::Ours(world) => world.is_body_sleeping(body),
+            Self::Rapier(world) => world.is_body_sleeping(body),
+        }
+    }
+
+    fn step(&mut self, dt: f64) -> Any<()> {
+        match self {
+            Self::Ours(world) => world.step(dt),
+            Self::Rapier(world) => world.step(dt),
+        }
+    }
+}
+
 const DT: f64 = 1.0 / 60.0;
 const G: f64 = 9.81;
 const DOWN: Vec3 = Vec3::new(0.0, -G, 0.0);
@@ -30,9 +90,14 @@ type Any<T> = Result<T, PhysicsError>;
 /// What was measured, how far off it is, and in what.
 type Answers = Any<Vec<(&'static str, f64, &'static str)>>;
 
-fn world(backend: RigidBackend, gravity: Vec3) -> Any<World> {
+fn world(engine: Engine, gravity: Vec3) -> Any<World> {
     let settings = Rigid31Settings::load_from_crate_dir(Path::new(env!("CARGO_MANIFEST_DIR")))?;
-    World::with_backend(settings, gravity, backend)
+    Ok(match engine {
+        Engine::Ours(backend) => World::Ours(Box::new(rigid_body::step::World::with_backend(
+            settings, gravity, backend,
+        )?)),
+        Engine::Rapier => World::Rapier(Box::new(rapier::RapierWorld::new(settings, gravity)?)),
+    })
 }
 
 fn with(mut body: BodyDesc, friction: f64, bounce: f64) -> BodyDesc {
@@ -49,15 +114,15 @@ fn run(world: &mut World, seconds: f64, mut look: impl FnMut(&World)) -> Any<()>
 }
 
 fn at(world: &World, id: BodyId) -> Vec3 {
-    world.arena.get(id).expect("it is there").position
+    world.arena().get(id).expect("it is there").position
 }
 
 fn speed(world: &World, id: BodyId) -> Vec3 {
-    world.arena.get(id).expect("it is there").linear_velocity
+    world.arena().get(id).expect("it is there").linear_velocity
 }
 
 fn point(world: &World, id: BodyId, local: Vec3) -> Vec3 {
-    let body = world.arena.get(id).expect("it is there");
+    let body = world.arena().get(id).expect("it is there");
     body.transform().transform_point(local)
 }
 
@@ -68,7 +133,7 @@ fn about_z(radians: f64) -> Quat {
 
 /// Moving and turning energy, and the momentum of turning.
 fn moving(world: &World, id: BodyId) -> (f64, Vec3) {
-    let body = world.arena.get(id).expect("it is there");
+    let body = world.arena().get(id).expect("it is there");
     let BodyKind::Dynamic {
         mass,
         inertia_local: i,
@@ -83,7 +148,7 @@ fn moving(world: &World, id: BodyId) -> (f64, Vec3) {
     (energy, body.orientation.rotate_vec3(l))
 }
 
-fn fall(engine: RigidBackend) -> Answers {
+fn fall(engine: Engine) -> Answers {
     let mut world = world(engine, DOWN)?;
     let ball = world.add_body(&BodyDesc::dynamic_sphere(1.0, 0.5, Vec3::ZERO))?;
     run(&mut world, 2.0, |_| ())?;
@@ -91,7 +156,7 @@ fn fall(engine: RigidBackend) -> Answers {
     Ok(vec![("falls for 2 s", off.abs(), "m")])
 }
 
-fn bounce(engine: RigidBackend) -> Answers {
+fn bounce(engine: Engine) -> Answers {
     let mut world = world(engine, DOWN)?;
     world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.5, 0.7))?;
     let ball = BodyDesc::dynamic_sphere(1.0, 0.5, Vec3::new(0.0, 5.5, 0.0));
@@ -106,7 +171,7 @@ fn bounce(engine: RigidBackend) -> Answers {
     Ok(vec![("bounces to 0.49 of 5 m", (top - 2.45).abs(), "m")])
 }
 
-fn slide(engine: RigidBackend) -> Answers {
+fn slide(engine: Engine) -> Answers {
     let mut world = world(engine, DOWN)?;
     world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.4, 0.0))?;
     let mut block = BodyDesc::dynamic_box(2.0, Vec3::new(0.5, 0.2, 0.5), Vec3::new(0.0, 0.2, 0.0));
@@ -119,7 +184,7 @@ fn slide(engine: RigidBackend) -> Answers {
     Ok(vec![("slides to a stop", off, "m")])
 }
 
-fn slope(engine: RigidBackend) -> Answers {
+fn slope(engine: Engine) -> Answers {
     let tilt = 20.0_f64.to_radians();
     let along = Vec3::new(-tilt.cos(), -tilt.sin(), 0.0);
     let up = Vec3::new(-tilt.sin(), tilt.cos(), 0.0);
@@ -153,7 +218,7 @@ fn slope(engine: RigidBackend) -> Answers {
     Ok(answers)
 }
 
-fn swing(engine: RigidBackend) -> Answers {
+fn swing(engine: Engine) -> Answers {
     let mut world = world(engine, DOWN)?;
     let small = Vec3::splat(0.1);
     let post = world.add_body(&BodyDesc::static_box(small, Vec3::ZERO))?;
@@ -201,7 +266,7 @@ fn swing(engine: RigidBackend) -> Answers {
     ])
 }
 
-fn tumble(engine: RigidBackend) -> Answers {
+fn tumble(engine: Engine) -> Answers {
     let mut world = world(engine, Vec3::ZERO)?;
     let mut plank = BodyDesc::dynamic_box(1.0, Vec3::new(1.0, 0.3, 0.1), Vec3::ZERO);
     // About the middle axis, which is where it turns over again and again.
@@ -225,7 +290,7 @@ fn tumble(engine: RigidBackend) -> Answers {
 }
 
 /// How deep things that lie on each other are in each other, and how far they went from where they lay.
-fn stack(engine: RigidBackend, from: Vec3, masses: &[f64], half: f64) -> Any<(f64, f64, bool)> {
+fn stack(engine: Engine, from: Vec3, masses: &[f64], half: f64) -> Any<(f64, f64, bool)> {
     let mut world = world(engine, DOWN)?;
     world.add_body(&with(BodyDesc::static_plane(Vec3::Y, from.y), 0.6, 0.0))?;
     let place = |i: usize| from + Vec3::Y * (half * (2 * i + 1) as f64);
@@ -246,7 +311,7 @@ fn stack(engine: RigidBackend, from: Vec3, masses: &[f64], half: f64) -> Any<(f6
     Ok((deep, off, ids.iter().all(sleeps)))
 }
 
-fn stacks(engine: RigidBackend) -> Answers {
+fn stacks(engine: Engine) -> Answers {
     let mut answers = Vec::new();
     let ten = [1.0; 10];
     let mut say = |names: [&'static str; 2], (deep, off, _): (f64, f64, bool), size: f64| {
@@ -276,7 +341,7 @@ fn stacks(engine: RigidBackend) -> Answers {
     Ok(answers)
 }
 
-fn flies(engine: RigidBackend, name: &'static str, speed: f64) -> Answers {
+fn flies(engine: Engine, name: &'static str, speed: f64) -> Answers {
     let mut world = world(engine, Vec3::ZERO)?;
     let mut ball = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
     ball.linear_velocity = Vec3::new(speed, 0.0, 0.0);
@@ -286,15 +351,26 @@ fn flies(engine: RigidBackend, name: &'static str, speed: f64) -> Answers {
     Ok(vec![(name, off, "of the way")])
 }
 
-fn fast(engine: RigidBackend) -> Answers {
+fn fast(engine: Engine) -> Answers {
     flies(engine, "flies at 300 m/s", 300.0)
 }
 
-fn very_fast(engine: RigidBackend) -> Answers {
+fn very_fast(engine: Engine) -> Answers {
     flies(engine, "flies at 3000 m/s", 3000.0)
 }
 
-fn wall(engine: RigidBackend) -> Answers {
+/// Nothing may go faster than ten kilometres per second here; this ball would after half a second.
+fn too_fast(engine: Engine) -> Answers {
+    let mut world = world(engine, DOWN)?;
+    let mut ball = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
+    ball.linear_velocity = Vec3::new(0.0, -9995.0, 0.0);
+    let ball = world.add_body(&ball)?;
+    run(&mut world, 1.0, |_| ())?;
+    let off = (speed(&world, ball).norm() / 1e4 - 1.0).abs();
+    Ok(vec![("falls on at 10 km/s", off, "of the speed")])
+}
+
+fn wall(engine: Engine) -> Answers {
     let mut through = 0.0;
     for i in 0..50 {
         let mut world = world(engine, Vec3::ZERO)?;
@@ -303,14 +379,14 @@ fn wall(engine: RigidBackend) -> Answers {
         let mut ball = BodyDesc::dynamic_sphere(1.0, 0.05, Vec3::ZERO);
         ball.linear_velocity = Vec3::new(20.0 + 7.0 * f64::from(i), 0.0, 0.0);
         let ball = world.add_body(&ball)?;
-        world.set_body_ccd(ball, true)?;
+        world.stop_when_fast(ball)?;
         run(&mut world, 0.5, |_| ())?;
         through += f64::from(at(&world, ball).x > 4.0);
     }
     Ok(vec![("goes through a thin wall", through, "of 50")])
 }
 
-fn collide(engine: RigidBackend) -> Answers {
+fn collide(engine: Engine) -> Answers {
     let mut world = world(engine, Vec3::ZERO)?;
     let ball = |x: f64, speed: f64| {
         let mut ball = BodyDesc::dynamic_sphere(1.0, 0.5, Vec3::new(x, 0.0, 0.0));
@@ -343,7 +419,7 @@ fn floor(cells: usize, size: f64) -> BodyDesc {
     BodyDesc::static_trimesh(corners.collect(), triangles, Vec3::ZERO)
 }
 
-fn mesh(engine: RigidBackend) -> Answers {
+fn mesh(engine: Engine) -> Answers {
     let mut world = world(engine, DOWN)?;
     world.add_body(&with(floor(64, 40.0), 0.3, 0.0))?;
     let mut ids = Vec::new();
@@ -392,7 +468,7 @@ fn round(points: usize, radius: f64) -> Vec<Vec3> {
         .collect()
 }
 
-fn hulls(engine: RigidBackend) -> Answers {
+fn hulls(engine: Engine) -> Answers {
     let mut answers = Vec::new();
     for (name, points) in [
         ("a hull of 60 corners rests", 60),
@@ -417,8 +493,8 @@ fn hulls(engine: RigidBackend) -> Answers {
 
 fn answers() {
     let mut table: Vec<(String, Vec<String>)> = Vec::new();
-    type Part = (&'static str, fn(RigidBackend) -> Answers);
-    let parts: [Part; 12] = [
+    type Part = (&'static str, fn(Engine) -> Answers);
+    let parts: [Part; 13] = [
         ("fall", fall),
         ("bounce", bounce),
         ("slide", slide),
@@ -428,6 +504,7 @@ fn answers() {
         ("stacks", stacks),
         ("fast", fast),
         ("very fast", very_fast),
+        ("too fast", too_fast),
         ("wall", wall),
         ("collide", collide),
         ("hulls", hulls),
@@ -502,6 +579,19 @@ fn heap(world: &mut World, many: usize) -> Any<()> {
     Ok(())
 }
 
+/// Stones of a thousand corners each.
+fn stones(world: &mut World, many: usize) -> Any<()> {
+    world.add_body(&with(BodyDesc::static_plane(Vec3::Y, 0.0), 0.6, 0.0))?;
+    let shape = round(1000, 0.45);
+    for i in 0..many {
+        let (x, y, z) = (i % 5, i / 25, i / 5 % 5);
+        let middle = Vec3::new(1.1 * x as f64, 1.0 + 1.1 * y as f64, 1.1 * z as f64);
+        let stone = BodyDesc::dynamic_convex_hull(1.0, shape.clone(), middle);
+        world.add_body(&with(stone, 0.6, 0.0))?;
+    }
+    Ok(())
+}
+
 /// Chains of twenty links that hang from nothing that moves.
 fn chains(world: &mut World, many: usize) -> Any<()> {
     for chain in 0..many / 20 {
@@ -530,13 +620,14 @@ fn chains(world: &mut World, many: usize) -> Any<()> {
 
 fn time(only: &str, rounds: usize) {
     type Scene = (&'static str, usize, usize, fn(&mut World, usize) -> Any<()>);
-    let scenes: [Scene; 6] = [
+    let scenes: [Scene; 7] = [
         ("one box", 1, 600, boxes),
         ("boxes", 100, 300, boxes),
         ("boxes", 1000, 180, boxes),
         ("boxes", 4000, 60, boxes),
         ("heap", 1000, 240, heap),
         ("chains", 1000, 240, chains),
+        ("stones", 100, 240, stones),
     ];
     println!("scene          bodies  steps  engine      build ms    a step, us: best   middle");
     for (name, many, steps, fill) in scenes {

@@ -1,4 +1,4 @@
-//! `physics.rigid_body` (`rapier3d`, `builtin_pgs`) and `physics.soft_body` (`pure_xpbd`, `nedo_soft_body`).
+//! `physics.rigid_body` (`rigid_bodies`, `builtin_pgs`) and `physics.soft_body` (`pure_xpbd`, `nedo_soft_body`).
 
 use agent_api::{
     AgentError, CapabilityContract, CapabilityOutcome, CapabilityProvider, ContractParameter,
@@ -7,7 +7,7 @@ use agent_api::{
 use asset_db::AssetId;
 use live_link::{GameRigidBodyDesc, LengthUnit, UpAxis};
 use rigid_body::body::BodyDesc;
-use rigid_body::rapier_backend::RigidBackend;
+use rigid_body::step::RigidBackend;
 use rigid_body::settings::Rigid31Settings;
 use rigid_body::step::World as PhysicsWorld;
 use rigid_body::{Quat as RbQuat, Vec3 as RbVec3};
@@ -21,8 +21,8 @@ use super::contract_from_registry;
 pub fn register(reg: &mut ProviderRegistry) {
     reg.register(Box::new(RigidBodyProvider::new("builtin_pgs")))
         .expect("register physics.rigid_body/builtin_pgs");
-    reg.register(Box::new(RigidBodyProvider::new("rapier3d")))
-        .expect("register physics.rigid_body/rapier3d");
+    reg.register(Box::new(RigidBodyProvider::new("rigid_bodies")))
+        .expect("register physics.rigid_body/rigid_bodies");
     reg.register(Box::new(PureXpbdProvider::new()))
         .expect("register physics.soft_body/pure_xpbd");
     reg.register(Box::new(NedoSoftBodyProvider::new()))
@@ -103,7 +103,7 @@ pub fn execute_real_rigid_body_sim(
 }
 
 /// Steps a real `rigid_body::World` under Y-up gravity using a selectable [`RigidBackend`]
-/// (`BuiltinPgs` or `Rapier3d`).
+/// (`BuiltinPgs` or `Bodies`).
 pub fn execute_real_rigid_body_sim_with_backend(
     desc: &GameRigidBodyDesc,
     initial_height_m: f64,
@@ -249,8 +249,8 @@ impl CapabilityProvider for RigidBodyProvider {
         let steps = params.req_usize("steps")?;
         let dt_s = params.req_f64("dt_s")?;
         let drop_height_m = params.req_f64("drop_height_m")?;
-        let rb_backend = if self.backend_id == "rapier3d" {
-            RigidBackend::Rapier3d
+        let rb_backend = if self.backend_id == "rigid_bodies" {
+            RigidBackend::Bodies
         } else {
             RigidBackend::BuiltinPgs
         };
