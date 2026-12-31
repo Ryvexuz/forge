@@ -1,4 +1,4 @@
-//! How close to what is in the way an agent comes, whatever the voxels are.
+//! How close to what is in the way an agent comes, however wide the columns are.
 
 mod common;
 
@@ -99,7 +99,7 @@ fn the_surface_keeps_the_radius_from_walls() {
                     }
                 }
             }
-            // Recast draws the outline within its allowed error, a voxel or so.
+            // Straight edges may stray from the outline by a column or so.
             assert!(closest > 1.15 - 0.5 * cell, "cell {cell}: {closest}");
             assert!(closest < 1.15 + 1.5 * cell, "cell {cell}: {closest}");
         }

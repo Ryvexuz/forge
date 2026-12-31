@@ -25,8 +25,8 @@ including the source of this crate. What is found is what building would give, b
 file is built anew. `keep_changes(false)` looks up without keeping, for what only happens in play.
 
 For ways longer than the surface that is built, `surveyor` takes what a survey needs from a mesh, to
-any thread. `survey` voxelizes one square of the mesh's geometry and of ground that is handed in, by
-the rules of the tiles but with voxels of any length, and stops before polygons: what is left is which
+any thread. `survey` cuts one square of the mesh's geometry and of ground that is handed in into columns,
+by the rules of the tiles but of any width, and stops before polygons: what is left is which
 parts hang together and the stretches of its four sides that are open. Ways of neighbouring squares
 that overlap on the side they share are one way through, so a search over them plans across ground
 that no tile has been built for.
@@ -39,8 +39,11 @@ moves along with somebody some always are, so whoever finds no way asks around t
 - Triangles count counter-clockwise seen from their front. Only fronts that face up are walked on.
 - Faces alone leave the inside of a closed body open, so that a high enough box has ground within
   it. Mark such a source `solid` if it is a convex body, and nothing walks inside it.
-- The surface keeps the agent's radius away from walls, and one voxel more from a drop. Widths are
-  exact to `cell_size`, steps to `cell_height`.
+- The surface keeps the agent's radius away from walls and drops. Heights and distances are measured
+  to the triangles, so who is 0.8 m wide passes every doorway of 0.9 m. A gap or a ledge that is
+  narrower than `cell_size` can be missed.
+- A tile that changes in play is built again in part: only the columns that the change reaches are
+  worked out anew. The outlines and polygons are made again for the whole tile.
 - A path is the shortest line through the polygons the search chose, which is not always the
   shortest way there is.
 - Agents come no closer than their radii as long as their bodies move as they were told. Bodies
@@ -54,21 +57,30 @@ or swimming agents and no surface that moves with a platform. Avoidance is ORCA 
 
 ## Measured
 
-`nav_bench` builds a 1 km by 1 km terrain (524,000 triangles with 2,000 boxes) and times it. The
-last run, in release on a 12-thread laptop with a load average of 7 to 9, next to Recast/Detour
-(C++, `-O3`) on the same triangles, queries and agents:
+`nav_bench` builds a 1 km by 1 km terrain (524,000 triangles with 2,000 boxes) and times it, in release
+on a 12-thread laptop. Until the end of 2026 `rerecast`, a Rust port of Recast, made the polygons; it and
+our own way were timed in turns, five times each, and this is the best of each:
 
-| | this crate | Recast/Detour |
+| | With `rerecast` | Our own |
 |---|---|---|
-| Full build, 4 threads | 2.44 s | 2.77 s |
-| One tile built again, median | 1.40 ms | 1.38 ms |
-| Paths a second within 30 m, one thread | 9,240 | 7,641 |
-| Paths a second within 300 m, one thread | 5,901 | 5,357 |
-| 1,000 agents a step, one thread, median | 1.75 ms | 3.39 ms |
-| 1,000 agents a step, 4 threads, median | 0.93 ms | single-threaded |
+| Full build, 4 threads | 2.11 s | 1.07 s |
+| One tile built again, median | 1.13 ms | 0.45 ms |
+| Saved | 3.8 MiB | 2.1 MiB |
+| Loaded from that | 18 ms | 17 ms |
+| Paths a second within 30 m, one thread | 16,554 | 18,336 |
+| Paths a second within 300 m, one thread | 10,244 | 12,225 |
+| 1,000 agents a step, one thread, median | 1.19 ms | 1.12 ms |
+| 1,000 agents a step, 4 threads, median | 0.60 ms | 0.58 ms |
 
-Another run, at a load of 7 to 22, gave Detour 10,207 and 7,075 paths a second against 8,722 and
-6,370, so read path speed as about equal.
+Recast and Detour themselves (C++, `-O3`) took 2.77 s, 1.38 ms and 3.39 ms on one thread for the first,
+second and seventh row, on the same triangles and agents. That was an earlier run at a load of 7 to 9, in
+which this crate with `rerecast` took 2.44 s, 1.40 ms and 1.75 ms.
+
+`yardstick` says how good a surface is, held against the exact answer for eight small places and hills:
+how much of the ground is covered, how much of the surface is false, and which ways are found.
+`tests/judge.rs` keeps the small ones to that. With `rerecast` 88 to 94% of the ground on which an agent
+fits was covered there, now it is 98 to 99.7%; of the ways through doors hardly wider than the agent 119
+of 165 were found, now 159.
 
 The searches of one step look at no more than `search_nodes_per_step` polygons together, and a
 longer one goes on in the next step, as with Unity's `pathfindingIterationsPerFrame`. 1,000 agents

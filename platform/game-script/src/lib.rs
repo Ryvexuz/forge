@@ -74,6 +74,7 @@ pub use runtime::{
 pub use sequence::{SequenceHost, SequenceNow, SequenceRequest};
 pub use shared::ScriptLimits;
 pub use sight::{ControlName, Daylight, Device, SightHost};
+pub use thread_time::thread_time;
 pub use tool::{
     TOOL_FOLDER, Tool, ToolHost, command_definitions, is_tool, run_tool, tool_definitions,
 };

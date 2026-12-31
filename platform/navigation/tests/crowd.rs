@@ -34,10 +34,9 @@ fn an_agent_walks_around_a_box_and_stops_at_the_goal() {
         walked += before.distance(state.position);
         assert!(state.wanted.length() <= 3.5 + 1.0e-3);
         let p = state.position;
-        assert!(
-            !(p.x > 7.7 && p.x < 12.3 && p.z > 5.7 && p.z < 13.3),
-            "in the box: {p:?}"
-        );
+        // It is 0.4 m wide to each side, and goes around the corners in short straight pieces.
+        let off = v(p.x - p.x.clamp(8.0, 12.0), 0.0, p.z - p.z.clamp(6.0, 13.0));
+        assert!(off.length() > 0.35, "too close to the box: {p:?}");
     }
     let state = crowd.state(1).unwrap();
     assert_eq!(state.status, Status::Arrived);
@@ -161,6 +160,61 @@ fn a_group_gets_through_a_doorway_and_spreads_out_behind_it() {
     assert!(closest > 0.78, "came as close as {closest}");
 }
 
+/// Narrow and wide doorways, straight and at an angle, in thin and thick walls: a crowd may wait for
+/// each other in front of one, but not for ever, and nobody is pushed off the ground.
+#[test]
+fn a_crowd_does_not_jam_in_any_doorway() {
+    let doorways: Vec<(f32, f32, f32)> = [1.15, 1.3, 1.5, 1.8]
+        .into_iter()
+        .flat_map(|wide| [0.0f32, 0.45, -0.3].map(|turn| (wide, turn)))
+        .enumerate()
+        .map(|(n, (wide, turn))| (wide, turn, 0.15 + 0.05 * n as f32))
+        .collect();
+    let stuck = Pool::new(4).map(doorways, |(wide, turn, thick)| {
+        let middle = v(12.0, 0.0, 10.0);
+        let (sin, cos) = turn.sin_cos();
+        let mut geometry = floor_only(24.0, 20.0);
+        for (from, to) in [(-30.0, -0.5 * wide), (0.5 * wide, 30.0)] {
+            let first = geometry.vertices.len();
+            let half = 0.5 * thick;
+            solid(&mut geometry, v(-half, -0.5, from), v(half, 2.5, to));
+            for p in &mut geometry.vertices[first..] {
+                *p = middle + v(p.x * cos - p.z * sin, p.y, p.x * sin + p.z * cos);
+            }
+        }
+        let surfaces = [build(geometry)];
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        for id in 0..24u8 {
+            let at = v(
+                4.0 + 0.9 * f32::from(id % 6),
+                0.0,
+                8.0 + 1.2 * f32::from(id / 6),
+            );
+            let params = AgentParams {
+                radius: 0.35,
+                max_speed: 4.0,
+                ..AgentParams::default()
+            };
+            crowd.add(u64::from(id), params, at).unwrap();
+            crowd.move_to(u64::from(id), v(20.0, 0.0, 10.0));
+        }
+        let before = |crowd: &Crowd| {
+            let ids = crowd.ids().filter(|&id| {
+                let off = crowd.state(id).unwrap().position - middle;
+                off.x * cos + off.z * sin < 0.5 * thick
+            });
+            ids.count()
+        };
+        let mut steps = 0;
+        while before(&crowd) > 0 && steps < 1800 {
+            tick(&mut crowd, &surfaces);
+            steps += 1;
+        }
+        (wide, turn, before(&crowd), steps)
+    });
+    assert!(stuck.iter().all(|s| s.2 == 0), "{stuck:?}");
+}
+
 #[test]
 fn agents_sent_to_one_spot_settle_around_it() {
     let surfaces = [build(floor_only(20.0, 20.0))];
@@ -234,8 +288,8 @@ fn a_walker_that_cannot_get_there_says_so_and_goes_on_when_it_can() {
     }
     let state = crowd.state(1).unwrap();
     assert_eq!(state.status, Status::Unreachable);
-    // The floor ends at x = 8. The surface stops the agent's radius and one
-    // voxel (the ledge) before that, and it is done 0.15 m before the end.
+    // The floor ends at x = 8. The surface stops the agent's radius before
+    // that, and it is done 0.15 m before the end.
     assert!(state.partial && state.position.x > 7.2, "{state:?}");
 
     surfaces[0]

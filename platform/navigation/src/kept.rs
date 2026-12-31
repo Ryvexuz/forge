@@ -34,7 +34,11 @@ const fn mixed(mut sum: u64, text: &str) -> u64 {
 const VERSION: u64 = {
     let mut sum = 0xcbf2_9ce4_8422_2325;
     sum = mixed(sum, include_str!("build.rs"));
-    sum = mixed(sum, include_str!("erode.rs"));
+    sum = mixed(sum, include_str!("field.rs"));
+    sum = mixed(sum, include_str!("room.rs"));
+    sum = mixed(sum, include_str!("outline.rs"));
+    sum = mixed(sum, include_str!("net.rs"));
+    sum = mixed(sum, include_str!("polygons.rs"));
     sum = mixed(sum, include_str!("geom.rs"));
     sum = mixed(sum, include_str!("tile.rs"));
     sum = mixed(sum, include_str!("save.rs"));
@@ -61,10 +65,11 @@ pub(crate) fn name(
         tile_cells,
         border,
         agent_radius,
-        height,
-        climb,
-        ledge,
         min_slope_normal,
+        max_climb,
+        tall,
+        // Only surveys have it.
+        coarse: _,
     } = *grid;
     let BuildSettings {
         // These three are in the grid.
@@ -72,8 +77,6 @@ pub(crate) fn name(
         cell_height: _,
         tile_cells: _,
         min_region_cells,
-        merge_region_cells,
-        max_edge_length,
         max_simplification_error,
         detail_sample_distance,
         detail_max_error,
@@ -89,22 +92,15 @@ pub(crate) fn name(
         cell_height,
         agent_radius,
         min_slope_normal,
-        *max_edge_length,
+        max_climb,
+        tall,
         *max_simplification_error,
         *detail_sample_distance,
         *detail_max_error,
     ] {
         all.f32(value);
     }
-    for value in [
-        tile_cells,
-        border,
-        height,
-        climb,
-        ledge,
-        *min_region_cells,
-        *merge_region_cells,
-    ] {
+    for value in [tile_cells, border, *min_region_cells] {
         all.u16(value);
     }
     all.u32(triangles.len() as u32);

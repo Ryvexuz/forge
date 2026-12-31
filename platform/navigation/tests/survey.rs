@@ -167,3 +167,48 @@ fn a_slope_that_the_tiles_take_is_a_way() {
     );
     assert!(path.unwrap().complete);
 }
+
+#[test]
+fn a_narrow_way_is_found_wherever_the_columns_lie() {
+    // 30 cm wider than the agent, in columns of 40 cm.
+    for shift in 0..8 {
+        let from = 15.0 + shift as f32 * 0.05;
+        let walls = [walls(&[(-8.0, from), (from + 1.1, 40.0)])];
+        let survey = look(&surveyor(0.4, ground(), None), &walls);
+        assert_eq!(parts(&survey, 0), parts(&survey, 2), "from {from}");
+        // And one that is too narrow is not.
+        let walls = [self::walls(&[(-8.0, from), (from + 0.7, 40.0)])];
+        let survey = look(&surveyor(0.4, ground(), None), &walls);
+        assert_ne!(parts(&survey, 0), parts(&survey, 2), "from {from}");
+    }
+}
+
+#[test]
+fn a_steep_stair_is_a_way_though_columns_hold_two_steps() {
+    // Steps of 25 by 30 cm, up to a floor 3 m higher that ends the square towards +X.
+    let mut geometry = ground();
+    floor(&mut geometry, 20.0, -8.0, 40.0, 40.0, 3.0);
+    for step in 0..12 {
+        let low = v(16.4 + step as f32 * 0.3, 0.0, 14.0);
+        let high = v(low.x + 0.3, 0.25 * (step + 1) as f32, 17.0);
+        solid(&mut geometry, low, high);
+    }
+    let survey = look(&surveyor(0.4, geometry, None), &[]);
+    let below = survey.part_at(v(4.0, 0.0, 16.0), 1.0);
+    assert!(below.is_some());
+    assert_eq!(below, survey.part_at(v(28.0, 3.0, 16.0), 1.0));
+}
+
+#[test]
+fn a_deck_over_the_ground_is_a_part_of_its_own() {
+    // It ends in the middle of the square, with nothing to step onto it.
+    let mut geometry = ground();
+    floor(&mut geometry, 12.0, 12.0, 20.0, 20.0, 2.5);
+    let survey = look(&surveyor(0.4, geometry, None), &[]);
+    for z in 13..19 {
+        let part = |x: f32, y: f32| survey.part_at(v(x, y, z as f32), 1.0);
+        assert_eq!(part(16.0, 0.0), part(4.0, 0.0));
+        assert_ne!(part(16.0, 2.5), part(16.0, 0.0));
+        assert_eq!(part(13.0, 2.5), part(19.0, 2.5));
+    }
+}

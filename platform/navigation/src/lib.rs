@@ -12,8 +12,8 @@
 //! +Y is up and the units are metres and seconds. The same calls with the same
 //! input give the same results on the same build, with any number of threads.
 //!
-//! The polygons of a tile come from [rerecast](https://crates.io/crates/rerecast),
-//! a Rust port of Recast.
+//! A tile is cut into square columns, as [Recast](https://github.com/recastnavigation/recastnavigation)
+//! does it, but heights and distances are measured to the triangles themselves.
 //!
 //! ```
 //! use std::sync::Arc;
@@ -45,16 +45,22 @@
 
 #![forbid(unsafe_code)]
 
+mod again;
 mod build;
+mod changes;
 mod crowd;
-mod erode;
+mod field;
 mod geom;
 mod kept;
 mod mesh;
+mod net;
 mod orca;
+mod outline;
 mod path;
+mod polygons;
 mod query;
 mod regions;
+mod room;
 mod save;
 mod survey;
 mod tile;

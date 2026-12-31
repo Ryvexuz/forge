@@ -11,6 +11,20 @@ pub(crate) fn cross(a: Vec2, b: Vec2) -> f32 {
     a.x * b.y - a.y * b.x
 }
 
+/// The whole number at or below `v`. `floor` is a call into the system's library on the computers that
+/// this is built for, and that costs more than what is done with the number here. Beyond two thousand
+/// million, where no column is, it stays there.
+pub(crate) fn down(v: f32) -> f32 {
+    let whole = v as i32 as f32;
+    if whole > v { whole - 1.0 } else { whole }
+}
+
+/// The whole number at or above `v`, like [`down`].
+pub(crate) fn up(v: f32) -> f32 {
+    let whole = v as i32 as f32;
+    if whole < v { whole + 1.0 } else { whole }
+}
+
 /// Positive when `c` is left of the line from `a` to `b`.
 pub(crate) fn side(a: Vec2, b: Vec2, c: Vec2) -> f32 {
     cross(b - a, c - a)

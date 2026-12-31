@@ -275,13 +275,14 @@ builds nothing and pays nothing.
   around a lake, a trench or a wall that reaches past what is loaded. The map is made of squares of at
   most 128 m, each surveyed when a search first comes to it, from the ground, its holes, what grows on
   it, the water, static colliders and kinematic ones at rest, by the rules of the surfaces but with
-  voxels twice as long. The walker goes along the map as far as its surfaces are loaded, and looks
+  columns twice as wide. The walker goes along the map as far as its surfaces are loaded, and looks
   again in every square it comes to, so nothing of a route is in a save or sent to others. Surveys are
   kept in memory until something in their square changes. In a played game searches run beside the
   step, and the walker heads straight on until the first answer is there.
-  - A gap that is just wide enough for a walker may be shut on the map, which keeps one voxel more
-    from walls than the surfaces do. A walker then takes another way if there is one.
-  - Nav links are not on the map. In a level with links no walker is told that there is no way.
+  - A gap that is hardly wider than a walker may be shut on the map, which looks at the ground half as
+    finely as the surfaces do. A walker then takes another way if there is one.
+  - Nav links are on the map. Where one ends on ground that the map does not know, as in a part that is
+    not loaded, no walker that could take it is told that there is no way.
   - A search looks at 1,024 squares at most. The walker goes to the best place it found and looks on
     from there, and is told that there is no way when that leads no closer.
 - A step spends a fixed amount of work on path searches. Walkers that are all sent at once get their
@@ -296,7 +297,7 @@ builds nothing and pays nothing.
   everything the server moves. Where a walker was going stays with it while its part of the world
   sleeps and in saved games.
 - A character walks on the physics of the level. A kinematic walker is moved at the height of the
-  surface, which is as exact as its voxels.
+  surface, which follows the ground to about 10 cm.
 - Nothing walks inside a box, ball or capsule. A model collider counts by its faces only, so a
   hollow house has floors, and a closed rock that is high enough has unreachable ground inside.
 - The level editor shows the surfaces over its 3D view (View, Navigation), built by `NavPreview`

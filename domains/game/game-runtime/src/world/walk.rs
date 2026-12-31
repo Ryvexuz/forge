@@ -63,6 +63,10 @@ const TILES_PER_STEP: usize = 8;
 /// The same where they are built beside it, on all threads. Walkers that are fast on large ground
 /// stop at its edge with fewer.
 const TILES_BESIDE: usize = 32;
+/// Tiles of each size that a step builds itself, on all threads, where play has just changed the
+/// ground: whoever walks there uses the hole in a wall in the next step. One thing touches four
+/// at most, where tiles meet, and what is left is built beside the game.
+const TILES_AT_ONCE: usize = 4;
 /// Pieces of large ground that go into the surfaces of a played game per step.
 const PIECES_PER_STEP: usize = 2;
 /// How far beside the straight way a walker expects a way that it cannot see yet, in metres.
@@ -288,8 +292,9 @@ pub(super) struct Walk {
     /// Kinematic things that moved and have not rested long enough.
     settling: BTreeSet<EntityId>,
     flooded: water::Flooded,
-    /// What came apart, with its parts that are in the surfaces.
-    broken: BTreeMap<EntityId, Vec<(u64, usize)>>,
+    /// What came apart, with its parts that are in the surfaces. `None` where that has just
+    /// happened and the surfaces do not know yet.
+    broken: BTreeMap<EntityId, Option<Vec<(u64, usize)>>>,
     /// Side of a part of the level, for one that is loaded in parts.
     cell: Option<f32>,
     /// The parts whose terrain is in the surfaces.
@@ -520,7 +525,7 @@ impl Walk {
                 });
                 routes.changed(*id, bounds);
             }
-            Change::Link(id, link) => routes.linked(*id, link.is_some()),
+            Change::Link(id, link) => routes.linked(*id, *link),
         }
     }
 
@@ -852,7 +857,7 @@ impl World {
             thing.pose = at;
             if let Some(parts) = self.walk.broken.get_mut(&id) {
                 // Looked at again soon, with all its parts.
-                parts.clear();
+                *parts = Some(Vec::new());
                 continue;
             }
             let (link, volume) = (thing.link, thing.volume);
@@ -900,24 +905,26 @@ impl World {
         if let Some(thing) = self.walk.things.get_mut(&id) {
             thing.ground = true;
             self.walk.settling.remove(&id);
-            self.walk.broken.entry(id).or_default();
+            self.walk.broken.insert(id, None);
             if let Some(crowd) = &mut self.walk.crowd {
                 crowd.remove_obstacle(id);
             }
         }
     }
 
-    /// Follows the parts of what is broken, now and then: most of them soon lie still.
+    /// Follows the parts of what is broken: at once when it breaks, then now and then, for most of
+    /// them soon lie still.
     fn walk_rubble(&mut self) {
-        if !self.walk.steps.is_multiple_of(LOOK_EVERY) {
-            return;
-        }
+        let looks = self.walk.steps.is_multiple_of(LOOK_EVERY);
         let mut changed = Vec::new();
         for (&id, before) in &mut self.walk.broken {
+            if !looks && before.is_some() {
+                continue;
+            }
             let now = self.bodies.resting(id);
-            if *before != now {
+            if before.as_ref() != Some(&now) {
                 changed.push((id, ground::rubble(&self.bodies.hulls(id, &now))));
-                *before = now;
+                *before = Some(now);
             }
         }
         for (id, geometry) in changed {
@@ -1215,10 +1222,8 @@ impl World {
                 self.walk.surfaces = Surfaces::Ready(meshes, None);
             }
             Surfaces::Ready(meshes, task) => {
-                if let Some(running) = task {
-                    let Some(built) = running.poll() else {
-                        return Ok(());
-                    };
+                let finished = task.as_mut().and_then(|running| running.poll());
+                if let Some(built) = finished {
                     for (index, tiles) in built? {
                         if let Some(mesh) = meshes.get_mut(index) {
                             mesh.install_built(tiles);
@@ -1232,6 +1237,14 @@ impl World {
                         let built = mesh.build_jobs(jobs);
                         mesh.install_built(built);
                     }
+                    return Ok(());
+                }
+                for mesh in meshes.iter_mut() {
+                    let (jobs, _) = mesh.take_played_jobs(TILES_AT_ONCE, &near);
+                    let built = mesh.build_jobs(jobs);
+                    mesh.install_built(built);
+                }
+                if task.is_some() {
                     return Ok(());
                 }
                 let mut batch = Vec::new();
@@ -1428,7 +1441,7 @@ impl World {
             let climb = mesh.shape().max_climb;
             Some((mesh.surveyor(takes, walk.filter.clone()), cell, climb))
         };
-        routes.step(crew, surveyor)
+        routes.step(crew, surveyor, &walk.filter)
     }
 
     /// Tells the crowd about a walker: what it is like, where it is and where it should go.
@@ -1913,6 +1926,11 @@ impl World {
     /// The squares of large ground that the map of long ways keeps, and their bytes.
     pub fn navigation_map(&self) -> Option<(usize, usize)> {
         self.walk.routes.as_ref().map(Routes::kept)
+    }
+
+    /// The surfaces of each navigation size, as far as they are built.
+    pub fn navigation_surfaces(&self) -> &[NavMesh] {
+        self.walk.meshes()
     }
 
     /// The surfaces of one navigation size, their links, and the ways of the walkers on them.

@@ -385,19 +385,19 @@ stood or crept in 37% of their steps. A played game therefore builds 32 at once 
 (951 m and 1.4% in the same run). A game that waits for what it asks for, as a rehearsal does, still
 builds 8.
 
-`cargo run --release -p navigation --example nav_bench`, one thread, the lower of two runs: a square of
-the map of long ways (128 m) is surveyed in 18 ms on the bench's level, where it takes 23 KiB; on the
-hills above it takes some 5 KiB. A 12.8 m tile of such hills is built in 1.0 ms and read from what was
-kept in 0.02 ms. The kept tiles take 1.6 MiB per km².
+`cargo run --release -p navigation --example nav_bench`, one thread, the best of five runs: a square of
+the map of long ways (128 m) is surveyed in 16 ms on the bench's level, where it takes 22 KiB; on the
+hills above it takes some 5 KiB. A 12.8 m tile of such hills is built in 0.42 ms and read from what was
+kept in 0.02 ms. The kept tiles take 1.1 MiB per km².
 
 Recast and Detour ([recastnavigation](https://github.com/recastnavigation/recastnavigation), 9f4ce64)
 on the same hills, on the same computer:
 
 | per 12.8 m tile | Here | Recast and Detour |
 |---|---|---|
-| Built from the triangles | 1.0 ms | 1.23 ms |
+| Built from the triangles | 0.42 ms | 1.23 ms |
 | Brought back from what was kept | 0.02 ms (read) | 0.05 ms (from tile cache layers) |
-| Kept per km² | 1.6 MiB | 2.3 MiB (tiles), 7.4 MiB (compressed layers) |
+| Kept per km² | 1.1 MiB | 2.3 MiB (tiles), 7.4 MiB (compressed layers) |
 
 The second row is not like for like. The tile cache made one polygon per tile without height detail on
 this ground, and it can put obstacles into a tile it brings back, which reading a kept tile cannot.

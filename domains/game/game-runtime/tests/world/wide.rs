@@ -2,9 +2,10 @@
 
 use std::path::{Path, PathBuf};
 
+use foundation::quat::Quat;
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, NetSettings, Project, Saves};
-use game_script::{GameHost as _, NavHost as _, Walking};
+use game_script::{GameHost as _, NavHost as _, WalkOptions, WalkTarget, Walking};
 use live_link::land::Land;
 
 use crate::land::{GOER, NAVIGATION};
@@ -151,6 +152,59 @@ fn a_walker_is_told_when_there_is_no_way_on_large_ground() {
     // It went as near as there is ground.
     let away = (at.x - 100.0).abs().max(at.z.abs());
     assert!((35.0..52.0).contains(&away), "it gave up at {at:?}");
+}
+
+/// A nav link. `more` is what its line says after the end, which is counted from its start.
+fn link(id: u64, from: [f32; 2], end: [f32; 2], more: &str) -> String {
+    let ([x, z], [across, along]) = (from, end);
+    format!(
+        "entity {id} \"Link {id}\"\n  position {x} 0 {z}\n  nav-link end {across} 0 {along}{more}\n"
+    )
+}
+
+/// The only way over the moat is on the far side, out of sight of where the walker begins.
+#[test]
+fn a_long_way_leads_over_a_nav_link() {
+    let folder = Folder::new("wide-bridge");
+    let body = goer(10, "In", 0.4, "", [-150.0, 0.0], [100.0, 0.0])
+        + &link(20, [139.0, 0.0], [-12.0, 0.0], "")
+        // Neither this one nor that leads in.
+        + &link(21, [-100.0, 40.0], [0.0, 12.0], "")
+        + &link(22, [73.0, 0.0], [-12.0, 0.0], " one-way");
+    let mut game = start(&level(&folder, 4, moat, "", &body));
+    // Around the moat and over the link it is about 340 m, at 10 m/s.
+    let steps = arrive(&mut game, &[("In", [100.0, 0.0])], 60 * 60);
+    println!("{steps:?} steps");
+}
+
+/// With links that do not help it is told so as well, and a new one that does is used.
+#[test]
+fn a_walker_is_told_that_no_nav_link_leads_there() {
+    let folder = Folder::new("wide-no-bridge");
+    let body = goer(10, "In", 0.4, "", [-60.0, 0.0], [100.0, 0.0])
+        + &link(21, [-100.0, 40.0], [0.0, 12.0], "")
+        + &link(22, [73.0, 0.0], [-12.0, 0.0], " one-way");
+    let mut game = start(&level(&folder, 4, moat, "", &body));
+    let id = game.world().find_by_name("In").unwrap();
+    for _ in 0..60 * 60 {
+        step(&mut game);
+        if game.world().walking(id) == Walking::Unreachable {
+            break;
+        }
+    }
+    assert_eq!(game.world().walking(id), Walking::Unreachable);
+    let at = position(&game, "In");
+    assert!((50.0..67.0).contains(&at.x), "it gave up at {at:?}");
+    // The link the other way round now.
+    let link = game.world().find_by_name("Link 22").unwrap();
+    let mut place = game.world().transform(link).unwrap();
+    place.translation = Vec3::new(61.0, 0.0, 0.0);
+    place.rotation = Quat::from_axis_angle(Vec3::Y, std::f32::consts::PI);
+    game.world_mut().set_transform(link, place).unwrap();
+    let to = WalkTarget::Point(Vec3::new(100.0, 0.05, 0.0));
+    let options = WalkOptions::default();
+    game.world_mut().walk_to(id, to, options).unwrap();
+    arrive(&mut game, &[("In", [100.0, 0.0])], 60 * 30);
 }
 
 /// A game of the level whose saves are in `data`.

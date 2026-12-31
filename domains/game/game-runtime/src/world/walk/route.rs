@@ -6,13 +6,13 @@
 //! save, and a walker that something has moved is none the worse.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BinaryHeap};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use foundation::vec::Vec3;
 use game_script::EntityId;
 use live_link::land::Land;
-use navigation::{Survey, Surveyor, Way};
+use navigation::{Filter, Link, Survey, Surveyor, Way};
 
 use super::super::crew::{Crew, Task};
 use super::super::plants::{self, Grove};
@@ -134,6 +134,21 @@ pub struct Found {
     pub points: Vec<Point>,
     /// The last point is the goal. Otherwise it is the closest place to it that was found.
     pub complete: bool,
+    /// A nav link leads to where the map has no ground, so there may be a way all the same.
+    pub unsure: bool,
+    /// The nav links that it leads over.
+    pub links: Vec<u64>,
+}
+
+/// A nav link in one direction.
+#[derive(Clone, Copy, Debug)]
+struct Crossing {
+    id: u64,
+    from: Vec3,
+    to: Vec3,
+    /// How far from its ends the ground may be.
+    reach: f32,
+    cost: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -165,12 +180,16 @@ impl Ord for Open {
     }
 }
 
-/// A way of a square, by the square and its number there.
+/// A way of a square, by the square and its number there; or the far end of a crossing, by its
+/// square and [`CROSSED`] and more.
 type Node = (Square, u32);
 
 /// What a search knows of the nodes: the cost of the way there, the node before, and the square
 /// that the step from it leads through.
 type Known = BTreeMap<Node, (f32, Option<Node>, Square)>;
+
+/// The number of the first crossing among the nodes. No square has as many ways.
+const CROSSED: u32 = 1 << 31;
 
 /// The node that stands for the goal.
 const GOAL: Node = ([-1, -1], 0);
@@ -179,14 +198,15 @@ fn flat_distance(a: Vec3, b: Vec3) -> f32 {
     (a.x - b.x).hypot(a.z - b.z)
 }
 
-/// Looks for a way over the squares that `survey` shows. `None` if the walker stands where the
-/// map has nothing.
+/// Looks for a way over the squares that `survey` shows, and over `crossings`. `None` if the
+/// walker stands where the map has nothing.
 fn search(
     layout: Layout,
     mut survey: impl FnMut(Square) -> Result<Arc<Survey>, String>,
     from: Vec3,
     to: Vec3,
     climb: f32,
+    crossings: &[Crossing],
 ) -> Result<Option<Found>, String> {
     let (first, last) = (layout.square_at(from), layout.square_at(to));
     let mut seen: BTreeMap<Square, Arc<Survey>> = BTreeMap::new();
@@ -216,8 +236,15 @@ fn search(
         return Ok(Some(Found {
             points,
             complete: true,
+            ..Found::default()
         }));
     }
+    let mut from_square: BTreeMap<Square, Vec<u32>> = BTreeMap::new();
+    for (index, crossing) in crossings.iter().enumerate() {
+        let square = layout.square_at(crossing.from);
+        from_square.entry(square).or_default().push(index as u32);
+    }
+    let mut unsure = false;
 
     let mut known = Known::new();
     let mut open = BinaryHeap::new();
@@ -243,15 +270,40 @@ fn search(
             });
         }
     };
-    for (index, way) in start.ways.iter().enumerate() {
-        if way.part == start_part {
-            let cost = flat_distance(from, way.at);
-            let node = (first, index as u32);
-            reach(&mut known, &mut open, node, way.at, cost, None, first);
-        }
-    }
+    // From where the walker is, and then from the way or the crossing that is closest to be done.
+    let mut now = Some((None, first, start_part, from, 0.0));
     let mut found_goal = false;
-    while let Some(Open { cost, node, .. }) = open.pop() {
+    loop {
+        // Through this square to its other sides, and over the links that begin in it.
+        if let Some((node, square, part, at, cost)) = now.take() {
+            let here = look(square, &mut seen)?;
+            for (other, next) in here.ways.iter().enumerate() {
+                let to_node = (square, other as u32);
+                if next.part == part && node != Some(to_node) {
+                    let cost = cost + flat_distance(at, next.at);
+                    reach(&mut known, &mut open, to_node, next.at, cost, node, square);
+                }
+            }
+            for &index in from_square.get(&square).into_iter().flatten() {
+                let crossing = &crossings[index as usize];
+                if here.part_at(crossing.from, crossing.reach) == Some(part) {
+                    let cost = cost + flat_distance(at, crossing.from) + crossing.cost;
+                    let to_node = (layout.square_at(crossing.to), CROSSED + index);
+                    reach(
+                        &mut known,
+                        &mut open,
+                        to_node,
+                        crossing.to,
+                        cost,
+                        node,
+                        square,
+                    );
+                }
+            }
+        }
+        let Some(Open { cost, node, .. }) = open.pop() else {
+            break;
+        };
         if node == GOAL {
             found_goal = true;
             break;
@@ -260,34 +312,38 @@ fn search(
             continue;
         }
         let (square, index) = node;
+        let crossing = index.checked_sub(CROSSED);
+        let crossing = crossing.map(|index| &crossings[index as usize]);
+        if crossing.is_some() && seen.len() >= MOST_SQUARES && !seen.contains_key(&square) {
+            continue;
+        }
         let here = look(square, &mut seen)?;
-        let way = here.ways[index as usize];
-        let left = flat_distance(way.at, to);
+        let (at, part, side) = match crossing {
+            Some(crossing) => {
+                let Some(part) = here.part_at(crossing.to, crossing.reach) else {
+                    unsure = true;
+                    continue;
+                };
+                (crossing.to, part, None)
+            }
+            None => {
+                let way = here.ways[index as usize];
+                (way.at, way.part, Some(way))
+            }
+        };
+        let left = flat_distance(at, to);
         if best.is_none_or(|(least, _)| left < least) {
             best = Some((left, node));
         }
-        if square == last && goal_part.is_none_or(|part| part == way.part) {
+        if square == last && goal_part.is_none_or(|goal| goal == part) {
             let cost = cost + left;
             reach(&mut known, &mut open, GOAL, to, cost, Some(node), square);
         }
-        // Through this square to its other sides.
-        for (other, next) in here.ways.iter().enumerate() {
-            if next.part == way.part && other != index as usize {
-                let cost = cost + flat_distance(way.at, next.at);
-                let to_node = (square, other as u32);
-                reach(
-                    &mut known,
-                    &mut open,
-                    to_node,
-                    next.at,
-                    cost,
-                    Some(node),
-                    square,
-                );
-            }
-        }
+        now = Some((Some(node), square, part, at, cost));
         // Into the square beyond its side.
-        let Some(beyond) = layout.beside(square, way.side) else {
+        let Some((way, beyond)) =
+            side.and_then(|way| Some((way, layout.beside(square, way.side)?)))
+        else {
             continue;
         };
         if seen.len() >= MOST_SQUARES && !seen.contains_key(&beyond) {
@@ -316,20 +372,35 @@ fn search(
         best.map(|(_, node)| node)
     };
     let mut points = Vec::new();
+    let mut links = Vec::new();
     let mut next = end;
     while let Some(node) = next {
         let Some(&(_, before, through)) = known.get(&node) else {
             break;
         };
-        let at = if node == GOAL {
-            to
+        if let Some(index) = node.1.checked_sub(CROSSED) {
+            // Its two ends. The far one is there to go to once its own square is.
+            let crossing = &crossings[index as usize];
+            links.push(crossing.id);
+            points.push(Point {
+                at: crossing.to,
+                square: node.0,
+            });
+            points.push(Point {
+                at: crossing.from,
+                square: through,
+            });
         } else {
-            look(node.0, &mut seen)?.ways[node.1 as usize].at
-        };
-        points.push(Point {
-            at,
-            square: through,
-        });
+            let at = if node == GOAL {
+                to
+            } else {
+                look(node.0, &mut seen)?.ways[node.1 as usize].at
+            };
+            points.push(Point {
+                at,
+                square: through,
+            });
+        }
         next = before;
     }
     points.reverse();
@@ -338,6 +409,8 @@ fn search(
     Ok(Some(Found {
         points,
         complete: found_goal,
+        unsure,
+        links,
     }))
 }
 
@@ -392,8 +465,8 @@ pub struct Routes {
     task: Option<Task<Vec<Answer>>>,
     /// Who waits for the task.
     waiting: Vec<EntityId>,
-    /// The nav links. They are not on the map, so with any it cannot tell that there is no way.
-    links: BTreeSet<u64>,
+    /// The nav links that are there.
+    links: BTreeMap<u64, Link>,
     /// Where each thing of the surfaces is, to forget the surveys of what has changed.
     things: BTreeMap<u64, [[f32; 2]; 2]>,
 }
@@ -420,7 +493,7 @@ impl Routes {
             requests: Vec::new(),
             task: None,
             waiting: Vec::new(),
-            links: BTreeSet::new(),
+            links: BTreeMap::new(),
             things: BTreeMap::new(),
         }
     }
@@ -432,12 +505,52 @@ impl Routes {
         (kept.surveys.len(), bytes)
     }
 
-    pub fn linked(&mut self, id: u64, there: bool) {
-        if there {
-            self.links.insert(id);
-        } else {
-            self.links.remove(&id);
+    /// A nav link is there now, or is gone. Who found no way may have one now, and who goes over
+    /// it may have none.
+    pub fn linked(&mut self, id: u64, link: Option<Link>) {
+        let old = match link {
+            Some(link) => self.links.insert(id, link),
+            None => self.links.remove(&id),
+        };
+        if old == link {
+            return;
         }
+        for state in self.walkers.values_mut() {
+            let found = state.found.as_ref().map(|(_, found)| found);
+            if found.is_none_or(|found| !found.complete || found.links.contains(&id)) {
+                // No walker asks for this size, so it is another way that it wants next.
+                state.key.size = usize::MAX;
+                state.found = None;
+            }
+        }
+    }
+
+    /// The nav links that walkers with `filter` can take, each way by itself.
+    fn crossings(&self, filter: &Filter) -> Vec<Crossing> {
+        let mut all = Vec::new();
+        for (&id, link) in &self.links {
+            if !filter.allows(link.area) {
+                continue;
+            }
+            let length = link.start.distance(link.end);
+            let there = Crossing {
+                id,
+                from: link.start,
+                to: link.end,
+                // The columns of the map are wide.
+                reach: link.snap_radius + 1.0,
+                cost: length * filter.cost(link.area) + link.extra_cost,
+            };
+            all.push(there);
+            if link.bidirectional {
+                all.push(Crossing {
+                    from: link.end,
+                    to: link.start,
+                    ..there
+                });
+            }
+        }
+        all
     }
 
     pub fn forget_walker(&mut self, id: EntityId) {
@@ -513,6 +626,7 @@ impl Routes {
             });
         }
         // The way found from another square will do until the new one is there.
+        let asked = state.asked;
         let Some((found_for, found)) = &state.found else {
             return Aim::Own;
         };
@@ -540,14 +654,14 @@ impl Routes {
             };
         }
         let end = (count > behind).then(|| found.points[count - 1].at);
-        // The way from this very square leads no closer than where the walker is. Nav links are
-        // not on the map, so with any it cannot tell that there is no way.
+        // The way from this very square leads no closer than where the walker is.
         let nearer = end.is_some_and(|at| flat_distance(feet, at) >= 4.0);
         if *found_for == key
             && !found.complete
             && count == found.points.len()
             && !nearer
-            && self.links.is_empty()
+            && !found.unsure
+            && !asked
         {
             return Aim::None;
         }
@@ -562,11 +676,12 @@ impl Routes {
 
     /// Takes the ways that have been found, and looks for those that are asked for: beside the
     /// game with a crew, else at once. `surveyor` makes the one of a size of walker, with the
-    /// length of the voxels that its squares are looked at with.
+    /// width of the columns that its squares are looked at with.
     pub fn step(
         &mut self,
         crew: Option<&Crew>,
         surveyor: impl Fn(usize) -> Option<(Surveyor, f32, f32)>,
+        filter: &Filter,
     ) -> Result<(), String> {
         let mut problem = Ok(());
         if let Some(task) = &self.task {
@@ -605,6 +720,7 @@ impl Routes {
             }
         }
         let (soil, kept) = (self.soil.clone(), self.kept.clone());
+        let crossings = self.crossings(filter);
         let generation = lock(&kept).generation;
         self.waiting = requests.iter().map(|request| request.walker).collect();
         let work = move || -> Vec<Answer> {
@@ -634,7 +750,7 @@ impl Routes {
                     }
                     Ok(made)
                 };
-                let found = search(soil.layout, survey, from, to, *climb);
+                let found = search(soil.layout, survey, from, to, *climb, &crossings);
                 answers.push((walker, key, found));
             }
             answers

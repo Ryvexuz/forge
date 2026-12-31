@@ -858,3 +858,77 @@ fn what_waits_is_asked_for_a_part_of_the_surface() {
     mesh.install_built(built);
     assert!(!mesh.waits_between(all.0, all.1));
 }
+
+#[test]
+fn what_hangs_together_is_right_after_every_change() {
+    // Walls and floors come and go. What the mesh worked out a piece at a time has to be what one
+    // that never saw anything else works out.
+    let mut mesh = build(floor_only(48.0, 48.0));
+    let filter = Filter::default();
+    let mut rng = Rng::from_seed(3);
+    for round in 0..40u64 {
+        let id = 10 + round % 13;
+        if round % 5 == 4 {
+            mesh.remove_source(id);
+        } else {
+            let mut geometry = Geometry::default();
+            let along = (rng.next_f64_unit() * 40.0) as f32;
+            let (low, high) = match round % 3 {
+                0 => (v(along, 0.0, -1.0), v(along + 0.4, 3.0, 49.0)),
+                1 => (v(-1.0, 0.0, along), v(49.0, 3.0, along + 0.4)),
+                _ => (v(along, 0.0, along), v(along + 6.0, 2.5, along + 6.0)),
+            };
+            solid(&mut geometry, low, high);
+            mesh.set_source(id, Arc::new(geometry)).unwrap();
+        }
+        mesh.rebuild();
+        let fresh = NavMesh::from_bytes(&mesh.to_bytes(), Pool::one()).unwrap();
+        for at in [v(2.0, 0.0, 2.0), v(24.0, 0.0, 30.0), v(46.0, 0.0, 10.0)] {
+            let points = |mesh: &NavMesh| {
+                let mut rng = Rng::from_seed(round);
+                let from = mesh.nearest(at, v(9.0, 9.0, 9.0), &filter).unwrap();
+                let points = mesh.random_reachable_points(from, 60.0, 20, &mut rng, &filter);
+                let points: Vec<Vec3> = points.into_iter().map(|point| point.position).collect();
+                points
+            };
+            assert_eq!(points(&mesh), points(&fresh), "round {round}");
+        }
+    }
+}
+
+/// A long wall whose sides lie on the lines between columns, or a hair beside them, is closed
+/// from end to end wherever it stands.
+#[test]
+fn a_wall_on_the_line_between_columns_has_no_hole() {
+    let ground = Arc::new(floor_only(40.0, 40.0));
+    let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+    mesh.set_source(1, ground).unwrap();
+    for step in 0..60u16 {
+        // Every line, and every third time a little beside it.
+        let at = 8.0 + f32::from(step) * 0.2 + f32::from(step % 3) * 1.0e-5;
+        for along_x in [true, false] {
+            let turned = |x: f32, y: f32, z: f32| if along_x { v(x, y, z) } else { v(z, y, x) };
+            // Two faces with nothing between them, as a model may have them.
+            let mut wall = Geometry::default();
+            for z in [at, at + 1.0] {
+                let corners = [
+                    turned(-1.0, 0.0, z),
+                    turned(34.0, 0.0, z),
+                    turned(34.0, 3.0, z),
+                    turned(-1.0, 3.0, z),
+                ];
+                face(&mut wall, corners);
+            }
+            mesh.set_source(2, Arc::new(wall)).unwrap();
+            mesh.rebuild();
+            let ends = [turned(5.0, 0.0, at - 2.0), turned(5.0, 0.0, at + 3.0)];
+            let way = path(&mesh, ends[0], ends[1]);
+            // Around the only end that there is a way around.
+            assert!(
+                way.complete && way.length() > 58.0,
+                "{at}: {}",
+                way.length()
+            );
+        }
+    }
+}

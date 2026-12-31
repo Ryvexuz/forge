@@ -1,16 +1,18 @@
 //! A surface: its inputs, its tiles, and the ways between them.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use foundation::hash::Fnv1a64Hasher;
+use foundation::hash::{Fnv1a64Hasher, sum128};
 use foundation::vec::Vec3;
 
-use crate::build::{Grid, Triangle, build_tile};
+use crate::again::{Part, Workings};
+use crate::build::{Grid, Remembered, Triangle, build_tile};
+use crate::changes::{Changes, News};
 use crate::kept::{self, TileStore};
 use crate::path::Step;
 use crate::survey::Surveyor;
-use crate::tile::{BORDER, NO_NEIGHBOR, PolyRef, Portal, Tile, TileData};
+use crate::tile::{BORDER, ByPoly, Doors, NO_NEIGHBOR, PolyRef, Tile, TileData};
 use crate::types::{
     AREA_COUNT, AgentShape, BuildSettings, Error, Filter, Geometry, LOOSE, Link, MAX_COORDINATE,
     Volume, usable_point,
@@ -18,6 +20,8 @@ use crate::types::{
 
 /// The most tiles one triangle may lie over.
 const MAX_TILES_PER_TRIANGLE: i64 = 1 << 16;
+/// So many tiles that play changes are remembered as they were built, each about half a megabyte.
+const MOST_WORKINGS: usize = 8;
 
 /// Which side of a tile a border edge is on, and where the tile behind it is.
 const SIDES: [(i32, i32); 4] = [(-1, 0), (0, 1), (1, 0), (0, -1)];
@@ -118,7 +122,7 @@ impl Sorter {
         }
         let size = self.0.tile_size();
         let margin = self.0.margin();
-        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, Fnv1a64Hasher)> = BTreeMap::new();
+        let mut tiles: BTreeMap<(i32, i32), (Vec<u32>, [u64; 2])> = BTreeMap::new();
         for (index, triangle) in geometry.triangles.iter().enumerate() {
             let mut corners = [Vec3::ZERO; 3];
             for (corner, &vertex) in corners.iter_mut().zip(triangle) {
@@ -161,11 +165,9 @@ impl Sorter {
             record[38..].copy_from_slice(&body.to_le_bytes());
             for x in first.0..=last.0 {
                 for z in first.1..=last.1 {
-                    let (triangles, hash) = tiles
-                        .entry((x, z))
-                        .or_insert_with(|| (Vec::new(), Fnv1a64Hasher::new()));
+                    let (triangles, hash) = tiles.entry((x, z)).or_default();
                     triangles.push(index as u32);
-                    hash.update(&record);
+                    *hash = sum128(&record, *hash);
                 }
             }
         }
@@ -176,7 +178,7 @@ impl Sorter {
                     coord,
                     Bucket {
                         triangles,
-                        hash: hash.finish(),
+                        hash: hash[0],
                     },
                 )
             })
@@ -204,6 +206,14 @@ pub(crate) struct LinkEnd {
     /// Entered at `start`.
     pub forward: bool,
 }
+
+/// Where there was no tile.
+static EMPTY: TileData = TileData {
+    vertices: Vec::new(),
+    polys: Vec::new(),
+    details: Vec::new(),
+    detail_triangles: Vec::new(),
+};
 
 /// What a call of [`NavMesh::rebuild`] did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -235,38 +245,54 @@ pub struct TileJob {
     hash: u64,
     grid: Grid,
     settings: BuildSettings,
-    triangles: Vec<Triangle>,
+    /// What lies over the tile.
+    sources: Vec<Sorted>,
     volumes: Vec<Volume>,
     store: Option<Arc<dyn TileStore>>,
     /// Whether the store gets this tile if it does not have it.
     keep: bool,
+    /// How the tile was built the last time that play changed it.
+    workings: Option<Arc<Workings>>,
 }
 
 impl TileJob {
     /// The slow part, on whatever thread has time.
-    pub fn build(self) -> BuiltTile {
+    pub fn build(mut self) -> BuiltTile {
         profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
-        let make = || {
+        let mut triangles = Vec::new();
+        let mut parts = Vec::with_capacity(self.sources.len());
+        let mut bodies = 0;
+        for source in &self.sources {
+            let bucket = &source.tiles[&self.coord];
+            let indices = bucket.triangles.iter().copied();
+            triangles.reserve(indices.len());
+            add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
+            parts.push(Part {
+                hash: bucket.hash,
+                count: bucket.triangles.len(),
+            });
+        }
+        // What play changes once it may change again.
+        let mut make = || {
+            let remembered = (!self.keep).then_some(Remembered {
+                parts: &parts,
+                workings: &mut self.workings,
+            });
             build_tile(
                 self.coord,
                 &self.grid,
                 &self.settings,
-                &self.triangles,
+                &triangles,
                 &volumes,
+                remembered,
             )
         };
         let mut found = false;
         let data = match &self.store {
             None => make(),
             Some(store) => {
-                let name = kept::name(
-                    self.coord,
-                    &self.grid,
-                    &self.settings,
-                    &self.triangles,
-                    &volumes,
-                );
+                let name = kept::name(self.coord, &self.grid, &self.settings, &triangles, &volumes);
                 let there = store.find(&name);
                 if let Some(data) = there.and_then(|file| kept::read(&name, &file)) {
                     found = true;
@@ -282,9 +308,9 @@ impl TileJob {
         };
         BuiltTile {
             coord: self.coord,
-            hash: self.hash,
-            data,
+            tile: data.map(|data| Tile::new(self.coord, self.hash, data)),
             found,
+            workings: self.workings.filter(|_| !self.keep),
         }
     }
 }
@@ -292,9 +318,10 @@ impl TileJob {
 /// A tile that waits to be put into its mesh with [`NavMesh::install_built`].
 pub struct BuiltTile {
     coord: (i32, i32),
-    hash: u64,
-    data: Result<TileData, String>,
+    /// Without the ways out of it, which depend on the tiles beside it.
+    tile: Result<Tile, String>,
     found: bool,
+    workings: Option<Arc<Workings>>,
 }
 
 /// The walkable surface for one [`AgentShape`].
@@ -317,13 +344,16 @@ pub struct NavMesh {
     unkept: BTreeSet<(i32, i32)>,
     /// Tiles whose jobs were taken and are not installed yet.
     building: BTreeSet<(i32, i32)>,
+    /// How those tiles were built that play changed last, the latest at the end.
+    workings: Vec<((i32, i32), Arc<Workings>)>,
     pub(crate) slots: Vec<Slot>,
     pub(crate) coords: BTreeMap<(i32, i32), u32>,
     free: Vec<u32>,
     pub(crate) links: BTreeMap<u64, LinkState>,
     /// Looked up, never walked through: its order is not fixed.
-    pub(crate) poly_links: HashMap<PolyRef, Vec<LinkEnd>>,
+    pub(crate) poly_links: ByPoly<Vec<LinkEnd>>,
     revision: u64,
+    changes: Changes,
     pub(crate) regions: crate::regions::Cache,
 }
 
@@ -342,12 +372,14 @@ impl NavMesh {
             keeping: true,
             unkept: BTreeSet::new(),
             building: BTreeSet::new(),
+            workings: Vec::new(),
             slots: Vec::new(),
             coords: BTreeMap::new(),
             free: Vec::new(),
             links: BTreeMap::new(),
-            poly_links: HashMap::new(),
+            poly_links: ByPoly::default(),
             revision: 0,
+            changes: Changes::default(),
             regions: Default::default(),
         })
     }
@@ -363,6 +395,11 @@ impl NavMesh {
     /// Rises with every change of the tiles or the links.
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// What has become of the ground since `revision`, if that is still known.
+    pub(crate) fn news(&self, revision: u64) -> Option<News<'_>> {
+        self.changes.since(revision)
     }
 
     /// Width of a tile in metres.
@@ -509,13 +546,39 @@ impl NavMesh {
             && zs.fold(f32::MIN, f32::max) >= low.1
     }
 
+    /// Those tiles with geometry that `are` something, from the one with the point `low` to that
+    /// with `high` and one further. Goes through whatever is less: all tiles or all places there.
+    fn tiles_between(
+        &self,
+        low: [f32; 2],
+        high: [f32; 2],
+        are: impl Fn((i32, i32)) -> bool,
+    ) -> Vec<(i32, i32)> {
+        let size = self.grid.tile_size();
+        let first = low.map(|v| (v / size).floor() as i32 - 1);
+        let last = high.map(|v| (v / size).floor() as i32 + 1);
+        let tiles = &self.tile_sources;
+        let wide = |axis: usize| i64::from(last[axis]) - i64::from(first[axis]) + 1;
+        if wide(0).saturating_mul(wide(1)) > tiles.len() as i64 {
+            return tiles.keys().copied().filter(|&at| are(at)).collect();
+        }
+        let places = (first[0]..=last[0]).flat_map(|x| (first[1]..=last[1]).map(move |z| (x, z)));
+        places
+            .filter(|at| tiles.contains_key(at) && are(*at))
+            .collect()
+    }
+
     fn mark_volume(&mut self, volume: &Volume) {
-        let touched: Vec<_> = self
-            .tile_sources
-            .keys()
-            .copied()
-            .filter(|&coord| self.overlaps(volume, coord))
-            .collect();
+        let (mut low, mut high) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for at in &volume.outline {
+            for axis in 0..2 {
+                low[axis] = low[axis].min(at[axis]);
+                high[axis] = high[axis].max(at[axis]);
+            }
+        }
+        let margin = self.grid.margin();
+        let (first, last) = (low.map(|v| v - margin), high.map(|v| v + margin));
+        let touched = self.tiles_between(first, last, |coord| self.overlaps(volume, coord));
         for coord in touched {
             self.mark(coord);
         }
@@ -574,16 +637,35 @@ impl NavMesh {
     /// [`NavMesh::install_built`], another change to it waits, so tiles never
     /// arrive out of order.
     pub fn take_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
-        let mut report = BuildReport::default();
-        let free = self
-            .dirty
-            .iter()
-            .filter(|coord| !self.building.contains(coord));
-        let batch: Vec<(i32, i32)> = if near.is_empty() {
-            free.copied().take(limit).collect()
+        let batch = self.next_tiles(&self.dirty, limit, near);
+        self.take(batch)
+    }
+
+    /// The same for those tiles only that changed while [`NavMesh::keep_changes`] was off: what
+    /// play has just opened or closed, which walkers should know at once.
+    pub fn take_played_jobs(&mut self, limit: usize, near: &[Vec3]) -> (Vec<TileJob>, BuildReport) {
+        let batch = self.next_tiles(&self.unkept, limit, near);
+        self.take(batch)
+    }
+
+    /// Those of `waiting` that come next.
+    fn next_tiles(
+        &self,
+        waiting: &BTreeSet<(i32, i32)>,
+        limit: usize,
+        near: &[Vec3],
+    ) -> Vec<(i32, i32)> {
+        let free = waiting.iter().copied();
+        let free = free.filter(|coord| !self.building.contains(coord));
+        if near.is_empty() {
+            free.take(limit).collect()
         } else {
-            closest_first(free.copied(), near, self.grid.tile_size(), limit)
-        };
+            closest_first(free, near, self.grid.tile_size(), limit)
+        }
+    }
+
+    fn take(&mut self, batch: Vec<(i32, i32)>) -> (Vec<TileJob>, BuildReport) {
+        let mut report = BuildReport::default();
         let mut jobs = Vec::new();
         let mut removed = BTreeSet::new();
         for coord in batch {
@@ -608,12 +690,14 @@ impl NavMesh {
                 .cloned()
                 .collect();
             self.building.insert(coord);
+            let known = self.workings.iter().find(|(at, _)| *at == coord);
             jobs.push(TileJob {
+                workings: known.map(|(_, workings)| workings.clone()),
                 coord,
                 hash,
                 grid: self.grid,
                 settings: self.settings.clone(),
-                triangles: self.triangles(coord),
+                sources: self.over(coord).cloned().collect(),
                 volumes,
                 store: self.store.clone(),
                 keep,
@@ -638,17 +722,23 @@ impl NavMesh {
         let mut changed = BTreeSet::new();
         for BuiltTile {
             coord,
-            hash,
-            data,
+            tile,
             found,
+            workings,
         } in built
         {
             self.building.remove(&coord);
+            if let Some(workings) = workings {
+                self.workings.retain(|(at, _)| *at != coord);
+                self.workings.push((coord, workings));
+                let most = self.workings.len().saturating_sub(MOST_WORKINGS);
+                self.workings.drain(..most);
+            }
             // What lay over it may have been taken away meanwhile.
-            let data = self.tile_sources.contains_key(&coord).then_some(data);
-            match data {
-                Some(Ok(data)) => {
-                    self.install(coord, hash, data);
+            let tile = self.tile_sources.contains_key(&coord).then_some(tile);
+            match tile {
+                Some(Ok(tile)) => {
+                    self.install(tile);
                     report.built += 1;
                     report.found += usize::from(found);
                     changed.insert(coord);
@@ -674,26 +764,29 @@ impl NavMesh {
     fn tiles_changed(&mut self, changed: &BTreeSet<(i32, i32)>) {
         if !changed.is_empty() {
             self.reconnect(changed);
-            self.attach_links();
+            let size = self.grid.tile_size();
+            // Only what an end can reach decides where it is.
+            self.attach_links(|_, point, reach| {
+                let tile = |at: f32| (at / size).floor() as i32;
+                let (first, last) = (tile(point.x - reach), tile(point.x + reach));
+                let mut near = changed.range((first, i32::MIN)..=(last, i32::MAX));
+                let (low, high) = (tile(point.z - reach), tile(point.z + reach));
+                near.any(|&(_, z)| (low..=high).contains(&z))
+            });
             self.revision += 1;
         }
     }
 
-    fn triangles(&self, coord: (i32, i32)) -> Vec<Triangle> {
-        let mut triangles = Vec::new();
-        let mut bodies = 0;
-        for id in self.tile_sources.get(&coord).into_iter().flatten() {
-            let source = &self.sources[id];
-            let indices = source.tiles[&coord].triangles.iter().copied();
-            add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
-        }
-        triangles
+    /// The sources that lie over a tile.
+    fn over(&self, coord: (i32, i32)) -> impl Iterator<Item = &Sorted> {
+        let ids = self.tile_sources.get(&coord).into_iter().flatten();
+        ids.map(|id| &self.sources[id])
     }
 
     fn input_hash(&self, coord: (i32, i32)) -> u64 {
         let mut hash = Fnv1a64Hasher::new();
-        for id in self.tile_sources.get(&coord).into_iter().flatten() {
-            hash.update(&self.sources[id].tiles[&coord].hash.to_le_bytes());
+        for source in self.over(coord) {
+            hash.update(&source.tiles[&coord].hash.to_le_bytes());
         }
         for volume in self.volumes.values() {
             if self.overlaps(volume, coord) {
@@ -743,7 +836,8 @@ impl NavMesh {
         PolyRef::new(slot, self.slots[slot as usize].version, poly as u16)
     }
 
-    pub(crate) fn install(&mut self, coord: (i32, i32), hash: u64, data: TileData) {
+    pub(crate) fn install(&mut self, tile: Tile) {
+        let coord = tile.coord;
         let slot = match self.coords.get(&coord) {
             Some(&slot) => slot,
             None => {
@@ -756,15 +850,27 @@ impl NavMesh {
             }
         };
         let entry = &mut self.slots[slot as usize];
-        entry.version = entry.version.wrapping_add(1).max(1);
-        entry.tile = Some(Tile::new(coord, hash, data));
+        let before = entry.version;
+        entry.version = before.wrapping_add(1).max(1);
+        let versions = [before, entry.version];
+        let old = entry.tile.as_ref().map(|tile| &tile.data);
+        let (old, new) = (old.unwrap_or(&EMPTY), Some(&tile.data));
+        self.changes
+            .replaced(self.revision + 1, slot as usize, versions, old, new);
+        entry.tile = Some(tile);
     }
 
     fn remove_tile(&mut self, coord: (i32, i32)) -> bool {
         let Some(slot) = self.coords.remove(&coord) else {
             return false;
         };
-        self.slots[slot as usize].tile = None;
+        let entry = &mut self.slots[slot as usize];
+        if let Some(tile) = entry.tile.take() {
+            // The next tile here has another version.
+            let versions = [entry.version; 2];
+            self.changes
+                .replaced(self.revision + 1, slot as usize, versions, &tile.data, None);
+        }
         self.free.push(slot);
         true
     }
@@ -779,54 +885,54 @@ impl NavMesh {
             }
         }
         for coord in stale {
+            self.regions.touch(coord);
             let Some(&slot) = self.coords.get(&coord) else {
                 continue;
             };
-            let (start, portals) = self.portals_of(slot);
+            let tile = self.slots[slot as usize].tile.as_mut();
+            let before = tile.map(|tile| std::mem::take(&mut tile.doors));
+            let doors = self.doors_of(slot, before.unwrap_or_default().emptied());
             if let Some(tile) = self.slots[slot as usize].tile.as_mut() {
-                tile.portal_start = start;
-                tile.portals = portals;
+                tile.doors = doors;
             }
         }
     }
 
-    fn portals_of(&self, slot: u32) -> (Vec<u32>, Vec<Portal>) {
+    /// The ways out of a tile, in the memory of `doors`.
+    fn doors_of(&self, slot: u32, mut doors: Doors) -> Doors {
         let Some(tile) = self.slots[slot as usize].tile.as_ref() else {
-            return (vec![0], Vec::new());
+            return doors;
         };
-        let mut start = Vec::with_capacity(tile.data.polys.len() + 1);
-        let mut portals = Vec::new();
         for (index, poly) in tile.data.polys.iter().enumerate() {
-            start.push(portals.len() as u32);
+            doors.next();
             for (edge, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
                 if behind == NO_NEIGHBOR {
                     continue;
                 }
-                let (a, b) = tile.edge(index, edge);
                 if behind & BORDER == 0 {
-                    portals.push(Portal {
-                        to: self.reference(slot, usize::from(behind)),
-                        edge: edge as u8,
-                        right: a,
-                        left: b,
-                    });
+                    let to = self.reference(slot, usize::from(behind));
+                    let area = tile.data.polys[usize::from(behind)].area;
+                    let ends = [poly.corners[edge], poly.corners[(edge + 1) % poly.count()]];
+                    doors.whole(to, edge, area, ends);
                 } else {
-                    self.border_portals(tile, usize::from(behind & 3), edge, (a, b), &mut portals);
+                    let ends = tile.edge(index, edge);
+                    self.border_doors(tile, usize::from(behind & 3), edge, ends, &mut doors);
                 }
             }
         }
-        start.push(portals.len() as u32);
-        (start, portals)
+        doors.next();
+        doors.shrink();
+        doors
     }
 
     /// The ways from one border edge into the tile behind it.
-    fn border_portals(
+    fn border_doors(
         &self,
         tile: &Tile,
         side: usize,
         edge: usize,
         (a, b): (Vec3, Vec3),
-        portals: &mut Vec<Portal>,
+        doors: &mut Doors,
     ) {
         let (dx, dz) = SIDES[side];
         let Some(&slot) = self.coords.get(&(tile.coord.0 + dx, tile.coord.1 + dz)) else {
@@ -835,7 +941,6 @@ impl NavMesh {
         let Some(other) = self.slots[slot as usize].tile.as_ref() else {
             return;
         };
-        let facing = BORDER | ((side as u16 + 2) % 4);
         // The coordinate that runs along this side.
         let along = |at: Vec3| if dx != 0 { at.z } else { at.x };
         let at_point = |from: Vec3, to: Vec3, value: f32| {
@@ -848,34 +953,26 @@ impl NavMesh {
             from.lerp(to, t)
         };
         let tolerance = self.shape.max_climb + self.grid.cell_height;
-        for (index, poly) in other.data.polys.iter().enumerate() {
-            for (their, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
-                if behind != facing {
-                    continue;
-                }
-                let (c, d) = other.edge(index, their);
-                let low = along(a).min(along(b)).max(along(c).min(along(d)));
-                let high = along(a).max(along(b)).min(along(c).max(along(d)));
-                if high - low < 1.0e-3 {
-                    continue;
-                }
-                let middle = 0.5 * (low + high);
-                if (at_point(a, b, middle).y - at_point(c, d, middle).y).abs() > tolerance {
-                    continue;
-                }
-                // The edge runs from the right end to the left end.
-                let (first, second) = if along(a) <= along(b) {
-                    (low, high)
-                } else {
-                    (high, low)
-                };
-                portals.push(Portal {
-                    to: self.reference(slot, index),
-                    edge: edge as u8,
-                    right: at_point(a, b, first),
-                    left: at_point(a, b, second),
-                });
+        for (index, their) in other.border((side + 2) % 4) {
+            let (c, d) = other.edge(index, their);
+            let low = along(a).min(along(b)).max(along(c).min(along(d)));
+            let high = along(a).max(along(b)).min(along(c).max(along(d)));
+            if high - low < 1.0e-3 {
+                continue;
             }
+            let middle = 0.5 * (low + high);
+            if (at_point(a, b, middle).y - at_point(c, d, middle).y).abs() > tolerance {
+                continue;
+            }
+            // The edge runs from the right end to the left end.
+            let (first, second) = if along(a) <= along(b) {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let ends = [at_point(a, b, first), at_point(a, b, second)];
+            let area = other.data.polys[index].area;
+            doors.part(self.reference(slot, index), edge, area, ends);
         }
     }
 
@@ -901,7 +998,7 @@ impl NavMesh {
                 ends: [None, None],
             },
         );
-        self.attach_links();
+        self.attach_links(|other, _, _| other == id);
         self.revision += 1;
         Ok(())
     }
@@ -909,7 +1006,7 @@ impl NavMesh {
     pub fn remove_link(&mut self, id: u64) -> bool {
         let removed = self.links.remove(&id).is_some();
         if removed {
-            self.attach_links();
+            self.attach_links(|_, _, _| false);
             self.revision += 1;
         }
         removed
@@ -923,6 +1020,10 @@ impl NavMesh {
         if state.enabled != enabled {
             state.enabled = enabled;
             self.revision += 1;
+            if enabled && state.ends.iter().all(Option::is_some) {
+                let ends = [state.link.start, state.link.end];
+                self.changes.opened(self.revision, ends.into_iter());
+            }
         }
         true
     }
@@ -934,13 +1035,19 @@ impl NavMesh {
             .is_some_and(|state| state.ends.iter().all(Option::is_some))
     }
 
-    pub(crate) fn attach_links(&mut self) {
+    /// Finds the ground at those ends of links that `look`, told the link, the place and how far
+    /// from it ground may be, wants looked at.
+    fn attach_links(&mut self, look: impl Fn(u64, Vec3, f32) -> bool) {
         let filter = Filter::default();
         let ends: Vec<_> = self
             .links
             .iter()
             .map(|(&id, state)| {
                 let link = state.link;
+                let is_far = |&end: &Vec3| !look(id, end, link.snap_radius);
+                if [link.start, link.end].iter().all(is_far) {
+                    return (id, state.ends);
+                }
                 let extent = Vec3::new(
                     link.snap_radius,
                     link.snap_radius.max(self.shape.max_climb),
@@ -958,10 +1065,16 @@ impl NavMesh {
             let Some(state) = self.links.get_mut(&id) else {
                 continue;
             };
+            let was_open = state.ends.iter().all(Option::is_some);
             state.ends = ends;
             let (Some((from, _)), Some((to, _))) = (ends[0], ends[1]) else {
                 continue;
             };
+            if !was_open && state.enabled {
+                // Whoever calls this raises the revision then.
+                let ends = [state.link.start, state.link.end];
+                self.changes.opened(self.revision + 1, ends.into_iter());
+            }
             self.poly_links
                 .entry(from)
                 .or_default()
@@ -973,6 +1086,22 @@ impl NavMesh {
                     .push(LinkEnd { id, forward: false });
             }
         }
+    }
+
+    /// What it is built from, in the order of the ids.
+    pub fn sources(&self) -> impl Iterator<Item = (u64, &Geometry)> {
+        let sources = self.sources.iter();
+        sources.map(|(&id, sorted)| (id, sorted.geometry()))
+    }
+
+    pub fn volumes(&self) -> impl Iterator<Item = (u64, &Volume)> {
+        self.volumes.iter().map(|(&id, volume)| (id, volume))
+    }
+
+    /// Bytes that the built tiles take.
+    pub fn bytes(&self) -> usize {
+        let tiles = self.slots.iter().filter_map(|slot| slot.tile.as_ref());
+        tiles.map(Tile::bytes).sum()
     }
 
     pub fn tile_count(&self) -> usize {
@@ -1049,13 +1178,13 @@ fn closest_first(
 fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
     let within = |value: f32, low: f32, high: f32| value >= low && value <= high;
     if !within(settings.cell_size, 0.01, 10.0) || !within(settings.cell_height, 0.01, 10.0) {
-        return Err(Error::Invalid("voxel size"));
+        return Err(Error::Invalid("column size"));
     }
     if !(16..=512).contains(&settings.tile_cells) {
-        return Err(Error::Invalid("tile size: 16 to 512 voxels"));
+        return Err(Error::Invalid("tile size: 16 to 512 columns"));
     }
     if !within(shape.radius, 0.0, 64.0 * settings.cell_size) {
-        return Err(Error::Invalid("agent radius: at most 64 voxels"));
+        return Err(Error::Invalid("agent radius: at most 64 columns"));
     }
     if !within(
         shape.height,
@@ -1070,8 +1199,7 @@ fn check(shape: &AgentShape, settings: &BuildSettings) -> Result<(), Error> {
     if !within(shape.max_slope, 0.0, 89f32.to_radians()) {
         return Err(Error::Invalid("agent slope: 0 to 89 degrees"));
     }
-    if !within(settings.max_edge_length, 0.0, 10_000.0)
-        || !within(settings.max_simplification_error, 0.0, 100.0)
+    if !within(settings.max_simplification_error, 0.0, 100.0)
         || !within(settings.detail_sample_distance, 0.0, 1_000.0)
         || !within(settings.detail_max_error, 0.0, 1_000.0)
     {
