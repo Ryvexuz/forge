@@ -55,17 +55,21 @@ struct Build<'a> {
     points: &'a [DVec3],
     edges: Vec<Edge>,
     faces: Vec<Face>,
+    /// Every face that has points outside, and some that had.
+    waiting: Vec<usize>,
     /// A point well inside.
     inside: DVec3,
     /// Less than this above a plane is on it.
     flat: f64,
     /// Points nearer than this to the hull count as inside.
     near: f64,
+    /// It may not have more corners, faces or edges than this.
+    most: usize,
 }
 
 /// Corners of the hull of `points`, and those of each of its faces in order, against the clock seen
-/// from outside.
-pub fn build(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<u8>>), ShapeError> {
+/// from outside. It has at most `most` corners, faces and edges and keeps the points that matter most.
+pub fn build(points: &[Vec3], most: usize) -> Result<(Vec<Vec3>, Vec<Vec<usize>>), ShapeError> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err(ShapeError::NotFinite);
     }
@@ -83,7 +87,7 @@ pub fn build(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<u8>>), ShapeError> {
     let farthest = low.abs().max(high.abs());
     let farthest = f64::from(farthest.x.max(farthest.y).max(farthest.z));
     let flat = 6.0 * f64::from(f32::EPSILON) * farthest;
-    let mut build = Build::start(&moved, flat)?;
+    let mut build = Build::start(&moved, flat, most)?;
     build.grow();
     build.is_thick()?;
 
@@ -97,7 +101,7 @@ pub fn build(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<u8>>), ShapeError> {
                 number[p] = corners.len();
                 corners.push(points[p]);
             }
-            number[p] as u8
+            number[p]
         });
         faces.push(around.collect());
     }
@@ -106,7 +110,7 @@ pub fn build(points: &[Vec3]) -> Result<(Vec<Vec3>, Vec<Vec<u8>>), ShapeError> {
 
 impl<'a> Build<'a> {
     /// Four points far from each other.
-    fn start(points: &'a [DVec3], flat: f64) -> Result<Self, ShapeError> {
+    fn start(points: &'a [DVec3], flat: f64, most: usize) -> Result<Self, ShapeError> {
         let farthest = |by: &dyn Fn(DVec3) -> f64| {
             let (mut best, mut far) = (0, f64::MIN);
             for (i, &p) in points.iter().enumerate() {
@@ -144,9 +148,11 @@ impl<'a> Build<'a> {
             points,
             edges: Vec::new(),
             faces: Vec::new(),
+            waiting: Vec::new(),
             inside: [a, b, c, d].iter().fold(DVec3::ZERO, |m, &i| m + points[i]) * 0.25,
             flat,
             near: 2.0 * flat,
+            most,
         };
         let four = [[a, b, c], [d, b, a], [d, c, b], [d, a, c]].map(|t| build.triangle(t));
         for (f, i, g, j) in [
@@ -224,29 +230,34 @@ impl<'a> Build<'a> {
             }
         }
         if best != NOTHING {
+            if self.faces[best].outside.is_empty() {
+                self.waiting.push(best);
+            }
             self.faces[best].outside.push(point);
         }
     }
 
     /// Adds points until none is outside or no more fit.
     fn grow(&mut self) {
+        // A point that gets stuck is taken back by going on from a copy without it. Of a large hull one
+        // is made only now and then, and the way from there gone again.
+        let every = if self.most > MOST_HULL { 64 } else { 1 };
+        let (mut before, mut since) = (self.clone(), 0);
         loop {
-            let (mut face, mut place, mut far) = (NOTHING, 0, self.near);
-            for (f, one) in self.faces.iter().enumerate() {
-                for (i, &p) in one.outside.iter().enumerate() {
-                    let d = one.distance(self.points[p]);
-                    if d > far {
-                        (face, place, far) = (f, i, d);
-                    }
-                }
-            }
-            if face == NOTHING {
+            let Some((face, place)) = self.next() else {
                 return;
-            }
+            };
             let point = self.faces[face].outside.swap_remove(place);
-            let before = self.clone();
+            if since % every == 0 {
+                before = self.clone();
+            }
+            since += 1;
             if self.add(point, face).is_err() {
-                *self = before;
+                *self = before.clone();
+                for face in &mut self.faces {
+                    face.outside.retain(|&p| p != point);
+                }
+                since = 0;
             } else if !self.fits() {
                 *self = before;
                 return;
@@ -254,13 +265,39 @@ impl<'a> Build<'a> {
         }
     }
 
+    /// The face with the point to add next, and its place there: the one farthest outside of all. If all get
+    /// in anyway, it is the farthest of any one face.
+    fn next(&mut self) -> Option<(usize, usize)> {
+        while self.faces[*self.waiting.last()?].outside.is_empty() {
+            self.waiting.pop();
+        }
+        let faces = match self.most {
+            usize::MAX => &self.waiting[self.waiting.len() - 1..],
+            _ => &self.waiting,
+        };
+        let (mut best, mut far) = (None, self.near);
+        for &f in faces {
+            let one = &self.faces[f];
+            for (i, &p) in one.outside.iter().enumerate() {
+                let d = one.distance(self.points[p]);
+                if d > far {
+                    (best, far) = (Some((f, i)), d);
+                }
+            }
+        }
+        best
+    }
+
     fn fits(&self) -> bool {
+        if self.most == usize::MAX {
+            return true;
+        }
         let faces = self.faces.iter().filter(|f| f.is_there());
         let (count, halves) =
             faces.fold((0, 0), |(n, e), f| (n + 1, e + self.around(f.edge).count()));
         // As a closed surface has two corners more than edges less faces.
         let edges = halves / 2;
-        count <= MOST_HULL && edges <= MOST_HULL && edges + 2 <= MOST_HULL + count
+        count <= self.most && edges <= self.most && edges + 2 <= self.most + count
     }
 
     fn add(&mut self, point: usize, seen_from: usize) -> Result<(), Stuck> {

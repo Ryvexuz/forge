@@ -360,6 +360,44 @@ impl Line {
             },
         }
     }
+
+    /// Adds the ends over the triangle that are within reach along `normal`, which is that of the place
+    /// where the line is closest, `known`. Held only there it would tip until an end is in the ground.
+    #[inline(always)]
+    fn add_ends(
+        &self,
+        t: &Triangle,
+        normal: Vec3,
+        known: Option<Vec3>,
+        radius: f32,
+        out: &mut Vec<Spot>,
+    ) {
+        let leans = t.plane.normal.dot(normal);
+        if leans < 0.2 {
+            return;
+        }
+        for (i, (end, height)) in self.ends.into_iter().zip(self.heights).enumerate() {
+            let far = height / leans;
+            let gap = far - radius;
+            let new = known.is_none_or(|at| (end - at).length_sq() > SLOP * SLOP);
+            if !new || height < 0.0 {
+                continue;
+            }
+            // Straight along the normal it meets the triangle, not one of those beside it.
+            let over = (0..3).all(|e| {
+                let outward = t.edge(e).cross(t.plane.normal);
+                self.outside[e][i] <= far * outward.dot(normal)
+            });
+            if over {
+                out.push(Spot {
+                    at: end - normal * radius,
+                    gap,
+                    feature: own_corner(i),
+                    triangle: t.number,
+                });
+            }
+        }
+    }
 }
 
 /// The points of two lines that are closest, and how far along the first that is, from 0 to 1. After
@@ -431,6 +469,7 @@ pub fn capsule(t: &Triangle, ends: [Vec3; 2], radius: f32, out: &mut Vec<Spot>) 
                 feature: name(t.number, 0),
                 triangle: t.number,
             });
+            line.add_ends(t, normal, Some(at), radius, out);
             return Some(Touch::new(normal, part));
         }
         Nearest::Through => {}
@@ -496,6 +535,19 @@ pub fn capsule_on_front(
         });
     }
     Some(Touch::new(normal, Part::Front))
+}
+
+/// The ends of the capsule above the triangle, each as if it were a ball.
+pub fn capsule_ends(
+    t: &Triangle,
+    ends: [Vec3; 2],
+    radius: f32,
+    out: &mut Vec<Spot>,
+) -> Option<Touch> {
+    let line = Line::new(t, ends);
+    let begin = out.len();
+    line.add_ends(t, t.plane.normal, None, radius, out);
+    (out.len() > begin).then(|| Touch::new(t.plane.normal, Part::Front))
 }
 
 /// The edge of the triangle that a line inside of it gets past soonest, the way out and how far

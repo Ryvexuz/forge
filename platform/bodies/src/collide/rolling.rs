@@ -816,7 +816,6 @@ pub fn on_surface(
                 // What is right for another look is left to that, which may be one to come.
                 if looks.add(look_at(one.normal)) == i {
                     only_the_line(round, look, &a_in_b, -1.0, one);
-                    out_to_the_rim(round, look, b_in_a, one);
                     kept.push(*one);
                 }
             }
@@ -824,24 +823,6 @@ pub fn on_surface(
         }
         std::mem::swap(kept, out);
     });
-}
-
-/// Moves points that are almost at an end of the line to that end. Where a rim has just come over the edge of
-/// a triangle there is a point at that edge as well, and that may be the one that was kept: a barrel would
-/// sink in by the difference, a millimetre, and be pushed out again at each edge that it rolls over.
-fn out_to_the_rim(round: &Round, look: Look, b_in_a: &Pose, out: &mut LocalManifold) {
-    let half = round.half_height;
-    let ends = [(round.bottom, -half), (round.top, half)].map(|(radius, up)| {
-        let on = Vec3::new(look.way[0] * radius, up, look.way[1] * radius);
-        b_in_a.point(round.pose.point(on))
-    });
-    for p in &mut out.points[..out.count] {
-        let on = p.at + out.normal * (0.5 * p.gap);
-        if let Some(&end) = ends.iter().find(|e| e.distance(on) < SLOP) {
-            p.gap += (end - on).dot(out.normal);
-            p.at = end - out.normal * (0.5 * p.gap);
-        }
-    }
 }
 
 /// Ways to turn the hull, no two the same.

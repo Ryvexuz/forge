@@ -437,3 +437,127 @@ fn small_things_feel_the_same_on_heights_and_on_a_mesh() {
     assert!(different < 40, "{different} of {touching}");
     assert!(touching > 5000, "{touching}");
 }
+
+/// Over bumps smaller than itself a stick is near a dozen slopes and more, of which only some are kept.
+/// Where it lies on one, that one has to be among them, or the stick sways to and fro for ever.
+#[test]
+fn a_stick_across_many_bumps_is_held_wherever_it_lies() {
+    let wave = |i: usize, often: f32| (0.196_35 * often * i as f32).sin();
+    let heights = (0..201 * 201).map(|i| 0.015 * wave(i % 201, 5.9) * wave(i / 201, 4.7));
+    let heights: Vec<f32> = heights.collect();
+    let ground = Height::new(&heights, 201, Vec3::new(6.25, 1.0, 6.25)).unwrap();
+    let surface = Surface::Height(&ground);
+    let (half, radius) = (0.2, 0.05);
+    let stick = capsule(Vec3::X * half, radius);
+    let mut dice = Dice::new(23);
+    let (mut looked, mut wrong) = (0, 0);
+    for _ in 0..500 {
+        let turn = quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3))
+            * quat_from_axis_angle(Vec3::Z, dice.range(-0.03, 0.03));
+        let at = Vec3::new(dice.range(-2.5, 2.5), 0.1, dice.range(-2.5, 2.5));
+        let mut pose = Pose::new(at, turn);
+        // Down until it lies a little deeper than things do.
+        for _ in 0..12 {
+            pose.at.y -= gap(&surface, &stick, &pose) - 0.6 * SURFACE_REST;
+        }
+        let all = touch(&surface, &stick, &pose);
+        for part in 0..3 {
+            let start = -half + part as f32 * half / 1.5;
+            let ends = [start, start + half / 1.5];
+            let lowest = |more: f32| {
+                let [a, b] = [ends[0] - more, ends[1] + more].map(|x| x.clamp(-half, half));
+                let (a, b) = (Vec3::X * a, Vec3::X * b);
+                gap(&surface, &Shape::Capsule(Capsule { a, b, radius }), &pose)
+            };
+            let own = lowest(0.0);
+            // What is lower just beyond is for the next part.
+            if own > SURFACE_REST || lowest(0.03) < own - 1e-4 {
+                continue;
+            }
+            looked += 1;
+            let holds = |p: &LocalPoint| {
+                let along = pose.point_in(p.at).x;
+                let here = along > ends[0] - 0.03 && along < ends[1] + 0.03;
+                here && p.gap < own - SURFACE_REST + 5e-4
+            };
+            wrong += usize::from(!all.iter().flat_map(|m| m.points()).any(holds));
+        }
+    }
+    assert!(looked > 500, "{looked}");
+    assert_eq!(wrong, 0, "of {looked}");
+}
+
+/// However it leans, what is lowest of a body is felt as low as it is, also where it has just come over an
+/// edge between two triangles and a point at that edge lies next to it. With another point in its place a
+/// body sinks in and is pushed out again at each edge.
+#[test]
+fn what_is_lowest_is_never_left_out() {
+    let mut dice = Dice::new(17);
+    let (vertices, triangles) = ground(14, &mut dice, |_, _| 0.0);
+    let shape = mesh(&vertices, &triangles);
+    let surface = Surface::of(&shape).unwrap();
+    let cylinder = Shape::Hull(Arc::new(Hull::cylinder(0.4, 0.3, 16).unwrap()));
+    let bodies = [cube(0.5, 0.5, 0.5), cube(0.9, 0.1, 0.3), cylinder];
+    let mut wrong = 0f32;
+    for step in 0..20_000 {
+        let body = &bodies[step % 3];
+        let lean = quat_from_axis_angle(dice.vec(1.0).normalize(), dice.range(0.0, 0.3));
+        let turn = lean * quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3));
+        let above = dice.range(-0.008, 0.012);
+        let (x, z) = (dice.range(-4.5, 4.5), dice.range(-4.5, 4.5));
+        let pose = Pose::new(Vec3::new(x, above - lowest(body, turn), z), turn);
+        let all = touch(&surface, body, &pose);
+        wrong = wrong.max((least(&all) - (above - SURFACE_REST)).abs());
+    }
+    assert!(wrong < 2e-4, "{wrong}");
+}
+
+/// A long thing that lies on the ground is held at each end that is close to it, also if something between
+/// them is closer: held in one place only it would tip into the ground.
+#[test]
+fn both_ends_of_a_capsule_are_held() {
+    let (half, radius) = (0.2, 0.05);
+    let body = capsule(Vec3::X * half, radius);
+    let mut dice = Dice::new(5);
+    let height = |x: usize, z: usize| {
+        let (x, z) = (x as f32, z as f32);
+        0.5 * (1.2566 * x).sin() * (0.6283 * z).sin()
+    };
+    let heights: Vec<f32> = (0..41 * 41).map(|i| height(i % 41, i / 41)).collect();
+    let grid = Shape::Height(Arc::new(
+        Height::new(&heights, 41, Vec3::new(40.0, 1.0, 40.0)).unwrap(),
+    ));
+    let surface = Surface::of(&grid).unwrap();
+    let end = ball(radius);
+    let (mut looked, mut missing) = (0, 0);
+    for _ in 0..16_000 {
+        let turn = quat_from_axis_angle(Vec3::Y, dice.range(0.0, 6.3))
+            * quat_from_axis_angle(Vec3::Z, dice.range(-0.7, 0.7));
+        let at = Vec3::new(dice.range(-15.0, 15.0), 0.0, dice.range(-15.0, 15.0));
+        // Down to where it touches.
+        let mut pose = Pose::new(at + Vec3::Y * 1.5, turn);
+        for _ in 0..60 {
+            let near = gap(&surface, &body, &pose);
+            pose.at.y -= if near > 1.0 { 0.05 } else { near + 0.002 };
+        }
+        let deep = gap(&surface, &body, &pose);
+        if !(-0.01..0.01).contains(&deep) {
+            continue;
+        }
+        let all = touch(&surface, &body, &pose);
+        for side in [-half, half] {
+            let middle = pose.point(Vec3::X * side);
+            let own = gap(&surface, &end, &Pose::new(middle, Quat::IDENTITY));
+            if own > 0.01 {
+                continue;
+            }
+            looked += 1;
+            let near =
+                |p: &LocalPoint| p.at.distance(middle) < radius + 0.02 && p.gap < own + 0.003;
+            missing += usize::from(!all.iter().flat_map(|m| m.points()).any(near));
+        }
+    }
+    // It was one in 500. What is left ends a few centimetres past an edge that it is held up to, and
+    // that end is still some millimetres above the ground.
+    assert!(missing * 5000 < looked, "{missing} of {looked}");
+}

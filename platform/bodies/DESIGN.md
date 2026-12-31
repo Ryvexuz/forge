@@ -127,6 +127,59 @@ Of `pairs` with six threads two thirds are the search through the trees. That an
 (`examples/stirred.rs`, six threads): 0.30 ms for a step and 272 bodies awake, instead of 4.13 ms and
 9,724. The untouched heap is asleep after 571 steps; without `rest_alone` it was not after 900.
 
+## Under the games
+
+`game-physics` runs on this engine since 30 December 2026. The same scenes of its interface (`scene_bench`
+of `destruction-kit`) on Rapier before and on engine `29affbeb`, in turns, at least 5 runs each, on
+the same laptop with other work going on. Milliseconds for a mean step: the best run, with the middle one in brackets,
+and ours as a part of Rapier's.
+
+| Scene | 6 threads: Rapier | ours | | 1 thread: Rapier | ours | | MB, 6 threads: Rapier | ours |
+|---|---|---|---|---|---|---|---|---|
+| Balls that roll | 0.29 (0.41) | 0.17 (0.18) | ×0.56 | 0.32 (0.33) | 0.11 (0.12) | ×0.34 | 10 | 7 |
+| Cars that drive | 0.40 (0.49) | 0.23 (0.35) | ×0.56 | 0.30 (0.31) | 0.22 (0.23) | ×0.74 | 34 | 29 |
+| Characters that walk | 0.75 (0.98) | 0.40 (0.50) | ×0.53 | 1.95 (2.04) | 0.59 (0.60) | ×0.30 | 5 | 4 |
+| 64 ragdolls fall on a heap | 1.13 (1.85) | 0.80 (0.97) | ×0.71 | 1.48 (1.57) | 1.41 (1.45) | ×0.95 | 12 | 8 |
+| and lie there | 1.00 (1.45) | 0.68 (0.93) | ×0.67 | 1.39 (1.47) | 1.38 (1.40) | ×0.99 |  |  |
+| One wall falls | 0.88 (1.38) | 0.43 (0.64) | ×0.48 | 1.39 (1.54) | 0.83 (0.88) | ×0.60 | 19 | 13 |
+| Five walls fall | 8.65 (9.48) | 3.27 (3.40) | ×0.38 | 27.0 (35.2) | 9.87 (11.9) | ×0.37 | 83 | 67 |
+| after another blow | 8.08 (9.15) | 1.20 (1.28) | ×0.15 | 26.8 (38.7) | 3.02 (3.77) | ×0.11 |  |  |
+| at rest | 0.13 (0.18) | 0.020 (0.022) | ×0.15 | 0.12 (0.20) | 0.021 (0.025) | ×0.17 |  |  |
+| Ten walls fall | 30.6 (34.2) | 7.68 (8.24) | ×0.25 | 67.4 (105.5) | 20.3 (25.5) | ×0.30 | 160 | 132 |
+| after another blow | 27.5 (35.6) | 2.33 (2.71) | ×0.08 | 70.2 (109.6) | 5.45 (6.74) | ×0.08 |  |  |
+| at rest | 0.43 (0.48) | 0.054 (0.065) | ×0.13 | 0.29 (0.75) | 0.029 (0.043) | ×0.10 |  |  |
+
+With one thread a heap of ragdolls costs as much as before: it hardly ever comes to rest, in neither
+engine. All else is faster, most of all what has come to rest and heaps of shards that are hit again.
+
+**What players feel.** The same on both engines, to the third digit: slopes, platforms, a turntable, jumps,
+bounces, sliding, how fast a car gets to 20 m/s (5.28 s), how it jumps. The rest, with the truth where there is one:
+
+| Measured | Rapier | ours | Nearer to the truth |
+|---|---|---|---|
+| Walks up stairs at 3 m/s for 4.5 m | stuck after 0.56 m | 4.5 m | ours |
+| Pressed by others, of 112: sink into the floor | 44 | 0 | ours |
+| A figure falls down stairs, 24 times: joints open by | 51 mm | 12 mm | ours |
+| where it ends (3.0 to 3.6 m in steps of 1/960 s) | 4.35 m | 3.41 m | ours |
+| asleep after | 8.7 s | 4.0 s | |
+| Limbs as thin as a finger strike the ground: energy won | up to 960 J | up to 36 J | ours |
+| A car brakes from 30 m/s (41.7 m at best) | 53.3 m | 53.3 m | |
+| Bend at 18 m/s: radius, drift | 30.1 m, 7.0° | 30.7 m, 7.6° | not known |
+| Bend at 25 m/s: radius, drift | 65.0 m, 5.2° | 66.0 m, 5.8° | not known |
+| Pushes a crate of 200 kg, of 1,000 kg for 2 s | 2.63, 2.40 m | 2.59, 2.13 m | not known |
+| Throws a crate: ends at (11.1 in steps of 1/960 s) | 10.76 ± 0.13 m | 10.98 ± 0.15 m | both |
+
+**Shards that fit exactly.** A blast in a wall, eight times, engine `49773c6e`: how much of it still lies in the way. Finer steps
+leave more in ours and in Box3D, so shards that jam by friction are right. Rapier lets go of
+them, and what players could walk through after one blast may need a second one.
+
+| | Rapier | ours | Box3D |
+|---|---|---|---|
+| Shards by the wall, mean | 2.1 | 4.8 | 5.8 |
+| their mass in kg | 148 | 399 | 429 |
+| Shards in steps 4 times, 16 times as fine | 4.6, 6.5 | 9.5, 13.5 | 13, 16 |
+| Speed out of the wall that a step leaves | 0.83 | 0.62 | 0.60 |
+
 ## Rules of the whole crate
 
 - The same bits for any number of threads and on any processor. Nothing depends on which thread was
@@ -193,8 +246,11 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 - Every triangle finds its own way to push. `surface/seams.rs` then asks the triangles around it
   whether a body can come from there at all: an edge inside a flat floor says nothing, the edge of a
   step does. Where one may not, the front of the triangle speaks or a neighbour does.
-- What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept, those that
-  are deepest and farthest apart.
+- What touches in one plane becomes one manifold, and at most `MOST_MANIFOLDS` are kept: first those that
+  it lies on, then the deepest and those farthest apart. The lowest point of a plane is always among those
+  that stay, or a body sinks in at each edge between triangles.
+- A capsule that is nearest at an edge is held at its ends as well. Held at the edge alone it tips over
+  until an end is in the ground.
 - `SurfaceContact` knows the triangles in a box a bit larger than the shape and longer to where it is
   going. As long as the shape stays inside, nothing is looked up again. The box in which triangles are
   looked up has to be larger still by `SPECULATIVE`, or a body sinks in before anyone tells.
@@ -203,6 +259,9 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   and with that also which way each triangle looks and what is beside it. `seams.rs` is the same for both.
   A test compares it with a mesh of the same triangles. Whatever is over more cells takes the way of
   meshes.
+- A ray over heights walks along the lines of the grid, first over blocks of 16 by 16 cells whose lowest
+  and highest point is known. Close to a corner or along a line rounding decides which cell it is in, so
+  there all of them are looked at.
 - `hidden.rs` does between bodies what the seams do inside a mesh, for tiles laid side by side. It only
   hides from what slides along them, never from what comes down on them.
 - `sweep` lets a body with joints sink in a little, since stopping it would tear at them. A free one is
@@ -213,27 +272,37 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
 
 How long it takes, on one thread of a Ryzen 7 7445HS, against Box3D and Parry 0.31 by turns on
 30 December 2026 (`examples/surface_bench.rs`, `tools/surface_bench.c`; best of several runs, cells of
-half a metre):
+half a metre; the first two rows on a processor that was slowed down by other work, for all alike):
 
 | | ours | Box3D | Parry |
 |---|---|---|---|
-| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 8.9, 12.3, 5.3, 1.6 | 11.1, 14.3, 6.5, 1.9 | |
-| The same over a mesh (ms) | 11.5, 14.8, 8.8, 3.1 | 14.9, 16.5, 7.9, 3.4 | |
+| Step of 2000 that slide over heights: box, cylinder, capsule, ball (ms) | 12.7, 16.4, 8.0, 2.0 | 14.2, 17.1, 8.8, 2.4 | |
+| The same over a mesh (ms) | 15.2, 18.3, 11.1, 3.0 | 16.9, 19.6, 10.6, 4.6 | |
 | One contact with heights, again: box, cylinder, capsule, ball (µs) | 4.6, 6.4, 2.0, 0.67 | | 9.6, 27.3, 7.0, 2.3 |
 | One contact with a mesh, again (µs) | 5.9, 7.5, 2.7, 1.3 | | 9.3, 28.8, 7.0, 2.0 |
 | Triangles of heights in a box of 1 m, of 4 m (ns) | 55, 284 | 103, 733 | 42, 159 |
 | Triangles of a mesh in a box of 1 m, of 4 m (µs) | 0.48, 2.8 | 0.86, 4.8 | 1.3, 4.1 |
-| Ray onto heights, onto a mesh (ns) | 156, 315 | 112, 424 | 123, 611 |
+| Ray onto heights, onto a mesh (ns) | 108, 315 | 111, 424 | 122, 611 |
 
 ## Looking for things
 
 `Broad` has one tree for what stands and one for what moves. A ray has to wait for memory more than it
 has to calculate, so for what stands there is a second tree, only for rays (`eights.rs`): eight boxes in
-a node, each side in one byte, all of them compared at once, and the nearest child first. It is made in
-the step after somebody has asked for enough rays to pay for it (8 to 30 ms for 100,000 bodies), and then
-follows whatever is added or taken away. Many rays at once (`Space::rays`) go through it 32 together, and
-while one waits for memory the next one goes on. Both ways find the same, which a test compares with
-asking every body.
+a node, each side in one byte, all of them compared at once, and the nearest child first. It is made once
+somebody has asked for enough rays to pay for it. No step waits for that: a few thousand leaves are
+copied in each, a free thread builds beside the game, and then the tree catches up with what came, went
+and moved meanwhile, 64 of them in a step. For 100,000 bodies that is about 50 steps, and the longest of
+them takes 0.36 ms. Until then rays go through the old tree, and which one it is changes no bit of an
+answer: of two that are hit at the same distance the lower number is given. A saved world takes the
+new tree along, or begins it again if it was not ready. Many rays at once (`Space::rays`) go through the new tree 32 together, and while one
+waits for memory the next one goes on. A test compares both ways with asking every body.
+
+New pairs are looked for by holding branches against each other, as in Box3D. A third of these boxes
+meet, and no processor guesses which: each time it is wrong it could have looked at five more. So the
+search has no branch that depends on it. It writes down every pair of nodes in each list it may belong to
+and moves on in a list only if it does (`List` in `broad.rs`). All of a thread's starts lie on one stack
+instead of one after the other, which has the same reason. The order in which pairs are found does not
+matter, as they are sorted in the end.
 
 The wide kernels must have no calls in them: a closure is not compiled for AVX2 with the function around
 it, and every call then moves all registers to memory and back. So they are plain loops and functions
@@ -250,10 +319,10 @@ clock of this computer jumps between two speeds, which changes all of them alike
 | Many rays, each, 1 thread (µs) | 0.60, 0.60 | | |
 | Many rays, each, 6 threads (µs) | 0.13, 0.13 | | |
 | Ray onto a mesh (µs) | 0.57, 0.68 | 0.78, 0.80 | 1.36, 1.38 |
-| New pairs of 10,000 that move, 1 thread (ms) | 0.95, 1.25 | 0.82, 1.19 | |
-| New pairs, 6 threads (ms) | 0.37, 0.51 | 0.21, 0.28 | |
-| Trees after that, on one thread beside the contacts (ms) | 0.49, 0.51 | 0.55, 0.59 | |
-| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.56, 1.80 | 1.36, 1.61 | 3.80, 4.71 |
+| New pairs of 10,000 that move, 1 thread (ms) | 0.68, 0.91 | 0.75, 1.00 | |
+| New pairs, 6 threads that are at work already (ms) | 0.19, 0.25 | 0.20, 0.26 | |
+| Trees after that, on one thread beside the contacts (ms) | 0.47, 0.50 | 0.55, 0.59 | |
+| Boxes, pairs and trees one after the other, 1 thread (ms) | 1.29, 1.57 | 1.51, 1.88 | 3.80, 4.71 |
 | Distance of two shapes, again (ns) | 83, 84 | 101, 101 | 340, 340 |
 | Distance, never asked before (ns) | 156, 157 | 159, 159 | |
 | Two boxes, again and new (ns) | 93, 93 and 191, 193 | 135, 136 and 243, 247 | 256, 261 |
@@ -288,6 +357,13 @@ they roll. The solver keeps normals and levers for a whole step; with old ones a
 energy, with later ones it loses some and comes to rest. On straight ways neither is so. On a surface a
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
 the slopes under it look.
+
+A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
+that fill it, by planes through its middle, for one body: its outside stays exact. A heap of such
+stones costs far more than one of single hulls: nearly every piece has several of the other stone near
+it. 100 stones of 1,000 corners in 64 pieces each take 14 ms a step, and 0.14 ms as one hull each, which
+then lie up to 25 mm in each other. Give the mass of the whole to one collider and
+`Weight::Density(0.0)` to the others.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 

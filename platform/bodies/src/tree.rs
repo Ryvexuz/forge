@@ -5,10 +5,12 @@
 //! searched for new pairs and built again. Unlike there, a branch knows how many leaves it has, so that
 //! several threads can build at once: each knows where in memory its part goes.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::NONE;
 use crate::math::{Aabb, Vec3};
+use crate::shared::fetch_whole;
 use crate::simd::Four;
 
 const LEAF: u32 = 1 << 31;
@@ -376,6 +378,53 @@ impl Tree {
 
     pub fn area_of(&self, leaf: u32) -> Aabb {
         self.nodes[self.place(leaf)].area()
+    }
+
+    /// A tree of these boxes, each with what it stands for. The first is leaf 0, and so on.
+    pub(crate) fn of(leaves: &[(u32, Aabb)]) -> Self {
+        let mut tree = Self {
+            count: leaves.len(),
+            ..Self::default()
+        };
+        if leaves.is_empty() {
+            return tree;
+        }
+        let places = (0..leaves.len()).map(|_| AtomicU32::new(NONE));
+        tree.places = Places(places.collect());
+        let nodes = leaves.iter().enumerate();
+        let nodes = nodes.map(|(i, &(item, area))| Node::leaf(area, i as u32, item, false));
+        let next = Next {
+            all: true,
+            count: tree.count,
+            nodes: &[],
+            places: &tree.places,
+            spare: &mut tree.spare,
+            parents: &mut tree.parents,
+            kept: &mut tree.kept,
+            middles: &mut tree.middles,
+        };
+        next.join(nodes);
+        tree.take_over();
+        tree
+    }
+
+    /// One more than the largest number of a leaf that there may be.
+    pub(crate) fn most_leaves(&self) -> u32 {
+        self.places.0.len() as u32
+    }
+
+    /// The box of each leaf with a number in there, and what it stands for.
+    pub(crate) fn leaves(&self, numbers: Range<u32>) -> impl Iterator<Item = (u32, Aabb)> {
+        /// They lie scattered in memory. Far enough ahead for that to answer.
+        const AHEAD: u32 = 16;
+        let there = |leaf: u32| {
+            let place = self.places.0.get(leaf as usize)?;
+            self.nodes.get(place.load(Ordering::Relaxed) as usize)
+        };
+        numbers.filter_map(move |leaf| {
+            there(leaf + AHEAD).into_iter().for_each(fetch_whole);
+            there(leaf).map(|node| (node.item(), node.area()))
+        })
     }
 
     /// Adds a box that stands for `item` and gives the number of its leaf.
@@ -811,18 +860,27 @@ pub(crate) struct Next<'a> {
 
 impl Next<'_> {
     pub fn build(self) {
-        self.kept.clear();
-        self.middles.clear();
+        let (nodes, all) = (self.nodes, self.all);
         let mut left = Stack::new(0);
         left.push(0);
-        while let Some(at) = left.pop() {
-            let mut node = self.nodes[at as usize];
-            if !node.is_leaf() && (self.all || node.moved()) {
+        self.join(std::iter::from_fn(|| {
+            loop {
+                let mut node = nodes[left.pop()? as usize];
+                if node.is_leaf() || !all && !node.moved() {
+                    node.forget();
+                    return Some(node);
+                }
                 left.push(node.index() + 1);
                 left.push(node.index());
-                continue;
             }
-            node.forget();
+        }));
+    }
+
+    /// Makes one tree of all these, which stay as they are.
+    fn join(self, kept: impl Iterator<Item = Node>) {
+        self.kept.clear();
+        self.middles.clear();
+        for node in kept {
             self.middles.push(Middle {
                 at: (node.low + node.high).vec(),
                 kept: self.kept.len() as u32,

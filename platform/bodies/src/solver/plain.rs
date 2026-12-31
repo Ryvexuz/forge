@@ -291,8 +291,18 @@ impl Plain {
                 for t in &mut self.touches[pair.first..pair.first + pair.count] {
                     both.warm(pair, t, -1.0);
                 }
-                let weights = pair.states.map(|s| weights.get(s as usize));
-                pair.inertias = weights.map(|w| w.map_or(Sym::default(), |w| w.inverse_inertia));
+                let states_ab = [a, b];
+                pair.inertias = std::array::from_fn(|side| {
+                    let inv = weights
+                        .get(pair.states[side] as usize)
+                        .map_or(Sym::default(), |w| w.inverse_inertia);
+                    let f = states_ab[side].flags;
+                    if f & flag::TURNS != 0 && f & (flag::AFRESH | 0b11_1000) == 0 {
+                        Sym::of(&crate::math::outside(states_ab[side].turn(), &inv.whole()))
+                    } else {
+                        inv
+                    }
+                });
                 pair.rolling_mass = if pair.rolling > 0.0 {
                     pair.inertias[0].plus(&pair.inertias[1]).inverse()
                 } else {
@@ -645,6 +655,7 @@ fn halfway(pair: &Pair, both: &Both, normal: Vec3, arms: [Vec3; 2]) -> Vec3 {
     for (i, state) in [&both.a, &both.b].into_iter().enumerate() {
         if let Some(axle) = pair.axles[i]
             && pair.masses[1 - i] == 0.0
+            && state.flags & flag::JOINTED == 0
         {
             let there = axle + state.spin.cross(axle) * (0.5 * pair.dt);
             let there = there * one_over(there.length());

@@ -1,10 +1,10 @@
 //! Bodies that hang on joints.
 
 use crate::common::*;
-use bodies::body::BodyId;
+use bodies::body::{BodyId, flag};
 use bodies::events::Event;
 use bodies::joint::{Ball, JointKind};
-use bodies::world::{NewJoint, World};
+use bodies::world::{NewBody, NewJoint, World};
 
 /// A chain that hangs from the world.
 fn chain(world: &mut World, links: usize, break_force: f32) -> Vec<BodyId> {
@@ -99,4 +99,51 @@ fn a_joint_breaks_and_says_so() {
     assert!(broke, "36 kg swing on 100 N");
     assert_eq!(world.joints_of(links[0]).count(), 0);
     world.check();
+}
+
+/// A chain of 2,000 links falls flat on the ground, so that all of them are stopped at once. No joint
+/// opens by that, and none sinks in.
+#[test]
+fn a_very_long_chain_is_stopped_as_one() {
+    let links = 2000;
+    let mut world = world();
+    let half = 0.5 * links as f32;
+    let floor = add(
+        &mut world,
+        &NewBody::default(),
+        cube(v(half + 9.0, 0.5, 9.0)),
+    )
+    .0;
+    let mut all: Vec<BodyId> = Vec::new();
+    for i in 0..links {
+        let link = NewBody {
+            velocity: v(0.0, -25.0, 0.0),
+            ..dynamic(at(0.5 + i as f32 - half, 1.0, 0.0))
+        };
+        let link = add(&mut world, &link, cube(v(0.45, 0.05, 0.05))).0;
+        if let Some(&above) = all.last() {
+            let frames = [at(0.5, 0.0, 0.0), at(-0.5, 0.0, 0.0)];
+            let kind = JointKind::Ball(Ball::default());
+            world
+                .add_joint(&NewJoint::new(Some(above), link, frames, kind))
+                .unwrap();
+        }
+        all.push(link);
+    }
+    let mut stopped = 0;
+    for _ in 0..30 {
+        steps(&mut world, 1);
+        let flags = |id: &&BodyId| world.body(**id).unwrap().flags & flag::STOPPED != 0;
+        stopped = stopped.max(all.iter().filter(flags).count());
+        for pair in all.windows(2) {
+            let [a, b] = [0, 1].map(|i| world.body(pair[i]).unwrap().pose);
+            let gap = a
+                .point(v(0.5, 0.0, 0.0))
+                .distance(b.point(v(-0.5, 0.0, 0.0)));
+            assert!(gap < 0.03, "a joint is {gap} open");
+            assert!(a.at.y > 0.5, "a link is in the ground: {:?}", a.at);
+        }
+    }
+    assert!(world.contacts_of(floor).count() >= links);
+    assert!(stopped > links / 2, "only {stopped} were stopped");
 }

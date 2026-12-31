@@ -4,12 +4,15 @@ use std::sync::Arc;
 
 use crate::common::*;
 use bodies::body::{BodyId, Kind, flag};
+use bodies::cast::Cast;
 use bodies::collider::Filter;
 use bodies::events::Event;
 use bodies::hull::Hull;
 use bodies::math::{Pose, Vec3, quat_from_axis_angle};
+use bodies::query::Ray;
 use bodies::shape::Shape;
 use bodies::world::{Config, Error, NewBody, NewCollider, Weight, World};
+use threads::Pool;
 
 fn asleep(world: &World, body: BodyId) -> bool {
     !world.body(body).expect("it is there").is_awake()
@@ -499,6 +502,81 @@ fn what_is_fast_does_not_go_through_a_wall() {
     );
 }
 
+/// The same world with and without it, since a game may want both.
+#[test]
+fn whether_what_is_fast_is_stopped_can_be_changed() {
+    let mut world = world();
+    thin_wall(&mut world, Kind::Static);
+    for sweep in [false, true, false] {
+        world.set_sweep(sweep);
+        let farthest = thrown(&mut world, ball(0.05), false).0;
+        assert_eq!(farthest < 0.0, sweep, "{sweep}: got to {farthest}");
+    }
+}
+
+#[test]
+fn a_world_says_how_fast_things_may_be() {
+    let far = |most_speed, speed| {
+        let config = Config {
+            most_speed,
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        };
+        let mut world = World::new(config).expect("a world");
+        let start = NewBody {
+            velocity: v(speed, 0.0, 0.0),
+            ..dynamic(at(0.0, 0.0, 0.0))
+        };
+        // Alone, and as one of more than eight, which are moved together.
+        let (id, _) = add(&mut world, &start, ball(0.05));
+        for i in 1..12 {
+            let start = NewBody {
+                pose: at(0.0, 0.0, 3.0 * i as f32),
+                ..start.clone()
+            };
+            add(&mut world, &start, ball(0.05));
+        }
+        steps(&mut world, 60);
+        let all: Vec<f32> = (world.awake())
+            .map(|id| world.body(id).expect("a body").pose.at.x)
+            .collect();
+        assert_eq!(all.len(), 12);
+        let first = world.body(id).expect("a body").pose.at.x;
+        assert!(all.iter().all(|x| *x == first), "{all:?}");
+        first
+    };
+    for (most, speed, want) in [
+        (Config::default().most_speed, 3000.0, 400.0),
+        (10_000.0, 3000.0, 3000.0),
+        (10_000.0, 20_000.0, 10_000.0),
+        (5.0, 9.0, 5.0),
+    ] {
+        let went = far(most, speed);
+        assert!((went - want).abs() < 1e-3 * want, "{most}, {speed}: {went}");
+    }
+    // At three kilometres in a second a wall of a few centimetres still stops it.
+    let config = Config {
+        most_speed: 10_000.0,
+        ..Config::default()
+    };
+    let mut world = World::new(config).expect("a world");
+    thin_wall(&mut world, Kind::Static);
+    let mut fast = dynamic(at(-3.0, 2.0, 0.0));
+    fast.velocity = v(3000.0, 0.0, 0.0);
+    let (id, _) = add(&mut world, &fast, ball(0.05));
+    for _ in 0..20 {
+        steps(&mut world, 1);
+        assert!(world.body(id).expect("a body").pose.at.x < 0.0);
+    }
+    for wrong in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+        let config = Config {
+            most_speed: wrong,
+            ..Config::default()
+        };
+        assert!(World::new(config).is_err(), "{wrong}");
+    }
+}
+
 #[test]
 fn a_bullet_does_not_go_through_what_moves() {
     let hit = |bullet| {
@@ -562,4 +640,85 @@ fn what_gets_another_shape_rests_on_that() {
     steps(&mut world, 60);
     assert!((height(&world, body) - 0.5).abs() < 0.006);
     world.check();
+}
+
+/// A second tree for rays is made while the game goes on, when it is ready is up to the threads, and
+/// meanwhile things come, go and move. Whoever asks notices nothing of that: a world that was never asked
+/// before, one that is asked all the time, and a copy of that one taken on the way give the same answers.
+#[test]
+fn rays_and_casts_find_the_same_whichever_tree_they_go_through() {
+    let mut dice = Dice(77);
+    let mut asked = world();
+    let shapes = [cube(v(0.6, 0.4, 0.5)), ball(0.5), capsule(0.4, 0.3)];
+    let mut stand = Vec::new();
+    let place = |dice: &mut Dice| v(dice.side(), dice.side(), dice.side()) * 20.0;
+    for i in 0..3000 {
+        let at = Pose::new(place(&mut dice), dice.turn());
+        let new = NewBody {
+            pose: at,
+            ..NewBody::default()
+        };
+        // Some stand twice in the same place, and then the first one is found.
+        for _ in 0..1 + usize::from(i % 5 == 0) {
+            stand.push(add(&mut asked, &new, shapes[i % 3].clone()).0);
+        }
+    }
+    let mut quiet = asked.clone();
+    let mut copy = None;
+    let mover = capsule(0.3, 0.2);
+    let (mut slow, mut quick) = (0, 0);
+    let mut step = 0;
+    // Until the second tree has been there for a while.
+    while quick < 20 {
+        step += 1;
+        assert!(step < 100_000, "it is never ready");
+        let mut worlds: Vec<&mut World> = vec![&mut asked, &mut quiet];
+        worlds.extend(&mut copy);
+        let (gone, new) = (dice.below(stand.len()), place(&mut dice));
+        let moved = dice.below(stand.len() - 1);
+        let gone = stand.swap_remove(gone);
+        let new = NewBody {
+            pose: Pose::new(new, dice.turn()),
+            ..NewBody::default()
+        };
+        let to = Pose::new(place(&mut dice), dice.turn());
+        let mut ids = Vec::new();
+        for world in &mut worlds {
+            world.remove_body(gone).unwrap();
+            ids.push(add(world, &new, shapes[step % 3].clone()).0);
+            world.set_pose(stand[moved], to).unwrap();
+            world.step(DT).unwrap();
+        }
+        assert!(ids.iter().all(|id| *id == ids[0]));
+        stand.push(ids[0]);
+        if asked.space().broad.is_quick_for_rays() {
+            quick += 1;
+        } else {
+            slow += 1;
+        }
+        // Once a copy was asked, it is no longer one that never was.
+        let never = quiet.clone();
+        let mut rays = Vec::new();
+        for _ in 0..40 {
+            let (from, way) = (place(&mut dice) * 1.5, dice.way());
+            let ray = |world: &World| world.space().ray(from, way, 60.0, |_, _| true);
+            let start = Pose::new(from, dice.turn());
+            let cast = Cast::new(way, 60.0);
+            let cast = |world: &World| world.space().cast(&mover, &start, &cast, |_, _| true);
+            let expected = (ray(&never), cast(&never));
+            assert_eq!((ray(&asked), cast(&asked)), expected, "step {step}");
+            if let Some(copy) = &copy {
+                assert_eq!((ray(copy), cast(copy)), expected, "step {step}, the copy");
+            }
+            rays.push((Ray::new(from, way, 60.0), expected.0));
+        }
+        let mut many: Vec<Ray> = rays.iter().map(|one| one.0).collect();
+        (asked.space()).rays(&Pool::one(), &mut many, |_, _| true);
+        assert!(many.iter().zip(&rays).all(|(ray, one)| ray.found == one.1));
+        assert!(!never.space().broad.is_quick_for_rays());
+        if step == 2 {
+            copy = Some(asked.clone());
+        }
+    }
+    assert!(slow >= 2, "it was there at once");
 }

@@ -10,24 +10,29 @@ use crate::eights::Eights;
 use crate::known::{Known, key};
 use crate::math::Aabb;
 use crate::team::Team;
-use crate::tree::{Line, Next, Node, Stack, Tree};
+use crate::tree::{Line, Next, Node, Tree};
+use std::collections::VecDeque;
 
-/// Places where two branches are to be held against each other: which trees, and which nodes.
-#[derive(Debug, Clone, Copy)]
-struct Start {
-    trees: [u8; 2],
-    nodes: [u32; 2],
-}
-
-/// Some of the starts, for one thread, and what it finds.
-#[derive(Debug, Clone, Default)]
+/// What one thread does at once, and what it finds: of two trees, or of one with itself, two nodes to
+/// hold against each other, or many that lie next to each other.
+#[derive(Debug, Default)]
 struct Share {
-    from: usize,
-    to: usize,
-    found: Vec<u64>,
+    trees: [usize; 2],
+    /// The first two. The next are two further on in both trees, and so on, `count` times.
+    nodes: [u32; 2],
+    count: u32,
+    left: Left,
+    found: List<u64>,
 }
 
-/// So many starts within one tree go to a thread at once: most are leaves next to each other…
+/// Nothing in it is needed after a search, so a saved world does not take it along.
+impl Clone for Share {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+/// So many pairs of nodes within one tree go to a thread at once: most are leaves next to each other…
 const GRAIN: usize = 64;
 /// …while the roots of two trees are divided until there are about so many, and each of those can be a
 /// lot of work.
@@ -51,8 +56,11 @@ pub struct Broad {
     trees: [Tree; 3],
     /// What stands once more, for lines, where that pays.
     eights: Eights,
-    starts: Vec<Start>,
+    /// Where two trees are to be held against each other.
+    starts: VecDeque<[u32; 2]>,
+    /// The first `used` have something to do. The rest keeps its memory.
     shares: Vec<Share>,
+    used: usize,
     keys: Vec<u64>,
     pairs: Vec<(u32, u32)>,
     known: Known,
@@ -103,9 +111,7 @@ impl Broad {
         let (tree, leaf) = split(leaf);
         if tree == STANDS {
             // This tree is not built again, so the leaf has to find its place now.
-            let item = self.trees[tree].item(leaf);
-            self.eights.remove(item);
-            self.eights.insert(item, &area);
+            self.eights.insert(self.trees[tree].item(leaf), &area);
             self.trees[tree].replace(leaf, area, true);
         } else {
             self.trees[tree].enlarge(leaf, area);
@@ -183,9 +189,19 @@ impl Broad {
         None
     }
 
+    /// Whether lines have a tree of their own through what stands. Only their speed tells the difference.
+    pub fn is_quick_for_rays(&self) -> bool {
+        self.eights.is_there()
+    }
+
     /// From now on [`Broad::pairs`] leaves out these two, until [`Broad::untie`].
     pub fn tie(&mut self, [a, b]: [u32; 2]) {
         self.known.add(key(a, b));
+    }
+
+    /// Makes room for so many to be tied in all.
+    pub fn make_room(&mut self, all: usize) {
+        self.known.make_room(all.saturating_sub(self.known.len()));
     }
 
     pub fn untie(&mut self, [a, b]: [u32; 2]) {
@@ -214,30 +230,27 @@ impl Broad {
         let Self {
             trees,
             eights,
-            starts,
             shares,
+            used,
             keys,
             pairs,
             known,
+            ..
         } = self;
-        team.change(shares, 1, |share| {
-            share.found.clear();
-            for start in &starts[share.from..share.to] {
-                let [a, b] = start.trees.map(|tree| trees[usize::from(tree)].nodes());
-                hold(a, b, start.nodes, &mut share.found);
-            }
+        team.change(&mut shares[..*used], 1, |share| {
+            search(trees, share);
             sift(&mut share.found, known, &keep);
         });
         keys.clear();
-        for share in &*shares {
-            keys.extend_from_slice(&share.found);
+        for share in &shares[..*used] {
+            keys.extend_from_slice(share.found.all());
         }
         keys.sort_unstable();
         pairs.clear();
         pairs.extend(keys.iter().map(|&key| both(key)));
 
         trees[STANDS].forget_moves();
-        eights.think(&trees[STANDS], team);
+        eights.think(&trees[STANDS]);
         pairs
     }
 
@@ -269,32 +282,30 @@ impl Broad {
 
     /// Finds out where to begin and who does what.
     fn begin(&mut self) {
-        self.starts.clear();
+        self.used = 0;
         for trees in [[PUSHED, STANDS], [PUSHED, ITSELF], [ITSELF, STANDS]] {
             self.divide(trees);
         }
-        let large = self.starts.len();
         for tree in [PUSHED, ITSELF] {
             let nodes = self.trees[tree].nodes();
-            for pair in (2..nodes.len()).step_by(2) {
-                if nodes[pair].moved() || nodes[pair + 1].moved() {
-                    self.starts.push(Start {
-                        trees: [tree as u8; 2],
-                        nodes: [pair as u32, pair as u32 + 1],
-                    });
-                }
+            if nodes.first().is_none_or(|root| !root.moved()) {
+                continue;
+            }
+            let all = nodes.len();
+            for first in (2..all).step_by(2 * GRAIN) {
+                let count = ((all - first) / 2).min(GRAIN);
+                self.share([tree; 2], [first as u32, first as u32 + 1], count as u32);
             }
         }
-        let count = large + (self.starts.len() - large).div_ceil(GRAIN);
-        // Shares that are not needed stay, empty, with the memory they have.
-        if self.shares.len() < count {
-            self.shares.resize_with(count, Share::default);
+    }
+
+    fn share(&mut self, trees: [usize; 2], nodes: [u32; 2], count: u32) {
+        if self.used == self.shares.len() {
+            self.shares.push(Share::default());
         }
-        for (i, share) in self.shares.iter_mut().enumerate() {
-            let from =
-                |i: usize| (i.min(large) + i.saturating_sub(large) * GRAIN).min(self.starts.len());
-            (share.from, share.to) = (from(i), from(i + 1));
-        }
+        let share = &mut self.shares[self.used];
+        (share.trees, share.nodes, share.count) = (trees, nodes, count);
+        self.used += 1;
     }
 
     /// Goes down from the roots of two trees until there is work for everybody.
@@ -303,34 +314,35 @@ impl Broad {
         if a.is_empty() || b.is_empty() {
             return;
         }
-        let first = self.starts.len();
-        let add = |starts: &mut Vec<Start>, x: u32, y: u32| {
+        let starts = &mut self.starts;
+        let add = |starts: &mut VecDeque<_>, x: u32, y: u32| {
             if meet(&a[x as usize], &b[y as usize]) {
-                starts.push(Start {
-                    trees: trees.map(|tree| tree as u8),
-                    nodes: [x, y],
-                });
+                starts.push_back([x, y]);
             }
         };
-        add(&mut self.starts, 0, 0);
+        add(starts, 0, 0);
         // How many were looked at since the last one that had parts.
         let mut whole = 0;
-        while (whole + 1..DIVIDED).contains(&(self.starts.len() - first)) {
+        while (whole + 1..DIVIDED).contains(&starts.len()) {
             // The one that waits longest is the largest.
-            let start = self.starts.remove(first);
-            let [x, y] = start.nodes;
+            let Some([x, y]) = starts.pop_front() else {
+                break;
+            };
             let (one, two) = (&a[x as usize], &b[y as usize]);
             if one.is_leaf() || two.is_leaf() {
-                self.starts.push(start);
+                starts.push_back([x, y]);
                 whole += 1;
                 continue;
             }
             whole = 0;
             for i in 0..2 {
                 for j in 0..2 {
-                    add(&mut self.starts, one.index() + i, two.index() + j);
+                    add(starts, one.index() + i, two.index() + j);
                 }
             }
+        }
+        while let Some(nodes) = self.starts.pop_front() {
+            self.share(trees, nodes, 1);
         }
     }
 }
@@ -340,22 +352,23 @@ fn both(key: u64) -> (u32, u32) {
 }
 
 /// Leaves those that are not known and that `keep` wants.
-fn sift(found: &mut Vec<u64>, known: &Known, keep: impl Fn(u32, u32) -> bool) {
+fn sift(found: &mut List<u64>, known: &Known, keep: impl Fn(u32, u32) -> bool) {
     /// Far enough ahead for the memory to answer.
     const AHEAD: usize = 12;
     let mut kept = 0;
-    for i in 0..found.len() {
-        if let Some(&later) = found.get(i + AHEAD) {
+    let all = found.all_mut();
+    for i in 0..all.len() {
+        if let Some(&later) = all.get(i + AHEAD) {
             known.soon(later);
         }
-        let key = found[i];
+        let key = all[i];
         let (a, b) = both(key);
         if !known.has(key) && keep(a, b) {
-            found[kept] = key;
+            all[kept] = key;
             kept += 1;
         }
     }
-    found.truncate(kept);
+    found.count = kept;
 }
 
 /// Whether a pair may be found in there.
@@ -364,52 +377,117 @@ fn meet(a: &Node, b: &Node) -> bool {
     (a.moved() | b.moved()) & a.sides().overlap(&b.sides())
 }
 
+/// A list that is written to whether there is something to add or not. A third of all boxes that are
+/// held against each other meet, and no processor guesses which: to go wrong takes it as long as five
+/// tests.
+#[derive(Debug, Clone, Default)]
+struct List<T> {
+    places: Vec<T>,
+    count: usize,
+}
+
+impl<T: Copy + Default> List<T> {
+    /// Makes sure that so many can be added.
+    #[inline(always)]
+    fn room(&mut self, more: usize) {
+        if self.places.len() < self.count + more {
+            self.grow(more);
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, more: usize) {
+        let places = (self.places.len() * 2).max(self.count + more).max(64);
+        self.places.resize(places, T::default());
+    }
+
+    /// Adds it if `really`. There has to be room for it even if not.
+    #[inline(always)]
+    fn add(&mut self, item: T, really: bool) {
+        self.places[self.count] = item;
+        self.count += usize::from(really);
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<T> {
+        self.count = self.count.checked_sub(1)?;
+        Some(self.places[self.count])
+    }
+
+    fn all(&self) -> &[T] {
+        &self.places[..self.count]
+    }
+
+    fn all_mut(&mut self) -> &mut [T] {
+        &mut self.places[..self.count]
+    }
+}
+
+/// What is left to look at. Empty before and after each search.
+#[derive(Debug, Clone, Default)]
+struct Left {
+    /// Where the two children of one and the two of the other are.
+    pairs: List<[u32; 2]>,
+    /// Where a leaf is, twice that and one more if it is in the second tree, and where two that it is to
+    /// be held against are in the other.
+    below: List<[u32; 2]>,
+}
+
 /// Finds all pairs of a leaf below one node and a leaf below the other. As every pair of leaves has one
 /// node above both where they part, none is found twice.
-fn hold(a: &[Node], b: &[Node], [x, y]: [u32; 2], found: &mut Vec<u64>) {
-    let (one, two) = (&a[x as usize], &b[y as usize]);
-    if !meet(one, two) {
-        return;
+fn search(trees: &[Tree; 3], share: &mut Share) {
+    let [a, b] = share.trees.map(|tree| trees[tree].nodes());
+    let (left, found) = (&mut share.left, &mut share.found);
+    found.count = 0;
+    let [x, y] = share.nodes.map(|node| node as usize);
+    let count = share.count as usize;
+    left.pairs.room(count);
+    left.below.room(count);
+    found.room(count);
+    for i in 0..count {
+        visit(
+            [&a[x + 2 * i], &b[y + 2 * i]],
+            [x + 2 * i, y + 2 * i],
+            left,
+            found,
+        );
     }
-    let mut leaves = |one: &Node, two: &Node| found.push(key(one.item(), two.item()));
-    let mut left = Stack::new([0; 2]);
-    let mut visit = |one: &Node, two: &Node, left: &mut Stack<[u32; 2]>| {
-        if !meet(one, two) {
-            return;
-        }
-        match (one.is_leaf(), two.is_leaf()) {
-            (true, true) => leaves(one, two),
-            (true, false) => below(one, b, two.index(), |other| leaves(one, other)),
-            (false, true) => below(two, a, one.index(), |other| leaves(other, two)),
-            (false, false) => left.push([one.index(), two.index()]),
-        }
-    };
-    visit(one, two, &mut left);
-    while let Some([x, y]) = left.pop() {
-        for one in &a[x as usize..][..2] {
-            for two in &b[y as usize..][..2] {
-                visit(one, two, &mut left);
+    while let Some(pair) = left.pairs.pop() {
+        let [x, y] = pair.map(|node| node as usize);
+        let (ones, twos) = (&a[x..][..2], &b[y..][..2]);
+        left.pairs.room(4);
+        left.below.room(4);
+        found.room(4);
+        for (i, one) in ones.iter().enumerate() {
+            for (j, two) in twos.iter().enumerate() {
+                visit([one, two], [x + i, y + j], left, found);
             }
+        }
+    }
+    while let Some([leaf, pair]) = left.below.pop() {
+        let (own, other) = if leaf & 1 == 0 { (a, b) } else { (b, a) };
+        let node = &own[leaf as usize / 2];
+        left.below.room(2);
+        found.room(2);
+        for below in &other[pair as usize..][..2] {
+            let (meets, end) = (meet(node, below), below.is_leaf());
+            found.add(key(node.item(), below.item()), meets & end);
+            left.below.add([leaf, below.index()], meets & !end);
         }
     }
 }
 
-/// Finds all leaves below the children at `pair` that `leaf` makes a pair with.
 #[inline(always)]
-fn below(leaf: &Node, nodes: &[Node], pair: u32, mut each: impl FnMut(&Node)) {
-    let area = leaf.sides();
-    let mut left = Stack::new(0);
-    left.push(pair);
-    while let Some(pair) = left.pop() {
-        for node in &nodes[pair as usize..][..2] {
-            if !((leaf.moved() | node.moved()) & node.sides().overlap(&area)) {
-            } else if node.is_leaf() {
-                each(node);
-            } else {
-                left.push(node.index());
-            }
-        }
-    }
+fn visit([one, two]: [&Node; 2], [x, y]: [usize; 2], left: &mut Left, found: &mut List<u64>) {
+    let meets = meet(one, two);
+    let (first, second) = (one.is_leaf(), two.is_leaf());
+    found.add(key(one.item(), two.item()), meets & first & second);
+    let parts = [one.index(), two.index()];
+    left.pairs.add(parts, meets & !first & !second);
+    let leaf = if first { 2 * x } else { 2 * y + 1 };
+    let other = if first { parts[1] } else { parts[0] };
+    left.below
+        .add([leaf as u32, other], meets & (first ^ second));
 }
 
 #[cfg(test)]

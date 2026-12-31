@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::collide::tests::Dice;
-use crate::math::quat_from_axis_angle;
+use crate::math::{Quat, quat_from_axis_angle};
 
 /// Every rule that the rest of the engine relies on.
 pub fn check(hull: &Hull) {
@@ -231,6 +231,90 @@ fn thousands_of_points_become_a_hull_that_fits() {
     // As good as so few corners can do.
     assert!(hull.inner > 0.9, "{}", hull.inner);
     assert!(hull.volume > 0.85 * 4.18879, "{}", hull.volume);
+}
+
+/// The pieces are the solid: together they weigh as much, reach as far in every direction, and none
+/// sticks out.
+#[test]
+fn pieces_of_a_solid_with_many_corners_are_the_solid() {
+    let mut dice = Dice::new(15);
+    for (count, stretch, away) in [
+        (100, Vec3::new(1.0, 1.0, 1.0), 0.0),
+        (1000, Vec3::new(1.0, 0.6, 0.8), 0.0),
+        (1000, Vec3::new(0.2, 0.2, 0.2), 3.0),
+        (4096, Vec3::new(1.0, 1.0, 3.0), 0.0),
+    ] {
+        let middle = dice.way() * away;
+        let points: Vec<Vec3> = (0..count).map(|_| dice.way() * stretch + middle).collect();
+        let size = stretch.length() + 0.1 * away;
+        let begun = std::time::Instant::now();
+        let Pieces { hulls, mass } = Hull::pieces(&points, MOST_HULL).unwrap();
+        println!(
+            "{count} corners: {} pieces, {:?}",
+            hulls.len(),
+            begun.elapsed()
+        );
+        assert!(hulls.len() > 1);
+        hulls.iter().for_each(check);
+        let sum: f64 = hulls.iter().map(|h| f64::from(h.volume)).sum();
+        let off = (sum / f64::from(mass.mass) - 1.0).abs();
+        assert!(off < 1e-5 * f64::from(size), "volume off by {off}");
+        let centre = hulls
+            .iter()
+            .fold(Vec3::ZERO, |m, h| m + (h.centre - middle) * h.volume);
+        let centre = centre * (1.0 / mass.mass) + middle;
+        assert!(centre.approx_eq(mass.centre, 1e-5 * size), "{centre:?}");
+        for _ in 0..2000 {
+            let way = dice.way();
+            let reach = |all: &[Vec3]| {
+                let far = |m: f32, p: &Vec3| m.max((*p - middle).dot(way));
+                all.iter().fold(f32::MIN, far)
+            };
+            let pieces = hulls.iter().map(|h| reach(&h.corners));
+            let off = reach(&points) - pieces.fold(f32::MIN, f32::max);
+            assert!(off.abs() < EXACT * size, "{off} of {size}");
+        }
+    }
+}
+
+#[test]
+fn a_solid_that_fits_into_one_hull_is_one_piece() {
+    let mut dice = Dice::new(16);
+    let few: Vec<Vec3> = (0..40).map(|_| dice.way()).collect();
+    // Thousands of points, but eight corners.
+    let box_of: Vec<Vec3> = (0..5000).map(|_| dice.vec()).collect();
+    let corners = Hull::cube(Vec3::splat(1.0)).unwrap().corners;
+    let box_of = [box_of, corners].concat();
+    for points in [few, box_of] {
+        let pieces = Hull::pieces(&points, MOST_HULL).unwrap();
+        let one = Hull::of(&points).unwrap();
+        assert_eq!(pieces.mass.mass, one.volume);
+        assert_eq!(pieces.mass.centre, one.centre);
+        assert_eq!(pieces.mass.inertia, one.inertia);
+        assert_eq!(pieces.hulls, [one]);
+    }
+}
+
+#[test]
+fn a_prism_with_hundreds_of_sides_is_cut_along_its_axis() {
+    // Across its axis would leave each half with as many edges.
+    for sides in [50, 300, 2000] {
+        for turn in [Quat::IDENTITY, Dice::new(17).turn()] {
+            let points: Vec<Vec3> = (0..2 * sides)
+                .map(|i| {
+                    let (sin, cos) = sin_cos((i / 2) as f32 / sides as f32 * 6.283_185_5);
+                    turn.rotate_vec(Vec3::new(cos, (i % 2) as f32, sin))
+                })
+                .collect();
+            let Pieces { hulls, mass } = Hull::pieces(&points, MOST_HULL).unwrap();
+            hulls.iter().for_each(check);
+            let sum: f32 = hulls.iter().map(|h| h.volume).sum();
+            assert!((sum / mass.mass - 1.0).abs() < 1e-4);
+            let least = 3 * sides / MOST_HULL;
+            println!("{sides} sides: {} pieces", hulls.len());
+            assert!((least..4 * least + 4).contains(&hulls.len()));
+        }
+    }
 }
 
 #[test]

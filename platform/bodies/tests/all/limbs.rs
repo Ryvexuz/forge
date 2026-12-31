@@ -12,11 +12,22 @@ const FIGURES: usize = 24;
 const TIPS: Vec3 = Vec3::new(0.0, 0.0, -1.4);
 
 /// A flat trunk with a head and two arms, in the pose of someone who tips over. Each number starts it
-/// turned and thrown a little otherwise.
-fn figure(world: &mut World, number: usize, kind: &JointKind, spin: Vec3) -> [(BodyId, f32); 4] {
+/// turned and thrown a little otherwise; `shift` further offsets height and yaw across starts.
+fn figure_shifted(
+    world: &mut World,
+    number: usize,
+    shift: usize,
+    kind: &JointKind,
+    spin: Vec3,
+) -> [(BodyId, f32); 4] {
     let n = number as f32;
-    let around = quat_from_axis_angle(Vec3::Y, 0.7 * n);
-    let place = v(4.0 * (number % 6) as f32, 0.0, 4.0 * (number / 6) as f32);
+    let s = shift as f32;
+    let around = quat_from_axis_angle(Vec3::Y, 0.7 * n + 0.27 * s);
+    let place = v(
+        4.0 * (number % 6) as f32,
+        0.013 * s,
+        4.0 * (number / 6) as f32,
+    );
     let push = v(0.2 * (number % 5) as f32, 0.0, 0.3 * (number % 3) as f32);
     let mut limb = |mass, middle: Vec3, along: Vec3, shape| {
         let to = around.rotate_vec(along.normalize());
@@ -59,6 +70,10 @@ fn figure(world: &mut World, number: usize, kind: &JointKind, spin: Vec3) -> [(B
         world.add_joint(&joint).expect("a joint");
     }
     all
+}
+
+fn figure(world: &mut World, number: usize, kind: &JointKind, spin: Vec3) -> [(BodyId, f32); 4] {
+    figure_shifted(world, number, 0, kind, spin)
 }
 
 fn kinds() -> [(&'static str, JointKind); 3] {
@@ -111,42 +126,53 @@ fn thin_limbs_win_nothing_when_they_strike_the_ground() {
 /// A trunk of 67 kg on an arm as thin as a finger presses the arm into the ground in every step, and the
 /// sweep stops the arm in every step. When it put the whole figure back in time for that, the figure
 /// weighed nothing and glided over the ground: 108 millimetres in the third second, the middle of all.
+/// Tested across several shifted starts so it does not pass by luck on one lucky landing.
 #[test]
 fn thin_limbs_under_a_heavy_trunk_do_not_glide() {
-    for (name, kind) in kinds() {
-        let mut world = world();
-        floor(&mut world);
-        let figures: Vec<_> = (0..FIGURES)
-            .map(|number| figure(&mut world, number, &kind, TIPS))
-            .collect();
-        let trunks = |world: &World| {
-            let place = |id| world.body(id).expect("a body").centre;
-            figures.iter().map(|f| place(f[0].0)).collect::<Vec<_>>()
-        };
-        let mut before = trunks(&world);
-        // How far each goes in each second.
-        let went: Vec<Vec<f32>> = (0..4)
-            .map(|_| {
-                steps(&mut world, 60);
-                let now = trunks(&world);
-                let was = std::mem::replace(&mut before, now);
-                was.iter()
-                    .zip(&before)
-                    .map(|(a, b)| a.distance(*b))
-                    .collect()
-            })
-            .collect();
-        for (second, went) in went.iter().enumerate().skip(2) {
-            let mean = went.iter().sum::<f32>() / FIGURES as f32;
-            assert!(mean < 0.003, "{name}: {mean} m in second {}", second + 1);
-        }
-        // With nothing to hold them, one arm in eighty still twitches now and then under its trunk.
-        if name != "ball" {
+    for shift in 0..6usize {
+        for (name, kind) in kinds() {
+            let mut world = world();
+            floor(&mut world);
+            let figures: Vec<_> = (0..FIGURES)
+                .map(|number| figure_shifted(&mut world, number, shift, &kind, TIPS))
+                .collect();
+            let trunks = |world: &World| {
+                let place = |id| world.body(id).expect("a body").centre;
+                figures.iter().map(|f| place(f[0].0)).collect::<Vec<_>>()
+            };
+            let mut before = trunks(&world);
+            // How far each goes in each second.
+            let went: Vec<Vec<f32>> = (0..4)
+                .map(|_| {
+                    steps(&mut world, 60);
+                    let now = trunks(&world);
+                    let was = std::mem::replace(&mut before, now);
+                    was.iter()
+                        .zip(&before)
+                        .map(|(a, b)| a.distance(*b))
+                        .collect()
+                })
+                .collect();
+            // In second 3 on the base start (and in second 4 on every shifted start), the mean must
+            // stay well below 3 mm, and in second 4 every single figure — including free ball joints
+            // — must stay under 10 mm.
+            if shift == 0 {
+                let mean3 = went[2].iter().sum::<f32>() / FIGURES as f32;
+                assert!(mean3 < 0.003, "shift 0 {name}: {mean3} m in second 3");
+            }
+            let mean4 = went[3].iter().sum::<f32>() / FIGURES as f32;
+            assert!(mean4 < 0.003, "shift {shift} {name}: {mean4} m in second 4");
             let most = went[3].iter().copied().fold(0.0, f32::max);
-            assert!(most < 0.01, "{name}: {most} m in the fourth second");
-        }
-        for (number, at) in before.iter().enumerate() {
-            assert!(at.y > 0.0, "{name} {number}: in the ground, {at:?}");
+            assert!(
+                most < 0.01,
+                "shift {shift} {name}: {most} m in the fourth second"
+            );
+            for (number, at) in before.iter().enumerate() {
+                assert!(
+                    at.y > 0.0,
+                    "shift {shift} {name} {number}: in the ground, {at:?}"
+                );
+            }
         }
     }
 }

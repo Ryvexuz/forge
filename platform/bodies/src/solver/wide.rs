@@ -126,6 +126,36 @@ impl<W: Wide> Sym8<W> {
         }
     }
 
+    /// `R * self * R^T` for the turn in `moved`.
+    #[inline(always)]
+    fn rotate(&self, moved: &Moved8<W>) -> Self {
+        let (zero, one) = (W::zero(), W::all(1.0));
+        let c0 = moved.turn_back(Wide3::new(one, zero, zero));
+        let c1 = moved.turn_back(Wide3::new(zero, one, zero));
+        let c2 = moved.turn_back(Wide3::new(zero, zero, one));
+        let (m0, m1, m2) = (self.times(c0), self.times(c1), self.times(c2));
+        Self {
+            xx: c0.dot(m0),
+            xy: c0.dot(m1),
+            xz: c0.dot(m2),
+            yy: c1.dot(m1),
+            yz: c1.dot(m2),
+            zz: c2.dot(m2),
+        }
+    }
+
+    #[inline(always)]
+    fn pick(mask: W, yes: &Self, no: &Self) -> Self {
+        Self {
+            xx: mask.pick(yes.xx, no.xx),
+            xy: mask.pick(yes.xy, no.xy),
+            xz: mask.pick(yes.xz, no.xz),
+            yy: mask.pick(yes.yy, no.yy),
+            yz: mask.pick(yes.yz, no.yz),
+            zz: mask.pick(yes.zz, no.zz),
+        }
+    }
+
     /// Zero where there is none.
     #[inline(always)]
     fn inverse(&self) -> Self {
@@ -261,6 +291,8 @@ pub struct Turning {
     // The rest is there once the arms are worked out anew: how everything was when the step began.
     between: Eight3,
     spots: [[Eight; 3]; POINTS],
+    /// The inverse inertias used when this touch was last weighed/pushed.
+    inertias: [Eight6; 2],
 }
 
 /// What a contact brings, in few bits: how many points each manifold has, how many manifolds there
@@ -1014,6 +1046,9 @@ unsafe fn push_wide<W: Wide>(
         unsafe {
             let head = work.heads.get(i);
             let mut both = Both::<W>::read(head, states, weights);
+            if head.renewed {
+                load_renewed_inertias(work, head, &mut both);
+            }
             // What touches something fixed is held more firmly.
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let [rate, mass, lets_go]: [W; 3] =
@@ -1327,6 +1362,9 @@ unsafe fn bounce_wide<W: Wide>(
                 continue;
             }
             let mut both = Both::<W>::read(head, states, weights);
+            if head.renewed {
+                load_renewed_inertias(work, head, &mut both);
+            }
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1699,6 +1737,24 @@ fn weigh_spot<W: Wide>(
     answer
 }
 
+/// Restores rotated inverse inertias saved by [`renew`] for lanes that rolled (`flag::TURNS`)
+/// without resetting (`!flag::AFRESH`) and have no locked rotation axes.
+#[inline(always)]
+unsafe fn load_renewed_inertias<W: Wide>(work: Work, head: &Head, both: &mut Both<W>) {
+    // SAFETY: `head.renewed` is set only after `turnings[head.first[0]]` has been written.
+    let start = unsafe { work.turnings.get(head.first[0] as usize) };
+    let use_saved = |flags: W| {
+        let lanes = flags.to_array().map(|f| {
+            let b = f.to_bits();
+            let keep = b & flag::TURNS != 0 && b & (flag::AFRESH | 0b11_1000) == 0;
+            f32::from_bits(if keep { u32::MAX } else { 0 })
+        });
+        W::from_array(lanes)
+    };
+    both.ia = Sym8::pick(use_saved(both.a.flags), &start.inertias[0].get(), &both.ia);
+    both.ib = Sym8::pick(use_saved(both.b.flags), &start.inertias[1].get(), &both.ib);
+}
+
 /// Moves the points of a head to where the bodies have taken them, and weighs them there. `far` has a
 /// bit for each first and each second body with [`flag::TURNS`].
 ///
@@ -1744,6 +1800,27 @@ unsafe fn renew<W: Wide>(
     unsafe {
         let head = work.heads.get_mut(i);
         let (a, b) = (both.a, both.b);
+        let (old_ia, old_ib) = if head.renewed {
+            let start = work.turnings.get(head.first[0] as usize);
+            (start.inertias[0].get(), start.inertias[1].get())
+        } else {
+            (both.ia, both.ib)
+        };
+        let unlocked = |flags: W| {
+            flags
+                .to_array()
+                .into_iter()
+                .enumerate()
+                .fold(0u32, |all, (i, bits)| {
+                    all | u32::from(bits.to_bits() & 0b11_1000 == 0) << i
+                })
+        };
+        let rot_a = which(far[0] & !afresh[0] & unlocked(both.a.flags));
+        let rot_b = which(far[1] & !afresh[1] & unlocked(both.b.flags));
+        let new_ia = Sym8::pick(rot_a, &both.ia.rotate(&moved[0]), &both.ia);
+        let new_ib = Sym8::pick(rot_b, &both.ib.rotate(&moved[1]), &both.ib);
+        both.ia = new_ia;
+        both.ib = new_ib;
         let mut next = head.first[1] as usize;
         for t in 0..head.touches as usize {
             let (touch, spots) = touch(work, head, t, &mut next);
@@ -1758,6 +1835,8 @@ unsafe fn renew<W: Wide>(
                     *to = [spot.x, spot.y, spot.gap];
                 }
             }
+            start.inertias[0].set(new_ia);
+            start.inertias[1].set(new_ib);
             let frame = Frame::of(touch);
             let mut roll = head
                 .rolls
@@ -1803,14 +1882,15 @@ unsafe fn renew<W: Wide>(
             }
 
             let has = there.pushes(touch, spots, roll.as_deref());
-            let more = has[1] - had[1];
             let [a, b] = there.middle;
             let [old_a, old_b] = frame.middle;
             both.push(has[0] - had[0]);
-            both.turn(
-                a.cross(has[0]) - old_a.cross(had[0]) + more,
-                b.cross(has[0]) - old_b.cross(had[0]) + more,
-            );
+            both.a.spin = both.a.spin
+                - (new_ia.times(a.cross(has[0]) + has[1])
+                    - old_ia.times(old_a.cross(had[0]) + had[1]));
+            both.b.spin = both.b.spin
+                + (new_ib.times(b.cross(has[0]) + has[1])
+                    - old_ib.times(old_b.cross(had[0]) + had[1]));
         }
         for (now, then, afresh) in [(&mut both.a, a, afresh[0]), (&mut both.b, b, afresh[1])] {
             now.velocity = Wide3::pick(which(afresh), then.velocity, now.velocity);
@@ -1908,7 +1988,9 @@ fn axles<W: Wide>(
                 continue;
             }
             are[side][lane] = u32::MAX;
-            if head.pushed[1 - side] >> lane & 1 == 0 {
+            if head.pushed[1 - side] >> lane & 1 == 0
+                && bodies.weights[place].flags & flag::JOINTED == 0
+            {
                 alone[side][lane] = u32::MAX;
             }
             let core = bodies.tumbles[place].core;

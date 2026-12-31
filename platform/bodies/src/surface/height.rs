@@ -281,24 +281,28 @@ impl Height {
             return [f32::NAN; 8];
         }
         let row = row as usize;
+        // Loops and no closures: within wide instructions each closure can become a call.
+        let mut heights = [f32::NAN; 8];
         if column < 0 || column as usize + 8 > wide {
-            return std::array::from_fn(|i| {
-                let column = column + i as i64;
-                let inside = (0..wide as i64).contains(&column);
-                let height = inside.then(|| self.at(column as usize, row)).flatten();
-                height.unwrap_or(f32::NAN)
-            });
+            for (column, height) in (column..).zip(&mut heights) {
+                if (0..wide as i64).contains(&column) {
+                    *height = self.at(column as usize, row).unwrap_or(f32::NAN);
+                }
+            }
+            return heights;
         }
         let column = column as usize;
         let numbers = self.heights[row * wide + column..].first_chunk::<8>();
         let numbers = numbers.unwrap_or(&[HOLE; 8]);
         let (one, two) = (self.block(column, row), self.block(column + 7, row));
         let here = SIDE - column % SIDE;
-        std::array::from_fn(|i| {
+        for (i, (height, &number)) in heights.iter_mut().zip(numbers).enumerate() {
             let block = if i < here { one } else { two };
-            let height = block.base + block.step * f32::from(numbers[i]);
-            if numbers[i] == HOLE { f32::NAN } else { height }
-        })
+            if number != HOLE {
+                *height = block.base + block.step * f32::from(number);
+            }
+        }
+        heights
     }
 
     #[inline(always)]
@@ -517,140 +521,243 @@ impl Height {
         }
     }
 
+    /// Walks from cell to cell along the lines of the grid, after Amanatides and Woo, "A Fast Voxel
+    /// Traversal Algorithm for Ray Tracing" (1987), first over blocks, and within those that the ray does
+    /// not pass above or below.
     pub(super) fn ray(&self, from: Vec3, way: Vec3, most: f32) -> Option<RayHit> {
-        let ray = Ray::new(from, way);
-        let mut most = most;
-        let mut hit = None;
-        let whole = [0..self.columns.div_ceil(SIDE), 0..self.rows.div_ceil(SIDE)];
-        // The part of the way between two heights, or a little more.
-        let more = 1e-5 * (from.y.abs() + self.bounds.min.y.abs() + self.bounds.max.y.abs());
-        let per = 1.0 / way.y;
-        let between = |low: f32, high: f32, (enter, leave): (f32, f32)| {
-            let (low, high) = (low - more - from.y, high + more - from.y);
-            if way.y == 0.0 {
-                return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
+        let mut walk = Walk::new(self, from, way, most)?;
+        let lines = [self.columns as i32, self.rows as i32];
+        let mut now = walk.begin;
+        let mut block = [0, 1].map(|a| walk.cell(a, now, 0, lines[a]) / SIDE as i32);
+        loop {
+            let first = block.map(|b| b * SIDE as i32);
+            let last = [0, 1].map(|a| (first[a] + SIDE as i32).min(lines[a]));
+            let (axis, then) = walk.next([
+                if walk.forward[0] { last[0] } else { first[0] },
+                if walk.forward[1] { last[1] } else { first[1] },
+            ]);
+            let here = self.block(first[0] as usize, first[1] as usize);
+            if let Some((start, end)) = walk.within(here.low, here.high, (now, then.min(walk.end)))
+                && let Some(hit) = walk.through(self, first, last, (start, end))
+            {
+                return Some(hit);
             }
-            let (a, b) = (low * per, high * per);
-            let part = (enter.max(a.min(b)), leave.min(a.max(b)));
-            (part.0 <= part.1).then_some(part)
-        };
-        let part = between(self.bounds.min.y, self.bounds.max.y, (0.0, most))?;
-        self.on_the_way(
-            SIDE,
-            whole,
+            if then >= walk.end {
+                return None;
+            }
+            now = then.max(now);
+            block[axis] += if walk.forward[axis] { 1 } else { -1 };
+            if block[axis] < 0 || block[axis] * SIDE as i32 >= lines[axis] {
+                return None;
+            }
+        }
+    }
+}
+
+/// A ray that goes over the cells of a grid. Places along x and z are measured in cells.
+struct Walk {
+    ray: Ray,
+    from: Vec3,
+    way: Vec3,
+    most: f32,
+    /// The part of its way over the ground and between its lowest and its highest point.
+    begin: f32,
+    end: f32,
+    /// Where it starts along x and z, how far it goes, and one over that.
+    at: [f32; 2],
+    goes: [f32; 2],
+    per: [f32; 2],
+    forward: [bool; 2],
+    /// One over how far it goes up.
+    per_up: f32,
+    /// So much higher or lower still counts, and so near to another cell.
+    more_up: f32,
+    more: [f32; 2],
+}
+
+impl Walk {
+    #[inline(always)]
+    fn new(ground: &Height, from: Vec3, way: Vec3, most: f32) -> Option<Self> {
+        let [x, z] = [(0, from.x, way.x), (1, from.z, way.z)].map(|(a, from, way)| {
+            let per = ground.per[a];
+            let at = (from - ground.start[a]) * per;
+            let more = 1e-4 + 1e-6 * (from.abs() + ground.start[a].abs()) * per;
+            (at, way * per, more)
+        });
+        let bounds = &ground.bounds;
+        let goes = [x.1, z.1];
+        let mut walk = Self {
+            ray: Ray::new(from, way),
             from,
             way,
-            part,
-            &mut most,
-            |x, z, part, most| {
-                let block = self.block(x * SIDE, z * SIDE);
-                let Some(part) = between(block.low, block.high, part) else {
-                    return;
-                };
-                let cells = [
-                    x * SIDE..((x + 1) * SIDE).min(self.columns),
-                    z * SIDE..((z + 1) * SIDE).min(self.rows),
-                ];
-                self.on_the_way(1, cells, from, way, part, most, |x, z, part, most| {
-                    let heights = self.around(x, z);
-                    let low = heights.iter().fold(f32::MAX, |m, &h| m.min(h));
-                    let high = heights.iter().fold(f32::MIN, |m, &h| m.max(h));
-                    let cell = z * self.columns + x;
-                    if between(low, high, part).is_none() || self.is_open(cell) {
-                        return;
-                    }
-                    for (i, corners) in self.two(x, z, heights).iter().enumerate() {
-                        let there = corners.iter().all(|p| !p.y.is_nan());
-                        if there && ray.closer(most, corners) {
-                            hit = Some(RayHit::new(*most, (2 * cell + i) as u32));
-                        }
-                    }
-                });
-            },
+            most,
+            begin: 0.0,
+            end: most,
+            at: [x.0, z.0],
+            goes,
+            per: [1.0 / goes[0], 1.0 / goes[1]],
+            forward: [goes[0] >= 0.0, goes[1] >= 0.0],
+            per_up: 1.0 / way.y,
+            more_up: 1e-5 * (from.y.abs() + bounds.min.y.abs() + bounds.max.y.abs()),
+            more: [x.2, z.2],
+        };
+        let mut whole = walk.within(bounds.min.y, bounds.max.y, (0.0, most))?;
+        for (a, count) in [ground.columns, ground.rows].into_iter().enumerate() {
+            let (low, high) = (-walk.more[a], count as f32 + walk.more[a]);
+            whole = part_between(
+                low - walk.at[a],
+                high - walk.at[a],
+                goes[a],
+                walk.per[a],
+                whole,
+            )?;
+        }
+        (walk.begin, walk.end) = whole;
+        Some(walk)
+    }
+
+    /// The part of the way between two heights, or a little more.
+    #[inline(always)]
+    fn within(&self, low: f32, high: f32, part: (f32, f32)) -> Option<(f32, f32)> {
+        let (low, high) = (
+            low - self.more_up - self.from.y,
+            high + self.more_up - self.from.y,
         );
+        part_between(low, high, self.way.y, self.per_up, part)
+    }
+
+    #[inline(always)]
+    fn place(&self, axis: usize, now: f32) -> f32 {
+        self.at[axis] + self.goes[axis] * now
+    }
+
+    /// The cell that it is in, of those from `first` to before `last`.
+    #[inline(always)]
+    fn cell(&self, axis: usize, now: f32, first: i32, last: i32) -> i32 {
+        (self.place(axis, now) as i32).clamp(first, last - 1)
+    }
+
+    /// Which of two lines, one across each axis, it meets first, and when.
+    #[inline(always)]
+    fn next(&self, lines: [i32; 2]) -> (usize, f32) {
+        let when = |a: usize| {
+            if self.goes[a] == 0.0 {
+                f32::INFINITY
+            } else {
+                (lines[a] as f32 - self.at[a]) * self.per[a]
+            }
+        };
+        let (x, z) = (when(0), when(1));
+        if x < z { (0, x) } else { (1, z) }
+    }
+
+    /// Goes over the cells of a block, from `first` to before `last`.
+    #[inline(always)]
+    fn through(
+        &mut self,
+        ground: &Height,
+        first: [i32; 2],
+        last: [i32; 2],
+        (start, end): (f32, f32),
+    ) -> Option<RayHit> {
+        let mut cell = [0, 1].map(|a| self.cell(a, start, first[a], last[a]));
+        let ahead = self.forward.map(i32::from);
+        let mut now = start;
+        if self.is_near(0, now, cell[0]) || self.is_near(1, now, cell[1]) {
+            let hit = self.around(ground, now);
+            if hit.is_some() {
+                return hit;
+            }
+        }
+        loop {
+            let (axis, then) = self.next([cell[0] + ahead[0], cell[1] + ahead[1]]);
+            let until = then.min(end);
+            if let Some(hit) = self.look(ground, cell, (now, until)) {
+                return Some(hit);
+            }
+            let other = 1 - axis;
+            let near = self.is_near(other, until, cell[other]);
+            if (near || then > end && self.is_near(axis, until, cell[axis]))
+                && let Some(hit) = self.around(ground, until)
+            {
+                return Some(hit);
+            }
+            if then >= end {
+                return None;
+            }
+            now = then.max(now);
+            cell[axis] += 2 * ahead[axis] - 1;
+            if cell[axis] < first[axis] || cell[axis] >= last[axis] {
+                return None;
+            }
+        }
+    }
+
+    /// Whether it is next to the border of a cell that it is in.
+    #[inline(always)]
+    fn is_near(&self, axis: usize, now: f32, cell: i32) -> bool {
+        let into = self.place(axis, now) - cell as f32;
+        !(into >= self.more[axis] && into <= 1.0 - self.more[axis])
+    }
+
+    /// Where it passes a corner or runs along a line, rounding decides which cells it is in, so all are
+    /// looked at.
+    #[cold]
+    #[inline(never)]
+    fn around(&mut self, ground: &Height, now: f32) -> Option<RayHit> {
+        let [across, down] = [(0, ground.columns), (1, ground.rows)].map(|(a, count)| {
+            let at = self.place(a, now);
+            let cell = |v: f32| (v.floor() as i32).clamp(0, count as i32 - 1);
+            cell(at - self.more[a])..=cell(at + self.more[a])
+        });
+        let mut hit = None;
+        for z in down {
+            for x in across.clone() {
+                hit = self.look(ground, [x, z], (self.begin, self.end)).or(hit);
+            }
+        }
         hit
     }
 
-    /// Calls `each` with those squares of `side` cells that a ray crosses in a part of its way, and
-    /// with the part that it needs for each. Those that it only just misses are among them.
+    /// Where it meets the triangles of a cell, over which it is in this part of its way.
     #[inline(always)]
-    #[expect(clippy::too_many_arguments, reason = "the ray is three of them")]
-    fn on_the_way(
-        &self,
-        side: usize,
-        [across, down]: [std::ops::Range<usize>; 2],
-        from: Vec3,
-        way: Vec3,
-        whole: (f32, f32),
-        most: &mut f32,
-        mut each: impl FnMut(usize, usize, (f32, f32), &mut f32),
-    ) {
-        let axes = [0, 1].map(|axis| Axis {
-            from: [from.x, from.z][axis],
-            way: [way.x, way.z][axis],
-            per: 1.0 / [way.x, way.z][axis],
-            start: self.start[axis],
-            long: self.cell[axis] * side as f32,
-            each: 1.0 / (self.cell[axis] * side as f32),
-            more: 1e-3 * self.cell[axis]
-                + 1e-6 * (self.start[axis].abs() + [from.x, from.z][axis].abs()),
-        });
-        let down = axes[1].reached(&down, whole);
-        for i in 0..down.len() {
-            let z = if way.z < 0.0 {
-                down.end - 1 - i
-            } else {
-                down.start + i
-            };
-            let Some(row) = axes[1].between(z, (whole.0, whole.1.min(*most))) else {
-                continue;
-            };
-            for x in axes[0].reached(&across, row) {
-                if let Some(part) = axes[0].between(x, row) {
-                    each(x, z, part, most);
-                }
+    fn look(&mut self, ground: &Height, cell: [i32; 2], part: (f32, f32)) -> Option<RayHit> {
+        let [x, z] = cell.map(|c| c as usize);
+        let heights @ [a, b, c, d] = ground.around(x, z);
+        let (low, high) = (a.min(b).min(c.min(d)), a.max(b).max(c.max(d)));
+        let ends = [part.0, part.1].map(|t| self.from.y + self.way.y * t);
+        let above = ends[0].min(ends[1]) > high + self.more_up;
+        if above || ends[0].max(ends[1]) < low - self.more_up {
+            return None;
+        }
+        let cell = z * ground.columns + x;
+        if ground.is_open(cell) {
+            return None;
+        }
+        let mut hit = None;
+        for (i, corners) in ground.two(x, z, heights).iter().enumerate() {
+            let there = !(corners[0].y + corners[1].y + corners[2].y).is_nan();
+            if there && self.ray.closer(&mut self.most, corners) {
+                hit = Some(RayHit::new(self.most, (2 * cell + i) as u32));
             }
         }
+        hit
     }
 }
 
-/// A ray along x or z, and the squares that the ground is cut into there.
-struct Axis {
-    from: f32,
+/// The part of a way that is between `low` and `high`, seen from where it starts, along an axis.
+#[inline(always)]
+fn part_between(
+    low: f32,
+    high: f32,
     way: f32,
-    /// One over the way.
     per: f32,
-    start: f32,
-    /// How long a square is, and one over that.
-    long: f32,
-    each: f32,
-    /// How far outside of a square still counts.
-    more: f32,
-}
-
-impl Axis {
-    /// The part of the way that is within a square.
-    #[inline(always)]
-    fn between(&self, square: usize, (enter, leave): (f32, f32)) -> Option<(f32, f32)> {
-        let low = self.start + self.long * square as f32 - self.from;
-        let (low, high) = (low - self.more, low + self.long + self.more);
-        if self.way == 0.0 {
-            return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
-        }
-        let (a, b) = (low * self.per, high * self.per);
-        let part = (enter.max(a.min(b)), leave.min(a.max(b)));
-        (part.0 <= part.1).then_some(part)
+    (enter, leave): (f32, f32),
+) -> Option<(f32, f32)> {
+    if way == 0.0 {
+        return (low <= 0.0 && high >= 0.0).then_some((enter, leave));
     }
-
-    /// The squares that it gets to in a part of its way, or that it only just misses.
-    #[inline(always)]
-    fn reached(&self, all: &std::ops::Range<usize>, part: (f32, f32)) -> std::ops::Range<usize> {
-        let (a, b) = (self.from + self.way * part.0, self.from + self.way * part.1);
-        let square = |v: f32| (v - self.start) * self.each;
-        // Twice what `between` lets through, as rounding is on top of that.
-        let more = 2.0 * self.more * self.each;
-        let first = (square(a.min(b)) - more) as usize;
-        let last = (square(a.max(b)) + more) as usize;
-        all.start.max(first)..all.end.min(last.saturating_add(1))
-    }
+    let (a, b) = (low * per, high * per);
+    let part = (enter.max(a.min(b)), leave.min(a.max(b)));
+    (part.0 <= part.1).then_some(part)
 }

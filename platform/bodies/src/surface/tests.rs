@@ -216,6 +216,62 @@ fn no_ray_slips_through_between_two_triangles() {
     }
 }
 
+/// The walk from cell to cell leaves nothing out, also along the lines of the grid, through its corners,
+/// from outside, from below and over far ground.
+#[test]
+fn a_ray_over_heights_meets_what_it_would_meet_among_all_triangles() {
+    let mut dice = Dice::new(31);
+    let (columns, rows) = (50, 37);
+    let heights = (0..columns * rows).map(|_| match dice.below(50) {
+        0 => f32::NAN,
+        n if n < 15 => 0.0,
+        15 => dice.range(-2.0, 2.0),
+        _ => dice.range(-0.3, 0.3),
+    });
+    let heights: Vec<f32> = heights.collect();
+    let mut met = 0;
+    for cell in [0.5f32, 30.0] {
+        let size = Vec3::new(49.0 * cell, cell, 36.0 * cell);
+        let height = Height::new(&heights, columns, size).unwrap();
+        let height = height.with_holes(|x, z| (x * 7 + z * 3).is_multiple_of(31));
+        let surface = Surface::Height(&height);
+        let mut all = Vec::new();
+        let more = Vec3::splat(cell);
+        let bounds = surface.bounds();
+        height.each_triangle(&Aabb::new(bounds.min - more, bounds.max + more), |_, t| {
+            all.push(t)
+        });
+        for round in 0..1500 {
+            let mut place = |lines: bool| {
+                let mut at = dice.vec(1.0) * Vec3::new(27.0, 2.5, 20.0);
+                if lines {
+                    // Between lines there is half a cell along x, as there are 49 of them.
+                    (at.x, at.z) = (at.x.round() + 0.5, at.z.round());
+                }
+                at * cell
+            };
+            let (from, mut to) = (place(round % 3 == 0), place(round % 2 == 0));
+            match round % 7 {
+                0 => to.x = from.x,
+                1 => to.z = from.z,
+                2 => (to.x, to.z) = (from.x, from.z),
+                3 => to.y = from.y,
+                _ => {}
+            }
+            let ray = Ray::new(from, to - from);
+            let mut most = 1.5;
+            let known = all.iter().filter(|t| ray.closer(&mut most, t)).count() > 0;
+            let hit = surface.ray(from, to - from, 1.5);
+            assert_eq!(hit.is_some(), known, "{round}: {from:?} to {to:?}, {most}");
+            met += usize::from(known);
+            if let Some(hit) = hit {
+                assert!((hit.part - most).abs() < 1e-4, "{round}: {hit:?} {most}");
+            }
+        }
+    }
+    assert!(met > 1000, "{met}");
+}
+
 /// Every edge that has something beyond it is found from there as well, unless it is only a part.
 #[test]
 fn what_is_beyond_an_edge_has_the_same_edge() {

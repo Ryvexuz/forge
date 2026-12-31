@@ -494,15 +494,9 @@ pub(super) unsafe fn weigh(
     states: Shared<'_, State>,
     weights: Shared<'_, Weight>,
 ) {
-    let (balls, hinges, swings) = split_range(&work, range);
+    let (_balls, hinges, swings) = split_range(&work, range);
     // SAFETY: the caller promises it.
     unsafe {
-        for i in balls {
-            let joints = work.balls.get_mut(i);
-            turned_far(states, weights, work.ball_meta.get(i), |lane, _, now| {
-                joints.weigh(lane, now);
-            });
-        }
         for i in hinges {
             let joints = work.hinges.get_mut(i);
             turned_far(

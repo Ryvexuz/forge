@@ -45,7 +45,7 @@ pub const MOST_SPIN: f32 = 1e5;
 pub const SIDES_BLUR: f32 = 0.4;
 /// Something is swept in several parts if it turns by more than this in a step.
 pub const SWEEP_TURN: f32 = 0.25 * std::f32::consts::PI;
-/// Fastest that anything moves, in metres per second.
+/// Fastest that anything moves unless a world says otherwise, in metres per second.
 pub const MOST_SPEED: f32 = 400.0;
 /// Slower impacts than this do not bounce.
 pub const BOUNCE_SPEED: f32 = 1.0;
