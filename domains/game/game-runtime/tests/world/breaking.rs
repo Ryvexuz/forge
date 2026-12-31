@@ -286,9 +286,9 @@ fn the_same_game_breaks_the_same_way() {
 fn walkers_go_through_a_hole_and_around_what_lies_there() {
     let bomb = "
         function on_event()
-            -- Shards that fit exactly can hold on to each other: the hole is larger than a walker needs.
-            world.blast(vector.create(0, 1, 0.5), 3, 900, 9)
-            world.find('Block'):shatter()
+            world.blast(vector.create(0, 0.8, 0.5), 3, 900, 9)
+            if not again then world.find('Block'):shatter() end
+            again = true
         end";
     // A strip of floor that the wall closes from edge to edge.
     let body = "world\n  size 60 20 60\n  navigation radius 0.3 height 1.8 climb 0.35 slope 50\n\
@@ -307,15 +307,20 @@ fn walkers_go_through_a_hole_and_around_what_lies_there() {
     let (from, to) = (Vec3::new(0.0, 0.0, 9.0), Vec3::new(0.0, 0.0, -9.0));
     let way = |game: &Game| game.world().path(from, to, None).unwrap();
     assert!(!way(&game).complete);
-    game.send_event(
-        Some(3),
-        game_script::Event {
-            name: "now".to_owned(),
-            data: None,
-            sender: None,
-            everywhere: false,
-        },
-    );
+    // The first blast presses shards that fit exactly against each other, and friction holds some of
+    // them upright in the wall. The second throws those out.
+    for _ in 0..2 {
+        game.send_event(
+            Some(3),
+            game_script::Event {
+                name: "now".to_owned(),
+                data: None,
+                sender: None,
+                everywhere: false,
+            },
+        );
+        wait(&mut game, 60);
+    }
     wait(&mut game, 400);
     let through = way(&game);
     assert!(through.complete, "{through:?}");
