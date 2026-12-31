@@ -763,12 +763,12 @@ dependencies = [
 name = "crash-sim"
 version = "0.1.0"
 dependencies = [
+ "bodies",
  "crash-sim-core",
  "crash-sim-io",
  "foundation",
  "libm",
  "numerics",
- "rapier3d",
 ]
 
 [[package]]

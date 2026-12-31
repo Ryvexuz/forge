@@ -46,7 +46,7 @@ fn usage() -> ! {
     eprintln!("       crash-sim ... --settle-report --settle-by <s> --settle-hold <s> --settle-speed <m/s> --energy-rise <J> --energy-gain <fraction>");
     eprintln!("       crash-sim --body <car.bsn> --input <file> [--duration <s>] [--slope-grip-frac <f>]");
     eprintln!("       crash-sim --body <car.bsn> --live [--dt <s>] [--substeps <n>] [--trajectory-v2]");
-    eprintln!("       crash-sim --body <file.bsn> --pulse-report <ref>.pulse.csv ... [--pulse-csv <path>] [--timing] [--solver node-beam|m5|rapier]");
+    eprintln!("       crash-sim --body <file.bsn> --pulse-report <ref>.pulse.csv ... [--pulse-csv <path>] [--timing] [--solver node-beam|m5|plateau]");
     eprintln!("       crash-sim (tune|gltf|pipeline) ...");
     exit(2)
 }

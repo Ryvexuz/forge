@@ -14,8 +14,8 @@ enum PulseSolver {
     NodeBeam,
     /// `m5`: `solver_implicit::ImplicitEuler` with `M5_TOLERANCES` (docs/M5-SOLVER.md option (1)).
     M5,
-    /// `rapier`: Rapier soft-body edges (`solver_rapier`).
-    Rapier,
+    /// `plateau`: crushed beams keep their force (`solver_plateau`).
+    Plateau,
 }
 
 /// The checked flags of a pulse report. Every number is finite; see `pulse_params`.
@@ -53,10 +53,10 @@ pub(super) fn pulse_params(f: &PulseFlags, ref_path: String) -> Result<PulsePara
     let solver = match f.solver.as_deref() {
         None | Some("node-beam") => PulseSolver::NodeBeam,
         Some("m5") => PulseSolver::M5,
-        Some("rapier") => PulseSolver::Rapier,
+        Some("plateau") => PulseSolver::Plateau,
         Some(s) => {
             return Err(format!(
-                "--solver {s}: accepted values are node-beam (default), m5 and rapier"
+                "--solver {s}: accepted values are node-beam (default), m5 and plateau"
             ))
         }
     };
@@ -359,8 +359,8 @@ fn pulse_report(cfg: &Config, body: &Body, p: &PulseParams) -> Result<PulseOutco
             let solver = ImplicitEuler::new(M5_TOLERANCES)?;
             crash_sim::Sim::from_car_with_solver(cfg.clone(), body, Box::new(solver))?
         }
-        PulseSolver::Rapier => {
-            let solver = crash_sim::solver_rapier::RapierSoftSolver::default();
+        PulseSolver::Plateau => {
+            let solver = crash_sim::solver_plateau::PlateauSolver::default();
             crash_sim::Sim::from_car_with_solver(cfg.clone(), body, Box::new(solver))?
         }
     };

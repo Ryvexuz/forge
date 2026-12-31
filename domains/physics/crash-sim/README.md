@@ -100,16 +100,17 @@ The physics constants (stiffness, damping, restitution, friction) are public ite
   simplification, not Coulomb friction). A barrier stops an approaching node instead of
   bouncing it; the drag along the barrier is the same linear drag.
 
-## Rapier soft-body solver
+## Plateau solver
 
-`--solver rapier` steps the same nodes and beams with [Rapier](https://rapier.rs) 0.36
-(Apache-2.0). Parry, which Rapier uses for collision, supplies the contact. Friction is
-Coulomb with coefficient 0.5. Beam forces are the same spring-damper as the symplectic
-Euler solver, applied per beam. Compression flows at a constant force `k * yield * rest0`
-(`rest' = length + yield * rest0`), with each beam's own yield. Rapier's edge plasticity
-is not used: its rest update `length / (1 - yield)` makes the force fall as the beam
-shortens, and that spike grew when the step was halved. The default with no `--solver`
-flag is still symplectic Euler, and that CSV is unchanged.
+`--solver plateau` steps the same nodes and beams with a compressed beam that keeps its force. Beam
+forces are the same spring-damper as the symplectic Euler solver, applied per beam. Compression flows at a
+constant force `k * yield * rest0` (`rest' = length + yield * rest0`), with each beam's own yield. A rest of
+`length / (1 - yield)` would make the force fall as the beam shortens, and that spike grew when the step
+was halved. Planes stop nodes with Coulomb friction, coefficient 0.5, and nothing bounces. The default
+with no `--solver` flag is still symplectic Euler, and that CSV is unchanged.
+
+Until December 2026 [Rapier](https://rapier.rs) stepped the nodes and stopped them, and the solver was called
+`rapier`. The beam law is the same. Everything is `f64` now.
 
 No coefficient was fitted to the crash pulses. The Rio file was not used to choose the
 force law.
@@ -119,17 +120,18 @@ gravity 0 for 0.2 s:
 
 | | step | delta-v | static crush | peak deceleration |
 |---|---|---|---|---|
-| A, 2012 Hyundai Accent | 0.1 ms | +7.3% (17.38 vs 16.20 m/s) | +11.6% (0.391 vs 0.351 m) | +11.5% (560 vs 503 m/s²) |
-| A, same car | 0.05 ms | +7.3% | +11.6% | +11.7% (561 m/s²) |
-| B, 2012 Kia Rio | 0.1 ms | +8.0% (17.44 vs 16.15 m/s) | −11.3% (0.387 vs 0.437 m) | +20.5% (604 vs 501 m/s²) |
-| B, same car | 0.05 ms | +8.0% | −11.3% | +20.0% (601 m/s²) |
+| A, 2012 Hyundai Accent | 0.1 ms | +6.0% (17.17 vs 16.20 m/s) | +12.6% (0.395 vs 0.351 m) | +7.9% (542 vs 503 m/s²) |
+| A, same car | 0.05 ms | +6.1% | +12.7% | +7.4% (540 m/s²) |
+| A with Rapier | 0.1 ms | +6.1% | +12.5% | +7.7% |
+| B, 2012 Kia Rio | 0.1 ms | +6.6% (17.20 vs 16.15 m/s) | −10.3% (0.392 vs 0.437 m) | +17.9% (591 vs 501 m/s²) |
+| B, same car | 0.05 ms | +6.6% | −10.3% | +17.8% (590 m/s²) |
+| B with Rapier | 0.1 ms | +6.6% | −10.3% | +17.9% |
 
 Delta-v and static crush are inside 20% on both cars, at both steps. Halving the step
-changes those errors by under 0.1 percentage point. The peak moves by 1 m/s² on A
-(560 to 561) and by 2.5 m/s² on B (604 to 601). The
-frozen Stage 6 margins are tighter than 20% on delta-v (6%) and peak (18%), so the
-report still prints `pulse: FAIL`: A on delta-v, B on delta-v and peak. Duration and
-OLC are inside their frozen margins on both cars. `tests/stage6_rapier.rs` remeasures
+changes those errors by about 0.1 percentage point, and the peak by 2 m/s² on A and 1 m/s² on B. The
+frozen Stage 6 margins are tighter than 20% on delta-v (6%), peak (18%) and OLC (0.15), so the
+report still prints `pulse: FAIL`: A on delta-v and OLC, B on delta-v. Duration is inside its frozen
+margin on both cars. `tests/plateau.rs` remeasures
 A and B at the 0.1 ms step and checks the compressive force on a single beam.
 
 ## Mesh editing
@@ -216,7 +218,7 @@ energy along the cut can pay the fracture energy. Files that set none of these,
 including both NHTSA cars, run as before. No threshold was fitted to Accent or Rio.
 The blade does not push, welds have no shear, and nothing here is a validated crash test.
 
-A `voronoi` line, still opt-in and still version 4, waits for one of those failures inside a named group and then cuts the convex hull of that group's nodes into 3D Voronoi cells. The clip is in this crate. The chunks are Rapier rigid bodies, which this crate already links, with the cell's volume, mass, and inertia. The write-up is [docs/physics/voronoi.md](docs/physics/voronoi.md). A file without the line does not enter that pass.
+A `voronoi` line, still opt-in and still version 4, waits for one of those failures inside a named group and then cuts the convex hull of that group's nodes into 3D Voronoi cells. The clip is in this crate. The chunks are rigid bodies in our own engine, `platform/bodies`, with the cell's volume, mass, and inertia. The write-up is [docs/physics/voronoi.md](docs/physics/voronoi.md). A file without the line does not enter that pass.
 
 ## Pulse comparison
 

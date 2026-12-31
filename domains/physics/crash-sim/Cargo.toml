@@ -5,12 +5,12 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+bodies = { path = "../../../platform/bodies" }
 foundation = { path = "../../../core/foundation" }
 libm = { workspace = true }
 numerics = { path = "../../../core/numerics" }
 crash-sim-core = { path = "../crash-sim-core" }
 crash-sim-io = { path = "../crash-sim-io" }
-rapier3d = { workspace = true }
 
 [lints]
 workspace = true

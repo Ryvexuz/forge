@@ -755,7 +755,7 @@ fn pulse_report_refusals_are_exit_2_with_empty_stdout() {
         "solver other than node-beam and m5",
         &flags,
         &["--solver", "implicit"],
-        "crash-sim: --solver implicit: accepted values are node-beam (default), m5 and rapier",
+        "crash-sim: --solver implicit: accepted values are node-beam (default), m5 and plateau",
     );
     refuse(
         "--summary",
@@ -988,7 +988,7 @@ fn gravity_zero_is_accepted_and_bad_gravity_is_refused() {
 
 /// The first stderr line of a refused `--solver` value.
 fn solver_refusal(value: &str) -> String {
-    format!("crash-sim: --solver {value}: accepted values are node-beam (default), m5 and rapier\n")
+    format!("crash-sim: --solver {value}: accepted values are node-beam (default), m5 and plateau\n")
 }
 
 /// The box body with beams 5000 times stiffer (k = 1e8 N/m): the explicit step limit is then
