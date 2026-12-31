@@ -87,7 +87,7 @@ struct Solid {
 impl Solid {
     /// With all corners, however many.
     fn of(points: &[Vec3]) -> Result<Self, ShapeError> {
-        let (corners, faces) = build(points, usize::MAX)?;
+        let (corners, faces) = build(points, usize::MAX, 0.0)?;
         let mut edges = Vec::new();
         for around in &faces {
             let next = around.iter().cycle().skip(1);

@@ -2,7 +2,7 @@
 
 use super::axis::{Largest, heights, three};
 use super::{closest_and_cross, closest_of_segments, closest_on_segment, one};
-use crate::hull::Hull;
+use crate::hull::{Hull, Plane};
 use crate::manifold::{AxisKind, Cache, LocalManifold, LocalPoint};
 use crate::math::{Vec3, square};
 use crate::shape::Capsule;
@@ -106,9 +106,12 @@ fn cut(ends: &mut [Vec3; 2], outside: impl Fn(Vec3) -> f32) -> bool {
 }
 
 /// The same with all sides of a face of a hull.
-fn cut_to_face(hull: &Hull, face: usize, ends: &mut [Vec3; 2]) -> bool {
-    let normal = hull.planes[face].normal;
-    sides(hull, face).all(|(from, to)| {
+fn cut_to_face(
+    normal: Vec3,
+    mut sides: impl Iterator<Item = [Vec3; 2]>,
+    ends: &mut [Vec3; 2],
+) -> bool {
+    sides.all(|[from, to]| {
         let out = (to - from).cross(normal);
         let offset = out.dot(from);
         cut(ends, |p| out.dot(p) - offset)
@@ -116,14 +119,15 @@ fn cut_to_face(hull: &Hull, face: usize, ends: &mut [Vec3; 2]) -> bool {
 }
 
 /// Start and end of each edge of a face.
-fn sides(hull: &Hull, face: usize) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
-    hull.around(hull.faces[face]).map(|e| hull.ends(e as usize))
+fn sides(hull: &Hull, face: usize) -> impl Iterator<Item = [Vec3; 2]> + '_ {
+    let around = hull.around(hull.faces[face]);
+    around.map(|e| hull.ends(e as usize).into())
 }
 
 /// Whether the foot of `p` on the plane of a face is inside of it.
 fn above(hull: &Hull, face: usize, p: Vec3) -> bool {
     let normal = hull.planes[face].normal;
-    sides(hull, face).all(|(from, to)| (to - from).cross(normal).dot(p - from) <= 0.0)
+    sides(hull, face).all(|[from, to]| (to - from).cross(normal).dot(p - from) <= 0.0)
 }
 
 /// The face that keeps all of `points` farthest away, and how far.
@@ -390,7 +394,7 @@ pub fn hull_capsule_wide<W: Wide>(
     }
     // Its middle line is inside. Out through the face or past the edge, whichever is shorter; through
     // the face if both are about the same, because that gives two points.
-    let through_face = lying(hull, face, ends, radius, SPECULATIVE, out);
+    let through_face = on_face(hull, face, ends, radius, SPECULATIVE, out);
     if let Some(edge) = edge {
         let clipped = out.points().iter().fold(f32::MAX, |m, p| m.min(p.gap));
         if !through_face || apart - radius > clipped + SLOP {
@@ -416,7 +420,7 @@ fn beside(hull: &Hull, ends: [Vec3; 2], radius: f32, nearest: Nearest, out: &mut
     let most = radius + SPECULATIVE;
     match nearest {
         Nearest::Face(face, far) => {
-            if far > most || lying(hull, face, ends, radius, SPECULATIVE, out) {
+            if far > most || on_face(hull, face, ends, radius, SPECULATIVE, out) {
                 return;
             }
             // Standing on an end, perhaps so near the side of the face that rounding cut it off.
@@ -439,7 +443,7 @@ fn beside(hull: &Hull, ends: [Vec3; 2], radius: f32, nearest: Nearest, out: &mut
             // Lying on a face with the end beyond its edge is still lying on it.
             let below = face_beside(hull, edge, on, normal);
             if hull.planes[below].normal.dot(normal) < 0.998
-                || !lying(hull, below, ends, radius, length - radius + SLOP, out)
+                || !on_face(hull, below, ends, radius, length - radius + SLOP, out)
             {
                 let at = (on + off - normal * radius) * 0.5;
                 one(out, normal, at, length - radius, 0);
@@ -448,9 +452,8 @@ fn beside(hull: &Hull, ends: [Vec3; 2], radius: f32, nearest: Nearest, out: &mut
     }
 }
 
-/// Two points where the part of a capsule above a face starts and ends. False if one point does as
-/// well, or the gap of both is more than `most`.
-fn lying(
+/// [`lying`] for a face of a small hull.
+fn on_face(
     hull: &Hull,
     face: usize,
     ends: [Vec3; 2],
@@ -458,11 +461,24 @@ fn lying(
     most: f32,
     out: &mut LocalManifold,
 ) -> bool {
+    let plane = &hull.planes[face];
+    lying(plane, sides(hull, face), ends, radius, most, out)
+}
+
+/// Two points where the part of a capsule above a face starts and ends. False if one point does as
+/// well, or the gap of both is more than `most`.
+pub fn lying(
+    plane: &Plane,
+    sides: impl Iterator<Item = [Vec3; 2]>,
+    ends: [Vec3; 2],
+    radius: f32,
+    most: f32,
+    out: &mut LocalManifold,
+) -> bool {
     let mut cut = ends;
-    if !cut_to_face(hull, face, &mut cut) {
+    if !cut_to_face(plane.normal, sides, &mut cut) {
         return false;
     }
-    let plane = hull.planes[face];
     let gaps = cut.map(|p| plane.distance(p) - radius);
     if gaps[0].min(gaps[1]) > most {
         return false;

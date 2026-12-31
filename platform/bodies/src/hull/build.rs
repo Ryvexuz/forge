@@ -55,6 +55,11 @@ struct Build<'a> {
     points: &'a [DVec3],
     edges: Vec<Edge>,
     faces: Vec<Face>,
+    /// Faces whose place, with the three edges made with it, is there to be used again. Only for large hulls:
+    /// the order of faces is part of what a small one is.
+    free: Vec<usize>,
+    /// So many faces, and it is time to look for free ones.
+    sweep_at: usize,
     /// Every face that has points outside, and some that had.
     waiting: Vec<usize>,
     /// A point well inside.
@@ -67,9 +72,13 @@ struct Build<'a> {
     most: usize,
 }
 
+/// Corners, and those of each face.
+pub type Faces = (Vec<Vec3>, Vec<Vec<usize>>);
+
 /// Corners of the hull of `points`, and those of each of its faces in order, against the clock seen
 /// from outside. It has at most `most` corners, faces and edges and keeps the points that matter most.
-pub fn build(points: &[Vec3], most: usize) -> Result<(Vec<Vec3>, Vec<Vec<usize>>), ShapeError> {
+/// Points outside of it by no more than `near` may be left out.
+pub fn build(points: &[Vec3], most: usize, near: f64) -> Result<Faces, ShapeError> {
     if points.iter().any(|p| !p.is_finite()) {
         return Err(ShapeError::NotFinite);
     }
@@ -88,6 +97,7 @@ pub fn build(points: &[Vec3], most: usize) -> Result<(Vec<Vec3>, Vec<Vec<usize>>
     let farthest = f64::from(farthest.x.max(farthest.y).max(farthest.z));
     let flat = 6.0 * f64::from(f32::EPSILON) * farthest;
     let mut build = Build::start(&moved, flat, most)?;
+    build.near = build.near.max(near);
     build.grow();
     build.is_thick()?;
 
@@ -148,6 +158,8 @@ impl<'a> Build<'a> {
             points,
             edges: Vec::new(),
             faces: Vec::new(),
+            free: Vec::new(),
+            sweep_at: if most > MOST_HULL { 64 } else { usize::MAX },
             waiting: Vec::new(),
             inside: [a, b, c, d].iter().fold(DVec3::ZERO, |m, &i| m + points[i]) * 0.25,
             flat,
@@ -178,16 +190,16 @@ impl<'a> Build<'a> {
 
     /// A new face. Its three edges follow each other in `edges`.
     fn triangle(&mut self, corners: [usize; 3]) -> usize {
-        let (face, first) = (self.faces.len(), self.edges.len());
-        for (i, &from) in corners.iter().enumerate() {
-            self.edges.push(Edge {
-                last: first + (i + 2) % 3,
-                next: first + (i + 1) % 3,
-                twin: NOTHING,
-                from,
-                face,
-            });
-        }
+        let face = self.free.pop().unwrap_or(self.faces.len());
+        let first = 3 * face;
+        let edge = |i: usize| Edge {
+            last: first + (i + 2) % 3,
+            next: first + (i + 1) % 3,
+            twin: NOTHING,
+            from: corners[i],
+            face,
+        };
+        let edges = [edge(0), edge(1), edge(2)];
         let [a, b, c] = corners.map(|i| self.points[i]);
         let square = (b - a).cross(c - a);
         let length = square.length();
@@ -197,15 +209,36 @@ impl<'a> Build<'a> {
             DVec3::ZERO
         };
         let middle = (a + b + c) * (1.0 / 3.0);
-        self.faces.push(Face {
+        let new = Face {
             edge: first,
             normal,
             offset: normal.dot(middle),
             middle,
             area: 0.5 * length,
             outside: Vec::new(),
-        });
+        };
+        if face == self.faces.len() {
+            self.faces.push(new);
+            self.edges.extend(edges);
+        } else {
+            self.faces[face] = new;
+            self.edges[first..first + 3].copy_from_slice(&edges);
+        }
         face
+    }
+
+    /// Finds the places of faces that are gone and whose edges no other face has taken over.
+    fn sweep(&mut self) {
+        let mut used = vec![false; self.faces.len()];
+        for (f, face) in self.faces.iter().enumerate().filter(|(_, f)| f.is_there()) {
+            used[f] = true;
+            for e in self.around(face.edge) {
+                used[e / 3] = true;
+            }
+        }
+        self.free.clear();
+        self.free.extend((0..used.len()).filter(|&f| !used[f]));
+        self.sweep_at = self.faces.len() + self.faces.len() / 4;
     }
 
     /// The edges of a face, beginning with this one.
@@ -240,24 +273,30 @@ impl<'a> Build<'a> {
     /// Adds points until none is outside or no more fit.
     fn grow(&mut self) {
         // A point that gets stuck is taken back by going on from a copy without it. Of a large hull one
-        // is made only now and then, and the way from there gone again.
-        let every = if self.most > MOST_HULL { 64 } else { 1 };
-        let (mut before, mut since) = (self.clone(), 0);
+        // is made only now and then, and the way from there gone again: each time it has grown to twice the
+        // size, or more often once there was trouble.
+        let large = self.most > MOST_HULL;
+        let (mut before, mut left, mut trouble) = (self.clone(), 0, false);
         loop {
             let Some((face, place)) = self.next() else {
                 return;
             };
             let point = self.faces[face].outside.swap_remove(place);
-            if since % every == 0 {
+            if left == 0 {
                 before = self.clone();
+                left = match (large, trouble) {
+                    (false, _) => 1,
+                    (true, false) => self.faces.len().max(64),
+                    (true, true) => 64,
+                };
             }
-            since += 1;
+            left -= 1;
             if self.add(point, face).is_err() {
                 *self = before.clone();
                 for face in &mut self.faces {
                     face.outside.retain(|&p| p != point);
                 }
-                since = 0;
+                (left, trouble) = (0, true);
             } else if !self.fits() {
                 *self = before;
                 return;
@@ -301,6 +340,9 @@ impl<'a> Build<'a> {
     }
 
     fn add(&mut self, point: usize, seen_from: usize) -> Result<(), Stuck> {
+        if self.free.is_empty() && self.faces.len() >= self.sweep_at {
+            self.sweep();
+        }
         // Everything that the point sees goes, and new faces join it to the rim of the hole.
         let (mut rim, mut lost) = (Vec::new(), Vec::new());
         let first = self.faces[seen_from].edge;

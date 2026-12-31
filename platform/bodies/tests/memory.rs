@@ -78,10 +78,17 @@ fn hills(world: &mut World, count: usize) {
     let field = field.with_materials(|x, z| ((x + z) % 3) as u16);
     stand(Shape::Height(Arc::new(field)), at(10.0, 0.0, 0.0));
     let mut dice = Dice(5);
+    // Flat, so that it stops: what rolls on to another mesh gets a list for that one.
+    let corners: Vec<Vec3> = (0..300)
+        .map(|_| dice.turn().rotate_vec(Vec3::X) * v(0.4, 0.12, 0.35))
+        .collect();
+    let stone = Shape::hull(&corners).unwrap();
+    assert!(matches!(stone, Shape::Large(_)));
     for i in 0..count {
-        let shape = match i % 3 {
+        let shape = match i % 4 {
             0 => ball(0.3),
             1 => capsule(0.4, 0.2),
+            2 => stone.clone(),
             _ => cube(v(0.5, 0.2, 0.3)),
         };
         let place = v(15.0 * dice.side(), 1.5, 8.0 * dice.side());

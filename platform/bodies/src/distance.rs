@@ -11,9 +11,8 @@ use foundation::mat::DMat3;
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
-use crate::cast::ray_hull;
-use crate::hull::Hull;
-use crate::manifold::Cache;
+use crate::cast::ray_planes;
+use crate::hull::{Hull, Large};
 use crate::math::{Pose, Quat, Vec3};
 use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
@@ -84,6 +83,7 @@ pub struct Cloud<'a> {
 enum Points<'a> {
     Few([Vec3; 3], usize),
     Hull(&'a Hull),
+    Large(&'a Large),
 }
 
 impl<'a> Cloud<'a> {
@@ -115,12 +115,20 @@ impl<'a> Cloud<'a> {
         }
     }
 
+    pub fn large(hull: &'a Large) -> Self {
+        Self {
+            points: Points::Large(hull),
+            radius: 0.0,
+        }
+    }
+
     /// `None` for a surface: its triangles are clouds, one by one.
     pub fn of(shape: &'a Shape) -> Option<Self> {
         match shape {
             Shape::Sphere(s) => Some(Self::ball(s.centre, s.radius)),
             Shape::Capsule(c) => Some(Self::line(c.a, c.b, c.radius)),
             Shape::Hull(h) => Some(Self::hull(h)),
+            Shape::Large(h) => Some(Self::large(h)),
             Shape::Round(r) => Some(Self::hull(&r.hull)),
             Shape::Mesh { .. } | Shape::Height(_) => None,
         }
@@ -130,14 +138,16 @@ impl<'a> Cloud<'a> {
         match &self.points {
             Points::Few(_, count) => *count,
             Points::Hull(hull) => hull.corners.len(),
+            Points::Large(hull) => hull.corners.len(),
         }
     }
 
     #[inline(always)]
-    pub(crate) fn point(&self, i: u8) -> DVec3 {
+    pub(crate) fn point(&self, i: u16) -> DVec3 {
         match &self.points {
             Points::Few(few, _) => few[usize::from(i)].into(),
             Points::Hull(hull) => hull.corners[usize::from(i)].into(),
+            Points::Large(hull) => hull.corners[usize::from(i)].into(),
         }
     }
 
@@ -145,7 +155,8 @@ impl<'a> Cloud<'a> {
     /// corners has one.
     pub(crate) fn enters(&self, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
         match &self.points {
-            Points::Hull(hull) => ray_hull(hull, from, way),
+            Points::Hull(hull) => ray_planes(&hull.planes, from, way),
+            Points::Large(hull) => ray_planes(&hull.planes, from, way),
             Points::Few([a, b, c], 3) => {
                 let [a, b, c] = [a, b, c].map(|&p| DVec3::from(p));
                 let up = (b - a).cross(c - a);
@@ -165,7 +176,7 @@ impl<'a> Cloud<'a> {
 
     /// Which of its points is farthest along `way`, the first of them if several are.
     #[inline(always)]
-    pub(crate) fn farthest<W: Wide>(&self, way: DVec3) -> u8 {
+    pub(crate) fn farthest<W: Wide>(&self, way: DVec3) -> u16 {
         match &self.points {
             Points::Few(_, 1) => 0,
             Points::Few(few, count) => {
@@ -174,22 +185,23 @@ impl<'a> Cloud<'a> {
                 for (i, p) in few[..*count].iter().enumerate().skip(1) {
                     let along = (DVec3::from(*p) - first).dot(way);
                     if along > most {
-                        (best, most) = (i as u8, along);
+                        (best, most) = (i as u16, along);
                     }
                 }
                 best
             }
             Points::Hull(hull) if hull.cube.is_some() => {
                 // The numbers of its corners say where they are.
-                u8::from(way.x > 0.0) | u8::from(way.y > 0.0) << 1 | u8::from(way.z > 0.0) << 2
+                u16::from(way.x > 0.0) | u16::from(way.y > 0.0) << 1 | u16::from(way.z > 0.0) << 2
             }
             Points::Hull(hull) => farthest_corner::<W>(hull, way),
+            Points::Large(hull) => hull.farthest(way) as u16,
         }
     }
 }
 
 #[inline(always)]
-fn farthest_corner<W: Wide>(hull: &Hull, way: DVec3) -> u8 {
+fn farthest_corner<W: Wide>(hull: &Hull, way: DVec3) -> u16 {
     let way = Vec3::from(way);
     let first = hull.corners[0];
     // Seen from the first corner, which keeps more digits if the hull is far from its zero.
@@ -214,7 +226,15 @@ fn farthest_corner<W: Wide>(hull: &Hull, way: DVec3) -> u8 {
         lanes &= lanes - 1;
     }
     // The last block is filled up with the last corner.
-    best.min(hull.corners.len() - 1) as u8
+    best.min(hull.corners.len() - 1) as u16
+}
+
+/// The corners that the closest points lay between, which makes the next search quicker.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Ends {
+    pub(crate) count: u8,
+    pub(crate) a: [u16; 4],
+    pub(crate) b: [u16; 4],
 }
 
 /// Two shapes as seen from the first.
@@ -230,10 +250,10 @@ pub struct Apart {
     pub b: Vec3,
 }
 
-/// How far `b`, which stands at `b_in_a`, is from `a`. `cache` makes it quicker if it comes from the
+/// How far `b`, which stands at `b_in_a`, is from `a`. `ends` makes it quicker if it comes from the
 /// same two a moment ago.
-pub fn distance(a: &Cloud, b: &Cloud, b_in_a: &Pose, cache: &mut Cache) -> Apart {
-    Apart::of(&cores(a, b, &b_in_a.into(), cache, f64::INFINITY), a, b)
+pub fn distance(a: &Cloud, b: &Cloud, b_in_a: &Pose, ends: &mut Ends) -> Apart {
+    Apart::of(&cores(a, b, &b_in_a.into(), ends, f64::INFINITY), a, b)
 }
 
 impl Apart {
@@ -261,22 +281,22 @@ pub(crate) struct Cores {
 on_widest! {
     /// Where the points of the two are closest. May stop once it is sure that they are farther apart
     /// than `most`; `gap` is then more than that and otherwise means nothing.
-    pub(crate) fn cores(a: &Cloud<'_>, b: &Cloud<'_>, b_in_a: &Place, cache: &mut Cache, most: f64) -> Cores = cores_wide;
+    pub(crate) fn cores(a: &Cloud<'_>, b: &Cloud<'_>, b_in_a: &Place, ends: &mut Ends, most: f64) -> Cores = cores_wide;
 }
 
 /// A point of one shape as seen from a point of the other.
 #[derive(Clone, Copy)]
-struct Corner {
+pub(crate) struct Corner {
     /// From the first to the second.
-    w: DVec3,
-    ia: u8,
-    ib: u8,
+    pub w: DVec3,
+    pub ia: u16,
+    pub ib: u16,
 }
 
 impl Corner {
     /// No closure in the kernel: the compiler would not put one into the function for wide registers.
     #[inline(always)]
-    fn of((a, b, b_in_a): (&Cloud, &Cloud, &Place), ia: u8, ib: u8) -> Self {
+    pub fn of((a, b, b_in_a): (&Cloud, &Cloud, &Place), ia: u16, ib: u16) -> Self {
         let w = b_in_a.point(b.point(ib)) - a.point(ia);
         Self { w, ia, ib }
     }
@@ -295,7 +315,7 @@ pub(crate) fn cores_wide<W: Wide>(
     a: &Cloud<'_>,
     b: &Cloud<'_>,
     b_in_a: &Place,
-    cache: &mut Cache,
+    known: &mut Ends,
     most: f64,
 ) -> Cores {
     let shapes = (a, b, b_in_a);
@@ -303,17 +323,15 @@ pub(crate) fn cores_wide<W: Wide>(
         corners: [Corner::of(shapes, 0, 0); 4],
         count: 1,
     };
-    if let Cache::Simplex {
+    let Ends {
         count,
         a: ia,
         b: ib,
-        ..
-    } = *cache
-        && (1..=4).contains(&count)
-    {
+    } = *known;
+    if (1..=4).contains(&count) {
         // It may come from other shapes. Any corners there are will do to begin with.
         let count = usize::from(count);
-        let there = |i: u8, of: &Cloud| usize::from(i) < of.count();
+        let there = |i: u16, of: &Cloud| usize::from(i) < of.count();
         if (0..count).all(|i| there(ia[i], a) && there(ib[i], b)) {
             for i in 0..count {
                 now.corners[i] = Corner::of(shapes, ia[i], ib[i]);
@@ -376,8 +394,7 @@ pub(crate) fn cores_wide<W: Wide>(
     for (i, c) in now.corners[..now.count].iter().enumerate() {
         (kept.0[i], kept.1[i]) = (c.ia, c.ib);
     }
-    *cache = Cache::Simplex {
-        metric: 0.0,
+    *known = Ends {
         count: now.count as u8,
         a: kept.0,
         b: kept.1,
@@ -494,7 +511,7 @@ fn on_line(a: DVec3, b: DVec3) -> [f64; 2] {
 
 /// The same for three.
 #[inline(always)]
-fn on_triangle(a: DVec3, b: DVec3, c: DVec3) -> [f64; 3] {
+pub(crate) fn on_triangle(a: DVec3, b: DVec3, c: DVec3) -> [f64; 3] {
     let (ab, ac) = (b - a, c - a);
     let (ab_a, ac_a) = (-ab.dot(a), -ac.dot(a));
     if ab_a <= 0.0 && ac_a <= 0.0 {
@@ -588,7 +605,7 @@ pub(crate) mod tests {
 
     fn points(cloud: &Cloud, place: &Place) -> Vec<DVec3> {
         let all = 0..cloud.count();
-        all.map(|i| place.point(cloud.point(i as u8))).collect()
+        all.map(|i| place.point(cloud.point(i as u16))).collect()
     }
 
     /// The largest gap along any axis that could part two sets of points: every plane through three
@@ -737,8 +754,8 @@ pub(crate) mod tests {
                 points(&b, &place),
             );
 
-            let mut cache = Cache::Nothing;
-            let found = cores(&a, &b, &place, &mut cache, f64::INFINITY);
+            let mut ends = Ends::default();
+            let found = cores(&a, &b, &place, &mut ends, f64::INFINITY);
             let size = f64::from(sizes[0].max(sizes[1]));
             // Corners of hulls are chosen with seven digits.
             let close = 4e-7 * size;
@@ -769,21 +786,27 @@ pub(crate) mod tests {
             }
 
             // From where it ended it finds the same at once, and also after a small move.
-            let again = cores(&a, &b, &place, &mut cache, f64::INFINITY);
+            let again = cores(&a, &b, &place, &mut ends, f64::INFINITY);
             assert!((again.gap - found.gap).abs() <= close, "{round}");
             let moved = Pose::new(pose.at + dice.vec(0.01 * sizes[1]), pose.turn);
-            let warm = cores(&a, &b, &(&moved).into(), &mut cache, f64::INFINITY);
-            let cold = cores(&a, &b, &(&moved).into(), &mut Cache::Nothing, f64::INFINITY);
+            let warm = cores(&a, &b, &(&moved).into(), &mut ends, f64::INFINITY);
+            let cold = cores(
+                &a,
+                &b,
+                &(&moved).into(),
+                &mut Ends::default(),
+                f64::INFINITY,
+            );
             assert!((warm.gap - cold.gap).abs() <= 2.0 * close, "{round}");
 
             // The same bits without the wide instructions.
-            let plain = cores_wide::<Plain>(&a, &b, &place, &mut Cache::Nothing, f64::INFINITY);
+            let plain = cores_wide::<Plain>(&a, &b, &place, &mut Ends::default(), f64::INFINITY);
             assert!(
                 plain.gap == found.gap && plain.normal == found.normal,
                 "{round}"
             );
             // Told to look no farther than half the way, it still says that they are farther.
-            let short = cores(&a, &b, &place, &mut Cache::Nothing, 0.5 * found.gap);
+            let short = cores(&a, &b, &place, &mut Ends::default(), 0.5 * found.gap);
             assert!(short.gap > 0.5 * found.gap, "{round}");
         }
         assert!(
@@ -809,7 +832,7 @@ pub(crate) mod tests {
                             &Cloud::hull(&a),
                             &Cloud::hull(&b),
                             &pose,
-                            &mut Cache::Nothing,
+                            &mut Ends::default(),
                         );
                         // What is left of it after rounding the numbers of the pose.
                         let left = (at.abs() - one - two).max(Vec3::ZERO);
@@ -845,7 +868,7 @@ pub(crate) mod tests {
             let (s, t) = [(s, t), (s, 0.0), (0.0, 0.0)][round % 3];
             let at = corners[0] + (corners[1] - corners[0]) * s + (corners[2] - corners[0]) * t;
             let pose = Pose::new(at + Vec3::Y * 0.0101, Quat::IDENTITY);
-            let found = distance(&ground, &Cloud::hull(&pebble), &pose, &mut Cache::Nothing);
+            let found = distance(&ground, &Cloud::hull(&pebble), &pose, &mut Ends::default());
             assert!((found.gap - 1e-4).abs() < 1e-7, "{round}: {found:?}");
             assert!(found.normal.approx_eq(Vec3::Y, 1e-4), "{round}: {found:?}");
         }
@@ -858,11 +881,11 @@ pub(crate) mod tests {
         let b = Cloud::line(Vec3::new(-1.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), 0.25);
         for (up, gap) in [(1.0, 0.25), (0.75, 0.0), (0.5, -0.25)] {
             let pose = Pose::new(Vec3::Y * up, Quat::IDENTITY);
-            let found = distance(&a, &b, &pose, &mut Cache::Nothing);
+            let found = distance(&a, &b, &pose, &mut Ends::default());
             assert_eq!((found.gap, found.normal), (gap, Vec3::Y));
             assert_eq!((found.a.y, found.b.y), (0.5, up - 0.25));
         }
-        let found = distance(&a, &b, &Pose::IDENTITY, &mut Cache::Nothing);
+        let found = distance(&a, &b, &Pose::IDENTITY, &mut Ends::default());
         assert_eq!((found.gap, found.normal), (-0.75, Vec3::ZERO));
     }
 }

@@ -18,9 +18,8 @@ use std::time::Instant;
 use bodies::body::{Body, Kind};
 use bodies::broad::Broad;
 use bodies::collider::Collider;
-use bodies::distance::{Cloud, distance};
+use bodies::distance::{Cloud, Ends, distance};
 use bodies::hull::Hull;
-use bodies::manifold::Cache;
 use bodies::math::{self, Aabb, Pose, Quat, Vec3};
 use bodies::query::{Ray, Space};
 use bodies::shape::{Capsule, Shape, Sphere};
@@ -703,12 +702,12 @@ fn distances(input: &Input) {
                 sum = 0.0;
                 for apart in &some {
                     let [a, b] = apart.shapes.map(|shape| &clouds[shape]);
-                    let mut cache = Cache::Nothing;
+                    let mut ends = Ends::default();
                     for pose in &apart.poses {
                         if !warm {
-                            cache = Cache::Nothing;
+                            ends = Ends::default();
                         }
-                        let apart = distance(a, b, pose, &mut cache);
+                        let apart = distance(a, b, pose, &mut ends);
                         sum += f64::from(apart.gap.max(0.0));
                     }
                 }

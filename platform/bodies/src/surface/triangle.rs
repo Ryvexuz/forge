@@ -7,8 +7,9 @@
 use foundation::vec::DVec3;
 
 use super::seams::LEAN;
+use crate::collide::large::Polygon;
 use crate::collide::{BESIDE, opposite_face};
-use crate::distance::{Cloud, Cores, Place, cores};
+use crate::distance::{Cloud, Cores, Ends, Place, cores};
 use crate::hull::{Hull, Plane};
 use crate::manifold::{AxisKind, Cache, Feature};
 use crate::math::{Mat3, Pose, Vec3};
@@ -90,9 +91,11 @@ pub enum Part {
 }
 
 impl Part {
-    /// Bit `i` of `corners` is set if corner `i` takes part.
-    fn of(corners: u32) -> Self {
-        match corners {
+    /// What of the triangle, which was the first of the two, the closest points lay on.
+    pub(super) fn between(ends: &Ends) -> Self {
+        let of = &ends.a[..usize::from(ends.count).min(4)];
+        // Bit `i` is set if corner `i` takes part.
+        match of.iter().fold(0, |bits, corner| bits | 1 << corner) {
             1 => Self::Corner(0),
             2 => Self::Corner(1),
             4 => Self::Corner(2),
@@ -128,7 +131,7 @@ pub struct Touch {
 }
 
 impl Touch {
-    fn new(normal: Vec3, part: Part) -> Self {
+    pub(super) fn new(normal: Vec3, part: Part) -> Self {
         Self {
             normal,
             part,
@@ -151,6 +154,8 @@ pub fn level(a: Vec3, b: Vec3) -> bool {
 pub struct Work {
     polygon: Vec<Corner>,
     cut: Vec<Corner>,
+    /// The same for large hulls.
+    pub(super) large: Polygon,
     /// How high each corner of the hull is above the triangle.
     heights: [[f32; 8]; MOST_HULL / 8],
     /// Each edge of the triangle along the normal of each face of the hull.
@@ -162,6 +167,7 @@ impl Default for Work {
         Self {
             polygon: Vec::new(),
             cut: Vec::new(),
+            large: Polygon::default(),
             heights: [[0.0; 8]; MOST_HULL / 8],
             along: [[[0.0; 8]; MOST_HULL / 8]; 3],
         }
@@ -170,7 +176,7 @@ impl Default for Work {
 
 /// A name for a point that this triangle has something to do with, below those of [`own_corner`].
 #[inline]
-fn name(triangle: u32, what: u32) -> Feature {
+pub(super) fn name(triangle: u32, what: u32) -> Feature {
     let mixed = (triangle ^ what.wrapping_mul(0x85EB_CA6B)).wrapping_mul(0x9E37_79B1);
     (mixed ^ mixed >> 15) & 0x7FFF_FFFF
 }
@@ -178,7 +184,7 @@ fn name(triangle: u32, what: u32) -> Feature {
 /// The name of a point where a corner of the convex shape touches. It is the same on each triangle,
 /// so that what holds the corner goes with it from one to the next.
 #[inline]
-fn own_corner(corner: usize) -> Feature {
+pub(super) fn own_corner(corner: usize) -> Feature {
     1 << 31 | corner as u32
 }
 
@@ -248,22 +254,10 @@ pub fn sphere(t: &Triangle, centre: Vec3, radius: f32, out: &mut Vec<Spot>) -> O
 }
 
 /// Where the triangle and the points of `cloud` are closest, and what of the triangle that is.
-fn nearest(t: &Triangle, cloud: &Cloud, cache: &mut Cache, most: f32) -> (Cores, Part) {
+fn nearest(t: &Triangle, cloud: &Cloud, ends: &mut Ends, most: f32) -> (Cores, Part) {
     let same = Place::from(&Pose::IDENTITY);
-    let found = cores(
-        &Cloud::triangle(t.corners),
-        cloud,
-        &same,
-        cache,
-        most.into(),
-    );
-    let mut corners = 0;
-    if let Cache::Simplex { count, a, .. } = cache {
-        for &corner in &a[..usize::from(*count).min(4)] {
-            corners |= 1 << corner;
-        }
-    }
-    (found, Part::of(corners))
+    let found = cores(&Cloud::triangle(t.corners), cloud, &same, ends, most.into());
+    (found, Part::between(ends))
 }
 
 /// Where the line within a capsule and a triangle are closest.
@@ -282,7 +276,7 @@ enum Nearest {
 }
 
 /// Next to nothing apart they have no direction.
-const NOTHING: f32 = 1e-5;
+pub(super) const NOTHING: f32 = 1e-5;
 
 /// Knows of a line how high its ends are above the plane of the triangle, and how far out of each edge
 /// they are, times the length of the edge.
@@ -1056,7 +1050,7 @@ pub fn hull<W: Wide>(
         });
     }
     // Near each other, but not above each other: a corner past an edge, for instance.
-    hull_nearest(t, hull, out)
+    hull_nearest(t, &Cloud::hull(hull), out)
 }
 
 /// The part of the hull above the triangle, whatever way is the shortest.
@@ -1087,9 +1081,8 @@ pub fn hull_on_front<W: Wide>(
 
 /// The closest points of the two as long as they are apart. Then nothing says better which way the
 /// surface can push.
-pub fn hull_nearest(t: &Triangle, hull: &Hull, out: &mut Vec<Spot>) -> Option<Touch> {
-    let cloud = Cloud::hull(hull);
-    let (found, part) = nearest(t, &cloud, &mut Cache::Nothing, SPECULATIVE);
+pub fn hull_nearest(t: &Triangle, hull: &Cloud, out: &mut Vec<Spot>) -> Option<Touch> {
+    let (found, part) = nearest(t, hull, &mut Ends::default(), SPECULATIVE);
     // Next to nothing apart they have no direction.
     if found.gap < NOTHING.into() || found.gap > SPECULATIVE.into() {
         return None;
@@ -1137,7 +1130,7 @@ mod tests {
                 _ => [first, dice.vec(1.5)],
             };
             let cloud = Cloud::line(ends[0], ends[1], 0.0);
-            let (known, _) = nearest(&t, &cloud, &mut Cache::Nothing, 10.0);
+            let (known, _) = nearest(&t, &cloud, &mut Ends::default(), 10.0);
             let line = Line::new(&t, ends);
             match line.nearest(&t, 10.0) {
                 Nearest::Far => panic!("{t:?} {ends:?} is not that far"),

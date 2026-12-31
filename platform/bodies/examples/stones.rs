@@ -1,5 +1,5 @@
-//! `stones [HOW MANY] [CORNERS …]`: what stones of many corners cost as pieces that are the whole shape, against one
-//! hull that keeps the corners that matter most. A heap of them falls into a yard.
+//! `stones [HOW MANY] [CORNERS …]`: what stones of many corners cost as one large hull and as pieces, both the
+//! whole shape, against one small hull that keeps the corners that matter most. A heap of them falls into a yard.
 
 #[path = "../tests/common/mod.rs"]
 mod common;
@@ -8,7 +8,7 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Instant;
 
-use bodies::hull::{Hull, Pieces};
+use bodies::hull::Hull;
 use bodies::math::{Mat3, Vec3};
 use bodies::shape::{Mass, Shape};
 use bodies::tuning::MOST_HULL;
@@ -25,20 +25,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         let points: Vec<Vec3> = (0..corners)
             .map(|_| dice.turn().rotate_vec(Vec3::X) * v(0.35, 0.25, 0.3))
             .collect();
-        for whole in [false, true] {
+        for kind in ["small", "large", "pieces"] {
             let begun = Instant::now();
-            let made = if whole {
-                Hull::pieces(&points, MOST_HULL)?
-            } else {
-                let hull = Hull::of(&points)?;
-                let (mass, centre, inertia) = (hull.volume, hull.centre, hull.inertia);
-                Pieces {
-                    hulls: vec![hull],
-                    mass: Mass {
-                        mass,
-                        centre,
-                        inertia,
-                    },
+            let one = |shape: Shape| (shape.mass(1.0), vec![shape]);
+            let (mass, shapes) = match kind {
+                "small" => one(Shape::Hull(Arc::new(Hull::of(&points)?))),
+                "large" => one(Shape::hull(&points)?),
+                _ => {
+                    let made = Hull::pieces(&points, MOST_HULL)?;
+                    let hulls = made.hulls.into_iter();
+                    (made.mass, hulls.map(|h| Shape::Hull(Arc::new(h))).collect())
                 }
             };
             let cut = begun.elapsed().as_secs_f64() * 1e3;
@@ -47,11 +43,6 @@ fn main() -> Result<(), Box<dyn Error>> {
             for _ in 0..3 {
                 let mut world = world();
                 heap(&mut world, 0, Vec3::ZERO);
-                let shapes: Vec<Shape> = made
-                    .hulls
-                    .iter()
-                    .map(|h| Shape::Hull(Arc::new(h.clone())))
-                    .collect();
                 let mut stones = Vec::new();
                 for i in 0..many {
                     let (x, z) = ((i % 5) as f32 - 2.0, (i / 5 % 5) as f32 - 2.0);
@@ -59,10 +50,10 @@ fn main() -> Result<(), Box<dyn Error>> {
                     for (k, shape) in shapes.iter().enumerate() {
                         let part = if k == 0 { 1000.0 } else { 0.0 };
                         let mass = Mass {
-                            mass: made.mass.mass * part,
-                            centre: made.mass.centre,
+                            mass: mass.mass * part,
+                            centre: mass.centre,
                             inertia: Mat3 {
-                                cols: made.mass.inertia.cols.map(|c| c * part),
+                                cols: mass.inertia.cols.map(|c| c * part),
                             },
                         };
                         let collider = NewCollider {
@@ -86,8 +77,8 @@ fn main() -> Result<(), Box<dyn Error>> {
             took.sort_by(f64::total_cmp);
             println!(
                 "{corners:7}  {:9}  {:6}  {cut:10.2}  {:17.1} {:7.1}  {:9.1}",
-                if whole { "the whole" } else { "one hull" },
-                made.hulls.len(),
+                kind,
+                shapes.len(),
                 took[0],
                 took[1],
                 1e3 * deepest,

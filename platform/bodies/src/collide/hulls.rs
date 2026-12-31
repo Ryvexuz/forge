@@ -10,7 +10,7 @@ use crate::simd::{Wide, on_widest};
 use crate::tuning::{SLOP, SPECULATIVE};
 
 /// Overlap from which on the best axis is searched in every step.
-const DEEP: f32 = 2.0 * SPECULATIVE;
+pub const DEEP: f32 = 2.0 * SPECULATIVE;
 
 /// A corner that lies this much deeper than the points, but beside the face they are on, shows that a face
 /// of the last step is no longer where the two touch: they tip over its edge.

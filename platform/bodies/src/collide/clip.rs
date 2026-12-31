@@ -45,7 +45,7 @@ pub fn clipped<W: Wide>(
 }
 
 /// Points above the plane of the lower face, in eights.
-struct Points<const N: usize> {
+pub struct Points<const N: usize> {
     /// `x` and `y` in the plane, and the gap above it.
     x: [[f32; 8]; N],
     y: [[f32; 8]; N],
@@ -54,7 +54,7 @@ struct Points<const N: usize> {
 }
 
 impl<const N: usize> Points<N> {
-    const NONE: Self = Self {
+    pub const NONE: Self = Self {
         x: [[0.0; 8]; N],
         y: [[0.0; 8]; N],
         gap: [[0.0; 8]; N],
@@ -62,7 +62,7 @@ impl<const N: usize> Points<N> {
     };
 
     #[inline(always)]
-    fn push(&mut self, p: Vec3) {
+    pub fn push(&mut self, p: Vec3) {
         let (block, lane) = (self.count / 8 % N, self.count % 8);
         self.x[block][lane] = p.x;
         self.y[block][lane] = p.y;
@@ -378,7 +378,7 @@ impl<W: Wide> Lanes<W> {
 /// that makes the largest triangle with them, and the one that adds most to that. Those that are
 /// still high above the face are taken only if no other is of use.
 #[inline(always)]
-fn most_useful<W: Wide, const N: usize>(all: &Points<N>) -> ([usize; POINTS], usize) {
+pub fn most_useful<W: Wide, const N: usize>(all: &Points<N>) -> ([usize; POINTS], usize) {
     let never = W::all(f32::NEG_INFINITY);
     let mut ends = [never; 4];
     for block in 0..all.count.div_ceil(8).min(N) {

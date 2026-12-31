@@ -424,6 +424,7 @@ fn rub(contact: &mut Contact, colliders: [&Collider; 2], bodies: [&Body; 2]) {
             Shape::Round(r) => r.bottom.max(r.top),
             // They roll little by themselves.
             Shape::Hull(h) => 0.25 * h.inner,
+            Shape::Large(h) => 0.25 * h.inner,
             Shape::Mesh { .. } | Shape::Height(_) => 0.0,
         };
         rolling * radius(colliders[0]).max(radius(colliders[1]))

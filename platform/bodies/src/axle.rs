@@ -2,7 +2,7 @@
 //! balls, wheels and barrels may spin as fast as they like: it is no way that somebody has to sweep,
 //! and the point on which they roll stays right below them.
 
-use crate::hull::Hull;
+use crate::hull::Plane;
 use crate::math::{Quat, Vec3};
 use crate::shape::Shape;
 
@@ -197,7 +197,17 @@ fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
             let ends = (h.faces.iter().zip(&h.planes))
                 .filter(|(first, _)| h.around(**first).count() >= FEW)
                 .map(|(_, plane)| plane.normal);
-            let way = ends.into_iter().find(|&way| is_round(h, centre, way))?;
+            let is_round = |way: &Vec3| is_round(&h.corners, &h.planes, centre, *way);
+            let way = ends.into_iter().find(is_round)?;
+            Some(Of::Line { way, sides: true })
+        }
+        Shape::Large(h) => {
+            let ends =
+                (h.planes.iter().enumerate()).filter(|(face, _)| h.outline(*face).len() >= FEW);
+            let way = ends.map(|(_, plane)| plane.normal).find(|&way| {
+                let corners = outermost(&h.corners, centre, way);
+                is_round(&corners, &h.planes, centre, way)
+            })?;
             Some(Of::Line { way, sides: true })
         }
         Shape::Mesh { .. } | Shape::Height(_) => None,
@@ -205,22 +215,44 @@ fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
 }
 
 /// Whether no corner sticks out much, however the hull is turned about this line.
-fn is_round(hull: &Hull, centre: Vec3, way: Vec3) -> bool {
+fn is_round(corners: &[Vec3], planes: &[Plane], centre: Vec3, way: Vec3) -> bool {
     let seen = |v: Vec3| (way.dot(v), across(v, way).length());
-    let widest = (hull.corners.iter()).fold(0f32, |most, &c| most.max(seen(c - centre).1));
-    hull.planes.iter().all(|plane| {
+    let widest = corners
+        .iter()
+        .fold(0f32, |most, &c| most.max(seen(c - centre).1));
+    planes.iter().all(|plane| {
         let (up, wide) = seen(plane.normal);
         let most = plane.offset - plane.normal.dot(centre) + ROUGH * widest;
-        hull.corners.iter().all(|&corner| {
+        corners.iter().all(|&corner| {
             let (high, far) = seen(corner - centre);
             up * high + wide * far <= most
         })
     })
 }
 
+/// The corners on the outline of what a turn about this line would make of all: the others do not matter to
+/// [`is_round`], and a large hull has too many to try each with every face.
+fn outermost(corners: &[Vec3], centre: Vec3, way: Vec3) -> Vec<Vec3> {
+    let seen = |p: Vec3| (way.dot(p - centre), across(p - centre, way).length());
+    let mut all: Vec<(f32, f32, Vec3)> =
+        corners.iter().map(|&p| (seen(p).0, seen(p).1, p)).collect();
+    all.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let mut kept: Vec<(f32, f32, Vec3)> = Vec::new();
+    for next in all {
+        while let [.., a, b] = kept[..]
+            && (b.0 - a.0) * (next.1 - a.1) >= (b.1 - a.1) * (next.0 - a.0)
+        {
+            kept.pop();
+        }
+        kept.push(next);
+    }
+    kept.into_iter().map(|(_, _, p)| p).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hull::Hull;
     use crate::math::{Pose, quat_from_axis_angle};
     use crate::round::Round;
     use crate::shape::{Capsule, Sphere};

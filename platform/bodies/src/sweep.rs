@@ -13,10 +13,9 @@ use crate::body::{Body, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
 use crate::contact::{self, Contact};
-use crate::distance::{Cloud, Place, cores, cores_wide, exact};
+use crate::distance::{Cloud, Ends, Place, cores, cores_wide, exact};
 use crate::hidden::{Around, Floors};
 use crate::joint::Joint;
-use crate::manifold::Cache;
 use crate::math::{Aabb, Pose, Quat, Vec3, boxed, quat_from_axis_angle, unit};
 use crate::shape::Shape;
 use crate::simd::{Wide, on_widest};
@@ -282,13 +281,13 @@ fn meet_wide<W: Wide>(
     most: f64,
     [gap, slack]: [f64; 2],
 ) -> Option<Impact> {
-    let mut cache = Cache::Nothing;
+    let mut ends = Ends::default();
     let mut now = 0.0;
     let mut round = 0;
     loop {
         round += 1;
         let (place_a, place_b) = (path_a.at(now), path_b.at(now));
-        let near = cores_wide::<W>(a, b, &place_a.seen(&place_b), &mut cache, f64::INFINITY);
+        let near = cores_wide::<W>(a, b, &place_a.seen(&place_b), &mut ends, f64::INFINITY);
         // The point halfway between the surfaces.
         let impact = |part: f64| {
             let (ra, rb) = (f64::from(a.radius), f64::from(b.radius));
@@ -307,7 +306,7 @@ fn meet_wide<W: Wide>(
         }
 
         // Along this direction they are apart now. Until when?
-        let mut between = Between::new(a, path_a, b, path_b, &cache, place_a.way(near.normal), now);
+        let mut between = Between::new(a, path_a, b, path_b, &ends, place_a.way(near.normal), now);
         let mut then = most;
         let mut cuts = 0;
         while cuts <= a.count() + b.count() {
@@ -368,14 +367,14 @@ struct Between<'a> {
 
 /// Which way it goes from the first of these points to the second.
 #[inline(always)]
-fn edge(of: &Cloud, i: [u8; 3]) -> DVec3 {
+fn edge(of: &Cloud, i: [u16; 3]) -> DVec3 {
     let edge = of.point(i[1]) - of.point(i[0]);
     edge * (1.0 / edge.length())
 }
 
 /// All that are different, in front; the rest are repetitions.
 #[inline(always)]
-fn different(all: [u8; 3], count: usize) -> ([u8; 3], usize) {
+fn different(all: [u16; 3], count: usize) -> ([u16; 3], usize) {
     let (mut found, mut n) = ([all[0]; 3], 1);
     for &i in &all[1..count] {
         if !found[..n].contains(&i) {
@@ -394,7 +393,7 @@ impl<'a> Between<'a> {
         path_a: &'a Path,
         b: &'a Cloud<'a>,
         path_b: &'a Path,
-        cache: &Cache,
+        ends: &Ends,
         normal: DVec3,
         now: f64,
     ) -> Self {
@@ -406,15 +405,11 @@ impl<'a> Between<'a> {
             direction: Direction::Fixed(normal),
             face: DVec3::ZERO,
         };
-        let Cache::Simplex {
+        let Ends {
             count,
             a: ia,
             b: ib,
-            ..
-        } = *cache
-        else {
-            return between;
-        };
+        } = *ends;
         let count = usize::from(count).clamp(1, 3);
         let (ia, of_a) = different([ia[0], ia[1], ia[2]], count);
         let (ib, of_b) = different([ib[0], ib[1], ib[2]], count);
@@ -963,6 +958,7 @@ fn middle_of(shape: &Shape) -> Vec3 {
         Shape::Sphere(s) => s.centre,
         Shape::Capsule(c) => (c.a + c.b) * 0.5,
         Shape::Hull(h) => h.centre,
+        Shape::Large(h) => h.centre,
         Shape::Round(r) => r.hull.centre,
         Shape::Mesh { .. } | Shape::Height(_) => shape.bounds().center(),
     }
@@ -970,7 +966,7 @@ fn middle_of(shape: &Shape) -> Vec3 {
 
 /// How far a shape reaches behind a plane.
 fn deepest(cloud: &Cloud, place: &Place, point: DVec3, normal: DVec3) -> f64 {
-    let points = (0..cloud.count()).map(|i| place.point(cloud.point(i as u8)));
+    let points = (0..cloud.count()).map(|i| place.point(cloud.point(i as u16)));
     let deep = points.map(|p| (point - p).dot(normal));
     deep.fold(f64::NEG_INFINITY, f64::max) + f64::from(cloud.radius)
 }
@@ -1132,7 +1128,7 @@ impl<'a> Mover<'a> {
 
     /// Whether what it met is only the end of the next tile of the ground, which is not in the way.
     fn is_hidden(&self, hit: &Impact, other: &Cloud, there: &Place) -> bool {
-        let corners = (0..other.count()).map(|i| there.point(other.point(i as u8)));
+        let corners = (0..other.count()).map(|i| there.point(other.point(i as u16)));
         let (point, normal) = (DVec3::from(hit.point), DVec3::from(hit.normal));
         // The point is half way between the two, and only what is not round stops before they touch.
         let radii = f64::from(other.radius) + f64::from(self.cloud.radius);
@@ -1177,7 +1173,7 @@ impl<'a> Mover<'a> {
         let there = place.at(0.0);
         let mut first: Option<Impact> = None;
         for i in 0..self.cloud.count() {
-            let corner = self.cloud.point(i as u8);
+            let corner = self.cloud.point(i as u16);
             let deep = |part: f64| {
                 let own = self.path.at(part);
                 let ends = [own.point(self.middle.into()), own.point(corner)];
@@ -1244,7 +1240,7 @@ impl<'a> Mover<'a> {
     fn middle_meets(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
         let middle = Cloud::ball(self.middle, 0.0);
         let start = place.at(0.0).seen(&self.path.at(0.0));
-        let near = cores(other, &middle, &start, &mut Cache::Nothing, f64::INFINITY);
+        let near = cores(other, &middle, &start, &mut Ends::default(), f64::INFINITY);
         let free = near.gap - f64::from(other.radius);
         if free <= 0.0 {
             return None;
@@ -1276,7 +1272,7 @@ impl<'a> Mover<'a> {
             let up = (b - a).cross(c - a);
             (a, up * (1.0 / up.length()))
         } else {
-            let (seen, nothing) = (there.seen(&begins), &mut Cache::Nothing);
+            let (seen, nothing) = (there.seen(&begins), &mut Ends::default());
             let near = cores(other, &self.cloud, &seen, nothing, f64::INFINITY);
             if near.gap <= 0.0 {
                 return None;
@@ -1287,7 +1283,7 @@ impl<'a> Mover<'a> {
         let radii = radius + f64::from(other.radius);
         let mut first: Option<Impact> = None;
         for i in 0..self.cloud.count() {
-            let corner = self.cloud.point(i as u8);
+            let corner = self.cloud.point(i as u16);
             let in_front = |p: Place| (p.point(corner) - face).dot(up) - radii;
             if in_front(began) <= 1.5 * slop
                 || self.ends().all(|end| in_front(end) > -self.little())
@@ -1392,7 +1388,7 @@ pub(crate) mod tests {
                     Path::from(&sweeps[0]).at(part),
                     Path::from(&sweeps[1]).at(part),
                 );
-                cores(&a, &b, &pa.seen(&pb), &mut Cache::Nothing, f64::INFINITY).gap
+                cores(&a, &b, &pa.seen(&pb), &mut Ends::default(), f64::INFINITY).gap
             };
             let gap = f64::from(SLOP.max(a.radius + b.radius));
             let slop = f64::from(SLOP);
@@ -1465,7 +1461,7 @@ pub(crate) mod tests {
         let least = (0..=10_000).map(|i| {
             let part = f64::from(i) / 10_000.0;
             let place = pa.at(part).seen(&pb.at(part));
-            cores(&a, &b, &place, &mut Cache::Nothing, f64::INFINITY).gap
+            cores(&a, &b, &place, &mut Ends::default(), f64::INFINITY).gap
         });
         let least = least.fold(f64::INFINITY, f64::min);
         assert!(least > 1.5 * f64::from(SLOP), "{least}");
@@ -1483,7 +1479,7 @@ pub(crate) mod tests {
         let cloud = Cloud::hull(&cube);
         let hit = time_of_impact(&cloud, &still, &cloud, &sweep, 1.0).expect("it falls on it");
         let pose = Pose::new(sweep.at(hit.part).at - far, Quat::IDENTITY);
-        let gap = distance(&cloud, &cloud, &pose, &mut Cache::Nothing).gap;
+        let gap = distance(&cloud, &cloud, &pose, &mut Ends::default()).gap;
         assert!((gap - SLOP).abs() < 0.3 * SLOP + 1e-3, "{gap}");
         assert!(hit.normal.approx_eq(Vec3::Y, 1e-6));
     }
@@ -1645,7 +1641,7 @@ pub(crate) mod tests {
             let still = Sweep::still(&at(0.0, 0.0, side));
             let hit = time_of_impact(&wall, &still, &hull, &sweep, 1.0).expect("it goes through");
             let place = Place::from(&still.at(0.0)).seen(&Path::from(&sweep).at(hit.part.into()));
-            let gap = cores(&wall, &hull, &place, &mut Cache::Nothing, f64::INFINITY).gap;
+            let gap = cores(&wall, &hull, &place, &mut Ends::default(), f64::INFINITY).gap;
             assert!(
                 (gap - f64::from(SLOP)).abs() < 0.3 * f64::from(SLOP),
                 "{gap}"

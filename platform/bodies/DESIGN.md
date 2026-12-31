@@ -370,9 +370,9 @@ a commit of its own.
 | Part | Files | Offers |
 |---|---|---|
 | base | `lib math tuning simd shared step body collider contact manifold` | types that all share |
-| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
+| hulls | `hull.rs round.rs shape.rs collide/*.rs refresh.rs` | `Hull::{cube, of, cylinder, scaled}`, `Shape::hull`, `Round::{cylinder, cone, new}`, `Shape::{mass, bounds, inner_and_outer}`, `collide::convex(a, b, b_in_a, cache, out)`, `refresh::refresh(contact, colliders, bodies, dt)` |
 | surfaces | `surface/*.rs` | `Mesh`, `Height`, `surface::collide(surface, convex, convex_in_surface, seen, out)`, `each_triangle(box, …)` |
-| search | `tree.rs eights.rs broad.rs distance.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
+| search | `tree.rs eights.rs broad.rs distance.rs depth.rs cast.rs sweep.rs query.rs` | `Tree`, `Broad::{insert, remove, set, pairs}`, `distance`, `Shape::{ray, cast, overlaps}`, `sweep::time_of_impact`, world queries |
 | solver | `graph.rs solver/*.rs` | `Graph::{add, remove}` for contacts and joints, `solver::solve(…)` |
 | joints | `joint/*.rs` | `Joint`, with `prepare`, `warm`, `solve`, `load` |
 | world | `world.rs island.rs events.rs`, `game-physics/bench`, `examples/` | `World`: bodies, colliders, joints, `step`, events, sleep; the benchmark |
@@ -391,12 +391,13 @@ energy, with later ones it loses some and comes to rest. On straight ways neithe
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
 the slopes under it look.
 
-A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
-that fill it, by planes through its middle, for one body: its outside stays exact. A heap of such
-stones costs far more than one of single hulls: nearly every piece has several of the other stone near
-it. 100 stones of 1,000 corners in 64 pieces each take 14 ms a step, and 0.14 ms as one hull each, which
-then lie up to 25 mm in each other. Give the mass of the whole to one collider and
-`Weight::Density(0.0)` to the others.
+A `Hull` has at most 128 corners, faces and edges, and its kernels try all of them at once in wide
+registers. `Shape::hull` makes one if there is room for all corners, and otherwise a `Large`, with numbers
+of 16 bits and up to 65,535 edges, over 20,000 corners. That one is never searched as a whole. The farthest
+corner is found from neighbour to neighbour (`hull/large.rs`), the way that parts two of them with GJK from
+the way of the last step, and with EPA once they overlap (`depth.rs`). Then the two faces that look along
+it are cut to each other, and at most four points stay as with small ones (`collide/large.rs`,
+`surface/large.rs`). It works against everything, also where the other is small.
 
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 

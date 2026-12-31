@@ -8,6 +8,7 @@
 
 use std::cell::RefCell;
 
+use super::large::{self, Solid};
 use super::{closest_and_cross, hulls, one, round};
 use crate::contact::SurfaceContact;
 use crate::hull::Hull;
@@ -106,10 +107,14 @@ impl Look {
 }
 
 /// The hull that stands in for a shape, and where it is in the space of that.
-fn hull_of(shape: &Shape, look: Look) -> Option<(&Hull, Pose)> {
+fn hull_of(shape: &Shape, look: Look) -> Option<(Solid<'_>, Pose)> {
     match shape {
-        Shape::Round(round) => Some(look.hull(round)),
-        Shape::Hull(hull) => Some((hull, Pose::IDENTITY)),
+        Shape::Round(round) => {
+            let (hull, pose) = look.hull(round);
+            Some((Solid::Hull(hull), pose))
+        }
+        Shape::Hull(hull) => Some((Solid::Hull(hull), Pose::IDENTITY)),
+        Shape::Large(hull) => Some((Solid::Large(hull), Pose::IDENTITY)),
         _ => None,
     }
 }
@@ -491,6 +496,7 @@ fn apart(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> (f32, Vec3, Vec3) {
     let farthest = |shape: &Shape, way: Vec3| match shape {
         Shape::Round(r) => r.support(way),
         Shape::Hull(h) => h.corners[h.support(way)],
+        Shape::Large(h) => h.corners[h.support(way)],
         Shape::Capsule(c) => {
             let end = if c.a.dot(way) > c.b.dot(way) {
                 c.a
@@ -520,12 +526,16 @@ fn touch(
         return;
     };
     let b_in_hull = pose.seen(b_in_a);
-    if let Shape::Capsule(b) = b {
+    if let (Solid::Hull(hull), Shape::Capsule(b)) = (hull, b) {
         let ends = [b_in_hull.point(b.a), b_in_hull.point(b.b)];
         round::hull_capsule(hull, ends, b.radius, cache, out);
     } else if let Some((other, place)) = hull_of(b, looks[1]) {
-        let place = b_in_hull.then(&place);
-        hulls::hull_hull(hull, other, &place, hulls::Prefer::WayOut, cache, out);
+        let (place, prefer) = (b_in_hull.then(&place), hulls::Prefer::WayOut);
+        if let (Solid::Hull(hull), Solid::Hull(other)) = (hull, other) {
+            hulls::hull_hull(hull, other, &place, prefer, cache, out);
+        } else {
+            large::solids(hull, other, &place, prefer, cache, out);
+        }
     }
     out.normal = pose.way(out.normal);
     for p in &mut out.points[..out.count] {
@@ -554,6 +564,11 @@ fn look(
         Shape::Hull(hull) => {
             let back = other_in_shape.way_in(-normal);
             let face = hull.support_face(back);
+            hull.planes[face].normal.dot(back) > FLAT
+        }
+        Shape::Large(hull) => {
+            let back = other_in_shape.way_in(-normal);
+            let face = hull.opposite_face(-back, hull.support(back));
             hull.planes[face].normal.dot(back) > FLAT
         }
         // On one of its ends.

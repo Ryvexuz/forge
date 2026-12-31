@@ -48,18 +48,18 @@ impl Dice {
     }
 }
 
-fn cube(x: f32, y: f32, z: f32) -> Shape {
+pub fn cube(x: f32, y: f32, z: f32) -> Shape {
     Shape::Hull(Arc::new(Hull::cube(Vec3::new(x, y, z)).unwrap()))
 }
 
-fn ball(radius: f32) -> Shape {
+pub fn ball(radius: f32) -> Shape {
     Shape::Sphere(Sphere {
         centre: Vec3::ZERO,
         radius,
     })
 }
 
-fn capsule(half: f32, radius: f32) -> Shape {
+pub fn capsule(half: f32, radius: f32) -> Shape {
     Shape::Capsule(Capsule {
         a: Vec3::X * -half,
         b: Vec3::X * half,
@@ -78,7 +78,7 @@ fn about(axis: Vec3, degrees: f32) -> Quat {
     Quat::new(half.cos(), v.x, v.y, v.z)
 }
 
-fn touch(a: &Shape, b: &Shape, b_in_a: &Pose) -> LocalManifold {
+pub fn touch(a: &Shape, b: &Shape, b_in_a: &Pose) -> LocalManifold {
     let mut out = LocalManifold::default();
     convex(a, b, b_in_a, &mut Cache::Nothing, &mut out);
     out
@@ -90,13 +90,14 @@ fn core(shape: &Shape) -> (Vec<Vec3>, f32) {
         Shape::Sphere(s) => (vec![s.centre], s.radius),
         Shape::Capsule(c) => (vec![c.a, c.b], c.radius),
         Shape::Hull(h) => (h.corners.clone(), 0.0),
+        Shape::Large(h) => (h.corners.clone(), 0.0),
         #[allow(unreachable_patterns)]
         _ => unreachable!("not convex"),
     }
 }
 
 /// How far `b` is from `a` along `way`.
-fn gap_along(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> f32 {
+pub fn gap_along(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> f32 {
     let ((a, ra), (b, rb)) = (core(a), core(b));
     let far = a.iter().fold(f32::MIN, |m, p| m.max(p.dot(way)));
     let near = b
@@ -108,19 +109,21 @@ fn gap_along(a: &Shape, b: &Shape, b_in_a: &Pose, way: Vec3) -> f32 {
 /// How far apart two shapes are, or how much they overlap at least, by trying every direction that
 /// can be the one: square to a face, to two edges, to an edge and through a corner, or through two
 /// corners.
-fn best_gap(a: &Shape, b: &Shape, b_in_a: &Pose) -> f32 {
+pub fn best_gap(a: &Shape, b: &Shape, b_in_a: &Pose) -> f32 {
     let edges = |s: &Shape| match s {
         Shape::Hull(h) => (0..h.edges.len()).step_by(2).map(|e| h.ends(e)).collect(),
+        Shape::Large(h) => h.edges(),
         Shape::Capsule(c) => vec![(c.a, c.b)],
         _ => Vec::new(),
     };
     let mut ways: Vec<Vec3> = Vec::new();
-    if let Shape::Hull(h) = a {
-        ways.extend(h.planes.iter().map(|p| p.normal));
-    }
-    if let Shape::Hull(h) = b {
-        ways.extend(h.planes.iter().map(|p| b_in_a.way(p.normal)));
-    }
+    let normals = |s: &Shape| match s {
+        Shape::Hull(h) => h.planes.iter().map(|p| p.normal).collect(),
+        Shape::Large(h) => h.planes.iter().map(|p| p.normal).collect(),
+        _ => Vec::new(),
+    };
+    ways.extend(normals(a));
+    ways.extend(normals(b).into_iter().map(|n| b_in_a.way(n)));
     let corners_a = core(a).0;
     let corners_b: Vec<Vec3> = core(b).0.iter().map(|&p| b_in_a.point(p)).collect();
     let edges_a = edges(a);
@@ -155,17 +158,22 @@ fn outside(shape: &Shape, p: Vec3) -> f32 {
     match shape {
         Shape::Sphere(s) => p.distance(s.centre) - s.radius,
         Shape::Capsule(c) => p.distance(closest_on_segment(c.a, c.b, p)) - c.radius,
-        Shape::Hull(h) => h
-            .planes
-            .iter()
-            .fold(f32::MIN, |m, plane| m.max(plane.distance(p))),
+        Shape::Hull(_) | Shape::Large(_) => {
+            let planes = match shape {
+                Shape::Hull(h) => &h.planes,
+                Shape::Large(h) => &h.planes,
+                _ => unreachable!(),
+            };
+            let out = planes.iter().map(|plane| plane.distance(p));
+            out.fold(f32::MIN, f32::max)
+        }
         #[allow(unreachable_patterns)]
         _ => unreachable!("not convex"),
     }
 }
 
 /// What must hold for whatever comes out.
-fn check(a: &Shape, b: &Shape, b_in_a: &Pose, out: &LocalManifold, size: f32) {
+pub fn check(a: &Shape, b: &Shape, b_in_a: &Pose, out: &LocalManifold, size: f32) {
     let small = 2e-5 * size;
     let about = || format!("{:?}\n{:?}\n{b_in_a:?}\n{out:?}", a.bounds(), b.bounds());
     if out.count == 0 {
@@ -208,7 +216,7 @@ fn hull(points: &[Vec3]) -> Shape {
 }
 
 /// Hulls that are no boxes, from few corners to many.
-fn odd_hulls() -> Vec<Shape> {
+pub fn odd_hulls() -> Vec<Shape> {
     let mut dice = Dice::new(20);
     let mut some =
         |count: usize, size: Vec3| hull(&(0..count).map(|_| dice.way() * size).collect::<Vec<_>>());
@@ -258,7 +266,7 @@ fn a_hull_of_many_corners_agrees_with_all_directions_tried() {
 
 /// Every pair in `rounds` random poses, checked against [`best_gap`]. Says how many touched, and how
 /// many of them deep.
-fn try_pairs(shapes: &[Shape], rounds: usize) -> (usize, usize) {
+pub fn try_pairs(shapes: &[Shape], rounds: usize) -> (usize, usize) {
     let mut dice = Dice::new(1);
     let (mut touching, mut deep) = (0, 0);
     for a in shapes {
