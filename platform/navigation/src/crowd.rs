@@ -50,6 +50,9 @@ const GIVES_UP: u8 = 4;
 /// So many seconds nobody may have gone past it before that.
 const QUIET: f32 = 2.0;
 
+/// So many agents look for those next to them in one go of a thread.
+const TOGETHER: usize = 64;
+
 /// Polygons that an agent looks at to get around a broken part of its way at once.
 const MEND: usize = 256;
 /// A change must be able to shorten a way by this much, in metres, for a walker to look at it.
@@ -284,6 +287,74 @@ fn share(me: &Body, other: &Body) -> f32 {
             }
         }
         _ => other.weight / (me.weight + other.weight),
+    }
+}
+
+/// Two bodies that could touch by the end of the step.
+#[derive(Clone)]
+struct Pair {
+    i: usize,
+    j: usize,
+    /// How far apart they are, and which way the second is from the first.
+    gap: f32,
+    normal: Vec2,
+    /// When they were last looked at and did not close in too fast.
+    fine: u32,
+}
+
+impl Pair {
+    fn new(bodies: &[Body], i: usize, j: usize) -> Self {
+        let (me, other) = (&bodies[i], &bodies[j]);
+        let offset = flat(other.position) - flat(me.position);
+        let distance = offset.length();
+        let normal = if distance > 1.0e-5 {
+            offset * (1.0 / distance)
+        } else if me.id <= other.id {
+            Vec2::new(1.0, 0.0)
+        } else {
+            Vec2::new(-1.0, 0.0)
+        };
+        Self {
+            i,
+            j,
+            gap: distance - (me.radius + other.radius),
+            normal,
+            fine: 0,
+        }
+    }
+
+    /// How fast they close in.
+    fn closing(&self, agents: &[Agent], bodies: &[Body]) -> f32 {
+        let theirs = agents
+            .get(self.j)
+            .map_or(bodies[self.j].velocity, |agent| agent.wanted);
+        (agents[self.i].wanted - theirs).dot(self.normal)
+    }
+}
+
+/// When each agent's wish last became another one, counted in such changes.
+struct Turns {
+    now: u32,
+    last: Vec<u32>,
+}
+
+impl Turns {
+    fn new(agents: usize) -> Self {
+        Self {
+            now: 1,
+            last: vec![1; agents],
+        }
+    }
+
+    fn turned(&mut self, agent: usize) {
+        self.now += 1;
+        self.last[agent] = self.now;
+    }
+
+    /// Whether the two were fine and neither has turned since. Obstacles never turn.
+    fn settled(&self, pair: &Pair) -> bool {
+        let last = self.last.get(pair.j).map_or(0, |&last| last);
+        self.last[pair.i].max(last) <= pair.fine
     }
 }
 
@@ -1006,51 +1077,46 @@ impl Crowd {
     fn part(&mut self, neighborhood: &Neighborhood, dt: f32) {
         let count = self.agents.len();
         let bodies = &neighborhood.bodies;
-        let mut pairs = Vec::new();
-        let mut found = Vec::new();
         let fastest = self
             .agents
             .iter()
             .map(|agent| agent.params.max_speed)
             .fold(0.0, f32::max);
         let widest = bodies.iter().map(|body| body.radius).fold(0.0, f32::max);
-        for i in 0..count {
-            let me = &bodies[i];
-            let range = me.radius + widest + 2.0 * fastest * dt + 0.05;
-            neighborhood.near(me.position, range, &mut found);
-            for &(_, j) in &found {
-                let j = j as usize;
-                // Each pair once; obstacles come after all agents.
-                if j <= i {
-                    continue;
-                }
-                let other = &bodies[j];
-                if level(me, other) {
-                    pairs.push((i, j));
+        let near = |from: usize| {
+            let mut pairs = Vec::new();
+            let mut found = Vec::new();
+            for i in from..count.min(from + TOGETHER) {
+                let me = &bodies[i];
+                let range = me.radius + widest + 2.0 * fastest * dt + 0.05;
+                neighborhood.near(me.position, range, &mut found);
+                for &(_, j) in &found {
+                    let j = j as usize;
+                    // Each pair once; obstacles come after all agents.
+                    if j > i && level(me, &bodies[j]) {
+                        pairs.push(Pair::new(bodies, i, j));
+                    }
                 }
             }
-        }
-        // How fast the two of a pair may still close in, and are doing.
-        let closing = |agents: &[Agent], i: usize, j: usize| {
-            let (me, other) = (&bodies[i], &bodies[j]);
-            let offset = flat(other.position) - flat(me.position);
-            let distance = offset.length();
-            let normal = if distance > 1.0e-5 {
-                offset * (1.0 / distance)
-            } else if me.id <= other.id {
-                Vec2::new(1.0, 0.0)
-            } else {
-                Vec2::new(-1.0, 0.0)
-            };
-            let gap = distance - (me.radius + other.radius);
-            let theirs = agents.get(j).map_or(other.velocity, |agent| agent.wanted);
-            (gap, normal, (agents[i].wanted - theirs).dot(normal))
+            pairs
         };
+        let starts = (0..count).step_by(TOGETHER).collect();
+        let mut pairs: Vec<Pair> = self.settings.pool.map(starts, near).concat();
+        // Most pairs are fine from the first look on, so each is looked at again only once the wish
+        // of one of the two is another.
+        let mut turns = Turns::new(count);
         // First share the correction between the two, so that both go on.
+        let mut clear = vec![0; count];
         for round in 0..24 {
             let mut changed = false;
-            for &(i, j) in &pairs {
-                let (gap, normal, closing) = closing(&self.agents, i, j);
+            for pair in &mut pairs {
+                if turns.settled(pair) {
+                    continue;
+                }
+                let &mut Pair {
+                    i, j, gap, normal, ..
+                } = pair;
+                let closing = pair.closing(&self.agents, bodies);
                 // Overlapping bodies part over a few steps.
                 let allowed = if gap >= 0.0 {
                     gap / dt
@@ -1059,6 +1125,7 @@ impl Crowd {
                 };
                 let excess = closing - allowed;
                 if excess <= 1.0e-4 {
+                    pair.fine = turns.now;
                     continue;
                 }
                 changed = true;
@@ -1073,12 +1140,23 @@ impl Crowd {
                     };
                 }
                 self.agents[i].wanted -= normal * (excess * mine);
+                turns.turned(i);
                 if j < count {
                     self.agents[j].wanted += normal * (excess * (1.0 - mine));
+                    turns.turned(j);
                 }
             }
-            for agent in &mut self.agents {
+            for (index, agent) in self.agents.iter_mut().enumerate() {
+                if turns.last[index] <= clear[index] {
+                    continue;
+                }
+                let before = agent.wanted;
                 keep_off_walls(agent, dt);
+                if agent.wanted == before {
+                    clear[index] = turns.now;
+                } else {
+                    turns.turned(index);
+                }
             }
             if !changed {
                 break;
@@ -1089,10 +1167,17 @@ impl Crowd {
         // they stand packed. A part of a step that no wall stops is not stopped by one either.
         for _ in 0..16 {
             let mut changed = false;
-            for &(i, j) in &pairs {
-                let (gap, normal, closing) = closing(&self.agents, i, j);
+            for pair in &mut pairs {
+                if turns.settled(pair) {
+                    continue;
+                }
+                let &mut Pair {
+                    i, j, gap, normal, ..
+                } = pair;
+                let closing = pair.closing(&self.agents, bodies);
                 let allowed = gap.max(0.0) / dt;
                 if closing <= allowed + 1.0e-3 {
+                    pair.fine = turns.now;
                     continue;
                 }
                 // Each one's part in it. Whoever goes away from the other goes on.
@@ -1107,6 +1192,7 @@ impl Crowd {
                 let left = ((allowed - (closing - both)) / both).clamp(0.0, 1.0);
                 for (at, _) in parts.into_iter().filter(|part| part.1 > 0.0) {
                     self.agents[at].wanted *= left;
+                    turns.turned(at);
                 }
                 changed = true;
             }
@@ -1118,14 +1204,20 @@ impl Crowd {
         // it ends, and then no two bodies of agents overlap more than they already did.
         loop {
             let mut changed = false;
-            for &(i, j) in &pairs {
-                let (gap, _, closing) = closing(&self.agents, i, j);
+            for pair in &mut pairs {
+                if turns.settled(pair) {
+                    continue;
+                }
+                let &mut Pair { i, j, gap, .. } = pair;
+                let closing = pair.closing(&self.agents, bodies);
                 if closing <= gap.max(0.0) / dt + 1.0e-3 {
+                    pair.fine = turns.now;
                     continue;
                 }
                 for index in [i, j] {
                     if index < count && self.agents[index].wanted != Vec2::ZERO {
                         self.agents[index].wanted = Vec2::ZERO;
+                        turns.turned(index);
                         changed = true;
                     }
                 }
