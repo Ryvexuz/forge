@@ -20,6 +20,7 @@ mod rolling;
 mod scenes;
 mod sinking;
 mod spin;
+mod stones;
 mod surfaces;
 mod whole;
 mod world;

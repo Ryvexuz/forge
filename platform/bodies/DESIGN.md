@@ -305,6 +305,10 @@ energy, with later ones it loses some and comes to rest. On straight ways neithe
 hull stands in for a barrel or cone, with a corner line where it is lowest: one hull for each way that
 the slopes under it look.
 
+A hull has at most 128 corners, faces and edges each. `Hull::pieces` cuts a solid with more into several
+that fill it, by planes through its middle, for one body: its outside stays exact, and it costs a step
+more than one hull. Give the mass of the whole to one collider and `Weight::Density(0.0)` to the others.
+
 A joint is solved with two `State`s and what it stored in `prepare` (where the bodies are read):
 
     fn prepare(&mut self, a: &Body, b: &Body, step: &Step);
