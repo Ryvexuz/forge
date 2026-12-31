@@ -170,11 +170,9 @@ struct OnePlane {
     away: f32,
 }
 
-impl OnePlane {
-    /// Whether the shape lies on it, or nearly.
-    fn carries(&self) -> bool {
-        self.least <= SURFACE_REST + 0.5 * SLOP
-    }
+/// Whether a shape lies on what is this far from it, or nearly.
+fn carries(gap: f32) -> bool {
+    gap <= SURFACE_REST + 0.5 * SLOP
 }
 
 /// How far ahead of a moving shape triangles are looked up, in parts of its longest side.
@@ -621,8 +619,7 @@ fn join(
         ..
     } = memory;
     sort_out(touches, spots, planes, ONE_PLANE);
-    // Those that it lies on are not mixed with others unless they alone are too many.
-    if planes.iter().filter(|p| p.carries()).count() > MOST_MANIFOLDS {
+    if planes.len() > MOST_MANIFOLDS {
         sort_out(touches, spots, planes, ABOUT_ONE_PLANE);
     }
     if planes.len() > MOST_MANIFOLDS {
@@ -716,12 +713,12 @@ fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
         kept < MOST_MANIFOLDS
     };
     let mut held = [false; 8];
-    for carries in [true, false] {
+    for these in [true, false] {
         let mut best = [None; 8];
         for (i, plane) in planes.iter().enumerate() {
             let n = pose.way(plane.normal).to_array();
             let direction = (0..3).fold(0, |d, axis| d | usize::from(n[axis] > 0.0) << axis);
-            if plane.carries() != carries || held[direction] {
+            if carries(plane.least) != these || held[direction] {
                 continue;
             }
             match &mut best[direction] {
@@ -739,7 +736,7 @@ fn keep_the_best(planes: &mut [OnePlane], pose: &Pose) {
         }
         loop {
             let left = (0..planes.len()).filter(|&i| !planes[i].keep);
-            let left = left.filter(|&i| planes[i].carries() == carries);
+            let left = left.filter(|&i| carries(planes[i].least) == these);
             let farthest = left.reduce(|a, b| {
                 let (one, two) = (&planes[a], &planes[b]);
                 let farther = better(two.away, two.least, (one.away, one.least), SAME * SAME);
