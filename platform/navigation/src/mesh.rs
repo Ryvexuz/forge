@@ -245,13 +245,12 @@ pub struct TileJob {
     hash: u64,
     grid: Grid,
     settings: BuildSettings,
-    triangles: Vec<Triangle>,
+    /// What lies over the tile.
+    sources: Vec<Sorted>,
     volumes: Vec<Volume>,
     store: Option<Arc<dyn TileStore>>,
     /// Whether the store gets this tile if it does not have it.
     keep: bool,
-    /// How many triangles each source has here, and their hash.
-    parts: Vec<Part>,
     /// How the tile was built the last time that play changed it.
     workings: Option<Arc<Workings>>,
 }
@@ -261,17 +260,30 @@ impl TileJob {
     pub fn build(mut self) -> BuiltTile {
         profiler::zone!("walkable tile");
         let volumes: Vec<&Volume> = self.volumes.iter().collect();
+        let mut triangles = Vec::new();
+        let mut parts = Vec::with_capacity(self.sources.len());
+        let mut bodies = 0;
+        for source in &self.sources {
+            let bucket = &source.tiles[&self.coord];
+            let indices = bucket.triangles.iter().copied();
+            triangles.reserve(indices.len());
+            add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
+            parts.push(Part {
+                hash: bucket.hash,
+                count: bucket.triangles.len(),
+            });
+        }
         // What play changes once it may change again.
         let mut make = || {
             let remembered = (!self.keep).then_some(Remembered {
-                parts: &self.parts,
+                parts: &parts,
                 workings: &mut self.workings,
             });
             build_tile(
                 self.coord,
                 &self.grid,
                 &self.settings,
-                &self.triangles,
+                &triangles,
                 &volumes,
                 remembered,
             )
@@ -280,13 +292,7 @@ impl TileJob {
         let data = match &self.store {
             None => make(),
             Some(store) => {
-                let name = kept::name(
-                    self.coord,
-                    &self.grid,
-                    &self.settings,
-                    &self.triangles,
-                    &volumes,
-                );
+                let name = kept::name(self.coord, &self.grid, &self.settings, &triangles, &volumes);
                 let there = store.find(&name);
                 if let Some(data) = there.and_then(|file| kept::read(&name, &file)) {
                     found = true;
@@ -302,8 +308,7 @@ impl TileJob {
         };
         BuiltTile {
             coord: self.coord,
-            hash: self.hash,
-            data,
+            tile: data.map(|data| Tile::new(self.coord, self.hash, data)),
             found,
             workings: self.workings.filter(|_| !self.keep),
         }
@@ -313,8 +318,8 @@ impl TileJob {
 /// A tile that waits to be put into its mesh with [`NavMesh::install_built`].
 pub struct BuiltTile {
     coord: (i32, i32),
-    hash: u64,
-    data: Result<TileData, String>,
+    /// Without the ways out of it, which depend on the tiles beside it.
+    tile: Result<Tile, String>,
     found: bool,
     workings: Option<Arc<Workings>>,
 }
@@ -687,13 +692,12 @@ impl NavMesh {
             self.building.insert(coord);
             let known = self.workings.iter().find(|(at, _)| *at == coord);
             jobs.push(TileJob {
-                parts: self.parts(coord),
                 workings: known.map(|(_, workings)| workings.clone()),
                 coord,
                 hash,
                 grid: self.grid,
                 settings: self.settings.clone(),
-                triangles: self.triangles(coord),
+                sources: self.over(coord).cloned().collect(),
                 volumes,
                 store: self.store.clone(),
                 keep,
@@ -718,8 +722,7 @@ impl NavMesh {
         let mut changed = BTreeSet::new();
         for BuiltTile {
             coord,
-            hash,
-            data,
+            tile,
             found,
             workings,
         } in built
@@ -732,10 +735,10 @@ impl NavMesh {
                 self.workings.drain(..most);
             }
             // What lay over it may have been taken away meanwhile.
-            let data = self.tile_sources.contains_key(&coord).then_some(data);
-            match data {
-                Some(Ok(data)) => {
-                    self.install(coord, hash, data);
+            let tile = self.tile_sources.contains_key(&coord).then_some(tile);
+            match tile {
+                Some(Ok(tile)) => {
+                    self.install(tile);
                     report.built += 1;
                     report.found += usize::from(found);
                     changed.insert(coord);
@@ -774,31 +777,16 @@ impl NavMesh {
         }
     }
 
-    fn triangles(&self, coord: (i32, i32)) -> Vec<Triangle> {
-        let mut triangles = Vec::new();
-        let mut bodies = 0;
-        for id in self.tile_sources.get(&coord).into_iter().flatten() {
-            let source = &self.sources[id];
-            let indices = source.tiles[&coord].triangles.iter().copied();
-            add_triangles(&source.geometry, indices, &mut bodies, &mut triangles);
-        }
-        triangles
-    }
-
-    fn parts(&self, coord: (i32, i32)) -> Vec<Part> {
+    /// The sources that lie over a tile.
+    fn over(&self, coord: (i32, i32)) -> impl Iterator<Item = &Sorted> {
         let ids = self.tile_sources.get(&coord).into_iter().flatten();
-        let buckets = ids.map(|id| &self.sources[id].tiles[&coord]);
-        let part = |bucket: &Bucket| Part {
-            hash: bucket.hash,
-            count: bucket.triangles.len(),
-        };
-        buckets.map(part).collect()
+        ids.map(|id| &self.sources[id])
     }
 
     fn input_hash(&self, coord: (i32, i32)) -> u64 {
         let mut hash = Fnv1a64Hasher::new();
-        for id in self.tile_sources.get(&coord).into_iter().flatten() {
-            hash.update(&self.sources[id].tiles[&coord].hash.to_le_bytes());
+        for source in self.over(coord) {
+            hash.update(&source.tiles[&coord].hash.to_le_bytes());
         }
         for volume in self.volumes.values() {
             if self.overlaps(volume, coord) {
@@ -848,7 +836,8 @@ impl NavMesh {
         PolyRef::new(slot, self.slots[slot as usize].version, poly as u16)
     }
 
-    pub(crate) fn install(&mut self, coord: (i32, i32), hash: u64, data: TileData) {
+    pub(crate) fn install(&mut self, tile: Tile) {
+        let coord = tile.coord;
         let slot = match self.coords.get(&coord) {
             Some(&slot) => slot,
             None => {
@@ -865,10 +854,10 @@ impl NavMesh {
         entry.version = before.wrapping_add(1).max(1);
         let versions = [before, entry.version];
         let old = entry.tile.as_ref().map(|tile| &tile.data);
-        let (old, new) = (old.unwrap_or(&EMPTY), Some(&data));
+        let (old, new) = (old.unwrap_or(&EMPTY), Some(&tile.data));
         self.changes
             .replaced(self.revision + 1, slot as usize, versions, old, new);
-        entry.tile = Some(Tile::new(coord, hash, data));
+        entry.tile = Some(tile);
     }
 
     fn remove_tile(&mut self, coord: (i32, i32)) -> bool {

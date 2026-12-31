@@ -8,7 +8,7 @@ use foundation::vec::Vec3;
 use threads::Pool;
 
 use crate::mesh::NavMesh;
-use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, TileData};
+use crate::tile::{BORDER, Detail, MAX_CORNERS, NO_NEIGHBOR, Poly, Tile, TileData};
 use crate::types::{AREA_COUNT, AgentShape, BuildSettings, Error, Link, usable_point};
 
 const MAGIC: &[u8; 4] = b"FGNV";
@@ -177,7 +177,7 @@ impl NavMesh {
             if !coords.insert(coord) {
                 return Err(Error::Load("a tile is there twice"));
             }
-            mesh.install(coord, hash, data);
+            mesh.install(Tile::new(coord, hash, data));
         }
         mesh.reconnect(&coords);
         for _ in 0..input.count(43)? {
