@@ -613,9 +613,11 @@ fn hands_go_ahead_of_somebody_who_falls_and_the_head_stays_behind() {
         }
     });
     // Whichever way they fall, a hand is on the ground while the head is still far from it. Of 96 falls
-    // from 12 starts the head was above 0.7 m in 91 with Rapier and in 86 with our engine, on average at
-    // 0.805 and 0.797 m, and always above 0.65. With 8 to 32 substeps it stays there with our engine. With
-    // Rapier it changes by up to 5 cm, as limbs lose up to a third of their turning in the air (ours: 8 %).
+    // from 12 starts the head was above 0.7 m in 91 with Rapier and in 85 with our engine, on average at
+    // 0.805 and 0.791 m, and always above 0.65. At the same time ours is the higher one, by 3 to 4 cm:
+    // the body falls more slowly. But with Rapier the hands hang 1 to 2 cm lower under the head, and are
+    // down a step earlier. No strength, stiffness or speed of the muscles gives that back: those that
+    // seem to let the head hit the ground harder, or do so by chance.
     let far = high.iter().filter(|head| **head > 0.7).count();
     assert!(far * 8 >= high.len() * 7, "{far}: {high:?}");
     assert!(high.iter().all(|head| *head > 0.65), "{high:?}");

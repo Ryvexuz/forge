@@ -299,11 +299,13 @@ impl Sweeper<'_> {
     }
 
     /// Whether there is ground to walk onto a little further on, which tells a
-    /// step's edge from a slope too steep to climb.
-    fn ground_ahead(&self, at: Vec3, way: Vec3, foot: f32, limit: f32) -> bool {
+    /// step's edge from a slope too steep to climb. It looks from a step up: who goes slowly gets onto
+    /// an edge little by little, and from down there would see nothing but the edge.
+    fn ground_ahead(&self, mut at: Vec3, way: Vec3, foot: f32, limit: f32) -> bool {
         let Some(way) = flat(way).try_normalize(0.0) else {
             return false;
         };
+        at.y += self.headroom(at, (limit - (at.y - self.half_height())).max(0.0));
         let ahead = self.capsule.radius + 2.0 * SKIN;
         let reached = self
             .cast(at, way * ahead, FLOOR, &[])

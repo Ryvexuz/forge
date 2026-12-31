@@ -476,6 +476,73 @@ fn stairs_of_every_usual_size_are_walked_at_every_speed() {
     }
 }
 
+const SPEEDS: [f32; 9] = [0.05, 0.1, 0.2, 0.3, 0.5, 1.0, 2.0, 4.0, 6.0];
+
+/// How high the feet are of somebody who walked half a metre towards a ledge that they stood `near` to,
+/// `degrees` off the straight way.
+fn after_ledge(high: f32, speed: f32, degrees: f32, near: f32) -> f32 {
+    let mut w = world();
+    floor(&mut w, 1);
+    let angle = degrees.to_radians();
+    let turn = Quat::from_axis_angle(Vec3::Y, angle);
+    let at = turn.rotate_vec(v(0.0, high / 2.0, 4.0));
+    let mut ledge = fixed(cube(v(20.0, high, 8.0)), at);
+    ledge.transform.rotation = turn;
+    w.add(2, &ledge).unwrap();
+    hero(&mut w, turn.rotate_vec(v(0.0, 0.91, -0.3 - near)));
+    run(&mut w, 0.2);
+    w.walk(HERO, v(0.0, 0.0, speed)).unwrap();
+    run(&mut w, 0.5 / (speed * angle.cos()) + 0.3);
+    position(&w, HERO).y - 0.91
+}
+
+#[test]
+fn a_ledge_is_climbed_at_every_speed_if_it_is_no_higher_than_a_step() {
+    // Below 0.4 m/s nobody got onto one of 0.15 m or more: they went up its edge little by little, and
+    // slid back halfway.
+    let step = CharacterSpec::default().step_height;
+    std::thread::scope(|all| {
+        for high in [0.01, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, step, 0.38, 0.45, 0.6] {
+            all.spawn(move || {
+                for speed in SPEEDS {
+                    for degrees in [0.0, 35.0, 65.0] {
+                        for near in [0.012, 0.021, 0.034] {
+                            let up = after_ledge(high, speed, degrees, near);
+                            let end = if high <= step { high } else { 0.0 };
+                            assert!(
+                                (up - end).abs() < 0.005,
+                                "{high} m at {speed} m/s, {degrees} degrees, {near} m away: {up}"
+                            );
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+#[test]
+fn nobody_creeps_up_a_slope_that_is_too_steep() {
+    for degrees in [52.0f32, 60.0, 75.0] {
+        for speed in SPEEDS {
+            let mut w = world();
+            floor(&mut w, 1);
+            let turn = Quat::from_axis_angle(v(1.0, 0.0, 0.0), -degrees.to_radians());
+            // Its face goes through the edge of the floor at z = 1.
+            let at = v(0.0, 0.0, 1.0) + turn.rotate_vec(v(0.0, -0.5, 0.0));
+            let mut slope = fixed(cube(v(10.0, 1.0, 20.0)), at);
+            slope.transform.rotation = turn;
+            w.add(2, &slope).unwrap();
+            hero(&mut w, v(0.0, 0.91, 0.4));
+            run(&mut w, 0.2);
+            w.walk(HERO, v(0.3 * speed, 0.0, speed)).unwrap();
+            run(&mut w, 1.0 / speed + 1.0);
+            let up = position(&w, HERO).y - 0.91;
+            assert!(up < 0.1, "{degrees} degrees at {speed} m/s: {up}");
+        }
+    }
+}
+
 /// A slab rising toward +z through the origin, and how high it is at `z`.
 fn slab(w: &mut World, degrees: f32) -> impl Fn(f32) -> f32 + use<> {
     let angle = degrees.to_radians();
