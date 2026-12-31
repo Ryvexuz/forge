@@ -117,81 +117,19 @@ impl Mesh {
     }
 }
 
-/// What the engine needs of some triangles. If they go all around something they hold things on the
-/// outside, which also gets out what is in there. A single sheet holds them on both sides.
+/// What the engine needs of some triangles. They hold things on both sides, also when they go all around
+/// something: that can be a rock or a room, whose things are inside. Whatever starts across the
+/// surface goes to the side where its middle is, and what starts inside stays there.
 pub(crate) fn surface(vertices: &[Vec3], indices: &[[u32; 3]]) -> Result<Arc<Surface>, Error> {
     let known = |&i: &u32| (i as usize) < vertices.len();
     if !indices.iter().flatten().all(known) {
         return Err(Error::Invalid("triangle index"));
     }
-    let built = if goes_around(vertices, indices) {
-        Surface::new(vertices, indices)
-    } else {
-        Surface::two_sided(vertices, indices, &[])
-    };
+    let built = Surface::two_sided(vertices, indices, &[]);
     built.map(Arc::new).map_err(|error| match error {
         ShapeError::NotFinite => Error::Invalid("shape vertex"),
         _ => Error::Invalid("triangle mesh"),
     })
-}
-
-/// Whether triangles close around one or more volumes, with their fronts to the outside.
-fn goes_around(vertices: &[Vec3], indices: &[[u32; 3]]) -> bool {
-    // Corners that lie together are one. Zero has two signs.
-    let place = |i: u32| {
-        (vertices[i as usize] + Vec3::ZERO)
-            .to_array()
-            .map(f32::to_bits)
-    };
-    let mut order: Vec<u32> = (0..vertices.len() as u32).collect();
-    order.sort_unstable_by_key(|&i| place(i));
-    let mut first = vec![0; vertices.len()];
-    for (at, &i) in order.iter().enumerate() {
-        let before = order[at.saturating_sub(1)];
-        let same = place(before) == place(i);
-        first[i as usize] = if same { first[before as usize] } else { i };
-        if at == 0 {
-            first[i as usize] = i;
-        }
-    }
-    // Every edge has to be gone along as often one way as the other.
-    let mut edges = Vec::with_capacity(3 * indices.len());
-    let mut leads: Vec<u32> = (0..vertices.len() as u32).collect();
-    for corners in indices {
-        let [a, b, c] = corners.map(|i| first[i as usize]);
-        if a == b || b == c || c == a {
-            continue;
-        }
-        for (from, to) in [(a, b), (b, c), (c, a)] {
-            let way = if from < to { 1 } else { -1 };
-            edges.push((from.min(to), from.max(to), way));
-            let [one, other] = [from, to].map(|i| lead(&mut leads, i));
-            leads[one.max(other) as usize] = one.min(other);
-        }
-    }
-    edges.sort_unstable();
-    let mut pairs = edges.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
-    if edges.is_empty() || !pairs.all(|one| one.iter().map(|edge| edge.2).sum::<i32>() == 0) {
-        return false;
-    }
-    // Each piece that hangs together by itself has to have an inside.
-    let mut volumes = vec![0.0f64; vertices.len()];
-    for corners in indices {
-        let piece = lead(&mut leads, first[corners[0] as usize]);
-        let from = vertices[piece as usize];
-        let [a, b, c] = corners.map(|i| vertices[i as usize] - from);
-        volumes[piece as usize] += f64::from(a.dot(b.cross(c)));
-    }
-    volumes.iter().all(|&volume| volume >= 0.0) && volumes.iter().any(|&volume| volume > 0.0)
-}
-
-/// The lowest corner that hangs together with this one.
-fn lead(leads: &mut [u32], mut i: u32) -> u32 {
-    while leads[i as usize] != i {
-        leads[i as usize] = leads[leads[i as usize] as usize];
-        i = leads[i as usize];
-    }
-    i
 }
 
 impl std::fmt::Debug for Mesh {
@@ -230,36 +168,6 @@ mod tests {
         drop(large);
         assert!(mesh.built.lock().unwrap().upgrade().is_none());
         assert!(mesh.prepare(Vec3::new(1.0, 0.0, 1.0)).is_err());
-    }
-
-    #[test]
-    fn only_what_goes_around_something_has_an_inside() {
-        let corner = |i: u32| Vec3::new((i & 1) as f32, (i >> 1 & 1) as f32, (i >> 2) as f32);
-        let faces = [
-            [0, 4, 6, 2],
-            [1, 3, 7, 5],
-            [0, 1, 5, 4],
-            [2, 6, 7, 3],
-            [0, 2, 3, 1],
-            [4, 5, 7, 6],
-        ];
-        // Every face with corners of its own, as they come from a renderer.
-        let vertices: Vec<Vec3> = faces.iter().flatten().map(|&i| corner(i)).collect();
-        let face = |f: u32| [0, 1, 2, 0, 2, 3].map(|i| 4 * f + i);
-        let all: Vec<u32> = (0..6).flat_map(face).collect();
-        let cube: Vec<[u32; 3]> = all.chunks(3).map(|c| [c[0], c[1], c[2]]).collect();
-        assert!(goes_around(&vertices, &cube));
-        assert_eq!(surface(&vertices, &cube).unwrap().triangles(), 12);
-        assert!(!goes_around(&vertices, &cube[1..]), "it is open");
-        assert_eq!(surface(&vertices, &cube[1..]).unwrap().triangles(), 22);
-        let inside_out: Vec<[u32; 3]> = cube.iter().map(|&[a, b, c]| [a, c, b]).collect();
-        assert!(!goes_around(&vertices, &inside_out));
-        // One that is right does not make up for one that is not.
-        let far = vertices.iter().map(|&v| v * 0.5 + Vec3::X * 5.0);
-        let both: Vec<Vec3> = vertices.iter().copied().chain(far).collect();
-        let moved = inside_out.iter().map(|t| t.map(|i| i + 24));
-        let two: Vec<[u32; 3]> = cube.iter().copied().chain(moved).collect();
-        assert!(!goes_around(&both, &two));
     }
 
     #[test]
