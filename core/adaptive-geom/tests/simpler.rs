@@ -49,6 +49,29 @@ impl Mesh {
         out
     }
 
+    /// A box whose sides have vertices of their own.
+    fn block(&mut self, lo: V3, hi: V3) {
+        for axis in 0..3 {
+            for (side, sign) in [(lo, -1.0), (hi, 1.0)] {
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut n = [0.0; 3];
+                n[axis] = sign;
+                let [a, b, c, d] =
+                    [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[a, b]| {
+                        let mut p = side;
+                        p[u] = lo[u] + a * (hi[u] - lo[u]);
+                        p[v] = lo[v] + b * (hi[v] - lo[v]);
+                        self.vertex(p, n, [a, b])
+                    });
+                self.indices.extend(if sign > 0.0 {
+                    [a, b, c, a, c, d]
+                } else {
+                    [c, b, a, d, c, a]
+                });
+            }
+        }
+    }
+
     /// Six sheets blown up to a lumpy ball, each with vertices of its own.
     fn ball(side: u32) -> Self {
         let mut out = Self::default();
@@ -415,26 +438,7 @@ fn a_tenth_of_the_leaves_still_makes_a_crown() {
 #[test]
 fn a_flat_bar_keeps_its_width() {
     let mut bar = Mesh::default();
-    let size = [1.0, 0.1, 0.01];
-    for axis in 0..3 {
-        for sign in [0.0, 1.0] {
-            let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
-            let mut n = [0.0; 3];
-            n[axis] = sign * 2.0 - 1.0;
-            let corners = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]].map(|[a, b]| {
-                let mut p = [0.0; 3];
-                (p[axis], p[u], p[v]) = (sign * size[axis], a * size[u], b * size[v]);
-                bar.vertex(p, n, [a, b])
-            });
-            let [a, b, c, d] = corners;
-            let two = if sign > 0.0 {
-                [a, b, c, a, c, d]
-            } else {
-                [c, b, a, d, c, a]
-            };
-            bar.indices.extend(two);
-        }
-    }
+    bar.block([0.0; 3], [1.0, 0.1, 0.01]);
     assert_eq!(gaps(&bar.own()), 0);
     let made = &bar.simpler(true, &[error(0.012)])[0];
     let all = bar.triangles(made);
@@ -443,6 +447,49 @@ fn a_flat_bar_keeps_its_width() {
         all.clone().fold(f32::MIN, f32::max) - all.fold(f32::MAX, f32::min)
     };
     assert!(wide(0) > 0.95 && wide(1) > 0.09, "{} {}", wide(0), wide(1));
+}
+
+#[test]
+fn a_pane_half_in_a_wall_stays_in_front_of_it() {
+    let mut house = Mesh::default();
+    house.block([-10.0, 0.0, -5.0], [10.0, 8.0, 5.0]);
+    for i in 0..8 {
+        let x = 2.4 * i as f32 - 9.4;
+        for z in [-5.0, 5.0] {
+            house.block([x, 1.3, z - 0.04], [x + 1.3, 3.5, z + 0.04]);
+        }
+    }
+    // Enough to make them flat, and not to lose them.
+    let made = &house.simpler(true, &[error(0.1)])[0];
+    assert!(
+        made.indices.len() <= 3 * (12 + 16 * 4),
+        "{}",
+        made.indices.len()
+    );
+    let all = house.triangles(made);
+    let front = |t: &&[V3; 3]| t.iter().all(|p| (p[2].abs() - 5.04).abs() < 0.001);
+    let wide = |t: &[V3; 3]| {
+        let [a, b] = [1, 2].map(|k| [t[k][0] - t[0][0], t[k][1] - t[0][1]]);
+        0.5 * (a[0] * b[1] - a[1] * b[0]).abs()
+    };
+    // Each has a front and a back.
+    let seen: f32 = all.iter().filter(front).map(wide).sum::<f32>() / 2.0;
+    assert!((seen / (16.0 * 1.3 * 2.2) - 1.0).abs() < 0.02, "{seen}");
+}
+
+#[test]
+fn what_stands_free_outlasts_what_lies_on_something() {
+    let mut yard = Mesh::default();
+    yard.block([0.0, 0.0, 0.0], [10.0, 8.0, 1.0]);
+    // As large as each other, one flat on the wall and one away from it.
+    yard.block([2.0, 2.0, 0.98], [2.4, 5.0, 1.02]);
+    yard.block([20.0, 2.0, 0.98], [20.4, 5.0, 1.02]);
+    let made = &yard.simpler(true, &[count(14)])[0];
+    let all = yard.triangles(made);
+    let post = all.iter().flatten().filter(|p| p[0] > 15.0).count();
+    let laid = |p: &&V3| p[0] > 1.0 && p[0] < 3.0;
+    assert!(post > 0);
+    assert_eq!(all.iter().flatten().filter(laid).count(), 0);
 }
 
 #[test]

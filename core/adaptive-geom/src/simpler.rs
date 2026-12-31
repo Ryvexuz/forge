@@ -29,13 +29,16 @@ pub const TINT: f32 = 0.5;
 const SLID: f32 = 0.03;
 /// How much a place that could be anywhere would rather be in the middle.
 const HOLD: f32 = 0.0003;
-/// What it costs to lose a part, or one of many leaves, in half of its size.
-const PART: f32 = 0.3;
+/// What it costs to lose a part that stands free, one that lies on a larger one, or one of many leaves, in half of its size.
+const PART: f32 = 0.6;
+const LAID: f32 = 0.2;
 const LEAVES: f32 = 1.5;
 /// A new sharp edge shows less than this times the width of what went there, in parts of the size of the face beside it. None
 /// comes where normals would turn by less than about 18 degrees.
 const CREASE: f32 = 2.0;
 const TURNED: f32 = 0.004;
+/// How many times as large as its thickness squared a front has to be for a thin body to stay on its outer side.
+const THIN: f32 = 200.0;
 /// How much of the surface of a leaf that is gone its neighbour takes over, and how much a leaf gets back of what it lost with
 /// a corner. With all of it a crown grows beyond where it was, because large leaves reach further out and hide each other
 /// less.
@@ -421,6 +424,7 @@ struct Work<'a, const L: usize, const D: usize> {
     /// To lengths of the model, and where it begins.
     scale: f32,
     low: V3,
+    middle: V3,
     /// For each vertex that is used, which of the original it is.
     vertex: Vec<u32>,
     /// And its place, and the next vertex in the same place, round and round.
@@ -518,6 +522,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             of,
             scale,
             low: lo,
+            middle: std::array::from_fn(|k| 0.5 * (hi[k] - lo[k]) * small),
             vertex: Vec::new(),
             place: Vec::new(),
             also: Vec::new(),
@@ -881,9 +886,54 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             let root = find(&mut root, a as u32);
             self.island.push(number[root as usize]);
         }
+        self.lean();
         for (i, island) in self.islands.iter().enumerate() {
             self.queue
                 .push(key(island.off * island.much, (self.at.len() + i) as u32));
+        }
+    }
+
+    /// Finds how far each part reaches away from all larger ones. One that lies on another, such as a pane on a wall, leaves
+    /// less behind when it goes than a trunk or a beam that stands free.
+    fn lean(&mut self) {
+        if self.islands.iter().filter(|i| !i.leaf).count() < 2 {
+            return;
+        }
+        let place = |t: u32| self.place[self.corners[t as usize * 3] as usize] as usize;
+        let count = self.corners.len() as u32 / 3;
+        let there: Vec<u32> = (0..count)
+            .filter(|t| self.corners[*t as usize * 3] != NONE)
+            .collect();
+        let at = |v: u32| self.at[self.place[v as usize] as usize];
+        let corners = |t: &u32| std::array::from_fn(|k| at(self.corners[*t as usize * 3 + k]));
+        let grid = Grid::new(there.iter().map(corners));
+        let whose: Vec<u32> = there.iter().map(|t| self.island[place(*t)]).collect();
+        let free = threads::each(self.islands.len(), |i| {
+            let own = &self.islands[i];
+            if own.leaf {
+                return 1.0;
+            }
+            let larger = |t: usize| {
+                let j = whose[t] as usize;
+                let other = &self.islands[j];
+                other.reach > own.reach || other.reach == own.reach && j > i
+            };
+            // From some of its corners. As far as half of its size is all that counts.
+            let (most, mut far) = (own.reach * own.reach, 0.0);
+            for t in own.triangles.iter().step_by(own.triangles.len() / 24 + 1) {
+                for p in corners(t) {
+                    far = grid.nearest(p, most, far, larger).max(far);
+                }
+                if far >= most {
+                    break;
+                }
+            }
+            (far / most).sqrt()
+        });
+        for (island, free) in self.islands.iter_mut().zip(free) {
+            if !island.leaf {
+                island.off = (island.reach * (LAID + (PART - LAID) * free)).powi(2);
+            }
         }
     }
 
@@ -1358,17 +1408,20 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 m[k] += hold;
                 r[k] -= hold * middle[k];
             }
-            if let Some(best) = solve(&m, r) {
-                let off = sub3(best, middle);
+            let good = |best: &V3| {
+                let off = sub3(*best, middle);
                 // Where it is already is as good on something flat, and then it stays there.
-                let gain = -dot3(form(&sure, best), best) - 2.0 * dot3(pull, best);
-                let better = gain > 1e-6 * (sure[0] + sure[1] + sure[2]) * dot3(best, best);
-                if better && dot3(off, off) <= dot3(d, d) {
-                    let at: V3 = std::array::from_fn(|k| self.at[i][k] + best[k]);
-                    if !self.turns_at(a, b, at) && !self.turns_at(b, a, at) {
-                        to = best;
-                        self.at[i] = at;
-                    }
+                let gain = -dot3(form(&sure, *best), *best) - 2.0 * dot3(pull, *best);
+                let better = gain > 1e-6 * (sure[0] + sure[1] + sure[2]) * dot3(*best, *best);
+                better && dot3(off, off) <= dot3(d, d)
+            };
+            let best = self.side(a, b, d);
+            let best = best.or_else(|| solve(&m, r).filter(good));
+            if let Some(best) = best {
+                let at: V3 = std::array::from_fn(|k| self.at[i][k] + best[k]);
+                if !self.turns_at(a, b, at) && !self.turns_at(b, a, at) {
+                    to = best;
+                    self.at[i] = at;
                 }
             }
         }
@@ -1386,6 +1439,33 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
                 break;
             }
         }
+    }
+
+    /// Where to go if a front and a back close to each other become one here: to the one further out. In the middle a pane or
+    /// a board that is half in a wall would be in the wall.
+    fn side(&self, a: u32, b: u32, d: V3) -> Option<V3> {
+        let far = dot3(d, d);
+        // How much surface around a place faces along `d`, twice.
+        let faces = |place: u32| {
+            let (mut sum, mut corner) = (0.0, self.from[place as usize]);
+            while corner != NONE {
+                let t = (corner / 3 * 3) as usize;
+                corner = self.ring[corner as usize];
+                if self.corners[t] != NONE {
+                    let p = [0, 1, 2]
+                        .map(|k| self.at[self.place[self.corners[t + k] as usize] as usize]);
+                    sum += dot3(cross3(sub3(p[1], p[0]), sub3(p[2], p[0])), d);
+                }
+            }
+            sum
+        };
+        let thin = THIN * far * far.sqrt();
+        if faces(a) > -thin || faces(b) < thin {
+            return None;
+        }
+        let out = sub3(self.at[b as usize], self.middle);
+        let out = dot3(out, d) - 0.5 * far;
+        Some(if out < 0.0 { d.map(|v| -v) } else { [0.0; 3] })
     }
 
     /// Goes on until nothing is left to do below this.
@@ -1548,7 +1628,7 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         let far = |p: V3, a: u32, most: f32| {
             let near = self.walk(p, self.end(a as usize), most);
             if near > most {
-                most.max(grid.nearest(p, near, most))
+                most.max(grid.nearest(p, near, most, |_| true))
             } else {
                 most
             }
@@ -1761,9 +1841,9 @@ impl Grid {
         p.map(|v| ((v * wide as f32) as usize).min(wide - 1))
     }
 
-    /// The square of how far the nearest triangle is from a point, or `within` if none is nearer than that. One that is
+    /// The square of how far the nearest triangle that counts is from a point, or `within` if none is nearer than that. One that is
     /// near enough will do.
-    fn nearest(&self, p: V3, within: f32, enough: f32) -> f32 {
+    fn nearest(&self, p: V3, within: f32, enough: f32, of: impl Fn(usize) -> bool) -> f32 {
         let own = Self::cell(self.wide, p);
         let mut least = within;
         for ring in 0..self.wide {
@@ -1779,7 +1859,7 @@ impl Grid {
                     for i in x.clone().filter(|i| far || i.abs_diff(own[0]) == ring) {
                         let cell = (k * self.wide + j) * self.wide + i;
                         let range = self.start[cell] as usize..self.start[cell + 1] as usize;
-                        for t in &self.all[range] {
+                        for t in self.all[range].iter().filter(|t| of(**t as usize)) {
                             least = least.min(to_triangle(p, self.triangles[*t as usize]).0);
                         }
                     }
