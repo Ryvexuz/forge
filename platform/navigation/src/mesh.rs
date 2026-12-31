@@ -975,6 +975,22 @@ impl NavMesh {
         }
     }
 
+    /// What it is built from, in the order of the ids.
+    pub fn sources(&self) -> impl Iterator<Item = (u64, &Geometry)> {
+        let sources = self.sources.iter();
+        sources.map(|(&id, sorted)| (id, sorted.geometry()))
+    }
+
+    pub fn volumes(&self) -> impl Iterator<Item = (u64, &Volume)> {
+        self.volumes.iter().map(|(&id, volume)| (id, volume))
+    }
+
+    /// Bytes that the built tiles take.
+    pub fn bytes(&self) -> usize {
+        let tiles = self.slots.iter().filter_map(|slot| slot.tile.as_ref());
+        tiles.map(Tile::bytes).sum()
+    }
+
     pub fn tile_count(&self) -> usize {
         self.coords.len()
     }

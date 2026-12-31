@@ -1915,6 +1915,11 @@ impl World {
         self.walk.routes.as_ref().map(Routes::kept)
     }
 
+    /// The surfaces of each navigation size, as far as they are built.
+    pub fn navigation_surfaces(&self) -> &[NavMesh] {
+        self.walk.meshes()
+    }
+
     /// The surfaces of one navigation size, their links, and the ways of the walkers on them.
     pub fn navigation_drawing(&self, size: usize) -> Option<NavDrawing> {
         let mesh = self.walk.meshes().get(size)?;

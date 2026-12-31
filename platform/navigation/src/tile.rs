@@ -122,6 +122,18 @@ impl Tile {
         }
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        let data = &self.data;
+        size_of::<Self>()
+            + size_of_val(&data.vertices[..])
+            + size_of_val(&data.polys[..])
+            + size_of_val(&data.details[..])
+            + size_of_val(&data.detail_triangles[..])
+            + size_of_val(&self.bounds[..])
+            + size_of_val(&self.portal_start[..])
+            + size_of_val(&self.portals[..])
+    }
+
     pub(crate) fn corner(&self, poly: usize, corner: usize) -> Vec3 {
         self.data.vertices[usize::from(self.data.polys[poly].corners[corner])]
     }
