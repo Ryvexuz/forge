@@ -83,6 +83,8 @@ pub struct Part {
     positions: Vec<V3>,
     normals: Vec<V3>,
     uvs: Vec<[f32; 2]>,
+    /// None if all are the same.
+    colors: Vec<[f32; 4]>,
     more: Vec<f32>,
     held: Vec<bool>,
     /// Half of the longest side of the box around it.
@@ -96,6 +98,7 @@ impl Part {
             positions: &self.positions,
             normals: &self.normals,
             uvs: &self.uvs,
+            colors: &self.colors,
             more: &self.more,
             held: &self.held,
         }
@@ -150,6 +153,12 @@ fn parts(shape: &Shape) -> Vec<Part> {
             positions: of.iter().map(|v| v.at).collect(),
             normals: of.iter().map(|v| v.normal).collect(),
             uvs: of.iter().map(|v| v.uv).collect(),
+            colors: if of.iter().all(|v| v.color == of[0].color) {
+                Vec::new()
+            } else {
+                let color = |v: &&Vertex| [v.color[0], v.color[1], v.color[2], 1.0];
+                of.iter().map(color).collect()
+            },
             more: if bends {
                 of.iter().flat_map(|v| moves(v)).collect()
             } else {
@@ -202,11 +211,14 @@ impl<'a> Maker<'a> {
                     }
                     let new = &tree.new;
                     for (i, was) in new.was.iter().enumerate() {
+                        let was = &shape.vertices[(part.first + was) as usize];
+                        let color = new.colors.get(i);
                         vertices.push(Vertex {
                             at: new.positions[i],
                             normal: new.normals[i],
                             uv: new.uvs[i],
-                            ..shape.vertices[(part.first + was) as usize]
+                            color: color.map_or(was.color, |[r, g, b, _]| [*r, *g, *b]),
+                            ..*was
                         });
                     }
                     pieces.push(tree.pieces);

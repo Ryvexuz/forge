@@ -14,6 +14,8 @@ pub struct Surface<'a> {
     pub normals: &'a [[f32; 3]],
     /// Where each vertex is in pictures, for every vertex.
     pub uvs: &'a [[f32; 2]],
+    /// What each vertex is painted with, from nought to one, or none.
+    pub colors: &'a [[f32; 4]],
     /// More that a vertex has and that must not stray either, such as how far a pose moves it. As many
     /// numbers for every vertex, in the units of the positions, or none. At most 16 for each.
     pub more: &'a [f32],
@@ -67,17 +69,14 @@ pub fn welded(positions: &[[f32; 3]], near: f32) -> Vec<[f32; 3]> {
         if let Some(there) = found {
             out.push(there);
         } else {
-            kept.insert(
-                [sx.floor() as i64, sy.floor() as i64, sz.floor() as i64],
-                p,
-            );
+            kept.insert([sx.floor() as i64, sy.floor() as i64, sz.floor() as i64], p);
             out.push(p);
         }
     }
     out
 }
 
-/// How much it counts when normals turn. The simplifier takes the difference between two for a distance and
+/// How much it counts when normals turn, or colours change. The simplifier takes the difference between two for a distance and
 /// multiplies it by how long the place is where that happens. So the wrong light on something small counts for
 /// little, and on a large plate for much.
 const TURN: f32 = 0.5;
@@ -118,6 +117,7 @@ impl Surface<'_> {
         let slid = self.length_of_uv() / place;
         let mut weights = vec![TURN, TURN, TURN, slid, slid];
         weights.resize(5 + self.more(), 1.0 / place);
+        weights.resize(self.width(), TURN);
         let attributes = self.attributes();
         let none;
         let held = if self.held.is_empty() {
@@ -149,6 +149,7 @@ impl Surface<'_> {
     pub(crate) fn check(&self) {
         let count = self.positions.len();
         assert!(self.normals.len() == count && self.uvs.len() == count);
+        assert!(self.colors.is_empty() || self.colors.len() == count);
         let more = self.more();
         assert!(self.more.len() == more * count && more <= 16);
         assert!(self.held.is_empty() || self.held.len() == count);
@@ -176,17 +177,23 @@ impl Surface<'_> {
     }
 
     /// How many numbers more each vertex has.
-    fn more(&self) -> usize {
+    pub(crate) fn more(&self) -> usize {
         self.more.len() / self.positions.len().max(1)
     }
 
-    /// Normals, places in pictures and the rest, for one vertex after the other.
+    /// How many [`Surface::attributes`] a vertex has.
+    pub(crate) fn width(&self) -> usize {
+        5 + self.more() + if self.colors.is_empty() { 0 } else { 4 }
+    }
+
+    /// Normals, places in pictures, the rest and colours, for one vertex after the other.
     pub(crate) fn attributes(&self) -> Vec<f32> {
         let more = self.more();
-        let mut attributes = Vec::with_capacity(self.positions.len() * (5 + more));
+        let mut attributes = Vec::with_capacity(self.positions.len() * self.width());
         for (i, ([x, y, z], [u, v])) in self.normals.iter().zip(self.uvs).enumerate() {
             attributes.extend([x, y, z, u, v]);
             attributes.extend(&self.more[i * more..][..more]);
+            attributes.extend(self.colors.get(i).into_iter().flatten());
         }
         attributes
     }

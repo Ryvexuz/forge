@@ -1,7 +1,7 @@
 //! Surfaces in pieces of several sizes.
 use adaptive_geom::simpler::Unfit;
-use adaptive_geom::tree::Tree;
-use adaptive_geom::{Bound, PIECE_TRIANGLES, Pieces, Surface};
+use adaptive_geom::tree::{Tree, Vertices};
+use adaptive_geom::{Bound, PIECE_TRIANGLES, Piece, Pieces, Surface};
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -77,6 +77,7 @@ impl Ball {
             positions: &self.positions,
             normals: &self.normals,
             uvs: &self.uvs,
+            colors: &[],
             more: &[],
             held,
         }
@@ -321,6 +322,7 @@ fn broken_input_is_an_error() {
     let more = [0.0; 7];
     assert_eq!(
         unfit(Surface {
+            colors: &[],
             more: &more,
             ..whole
         }),
@@ -372,5 +374,125 @@ fn how_long_large_surfaces_take() {
                 start.elapsed().as_millis()
             );
         }
+    }
+}
+
+#[test]
+fn what_is_painted_on_a_flat_sheet_stays() {
+    const SIDE: u32 = 40;
+    // Bright on one side and dark on the other, as where a wall is in the shade.
+    let shade = |[x, _, _]: [f32; 3]| ((x - 0.4) / 0.2).clamp(0.0, 1.0);
+    let row = SIDE + 1;
+    let place = |i: u32| [i % row, i / row].map(|k| k as f32 / SIDE as f32);
+    let sheet = Ball {
+        positions: (0..row * row)
+            .map(|i| [place(i)[0], place(i)[1], 0.0])
+            .collect(),
+        normals: vec![[0.0, 0.0, 1.0]; (row * row) as usize],
+        uvs: vec![[0.0; 2]; (row * row) as usize],
+        indices: (0..SIDE * SIDE)
+            .map(|i| i / SIDE * row + i % SIDE)
+            .flat_map(|a| [a, a + 1, a + row, a + 1, a + row + 1, a + row])
+            .collect(),
+    };
+    let colors: Vec<[f32; 4]> = (sheet.positions.iter())
+        .map(|p| [1.0, shade(*p), 1.0, 1.0])
+        .collect();
+    let painted = Surface {
+        colors: &colors,
+        ..sheet.surface(&[])
+    };
+    // How wrong the middles of triangles are, by how large those are.
+    let wrong = |indices: &[u32], new: &Vertices| {
+        let mut sum = 0.0;
+        for t in indices.as_chunks::<3>().0 {
+            let own = t.map(|i| {
+                let (i, count) = (i as usize, colors.len());
+                if i < count {
+                    (sheet.positions[i], colors[i])
+                } else {
+                    (new.positions[i - count], new.colors[i - count])
+                }
+            });
+            let [a, b, c] = own.map(|(p, _)| p);
+            let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            let middle = std::array::from_fn(|k| (a[k] + b[k] + c[k]) / 3.0);
+            let color: f32 = own.iter().map(|(_, color)| color[1] / 3.0).sum();
+            sum += (color - shade(middle)).abs() * area * 0.5;
+        }
+        sum
+    };
+    let none = Vertices::default();
+    let check = |what: &str, indices: &[u32], new: &Vertices| {
+        let (count, wrong) = (indices.len() / 3, wrong(indices, new));
+        assert!(count * 4 < sheet.indices.len() / 3, "{what}: {count}");
+        assert!(wrong < 0.02, "{what}: {count} triangles, {wrong} off");
+    };
+    check("meshopt", &painted.coarser(0.01), &none);
+    for moving in [false, true] {
+        let made = painted.versions(moving, &[0.01]).unwrap();
+        check("ours", &made.all[0], &made.new);
+        let Tree { pieces, new } = painted.tree(moving).unwrap();
+        let standing = pieces.all.iter().filter(|p| p.stands(|b| b.error <= 0.01));
+        let range = |p: &Piece| p.first as usize..(p.first + p.count) as usize;
+        let standing: Vec<u32> = standing
+            .flat_map(|p| pieces.indices[range(p)].iter().copied())
+            .collect();
+        check("our pieces", &standing, &new);
+    }
+}
+
+/// Leaves that are far from each other hide nothing of each other, so a crown of them would become thin if those that are
+/// left did not grow.
+#[test]
+fn leaves_that_stand_apart_cover_as_much_with_fewer() {
+    let mut crown = Ball {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
+        indices: Vec::new(),
+    };
+    // Evenly all over the cube, and never in rows.
+    let luck = |i: u32, k: usize| (i as f32 * [0.819_172_5, 0.671_043_6, 0.549_700_5][k]).fract();
+    for i in 0..6000 {
+        let middle: [f32; 3] = std::array::from_fn(|k| luck(i, k));
+        let first = crown.positions.len() as u32;
+        for [a, b] in [[0.0, 0.0], [0.03, 0.0], [0.03, 0.01], [0.0, 0.01]] {
+            // Half of them lie, and half stand.
+            let (up, on) = if i % 2 == 0 { (0.0, b) } else { (b, 0.0) };
+            crown
+                .positions
+                .push([middle[0] + a, middle[1] + up, middle[2] + on]);
+            crown.normals.push([0.0, 1.0, 0.0]);
+            crown.uvs.push([0.0; 2]);
+        }
+        (crown.indices).extend([0, 1, 2, 0, 2, 3].map(|k| first + k));
+    }
+    let area = |of: &Ball, indices: &[u32]| {
+        let own = |t: &[u32; 3]| {
+            let [a, b, c] = t.map(|i| of.positions[i as usize]);
+            let [e, f]: [[f32; 3]; 2] = [b, c].map(|p| std::array::from_fn(|k| p[k] - a[k]));
+            let n = [
+                e[1] * f[2] - e[2] * f[1],
+                e[2] * f[0] - e[0] * f[2],
+                e[0] * f[1] - e[1] * f[0],
+            ];
+            0.5 * n.iter().map(|v| v * v).sum::<f32>().sqrt()
+        };
+        indices.as_chunks::<3>().0.iter().map(own).sum::<f32>()
+    };
+    let whole = area(&crown, &crown.indices);
+    // Those that may not move cannot grow, and all of them stay.
+    let (all, pieces) = crown.pieces(By::UsMoving, &[]);
+    for error in [0.1, 0.2] {
+        let standing = pieces.all.iter().filter(|p| p.stands(|b| b.error <= error));
+        let range = |p: &Piece| p.first as usize..(p.first + p.count) as usize;
+        let standing: Vec<u32> = standing
+            .flat_map(|p| pieces.indices[range(p)].iter().copied())
+            .collect();
+        let (count, left) = (standing.len() / 3, area(&all, &standing) / whole);
+        println!("{error}: {count} triangles cover {left}");
+        assert!(count * 3 < crown.indices.len() / 3, "{count}");
+        assert!((0.75..1.1).contains(&left), "{left}");
     }
 }

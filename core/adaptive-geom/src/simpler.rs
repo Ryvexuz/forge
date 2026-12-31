@@ -44,6 +44,9 @@ const THIN: f32 = 200.0;
 /// less.
 const HEIR: f32 = 0.6;
 const BACK: f32 = 0.5;
+/// Leaves that stand apart hide nothing of each other, so there it is all of both. They begin to when the square of how far
+/// the next one is away is this many times their surface, and do from the second on.
+const APART: [f32; 2] = [2.0, 6.0];
 
 /// Triangles and all that their vertices have.
 #[derive(Clone, Copy, Debug)]
@@ -1014,8 +1017,21 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
             self.islands[after as usize].before = before;
         }
         if let Some(heir) = heir {
-            self.grow(heir, area * HEIR);
+            let share = HEIR + (1.0 - HEIR) * self.apart(heir);
+            self.grow(heir, area * share);
         }
+    }
+
+    /// How much a leaf stands apart from the next ones, from nought to one.
+    fn apart(&self, i: u32) -> f32 {
+        let own = &self.islands[i as usize];
+        let near = [own.before, own.after].into_iter().filter(|j| *j != NONE);
+        let away = near.map(|j| {
+            let away = sub3(self.islands[j as usize].middle, own.middle);
+            dot3(away, away)
+        });
+        let times = away.fold(f32::MAX, f32::min) / own.area;
+        ((times - APART[0]) / (APART[1] - APART[0])).clamp(0.0, 1.0)
     }
 
     /// Makes a leaf larger by so much surface, and by some of what it has lost.
@@ -1036,7 +1052,10 @@ impl<'a, const L: usize, const D: usize> Work<'a, L, D> {
         }
         places.sort_unstable();
         places.dedup();
-        let (area, middle) = (now + (island.area - now) * BACK + more, island.middle);
+        let (area, middle) = (
+            now + (island.area - now) * (BACK + (1.0 - BACK) * self.apart(i)) + more,
+            island.middle,
+        );
         let times = (area / now).sqrt();
         if !times.is_finite() || places.is_empty() {
             return;
@@ -2083,6 +2102,7 @@ impl Whole<'_> {
         match (self.light, self.far) {
             (0..=3, 0..=2) => self.halve::<3, 2>(triangles),
             (0..=4, 0..=8) => self.halve::<4, 8>(triangles),
+            (_, 0..=2) => self.halve::<8, 2>(triangles),
             _ => self.halve::<8, 20>(triangles),
         }
     }
@@ -2105,6 +2125,7 @@ impl Whole<'_> {
             (0..=4, 0..=4) => self.with::<4, 4>(until),
             (0..=4, 0..=8) => self.with::<4, 8>(until),
             (0..=4, _) => self.with::<4, 20>(until),
+            (_, 0..=2) => self.with::<8, 2>(until),
             (_, 0..=4) => self.with::<8, 4>(until),
             (_, 0..=8) => self.with::<8, 8>(until),
             _ => self.with::<8, 20>(until),

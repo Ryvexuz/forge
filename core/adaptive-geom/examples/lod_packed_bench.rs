@@ -57,6 +57,7 @@ fn main() {
         positions: &w,
         normals: &norm,
         uvs: &uv,
+        colors: &[],
         more: &[],
         held: &[],
     };

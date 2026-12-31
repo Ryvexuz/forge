@@ -9,7 +9,7 @@ use crate::Surface;
 use crate::cluster::morton_code_3d;
 use crate::pieces::{Bound, PIECE_TRIANGLES, Piece, Pieces};
 use crate::quant::{FxHashMap, cross3, dot3, sub3};
-use crate::simpler::{Moved, TURN, Unfit, Until, Whole};
+use crate::simpler::{Moved, TINT, TURN, Unfit, Until, Whole};
 
 type V3 = [f32; 3];
 const NONE: u32 = u32::MAX;
@@ -53,6 +53,8 @@ pub struct Vertices {
     pub positions: Vec<V3>,
     pub normals: Vec<V3>,
     pub uvs: Vec<[f32; 2]>,
+    /// As in [`Surface::colors`].
+    pub colors: Vec<[f32; 4]>,
     /// As in [`Surface::more`].
     pub more: Vec<f32>,
 }
@@ -63,6 +65,7 @@ impl Vertices {
         self.positions.extend(new.positions);
         self.normals.extend(new.normals);
         self.uvs.extend(new.uvs);
+        self.colors.extend(new.colors);
         self.more.extend(new.more);
     }
 }
@@ -450,16 +453,29 @@ impl Maker<'_> {
         self.new.add(new);
     }
 
-    /// Normal, picture and the rest of a vertex.
-    fn look(&self, i: u32) -> (V3, [f32; 2], &[f32]) {
+    /// Normal, picture, colour and the rest of a vertex.
+    fn look(&self, i: u32) -> (V3, [f32; 2], Option<&[f32; 4]>, &[f32]) {
         let (i, own) = (i as usize, self.of.positions.len());
-        let (normals, uvs, more, i) = if i < own {
-            (self.of.normals, self.of.uvs, self.of.more, i)
+        let (normals, uvs, colors, more, i) = if i < own {
+            (
+                self.of.normals,
+                self.of.uvs,
+                self.of.colors,
+                self.of.more,
+                i,
+            )
         } else {
             let new = &self.new;
-            (&new.normals[..], &new.uvs[..], &new.more[..], i - own)
+            (
+                &new.normals[..],
+                &new.uvs[..],
+                &new.colors[..],
+                &new.more[..],
+                i - own,
+            )
         };
-        (normals[i], uvs[i], &more[i * self.more..][..self.more])
+        let more = &more[i * self.more..][..self.more];
+        (normals[i], uvs[i], colors.get(i), more)
     }
 
     /// Cuts triangles into pieces. Without `own` they are those of the surface itself. `new` are the last vertices, and
@@ -706,13 +722,19 @@ impl Maker<'_> {
         indices.as_chunks::<3>().0.iter().map(area).sum()
     }
 
+    /// How many numbers say how a vertex is lit.
+    const fn light(&self) -> usize {
+        3 + if self.of.colors.is_empty() { 0 } else { 4 }
+    }
+
     /// What the simplifier has to know of vertices: how they are lit, and what else strays with them.
     fn numbers(&self, all: impl ExactSizeIterator<Item = u32>) -> (Vec<f32>, Vec<f32>) {
-        let mut lit = Vec::with_capacity(all.len() * 3);
+        let mut lit = Vec::with_capacity(all.len() * self.light());
         let mut slid = Vec::with_capacity(all.len() * (2 + self.more));
         for i in all {
-            let (normal, uv, more) = self.look(i);
+            let (normal, uv, color, more) = self.look(i);
             lit.extend(normal.map(|v| v * TURN));
+            lit.extend(color.into_iter().flatten().map(|v| v * TINT));
             slid.extend(uv.map(|v| v * self.slid));
             slid.extend(more);
         }
@@ -726,8 +748,9 @@ impl Maker<'_> {
             let i = was(*i);
             (i as usize).checked_sub(own).map_or(i, |i| self.new.was[i])
         };
-        let unit = |n: &[f32; 3]| {
-            let long = dot3(*n, *n).sqrt();
+        let unit = |lit: &[f32]| {
+            let n = [lit[0], lit[1], lit[2]];
+            let long = dot3(n, n).sqrt();
             if long > 0.0 {
                 n.map(|v| v / long)
             } else {
@@ -742,10 +765,17 @@ impl Maker<'_> {
             }
         };
         let slid = || new.slid.chunks_exact(2 + self.more);
+        let lit = || new.lit.chunks_exact(self.light());
+        let color = |lit: &[f32]| {
+            lit[3..]
+                .first_chunk::<4>()
+                .map(|c| c.map(|v| (v / TINT).clamp(0.0, 1.0)))
+        };
         Vertices {
             was: new.was.iter().map(first).collect(),
-            normals: new.lit.as_chunks::<3>().0.iter().map(unit).collect(),
+            normals: lit().map(unit).collect(),
             uvs: slid().zip(&new.was).map(picture).collect(),
+            colors: lit().filter_map(color).collect(),
             more: slid().flat_map(|s| &s[2..]).copied().collect(),
             positions: new.positions,
         }
@@ -772,7 +802,7 @@ impl Maker<'_> {
             indices: &indices,
             positions: &positions,
             lit: &lit,
-            light: 3,
+            light: self.light(),
             slid: &slid,
             far: 2 + self.more,
             parts: &[],
@@ -871,7 +901,7 @@ impl Surface<'_> {
             indices: self.indices,
             positions: self.positions,
             lit: &lit,
-            light: 3,
+            light: maker.light(),
             slid: &slid,
             far: 2 + maker.more,
             parts: &[],
@@ -903,6 +933,7 @@ impl Surface<'_> {
         let more = self.more.len() / count.max(1);
         if self.normals.len() != count
             || self.uvs.len() != count
+            || !(self.colors.is_empty() || self.colors.len() == count)
             || self.more.len() != more * count
             || more > 16
             || !(self.held.is_empty() || self.held.len() == count)

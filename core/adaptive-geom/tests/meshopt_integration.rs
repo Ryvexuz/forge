@@ -112,6 +112,7 @@ fn a_coarser_surface_stays_within_its_error() {
         positions: &positions,
         normals: &normals,
         uvs: &uvs,
+        colors: &[],
         more: &[],
         held: &[],
     };
@@ -143,6 +144,7 @@ fn what_is_held_and_what_else_a_vertex_has_stays() {
         positions: &positions,
         normals: &normals,
         uvs: &uvs,
+        colors: &[],
         more: &[],
         held: &[],
     };
@@ -160,6 +162,7 @@ fn what_is_held_and_what_else_a_vertex_has_stays() {
     };
     assert_eq!(used(&kept.coarser(0.01), 0.0), 25);
     let folds = adaptive_geom::Surface {
+        colors: &[],
         more: &more,
         ..flat
     };
@@ -232,6 +235,7 @@ fn a_plate_stays_flat_next_to_what_is_round() {
         positions: &positions,
         normals: &normals,
         uvs: &uvs,
+        colors: &[],
         more: &[],
         held: &[],
     };

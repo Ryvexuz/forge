@@ -222,7 +222,8 @@ impl Maker<'_> {
         let (extent, edge) = (own.extent().max(f32::MIN_POSITIVE), own.edge());
         let mut weights = vec![TURN * edge / extent; 3];
         weights.extend([self.slid / extent; 2]);
-        weights.resize(self.width, 1.0 / extent);
+        weights.resize(5 + self.of.more(), 1.0 / extent);
+        weights.resize(self.width, TURN * edge / extent);
         let attributes = (part.all.iter())
             .flat_map(|v| &self.attributes[*v as usize * self.width..][..self.width]);
         let attributes: Vec<f32> = attributes.copied().collect();
