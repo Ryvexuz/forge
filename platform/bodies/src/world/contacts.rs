@@ -58,6 +58,25 @@ pub(super) fn roused(contact: &Contact, bodies: [&Body; 2], substeps: u32) -> u8
 impl World {
     /// Puts a collider into the tree.
     pub(super) fn show(&mut self, index: u32) {
+        let (kind, fat) = self.fit(index);
+        self.colliders[index as usize].leaf = self.broad.insert(kind, fat, index);
+    }
+
+    /// [`World::show`] for many, which is quicker than one by one.
+    pub(super) fn show_many(&mut self, all: &[u32]) {
+        let fits: Vec<(Kind, Aabb)> = all.iter().map(|&index| self.fit(index)).collect();
+        for kind in [Kind::Static, Kind::Kinematic, Kind::Dynamic] {
+            let own = all.iter().zip(&fits).filter(|(_, fit)| fit.0 == kind);
+            let own: Vec<(u32, Aabb)> = own.map(|(&index, fit)| (index, fit.1)).collect();
+            let colliders = &mut self.colliders;
+            self.broad.insert_all(kind, &own, |index, leaf| {
+                colliders[index as usize].leaf = leaf;
+            });
+        }
+    }
+
+    /// Gives a collider the box that it has in the tree.
+    fn fit(&mut self, index: u32) -> (Kind, Aabb) {
         let collider = &mut self.colliders[index as usize];
         let body = &mut self.bodies[collider.body as usize];
         body.boxes_changed();
@@ -69,18 +88,20 @@ impl World {
             _ => tuning::BOX_MARGIN.min(tuning::BOX_MARGIN_PART * size),
         };
         collider.fat = near(&collider.shape, &body.pose).expand(collider.margin);
-        collider.leaf = self.broad.insert(body.kind, collider.fat, index);
+        (body.kind, collider.fat)
     }
 
     pub(super) fn hide(&mut self, index: u32) {
         let leaf = std::mem::replace(&mut self.colliders[index as usize].leaf, NONE);
-        self.broad.remove(leaf);
+        if leaf != NONE {
+            self.broad.remove(leaf);
+        }
     }
 
     pub(super) fn show_all(&mut self, body: u32) {
-        for i in 0..self.bodies[body as usize].colliders.len() {
-            self.show(self.bodies[body as usize].colliders[i]);
-        }
+        let all = std::mem::take(&mut self.bodies[body as usize].colliders);
+        self.show_many(&all);
+        self.bodies[body as usize].colliders = all;
     }
 
     pub(super) fn hide_all(&mut self, body: u32) {

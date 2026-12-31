@@ -203,6 +203,8 @@ fn about(shape: &Shape, centre: Vec3) -> Option<Of> {
             through(c.a, long.normalize(), c.radius)
         }
         Shape::Round(r) => through(r.pose.at, r.pose.way(Vec3::Y), r.bottom.max(r.top)),
+        // An end needs a corner more somewhere else, so this is none.
+        Shape::Hull(h) if h.corners.len() <= FEW => None,
         Shape::Hull(h) => {
             let ends = (h.faces.iter().zip(&h.planes))
                 .filter(|(first, _)| h.around(**first).count() >= FEW)

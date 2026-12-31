@@ -98,6 +98,16 @@ impl Broad {
         leaf(tree, self.trees[tree].insert(area, collider, true))
     }
 
+    /// [`Broad::insert`] for many of one kind, each with its number. Says for each of those which leaf it is.
+    pub fn insert_all(&mut self, kind: Kind, all: &[(u32, Aabb)], mut each: impl FnMut(u32, u32)) {
+        let tree = place(kind);
+        if tree == STANDS {
+            all.iter()
+                .for_each(|(one, area)| self.eights.insert(*one, area));
+        }
+        self.trees[tree].insert_all(all, true, |one, own| each(one, leaf(tree, own)));
+    }
+
     pub fn remove(&mut self, leaf: u32) {
         let (tree, leaf) = split(leaf);
         if tree == STANDS {

@@ -368,3 +368,36 @@ fn the_corner_farthest_along_a_way_is_found() {
         assert!(hull.planes.iter().all(|p| p.normal.dot(way) <= most));
     }
 }
+
+/// A box is stretched out of one that is made once. Nothing about it may be otherwise than if it were made
+/// from its own corners.
+#[test]
+fn a_box_is_what_its_corners_make() {
+    let sides = [0.013f32, 0.1, 1.0 / 3.0, 0.49, 1.0, 7.3, 1234.5];
+    for x in sides {
+        for y in sides {
+            for z in sides {
+                let cube = Hull::cube(Vec3::new(x, y, z)).unwrap();
+                let halves = cube.edges.chunks(2);
+                let pairs: Vec<Pair> = halves
+                    .map(|e| Pair {
+                        ends: [e[0].from, e[1].from],
+                        faces: [e[0].face, e[1].face],
+                    })
+                    .collect();
+                let made = Hull::finish(cube.corners.clone(), cube.planes.clone(), &pairs).unwrap();
+                let mass = |a: f32, b: f32| (a - b).abs() <= 1e-5 * b;
+                assert!(mass(made.volume, cube.volume) && mass(made.inner, cube.inner));
+                let made = Hull {
+                    cube: cube.cube,
+                    volume: cube.volume,
+                    centre: cube.centre,
+                    inertia: cube.inertia,
+                    inner: cube.inner,
+                    ..made
+                };
+                assert_eq!(made, cube);
+            }
+        }
+    }
+}

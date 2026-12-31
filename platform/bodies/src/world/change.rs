@@ -62,6 +62,33 @@ impl World {
         Ok(self.body_id(index))
     }
 
+    /// Adds many bodies at once with what they are made of, such as the pieces of something that breaks. That
+    /// is less work than one after the other. If one of them cannot be used, none is added.
+    pub fn add_bodies(&mut self, all: &[(NewBody, &[NewCollider])]) -> Result<Vec<BodyId>, Error> {
+        let mut added = Vec::with_capacity(all.len());
+        let mut parts = Vec::with_capacity(all.len());
+        self.bodies.reserve(all.len());
+        self.colliders.reserve(all.len());
+        let done = all.iter().try_for_each(|(new, colliders)| {
+            let id = self.add_body(new)?;
+            added.push(id);
+            for part in *colliders {
+                let mass = self.look_at(id.index, part)?;
+                parts.push(self.put(id.index, part, mass)?.index);
+            }
+            self.weigh_body(id.index);
+            Ok(())
+        });
+        if let Err(error) = done {
+            for id in added.into_iter().rev() {
+                self.remove_body(id)?;
+            }
+            return Err(error);
+        }
+        self.show_many(&parts);
+        Ok(added)
+    }
+
     /// Removes a body with its colliders and joints. What rested on it wakes.
     pub fn remove_body(&mut self, id: BodyId) -> Result<(), Error> {
         let index = self.find_body(id)?;
@@ -84,6 +111,7 @@ impl World {
         let owner = self.find_body(body)?;
         let mass = self.look_at(owner, new)?;
         let id = self.put(owner, new, mass)?;
+        self.show(id.index);
         self.weigh_body(owner);
         self.wake_body(owner);
         Ok(id)
@@ -95,9 +123,11 @@ impl World {
         let owner = self.find_body(body)?;
         let masses = parts.iter().map(|part| self.look_at(owner, part));
         let masses: Vec<Mass> = masses.collect::<Result<_, _>>()?;
+        let mut new = Vec::with_capacity(parts.len());
         for (part, mass) in parts.iter().zip(masses) {
-            self.put(owner, part, mass)?;
+            new.push(self.put(owner, part, mass)?.index);
         }
+        self.show_many(&new);
         self.weigh_body(owner);
         self.wake_body(owner);
         Ok(())
@@ -117,6 +147,7 @@ impl World {
         weigh(shape, weight)
     }
 
+    /// Makes a collider. It still has to be shown.
     fn put(&mut self, owner: u32, new: &NewCollider, mass: Mass) -> Result<ColliderId, Error> {
         let old = self.free_colliders.last();
         let generation = old.map_or(1, |&i| self.colliders[i as usize].generation + 1);
@@ -136,7 +167,6 @@ impl World {
         };
         let index = place(&mut self.colliders, &mut self.free_colliders, collider)?;
         self.bodies[owner as usize].colliders.push(index);
-        self.show(index);
         Ok(self.collider_id(index))
     }
 

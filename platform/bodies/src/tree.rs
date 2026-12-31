@@ -382,30 +382,46 @@ impl Tree {
 
     /// A tree of these boxes, each with what it stands for. The first is leaf 0, and so on.
     pub(crate) fn of(leaves: &[(u32, Aabb)]) -> Self {
-        let mut tree = Self {
-            count: leaves.len(),
-            ..Self::default()
-        };
-        if leaves.is_empty() {
-            return tree;
+        let mut tree = Self::default();
+        tree.insert_all(leaves, false, |_, _| ());
+        tree
+    }
+
+    /// [`Tree::insert`] for all of these, each with what it stands for. Says for each of those which leaf it is.
+    /// Many are made into a new tree with those that are there, which takes an eighth of the time for each.
+    pub(crate) fn insert_all(
+        &mut self,
+        leaves: &[(u32, Aabb)],
+        moved: bool,
+        mut each: impl FnMut(u32, u32),
+    ) {
+        if leaves.len() < 8 || leaves.len() * 4 < self.count {
+            for &(item, area) in leaves {
+                each(item, self.insert(area, item, moved));
+            }
+            return;
         }
-        let places = (0..leaves.len()).map(|_| AtomicU32::new(NONE));
-        tree.places = Places(places.collect());
-        let nodes = leaves.iter().enumerate();
-        let nodes = nodes.map(|(i, &(item, area))| Node::leaf(area, i as u32, item, false));
+        let mut new = Vec::with_capacity(leaves.len());
+        for &(item, area) in leaves {
+            let leaf = self.new_leaf();
+            new.push(Node::leaf(area, leaf, item, moved));
+            each(item, leaf);
+        }
+        self.count += new.len();
+        let there = |node: &&Node| node.is_leaf() && !node.is_empty();
+        let old = self.nodes.iter().filter(there).copied();
         let next = Next {
             all: true,
-            count: tree.count,
-            nodes: &[],
-            places: &tree.places,
-            spare: &mut tree.spare,
-            parents: &mut tree.parents,
-            kept: &mut tree.kept,
-            middles: &mut tree.middles,
+            count: self.count,
+            nodes: &self.nodes,
+            places: &self.places,
+            spare: &mut self.spare,
+            parents: &mut self.parents,
+            kept: &mut self.kept,
+            middles: &mut self.middles,
         };
-        next.join(nodes);
-        tree.take_over();
-        tree
+        next.join(old.chain(new));
+        self.take_over();
     }
 
     /// One more than the largest number of a leaf that there may be.
@@ -429,13 +445,17 @@ impl Tree {
 
     /// Adds a box that stands for `item` and gives the number of its leaf.
     pub fn insert(&mut self, area: Aabb, item: u32, moved: bool) -> u32 {
-        let leaf = self.free_leaves.pop().unwrap_or_else(|| {
-            self.places.0.push(AtomicU32::new(NONE));
-            self.places.0.len() as u32 - 1
-        });
+        let leaf = self.new_leaf();
         self.hang(Node::leaf(area, leaf, item, moved), true);
         self.count += 1;
         leaf
+    }
+
+    fn new_leaf(&mut self) -> u32 {
+        self.free_leaves.pop().unwrap_or_else(|| {
+            self.places.0.push(AtomicU32::new(NONE));
+            self.places.0.len() as u32 - 1
+        })
     }
 
     pub fn remove(&mut self, leaf: u32) {
@@ -605,12 +625,20 @@ impl Tree {
 
     /// Makes the boxes from here up to the root fit again.
     fn mend(&mut self, mut at: u32, rotate: bool) {
+        // Where two boxes on top of each other stay as they are, nothing above has a reason to turn.
+        let mut same = 0;
         while at != NONE {
-            if rotate {
+            if rotate && same < 2 {
                 self.rotate(at);
             }
-            let pair = self.nodes[at as usize].index();
-            self.nodes[at as usize] = Node::above(&self.nodes, pair);
+            let node = self.nodes[at as usize];
+            let new = Node::above(&self.nodes, node.index());
+            same = if new.area() == node.area() {
+                same + 1
+            } else {
+                0
+            };
+            self.nodes[at as usize] = new;
             at = self.parents[at as usize];
         }
     }
@@ -1119,7 +1147,7 @@ pub(crate) mod tests {
         let mut list: Vec<(u32, u32, Aabb)> = Vec::new();
         for round in 0..6000u32 {
             let i = dice.below(list.len().max(1));
-            match dice.below(12) {
+            match dice.below(13) {
                 0..=4 if list.len() < 700 => {
                     let area = dice.area(20.0);
                     let leaf = tree.insert(area, round, dice.below(2) == 0);
@@ -1143,6 +1171,21 @@ pub(crate) mod tests {
                     tree.enlarge_all(moved.len(), moved.into_iter());
                 }
                 11 if dice.below(8) == 0 => tree.rebuild(dice.below(3) == 0),
+                12 if dice.below(8) == 0 => {
+                    let count = [3, 20, 200][dice.below(3)];
+                    let new: Vec<_> = (0..count)
+                        .map(|i| (100_000 + round * 1000 + i, dice.area(20.0)))
+                        .collect();
+                    let moved = dice.below(2) == 0;
+                    tree.insert_all(&new, moved, |item, leaf| {
+                        list.push((leaf, item, Aabb::EMPTY));
+                    });
+                    let at = list.len() - new.len();
+                    for (one, &(item, area)) in list[at..].iter_mut().zip(&new) {
+                        assert_eq!(one.1, item);
+                        one.2 = area;
+                    }
+                }
                 _ => {}
             }
             if round % 16 != 0 {
