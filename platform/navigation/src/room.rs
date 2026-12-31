@@ -20,6 +20,21 @@ const ALIKE: f32 = 0.02;
 /// Slack for what touches, in metres.
 const TOUCH: f32 = 1.0e-3;
 
+/// A place that has room beside the middle of its column.
+struct Aside {
+    index: usize,
+    column: [usize; 2],
+    aside: [i16; 2],
+    /// Whether the way needs it.
+    kept: bool,
+}
+
+/// A place and the four it is linked to.
+fn around(field: &Field, index: usize) -> [u32; 5] {
+    let links = field.spots[index].links;
+    [index as u32, links[0], links[1], links[2], links[3]]
+}
+
 /// How much room each place has, and what the closest thing to it is.
 #[derive(Clone)]
 pub(crate) struct Room {
@@ -302,19 +317,26 @@ impl Room {
         if most <= 0.0 {
             return;
         }
-        let mut found = Vec::new();
+        // By ascending place.
+        let mut found: Vec<Aside> = Vec::new();
+        // Places whose middles have room, but perhaps not what is between two of them.
+        let mut close = Vec::new();
+        let hardly = radius + 0.125 * cell * cell / radius + TOUCH;
         for z in 0..field.width {
             for x in 0..field.width {
                 for index in field.column(x, z) {
                     let away = self.away[index];
                     if field.spots[index].area == 0
-                        || away >= radius - TOUCH
+                        || away >= hardly
                         || away <= radius - 0.72 * cell
                     {
                         continue;
                     }
-                    let links = field.spots[index].links;
-                    let near = [index as u32, links[0], links[1], links[2], links[3]];
+                    if away >= radius - TOUCH {
+                        close.push((index, [x, z]));
+                        continue;
+                    }
+                    let near = around(field, index);
                     let middle = field.middle(x, z);
                     let at = self.push(&near, radius, middle, most);
                     // In whole parts, as the outline is.
@@ -323,18 +345,77 @@ impl Room {
                     let aside = aside.map(|v| (v * scale).round() as i16);
                     let at = middle
                         + Vec2::new(f32::from(aside[0]), f32::from(aside[1])) * (1.0 / scale);
-                    let there = self.from(&near, at).0;
-                    let on = at + (at - middle) * (0.75 * cell / (at - middle).length().max(TOUCH));
-                    let is_narrow = || self.from(&near, on).0 < radius;
-                    if there >= radius - 0.5 * TOUCH && (everywhere || is_narrow()) {
-                        found.push((index, aside));
+                    if self.from(&near, at).0 < radius - 0.5 * TOUCH {
+                        continue;
                     }
+                    let on = at + (at - middle) * (0.75 * cell / (at - middle).length().max(TOUCH));
+                    found.push(Aside {
+                        index,
+                        column: [x, z],
+                        aside,
+                        kept: everywhere || self.from(&near, on).0 < radius,
+                    });
                 }
             }
         }
-        for (index, aside) in found {
-            self.away[index] = radius;
-            self.aside[index] = aside;
+        if !everywhere {
+            self.join(field, radius, &mut found);
+        }
+        found.retain(|one| one.kept);
+        let before: Vec<f32> = found.iter().map(|one| self.away[one.index]).collect();
+        for one in &found {
+            self.away[one.index] = radius;
+            self.aside[one.index] = one.aside;
+        }
+        if everywhere {
+            return;
+        }
+        // A wall may end between two places that have room, and leave too little there.
+        let blocked = |room: &Self, index: usize, column: [usize; 2]| {
+            (0..4).any(|side| {
+                let to = field.spots[index].links[side];
+                to != NONE
+                    && field.spots[to as usize].area != 0
+                    && (radius - TOUCH..hardly).contains(&room.away[to as usize])
+                    && !room.fits(field, radius, column, index, side)
+            })
+        };
+        for (one, before) in found.iter().zip(before) {
+            if blocked(self, one.index, one.column) {
+                self.away[one.index] = before;
+                self.aside[one.index] = [0; 2];
+            }
+        }
+        for (index, column) in close {
+            if blocked(self, index, column) {
+                self.away[index] = radius - 2.0 * TOUCH;
+            }
+        }
+    }
+
+    /// Keeps also those that no place further from the wall stands in for, and with them what is
+    /// narrow hangs together with the open ground at both of its ends.
+    fn join(&self, field: &Field, radius: f32, found: &mut [Aside]) {
+        let is_open = |to: u32| {
+            to != NONE
+                && field.spots[to as usize].area != 0
+                && self.away[to as usize] >= radius - TOUCH
+        };
+        let mut next = Vec::new();
+        for one in &mut *found {
+            one.kept |= !field.spots[one.index].links.into_iter().any(is_open);
+            if one.kept {
+                next.push(one.index);
+            }
+        }
+        for index in next {
+            for link in field.spots[index].links {
+                let Ok(at) = found.binary_search_by_key(&(link as usize), |one| one.index) else {
+                    continue;
+                };
+                // All those without open ground beside them were there from the beginning.
+                found[at].kept = true;
+            }
         }
     }
 
@@ -367,17 +448,11 @@ impl Room {
     ) -> bool {
         let to = field.spots[from].links[side] as usize;
         let asides = [self.aside[from], self.aside[to]];
-        if asides == [[0; 2]; 2] {
-            return true;
-        }
         let part = field.cell / PARTS as f32;
         let place = |[x, z]: [i16; 2]| Vec2::new(f32::from(x), f32::from(z)) * part;
         let way = Vec2::new(SIDES[side].0 as f32, SIDES[side].1 as f32) * field.cell;
         let between = field.middle(x, z) + (place(asides[0]) + way + place(asides[1])) * 0.5;
-        let near = [from, to].map(|spot| {
-            let links = field.spots[spot].links;
-            [spot as u32, links[0], links[1], links[2], links[3]]
-        });
+        let near = [from, to].map(|spot| around(field, spot));
         let near = near.as_flattened();
         // The way may bend around something there.
         let there = self.push(near, radius, between, 0.25 * field.cell);

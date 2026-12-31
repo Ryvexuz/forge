@@ -23,6 +23,11 @@ pub(crate) struct Triangle {
     pub solid: u32,
 }
 
+/// Metres that an agent needs beside itself, up to a fiftieth of its radius. Where it has none at
+/// all, rounding decides whether it gets through, and the bodies that walk keep a hair's breadth
+/// to walls.
+const SPARE: f32 = 0.005;
+
 /// The settings of a tile.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Grid {
@@ -30,7 +35,7 @@ pub(crate) struct Grid {
     pub cell_height: f32,
     pub tile_cells: u16,
     pub border: u16,
-    /// The agent's radius in metres.
+    /// The room that the agent needs, in metres: its radius and [`SPARE`].
     pub agent_radius: f32,
     pub min_slope_normal: f32,
     /// The highest step and the height of the agent in metres.
@@ -50,7 +55,7 @@ impl Grid {
             // As far as what is in the way of somebody at the edge can be, and a column each for the
             // outline beside it and for the faces that reach into that.
             border: radius + 2,
-            agent_radius: shape.radius,
+            agent_radius: shape.radius + SPARE.min(0.02 * shape.radius),
             min_slope_normal: libm::cosf(shape.max_slope),
             max_climb: shape.max_climb,
             tall: shape.height,
@@ -129,6 +134,7 @@ pub(crate) fn build_tile(
         error: settings.detail_max_error,
         spacing: settings.detail_sample_distance,
         step: grid.max_climb + grid.cell_height,
+        floor: 0.5 * grid.tall,
     };
     let outlines = Outlines::new(&field, &room, &frame);
     surface(&field, &outlines, &frame, &relief, origin)

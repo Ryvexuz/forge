@@ -22,6 +22,8 @@ pub(crate) struct Relief {
     pub spacing: f32,
     /// How far apart the heights of two sides of an edge can be.
     pub step: f32,
+    /// Ground that is further than this above or below is another floor.
+    pub floor: f32,
 }
 
 /// A polygon with corners in [`UNIT`]s of the tile.
@@ -86,7 +88,7 @@ pub(crate) fn surface(
             base = data.vertices.len();
             for corner in &mut corners[shape.region] {
                 if corner.moved {
-                    corner.y = ground.height(corner.at).unwrap_or(corner.y);
+                    corner.y = ground.height(corner.at, corner.y).unwrap_or(corner.y);
                 }
                 data.vertices.push(place(corner.at, corner.y));
             }
@@ -417,8 +419,11 @@ impl<'a> Ground<'a> {
         self.area = first.map_or(0, |spot| self.field.spots[spot as usize].area - 1);
     }
 
-    /// Height of the ground at a place in the region or on its outline.
-    fn height(&self, at: [i32; 2]) -> Option<f32> {
+    /// Height of the ground at a place in the region or on its outline, where it is about `near`.
+    ///
+    /// The ground beside a platform can be of one region with it. Just outside the region the
+    /// platform may then be closer than the ground.
+    fn height(&self, at: [i32; 2], near: f32) -> Option<f32> {
         let last = self.cells as i32 - 1;
         let own = at.map(|v| v.div_euclid(UNIT).clamp(0, last));
         let height = |x: i32, z: i32| {
@@ -438,6 +443,7 @@ impl<'a> Ground<'a> {
         for z in (own[1] - 1).max(0)..=(own[1] + 1).min(last) {
             for x in (own[0] - 1).max(0)..=(own[0] + 1).min(last) {
                 if let Some(found) = height(x, z)
+                    && (found.1 - near).abs() <= self.relief.floor
                     && best.is_none_or(|(away, _)| found.0 < away)
                 {
                     best = Some(found);
@@ -495,10 +501,11 @@ impl<'a> Ground<'a> {
             let t = step as f32 / steps as f32;
             let at = [0, 1]
                 .map(|i| a.0[i] + (i64::from(way[i]) * i64::from(step) / i64::from(steps)) as i32);
-            let Some(y) = self.height(at) else {
+            let line = a.1 + (b.1 - a.1) * t;
+            let Some(y) = self.height(at, line) else {
                 continue;
             };
-            let off = (a.1 + (b.1 - a.1) * t - y).abs();
+            let off = (line - y).abs();
             if off > worst.0 {
                 worst = (off, Some((at, y)));
             }

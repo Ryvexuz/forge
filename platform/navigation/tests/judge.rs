@@ -155,11 +155,28 @@ fn hold(scene: scenes::Scene, least: Least) {
     assert!(ways.wrong == 0 && ways.longer <= least.longer, "{ways:?}");
 }
 
-/// Whether there is a way through a doorway of `width` metres from `from` on in a thin wall.
-fn is_open(from: f32, width: f32) -> bool {
+/// Whether there is a way through a doorway of `width` metres from `from` on in a wall between
+/// two places on x.
+fn is_open([left, right]: [f32; 2], from: f32, width: f32) -> bool {
     let mut walls = Geometry::default();
-    scenes::put_box(&mut walls, v(5.95, 0.0, 0.0), v(6.05, 3.0, from));
-    scenes::put_box(&mut walls, v(5.95, 0.0, from + width), v(6.05, 3.0, 12.0));
+    for [begin, end] in [[0.0, from], [from + width, 12.0]] {
+        if left < right {
+            scenes::put_box(&mut walls, v(left, 0.0, begin), v(right, 3.0, end));
+        } else {
+            let sheet = quad([
+                v(left, 0.0, begin),
+                v(left, 0.0, end),
+                v(left, 3.0, end),
+                v(left, 3.0, begin),
+            ]);
+            let first = walls.vertices.len() as u32;
+            walls.vertices.extend(sheet.vertices);
+            let corners = sheet.triangles.into_iter();
+            walls
+                .triangles
+                .extend(corners.map(|corners| corners.map(|corner| corner + first)));
+        }
+    }
     let settings = BuildSettings {
         pool: Pool::one(),
         ..BuildSettings::default()
@@ -174,11 +191,44 @@ fn is_open(from: f32, width: f32) -> bool {
 
 #[test]
 fn a_doorway_is_open_to_who_fits_wherever_it_is() {
-    // The agent is 80 cm wide, the columns are 20.
-    for shift in 0..5 {
-        let from = 5.0 + shift as f32 * 0.043;
-        assert!(is_open(from, 0.9), "from {from}");
-        assert!(!is_open(from, 0.7), "from {from}");
+    // The agent is 80 cm wide, the columns are 20. The walls are within a column, on a line
+    // between two, or have no thickness, there and elsewhere.
+    for wall in [[5.95, 6.05], [6.0, 6.1], [6.0, 6.0], [5.95, 5.95]] {
+        for shift in 0..10 {
+            let from = 5.0 + shift as f32 * 0.02;
+            for width in [0.82, 0.84, 0.86, 0.9] {
+                assert!(is_open(wall, from, width), "{wall:?} from {from}: {width}");
+            }
+            for width in [0.7, 0.78, 0.8] {
+                assert!(!is_open(wall, from, width), "{wall:?} from {from}: {width}");
+            }
+        }
+    }
+}
+
+/// Both rows of columns there are the agent's radius from their own side, and neither has more.
+#[test]
+fn a_passage_as_wide_as_five_columns_is_open() {
+    for shift in 0..10 {
+        let from = 5.0 + shift as f32 * 0.02;
+        let mut mesh = NavMesh::new(AgentShape::default(), BuildSettings::default()).unwrap();
+        let floors = [
+            [0.0, 5.0, 0.0, 12.0],
+            [5.0, 9.0, from, from + 1.0],
+            [9.0, 14.0, 0.0, 12.0],
+        ];
+        for (id, [left, right, begin, end]) in floors.into_iter().enumerate() {
+            let floor = quad([
+                v(left, 0.0, begin),
+                v(left, 0.0, end),
+                v(right, 0.0, end),
+                v(right, 0.0, begin),
+            ]);
+            mesh.set_source(id as u64, Arc::new(floor)).unwrap();
+        }
+        mesh.rebuild();
+        let path = mesh.find_path(v(2.0, 0.0, 6.0), v(12.0, 0.0, 6.0), &Filter::default());
+        assert!(path.is_ok_and(|path| path.complete), "from {from}");
     }
 }
 
@@ -244,4 +294,19 @@ fn a_way_follows_the_ground_under_it() {
         let most = off[off.len() * 99 / 100];
         assert!(most <= 0.05, "{}: {most}", scene.name);
     }
+}
+
+/// The ground beside a platform that a ramp leads to can be of one region with its top.
+#[test]
+fn the_ground_beside_a_platform_stays_flat() {
+    let scene = scenes::ramps();
+    let sources: Vec<&Geometry> = scene.sources.iter().map(|(_, all)| &**all).collect();
+    let (low, high) = ([7.0, 26.0], [14.0, 32.0]);
+    let pool = Pool::one();
+    let truth = Truth::new(&sources, &[], scene.shape, low, high, 0.05, &pool);
+    let mut mesh = scene.mesh_in(Pool::one());
+    mesh.rebuild();
+    let (low, high) = ([8.0, 27.0], [13.0, 31.0]);
+    let ground = judge::ground(&truth, &mesh, low, high, 1, &pool);
+    assert!(ground.claims > 5000 && ground.empty == 0, "{ground:?}");
 }

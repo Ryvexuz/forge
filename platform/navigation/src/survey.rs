@@ -245,7 +245,10 @@ impl Surveyor {
             let next = [(x as i32 + dx) as usize, (z as i32 + dz) as usize];
             let fits = to != NOWHERE
                 && passable[to as usize]
-                && room.fits(field, grid.agent_radius, [x, z], spot, side);
+                && ([spot, to as usize]
+                    .iter()
+                    .all(|&at| room.aside[at] == [0; 2])
+                    || room.fits(field, grid.agent_radius, [x, z], spot, side));
             fits.then_some((next[0], next[1], to as usize))
         };
         let inside = |v: usize| (border..border + across).contains(&v);
