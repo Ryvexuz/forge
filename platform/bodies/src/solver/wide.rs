@@ -490,7 +490,7 @@ impl Colour {
 /// Asks for what the solver needs of a contact.
 #[inline(always)]
 fn fetch_contact(contact: &Contact) {
-    fetch(contact, 0..1);
+    fetch(contact, 0..2);
     fetch(contact, 3..6);
 }
 
@@ -1498,6 +1498,9 @@ unsafe fn prepare_wide<W: Wide>(
                 for &c in later.iter().filter(|&&c| c != NONE) {
                     fetch_contact(contacts.get(c as usize));
                 }
+            }
+            for &c in order.iter().filter(|&&c| c != NONE) {
+                bodies.follow(contacts.get_mut(c as usize));
             }
             let head = work.heads.get_mut(i);
             let (mut friction, mut rolling, mut bounce) = ([0.0; 8], [0.0; 8], [0.0; 8]);

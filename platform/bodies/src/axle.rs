@@ -2,6 +2,7 @@
 //! balls, wheels and barrels may spin as fast as they like: it is no way that somebody has to sweep,
 //! and the point on which they roll stays right below them.
 
+use crate::body::flag;
 use crate::hull::Plane;
 use crate::math::{Quat, Vec3};
 use crate::shape::Shape;
@@ -126,6 +127,15 @@ impl Axle {
             Some(Of::Line { way, sides: false }) if balls => Self::Balls(Way::new(way)),
             Some(Of::Line { way, sides: false }) => Self::Round(Way::new(way)),
             Some(Of::Line { way, sides: true }) => Self::Sides(Way::new(way)),
+        }
+    }
+
+    /// The bits of [`crate::body::Body::flags`] that tell of it.
+    pub fn flags(self) -> u32 {
+        match self {
+            Self::None => 0,
+            Self::Balls(_) | Self::OnBalls => flag::HAS_AXLE | flag::LEANS,
+            _ => flag::HAS_AXLE,
         }
     }
 

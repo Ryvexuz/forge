@@ -173,6 +173,7 @@ impl Small {
                 resting: &[],
                 contacts: &mut self.contacts,
                 graph: &self.graph,
+                gaps_are_old: true,
                 scratch: &mut self.scratch,
             })
         });
@@ -192,6 +193,8 @@ pub(crate) fn contact(pair: [u32; 2]) -> Contact {
         flags: 0,
         colour: NONE,
         place: NONE,
+        brief: 0,
+        spare: 0,
         in_body: [NONE; 2],
         friction: 0.0,
         bounce: 0.0,

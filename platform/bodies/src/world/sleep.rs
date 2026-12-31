@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::contact::flag as contact;
+use crate::refresh::follow;
 
 impl World {
     /// Wakes a body and whatever it holds or is held by, or what of that is near if single bodies may
@@ -216,6 +217,11 @@ impl World {
         for i in 0..self.bodies[body as usize].contacts.len() {
             let contact = self.bodies[body as usize].contacts[i];
             self.awake_contacts.add(contact);
+            let one = &mut self.contacts[contact as usize];
+            if one.flags & contact::RECYCLED != 0 {
+                // The bodies moved once more after its gaps were found, and nobody searched since.
+                follow(one, one.bodies.map(|b| &self.bodies[b as usize]));
+            }
             self.hold(contact);
             self.note_load(contact);
         }

@@ -1131,6 +1131,7 @@ mod tests {
                         contacts: &mut [],
                         joints: &mut joints,
                         graph: &graph,
+                        gaps_are_old: false,
                         scratch: &mut scratch,
                     })
                 });

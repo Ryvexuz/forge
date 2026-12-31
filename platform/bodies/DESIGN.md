@@ -442,5 +442,6 @@ The solver takes what it needs and owns the threads while it runs:
     }
 
 It leaves new velocities, `centre`, `pose`, `last_centre`, `last_turn` and `inverse_inertia` in the
-bodies and impulses in contacts and joints. `force` and `torque` are used up. The gaps of all points,
-also of `RECYCLED` ones, must be right when it begins. Boxes, sweeping and sleep are the world's.
+bodies and impulses in contacts and joints. `force` and `torque` are used up. The gaps of
+`RECYCLED` contacts are still those of an earlier step when it begins if `gaps_are_old` says so: it follows them
+itself (`refresh::follow`), and whoever wants them sooner does the same and takes the flag away. Boxes, sweeping and sleep are the world's.
