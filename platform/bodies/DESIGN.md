@@ -246,6 +246,7 @@ them. A player gets through after one blast in 12 of 12 cases with ours, in 11 o
   leave each other. Pushed apart at 3 m/s, a course of bricks in a gap 20 cm too narrow for it is jammed, one pass
   cannot take the speed away again, and a wall got a seventh more energy than the blast that threw it had given.
   Doing so for all that is deep, or pushing slower, was tried: what carries a load then sinks in.
+  What has joints is driven out as ever: a cape in which limbs appear as its owner falls stayed caught in them.
 - With axes locked, there are directions in which nobody can move an end, or nearly nobody. Those are left out and
   the others solved (`math::solve_what_moves`), in the plain and in the wide code by the same function. Left in,
   they were divided by rounding errors, and things flew off at 390 m/s. An end of something locked also gives way a
