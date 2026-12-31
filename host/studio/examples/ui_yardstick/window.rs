@@ -55,6 +55,8 @@ fn usual_size() -> (Vec2, f32) {
 
 impl Window {
     pub fn new(card: bool, app: impl FnMut(&mut Ui) + 'static) -> Self {
+        // As for a window of the application.
+        studio_ui::memory::keep_for_frames();
         let ctx = Context::default();
         studio_ui::install(&ctx, Theme::Dark);
         let (size, scale) = usual_size();
