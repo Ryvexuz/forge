@@ -15,7 +15,7 @@ use crate::manifold::{LocalManifold, Manifold, Point};
 use crate::math::{Mat3, Pose, Quat, Vec3, quat_between, turned};
 use crate::shape::Shape;
 use crate::surface::{self, Surface};
-use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
+use crate::tuning::{RECYCLE_DISTANCE, RECYCLE_SLOW, RECYCLE_TURN, SPECULATIVE, SURFACE_REST};
 
 /// Barrels and capsules that run past others faster than this, in metres per second, are looked at anew
 /// in each step. Slower ones are about to fall asleep.
@@ -179,8 +179,13 @@ fn hardly_moved(contact: &Contact, b_in_a: &Pose, bodies: [&Body; 2]) -> bool {
     {
         return false;
     }
+    let slow = |b: &Body| b.kind != Kind::Dynamic || b.flags & body_flag::SLOW != 0;
     let most = if contact.is_touching() {
-        RECYCLE_DISTANCE
+        if bodies.into_iter().all(slow) {
+            RECYCLE_SLOW
+        } else {
+            RECYCLE_DISTANCE
+        }
     } else {
         // It has no points, and where some would be may be this near.
         SPECULATIVE

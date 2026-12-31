@@ -11,6 +11,7 @@ use bodies::hull::Hull;
 use bodies::manifold::{Cache, LocalManifold};
 use bodies::shape::Shape;
 use bodies::world::{NewBody, World};
+use threads::Pool;
 
 /// Barrels with 24 sides and odd stones, 12 high over 5 by 5, between four walls.
 fn heap_of_hulls(world: &mut World, seed: u64) -> Vec<(BodyId, Shape)> {
@@ -91,13 +92,16 @@ fn known(world: &World, [a, b]: [BodyId; 2]) -> f32 {
 /// never gets out.
 #[test]
 fn a_heap_of_hulls_is_not_squeezed_and_knows_how_deep_it_is_at_rest() {
-    let (mut squeezed, mut left, mut deepest, mut missed) = (0, 0, 0f32, 0f32);
-    for seed in 1..=4 {
+    // How the first four are squeezed on their way down, and how all lie in the end.
+    const LOOKED_AT: usize = 4;
+    let heaps = Pool::new(6).each(16, |i| {
+        let seed = i as u64 + 1;
+        let (mut squeezed, mut deepest, mut missed) = (0, 0f32, 0f32);
         let mut world = world();
         let all = heap_of_hulls(&mut world, seed);
         for step in 0..900 {
             steps(&mut world, 1);
-            if step < 180 && step % 2 == 0 {
+            if i < LOOKED_AT && step < 180 && step % 2 == 0 {
                 squeezed += depths(&world, &all)
                     .iter()
                     .filter(|(_, d)| *d > 0.05)
@@ -109,16 +113,26 @@ fn a_heap_of_hulls_is_not_squeezed_and_knows_how_deep_it_is_at_rest() {
         }
         assert!(world.awake().next().is_none(), "seed {seed} never rests");
         let deep = depths(&world, &all);
-        left += deep.len();
-        for (pair, depth) in deep {
+        for &(pair, depth) in &deep {
             deepest = deepest.max(depth);
             missed = missed.max(depth - known(&world, pair));
         }
-    }
+        (squeezed, deep.len(), deepest, missed)
+    });
+    let squeezed: usize = heaps.iter().map(|h| h.0).sum();
+    let left: usize = heaps.iter().map(|h| h.1).sum();
+    let deepest = heaps.iter().map(|h| h.2).fold(0f32, f32::max);
+    let missed =
+        |heaps: &[(usize, usize, f32, f32)]| heaps.iter().map(|h| h.3).fold(0f32, f32::max);
+    let (missed, worst) = (missed(&heaps[..LOOKED_AT]), missed(&heaps));
+    let unaware = heaps.iter().filter(|h| h.3 >= 0.01).count();
     println!(
-        "{squeezed} squeezed, {left} left deeper than 1 cm, the deepest {deepest}, {missed} of it unknown"
+        "{squeezed} squeezed, {left} left deeper than 1 cm, the deepest {deepest}, {worst} of it unknown"
     );
     // 1833 when what spins loses its pushes in each substep.
     assert!(squeezed < 1600, "{squeezed}");
     assert!(missed < 0.01, "{missed}");
+    // Three of 320 heaps are. It was one in five when what creeps kept its points for as long as what
+    // falls.
+    assert!(unaware <= 1, "{unaware}");
 }

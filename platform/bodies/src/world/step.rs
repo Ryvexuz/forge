@@ -284,6 +284,9 @@ impl World {
                 let speed = body.velocity.length() + body.spin.length() * body.outer;
                 // An overlap that is pushed apart counts half: it is no speed that stays.
                 let restless = speed.max(0.5 * way / dt) > body.sleep_speed;
+                // What is round touches where it did however it rolls.
+                let slow = !matches!(body.axle, Axle::Ball | Axle::Round(_))
+                    && speed.max(way / dt) < tuning::SLOW * body.sleep_speed;
                 let may_sleep = may_sleep && body.flags & flag::MAY_SLEEP != 0;
                 body.still = if may_sleep && !restless {
                     body.still + dt
@@ -300,8 +303,9 @@ impl World {
                     let speed = body.velocity.length() + swing * body.outer;
                     fast = straight.max(speed * dt) > 0.5 * body.inner;
                 }
-                body.flags &= !(flag::FAST | flag::STOPPED | flag::NEW_BOX);
+                body.flags &= !(flag::FAST | flag::STOPPED | flag::NEW_BOX | flag::SLOW);
                 body.flags |= if fast { flag::FAST } else { 0 };
+                body.flags |= if slow { flag::SLOW } else { 0 };
                 body.roam -= way;
                 if body.roam < 0.0 {
                     body.roam = room(body, colliders);
