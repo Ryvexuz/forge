@@ -1434,8 +1434,8 @@ impl Destruction {
             let centre = to_world(&from.transform, wide(frame.centre));
             spec.mass_frame = Some(frame);
             let start = from.at(centre);
-            spec.velocity = (pushes.iter())
-                .fold(start, |v, push| push.throws(&mass, &from.transform, v));
+            spec.velocity =
+                (pushes.iter()).fold(start, |v, push| push.throws(&mass, &from.transform, v));
             spec.angular_velocity = from.spin;
         }
         let body = self.next;

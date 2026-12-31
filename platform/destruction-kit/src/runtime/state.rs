@@ -76,9 +76,9 @@ impl Destruction {
                     Vec3::ZERO
                 } else {
                     let start = from.at(middle);
-                    pushes.iter().fold(start, |v, push| {
-                        push.throws(&mass, &state.transform, v)
-                    })
+                    pushes
+                        .iter()
+                        .fold(start, |v, push| push.throws(&mass, &state.transform, v))
                 };
                 found.push((group[0], velocity, state, cluster));
             }
