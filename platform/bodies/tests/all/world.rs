@@ -287,6 +287,44 @@ fn what_is_pressed_all_the_time_still_falls_asleep() {
     assert!(asleep(&world, body));
 }
 
+/// Water and the springs of wheels carry what sleeps as well. If they did not in the step in which it
+/// is hit, it would fall by a step of free fall and come down on them.
+#[test]
+fn what_is_pressed_does_not_drop_when_it_is_hit_in_its_sleep() {
+    for start in 0..12 {
+        let mut world = world();
+        let hit = at(0.03 * start as f32, 0.0, 0.0);
+        let (body, _) = add(&mut world, &dynamic(hit), cube(Vec3::splat(0.5)));
+        let weight = 9.81 / world.body(body).unwrap().inverse_mass;
+        let press = |world: &mut World| world.press(body, Vec3::Y * weight, Vec3::ZERO).unwrap();
+        for _ in 0..60 {
+            press(&mut world);
+            world.step(DT).unwrap();
+        }
+        assert!(asleep(&world, body));
+        let bullet = NewBody {
+            velocity: v(10.0, 0.0, 0.0),
+            gravity_scale: 0.0,
+            ..dynamic(at(-3.0, 0.0, 0.0))
+        };
+        add(&mut world, &bullet, ball(0.3));
+        for _ in 0..30 {
+            press(&mut world);
+            world.step(DT).unwrap();
+        }
+        let moved = world.body(body).unwrap();
+        assert!(moved.velocity.x > 1.0, "{:?}", moved.velocity);
+        assert!(moved.velocity.y.abs() < 1e-3, "{:?}", moved.velocity);
+        // Somebody else who wakes it does not make it count twice.
+        world.sleep(body).unwrap();
+        world.wake(body).unwrap();
+        press(&mut world);
+        world.step(DT).unwrap();
+        let after = world.body(body).unwrap().velocity;
+        assert!(after.y.abs() < 1e-3, "{after:?}");
+    }
+}
+
 #[test]
 fn a_turn_goes_back_in_bit_for_bit_and_parts_come_at_once() {
     let mut world = world();

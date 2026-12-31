@@ -496,7 +496,8 @@ impl World {
 
     /// Pushes a dynamic body at its centre of mass and turns it, all through the next step, by
     /// something that always does so, such as water or the springs of a wheel. Unlike
-    /// [`World::add_force`] it neither wakes it nor keeps it awake.
+    /// [`World::add_force`] it neither wakes it nor keeps it awake. A body that sleeps keeps what it
+    /// was given last, for the step in which something wakes it.
     pub fn press(&mut self, id: BodyId, force: Vec3, torque: Vec3) -> Result<(), Error> {
         let index = self.find_body(id)?;
         need(force.is_finite() && torque.is_finite(), "push")?;
@@ -506,6 +507,7 @@ impl World {
         if body.is_awake() {
             body.force += force;
             body.torque += torque;
+            self.pressing.push((id, force, torque));
         }
         Ok(())
     }

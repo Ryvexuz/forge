@@ -153,6 +153,10 @@ impl World {
         let mut clock = Clock(self.config.times.then(Instant::now));
         self.events.clear();
         self.events.append(&mut self.waiting);
+        self.stepping = true;
+        std::mem::swap(&mut self.pressing, &mut self.pressed);
+        self.pressing.clear();
+        self.pressed.sort_unstable_by_key(|(id, ..)| *id);
 
         self.set_off(dt);
         self.follow();
@@ -199,6 +203,7 @@ impl World {
         self.times.sweep += clock.lap();
         self.fall_asleep(&mut scratch);
         self.times.sleep = clock.lap();
+        self.stepping = false;
         self.scratch = scratch;
     }
 

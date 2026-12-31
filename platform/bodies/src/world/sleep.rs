@@ -296,6 +296,10 @@ impl World {
     fn rise(&mut self, index: u32) {
         let body = &mut self.bodies[index as usize];
         debug_assert!(!body.is_awake());
+        if !self.stepping {
+            // Whoever pressed it will do so again before the next step.
+            (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
+        }
         body.awake = self.awake.len() as u32;
         self.awake_sorted &= self.awake.last().is_none_or(|&last| last < index);
         self.awake.push(index);
@@ -305,6 +309,19 @@ impl World {
         let body = &mut self.bodies[index as usize];
         (body.velocity, body.spin) = (Vec3::ZERO, Vec3::ZERO);
         (body.force, body.torque) = (Vec3::ZERO, Vec3::ZERO);
+        // What carried it goes on. If it is hit it would else fall for the length of a step.
+        if body.kind == Kind::Dynamic {
+            let id = BodyId {
+                index,
+                generation: body.generation,
+            };
+            let from = self.pressed.partition_point(|(one, ..)| *one < id);
+            let pressed = self.pressed[from..].iter();
+            for (_, force, torque) in pressed.take_while(|(one, ..)| *one == id) {
+                body.force += *force;
+                body.torque += *torque;
+            }
+        }
         body.flags &= !(flag::FAST | flag::STOPPED);
         let place = std::mem::replace(&mut body.awake, NONE);
         self.awake.swap_remove(place as usize);
