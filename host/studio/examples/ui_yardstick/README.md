@@ -1,0 +1,109 @@
+# The yardstick for the interface
+
+Judges the toolkit under Studio's screens from outside: the real screens, the same input every
+time. How to run it is at the top of `main.rs`.
+
+- `egui/` holds what every screen looks like with egui 0.38.1, light and dark, and what a screen
+  reader hears of it. `ui_yardstick pictures FOLDER TO` makes the same again and
+  `ui_yardstick compare egui TO` compares. Two runs differ by one step of 255 in at most 2 of
+  100,000 pixels. The effect screen writes how long it took to work something out, so that one
+  label may differ.
+- Previews show empty places, for these pictures are made without a graphics card.
+
+## With egui, 31 December 2026
+
+Ryzen with Radeon 740M and RTX 4050, release build, 1920 by 1080, all builds held still. Best of 3
+to 7 runs. Frames follow each other without a pause, so the processor runs at full speed.
+
+### Time on the thread of the window, ms per frame
+
+| Screen | Case | middle | 99 of 100 | worst | triangles | allocations |
+|---|---|---|---|---|---|---|
+| level, 3,000 objects | nothing happens | 0.98 | 1.65 | 1.77 | 0.18 | 2,055 |
+| | scroll the objects | 1.19 | 1.55 | 2.28 | 0.22 | 2,051 |
+| | drag a number | 1.33 | 1.72 | 2.90 | 0.22 | 2,212 |
+| | type a filter | 0.81 | 0.89 | 0.99 | 0.13 | 1,662 |
+| | drag a panel edge | 1.20 | 1.42 | 1.51 | 0.17 | 3,063 |
+| | a menu is open | 0.97 | 1.43 | 1.81 | 0.19 | 2,040 |
+| | resize | 1.34 | 1.48 | 1.55 | 0.17 | 3,616 |
+| sequence, 50,000 keys | nothing happens | 1.17 | 2.16 | 2.32 | 0.43 | 6,328 |
+| | scroll, all open | 1.10 | 2.10 | 2.28 | 0.37 | 6,151 |
+| | drag the playhead | 1.16 | 2.23 | 2.53 | 0.41 | 7,522 |
+| | curves of a role | 1.37 | 1.79 | 2.61 | 0.48 | 8,148 |
+| graph, 60 states | nothing happens | 1.99 | 2.23 | 2.29 | 1.49 | 5,347 |
+| | move the board | 1.84 | 2.47 | 2.53 | 1.06 | 5,496 |
+| | zoom | 1.85 | 3.16 | 4.70 | 0.29 | 7,732 |
+| script, 2,000 lines | typing | 0.14 | 0.22 | 0.48 | 0.04 | 737 |
+| | walk with the keys | 0.63 | 1.16 | 1.21 | 0.06 | 3,609 |
+| project, 100,000 files | scroll fast | 1.53 | 5.19 | 6.84 | 0.22 | 4,395 |
+| | scroll all as a grid | 1.68 | 2.60 | 3.08 | 0.20 | 4,508 |
+| | type a search | 0.50 | 0.94 | 1.19 | 0.20 | 1,646 |
+| sound, 80 events | nothing happens | 0.82 | 1.23 | 1.28 | 0.53 | 2,311 |
+| | drag a number | 1.20 | 1.40 | 1.53 | 0.66 | 6,467 |
+
+A screen that shows 120 pictures a second has 8.3 ms for each. Memory at the end: level 87 MB,
+sequence 33, graph 31, script 43, project 149, sound 29.
+
+### Graphics card, ms per frame
+
+| | level | sequence | graph | script | project | sound |
+|---|---|---|---|---|---|---|
+| Radeon 740M, 1920 by 1080 | 2.83 | 1.66 | 1.56 | 0.76 | 0.92 | 1.43 |
+| Radeon 740M, 3840 by 2160 at 200% | 5.1 | 5.4 | 4.8 | | | 2.3 |
+| RTX 4050, 1920 by 1080 | 0.15 | 0.09 | 0.09 | 0.04 | | 0.09 |
+| RTX 4050, 3840 by 2160 at 200% | 0.50 | | 0.28 | | | |
+
+The card rests between these frames and runs slowly, so the times of the Radeon are upper bounds:
+its times for the level differ from case to case by a factor of two at 3840 by 2160.
+
+### Frames from an event to the picture that answers it
+
+The frame that gets the event is 1. "Last" is when the picture stands still again.
+
+| | first | last |
+|---|---|---|
+| pointer on a menu or a row | 1 | 1 |
+| **a menu opens** | **2** | 6 |
+| press on a row, its properties show | 1 | 2 |
+| a step of the wheel | 1 | 4 |
+| 12 points on a touchpad | 1 | 8 |
+| an edge is dragged | 1 | 1 |
+| a letter in a script | 1 | the caret blinks |
+
+From nothing to the level on the screen: 0.45 s on the Radeon and 0.75 s on the RTX 4050, nearly
+all of it the start of the driver. The first picture of the start page takes 4 to 7 ms, that of
+the level 14 to 25 ms.
+
+### Text and shapes against their outlines
+
+Difference in percent of full ink, over the pixels with ink, at 100 / 125 / 150 / 200%.
+
+| | on black | on white |
+|---|---|---|
+| usual text | 32 / 18 / 19 / 20 | 25 / 10 / 12 / 15 |
+| small text | 18 / 24 / 18 / 17 | 8 / 17 / 12 / 11 |
+| heading | 18 / 19 / 17 / 14 | 12 / 15 / 12 / 10 |
+| code | 29 / 22 / 21 / 17 | 21 / 14 / 12 / 11 |
+
+Most of this is on purpose: egui moves outlines up and down to whole pixels, which makes letters
+crisper than they truly are (the `grey` column), and makes light text on dark heavier.
+
+| | middle | worst pixel |
+|---|---|---|
+| thin lines and curves | 4 to 8 | 50, at their ends only |
+| discs from 8 up, triangles | 1 to 2 | 5 to 22 |
+| disc of 3.5 | 5 to 9 | 13 to 27 |
+| rings | 2 to 5 | 5 to 12 |
+| rounded rectangle, rounded frame | 2, 5 to 7 | 22 to 38, in the corners |
+
+egui lays the stroke of a circle around its radius and not on it; the yardstick takes it at that.
+
+### Whose time it is
+
+Share of the samples of a profiler; memory work counts for whoever asked for it.
+
+| | our own code | egui and its text |
+|---|---|---|
+| level | 54% | 46% |
+| sequence | 46% | 53% |
+| script | 23% | 74% |

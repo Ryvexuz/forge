@@ -1,0 +1,268 @@
+Window
+  GenericContainer
+    Pane
+      GenericContainer
+        MenuBar "Main menu"
+          GenericContainer
+            Menu
+              MenuItem "File"
+              MenuItem "Edit"
+              MenuItem "Create"
+              MenuItem "Tools"
+              MenuItem "View"
+              MenuItem "Play"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            Toolbar "Tools"
+              Button "Save"
+              Button "Undo" (disabled)
+              Button "Redo" (disabled)
+              Button "Move"
+              Button "Rotate"
+              Button "Scale"
+              Button "Shape Ground"
+              Button "Draw Path"
+              Button "Use Own Axes"
+              Button "Snap to Steps"
+              Button "Grid"
+              Button "All Physics Shapes"
+              Button "Find Command…"
+              Button "Play"
+              Button "Pause" (disabled)
+              Button "One Step" (disabled)
+          ComboBox "Player's Language" = "English (en)"
+    Pane
+      GenericContainer
+        Label "Camera" = "Camera"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Objects" (selected)
+                          Button "Close Objects"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Objects"
+                      GenericContainer
+                        Tree "Objects" (focused)
+                          GenericContainer
+                            GenericContainer
+                              TreeItem "Rules"
+                              TreeItem "Camera" (selected)
+                              TreeItem "Player"
+                              TreeItem "Floor"
+                              TreeItem "North wall"
+                              TreeItem "South wall"
+                              TreeItem "West wall"
+                              TreeItem "East wall"
+                              TreeItem "Gate wall left"
+                              TreeItem "Gate wall right"
+                              TreeItem "Door"
+                              TreeItem "Exit"
+                              TreeItem "Key"
+                              TreeItem "Guard"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "The gate" (selected)
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "The gate"
+                          Canvas "3D view"
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "Project Files" (selected)
+                              Button "Close Project Files"
+                              Tab "Messages"
+                              Button "Close Messages"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "Project Files"
+                          GenericContainer
+                            GenericContainer
+                              Button "Back" (disabled)
+                              Button "Forward" (disabled)
+                              Button "Folder Above" (disabled)
+                              GenericContainer
+                                Button "More for files"
+                                TextInput "Find a file" = ""
+                                  TextRun = ""
+                                GenericContainer
+                                  Button "pictures"
+                            GenericContainer
+                              ComboBox "Kind of file" = "Any kind"
+                              ComboBox "Label" = "Any label"
+                              ComboBox "Show" = "All files"
+                              ComboBox "Sort by" = "Best match"
+                              Button "Ascending"
+                              Button "Pictures"
+                              Button "List"
+                              Slider "Picture size" #72
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    GenericContainer
+                                      GenericContainer
+                                        DisclosureTriangle "Collections"
+                                        GenericContainer
+                                          Button "New Collection from the Selected Files"
+                                        DisclosureTriangle "Saved Searches"
+                                        GenericContainer
+                                          Button "Save This Search"
+                                Splitter "Resize panel" #0.3500075340270996
+                                Tree "Folders"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      TreeItem "pictures"
+                                      TreeItem "decals"
+                                      TreeItem "effects"
+                                      TreeItem "films"
+                                      TreeItem "levels"
+                                      TreeItem "materials"
+                                      TreeItem "menus"
+                            Splitter "Resize panel" #0.19972097873687744
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  GenericContainer
+                                    Label "Project" = "Project"
+                                    Label "69 files in 16 folders" = "69 files in 16 folders"
+                                    Label "Unused files" = "Unused files"
+                                    Button "Show 8 unused files"
+                                    Label "Missing files (0)" = "Missing files (0)"
+                                    Label "Everything that is needed is there" = "Everything that is needed is there"
+                            Splitter "Resize panel" #0.33764564990997314
+                            Pane
+                              GenericContainer
+                                ListBox "Project files"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      ListBoxOption "decals"
+                                      ListBoxOption "effects"
+                                      ListBoxOption "films"
+                                      ListBoxOption "levels"
+                                      ListBoxOption "materials"
+                                      ListBoxOption "menus"
+                                      ListBoxOption "minds"
+                                      ListBoxOption "models"
+                                      ListBoxOption "rehearsals"
+                                      ListBoxOption "scripts"
+                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                Splitter "Resize panels"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Properties" (selected)
+                          Button "Close Properties"
+                          Tab "Ground"
+                          Button "Close Ground"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Properties"
+                      GenericContainer
+                        TextInput "Filter properties" = ""
+                          TextRun = ""
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Form "Properties"
+                                DisclosureTriangle "Object"
+                                GenericContainer
+                                  TextInput "Name" = "Camera"
+                                    TextRun = "Camera"
+                                GenericContainer
+                                  TextInput "Tags" = ""
+                                    TextRun = ""
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Hidden at Start"
+                                DisclosureTriangle "Place"
+                                GenericContainer
+                                  SpinButton "Position X" = "0 m" #0
+                                  SpinButton "Position Y" = "0 m" #0
+                                  SpinButton "Position Z" = "0 m" #0
+                                GenericContainer
+                                  SpinButton "Turn X" = "0°" #0
+                                  SpinButton "Turn Y" = "0°" #0
+                                  SpinButton "Turn Z" = "0°" #0
+                                GenericContainer
+                                  SpinButton "Scale X" = "1" #1
+                                  SpinButton "Scale Y" = "1" #1
+                                  SpinButton "Scale Z" = "1" #1
+                                DisclosureTriangle "Camera"
+                                GenericContainer
+                                  SpinButton "Height of view °" = "60" #60
+                                GenericContainer
+                                  SpinButton "Sees from" = "0.1 m" #0.1
+                                GenericContainer
+                                  SpinButton "Sees to" = "1000 m" #1000
+                                GenericContainer
+                                  GenericContainer
+                                    ComboBox "Is sharp" = "Everywhere"
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Used at start"
+                                GenericContainer
+                                  Button "Remove Camera"
+                                DisclosureTriangle "Script"
+                                GenericContainer
+                                  ComboBox "Script file" = "scripts/camera.luau"
+                                  GenericContainer
+                                    Button "Clear Script file"
+                                GenericContainer
+                                  Button "Reset Script file"
+                                GenericContainer
+                                  Button "Edit Script"
+                                GenericContainer
+                                  Button "Remove Script"
+                                DisclosureTriangle "Values"
+                                GenericContainer
+                                  TextInput "New value" = ""
+                                    TextRun = ""
+                                DisclosureTriangle "Add Part"
+                                GenericContainer
+                                  Button "Add part"
+                                GenericContainer
+                                  ComboBox "Model" = "None"
+                                GenericContainer
+                                  ComboBox "Effect" = "None"
+                                GenericContainer
+                                  ComboBox "Decal" = "None"
+                                GenericContainer
+                                  ComboBox "Sound" = "None"
+                                GenericContainer
+                                  ComboBox "Sound bank" = "None"
+                                GenericContainer
+                                  ComboBox "Cutscene" = "None"
+                                GenericContainer
+                                  ComboBox "Mind" = "None"
+                              Splitter "Name column width" #36
+            Splitter "Resize panels"
+            Splitter "Resize panels"

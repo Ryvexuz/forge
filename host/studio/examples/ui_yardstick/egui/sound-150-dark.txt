@@ -1,0 +1,524 @@
+Window
+  GenericContainer
+    Pane
+      GenericContainer
+        MenuBar "Main menu"
+          GenericContainer
+            Menu
+              MenuItem "File"
+              MenuItem "Edit"
+              MenuItem "Create"
+              MenuItem "Tools"
+              MenuItem "View"
+              MenuItem "Play"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            Toolbar "Tools"
+              Button "Save"
+              Button "Undo" (disabled)
+              Button "Redo" (disabled)
+              Button "Move"
+              Button "Rotate"
+              Button "Scale"
+              Button "Shape Ground"
+              Button "Draw Path"
+              Button "Use Own Axes"
+              Button "Snap to Steps"
+              Button "Grid"
+              Button "All Physics Shapes"
+              Button "Find Command…"
+              Button "Play"
+              Button "Pause" (disabled)
+              Button "One Step" (disabled)
+          ComboBox "Player's Language" = "English (en)"
+    Pane
+      GenericContainer
+        Label "16 objects" = "16 objects"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Objects" (selected)
+                          Button "Close Objects"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Objects"
+                      GenericContainer
+                        Tree "Objects"
+                          GenericContainer
+                            GenericContainer
+                              TreeItem "Rules"
+                              TreeItem "Camera"
+                              TreeItem "Player"
+                              TreeItem "Floor"
+                              TreeItem "North wall"
+                              TreeItem "South wall"
+                              TreeItem "West wall"
+                              TreeItem "East wall"
+                              TreeItem "Gate wall left"
+                              TreeItem "Gate wall right"
+                              TreeItem "Door"
+                              TreeItem "Exit"
+                              TreeItem "Key"
+                              TreeItem "Guard"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "The gate"
+                              Tab "large.bsbank" (focused) (selected)
+                              Button "Close large.bsbank"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "large.bsbank"
+                          GenericContainer
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    GenericContainer
+                                      GenericContainer
+                                        Button "Play"
+                                      Meter "Loudness" #-60
+                                    Form "Listen"
+                                      GenericContainer
+                                        GenericContainer
+                                          Slider "Distance" #0
+                                          SpinButton "Distance value" = "0 m" #0
+                                      GenericContainer
+                                        GenericContainer
+                                          Slider "danger" #0
+                                          SpinButton "danger value" = "0" #0
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Mixer" = "None"
+                                    Splitter "Name column width" #36
+                                    TextInput "Find in bank" = ""
+                                      TextRun = ""
+                                    GenericContainer
+                                      GenericContainer
+                                        DisclosureTriangle "Events"
+                                        GenericContainer
+                                          Button "Add Event"
+                                        Button "Event event 0" (selected)
+                                        Button "Event event 1"
+                                        Button "Event event 10"
+                                        Button "Event event 11"
+                                        Button "Event event 12"
+                                        Button "Event event 13"
+                                        Button "Event event 14"
+                                        Button "Event event 15"
+                                        Button "Event event 16"
+                                        Button "Event event 17"
+                                        Button "Event event 18"
+                                        Button "Event event 19"
+                                        Button "Event event 2"
+                                        Button "Event event 20"
+                                        Button "Event event 21"
+                                        Button "Event event 22"
+                                        Button "Event event 23"
+                                        Button "Event event 24"
+                                        Button "Event event 25"
+                                        Button "Event event 26"
+                                        Button "Event event 27"
+                                        Button "Event event 28"
+                                        Button "Event event 29"
+                                        Button "Event event 3"
+                                        Button "Event event 30"
+                                        Button "Event event 31"
+                                        Button "Event event 32"
+                                        Button "Event event 33"
+                                        Button "Event event 34"
+                                        Button "Event event 35"
+                                        Button "Event event 36"
+                                        Button "Event event 37"
+                                        Button "Event event 38"
+                                        Button "Event event 39"
+                                        Button "Event event 4"
+                                        Button "Event event 40"
+                                        Button "Event event 41"
+                                        Button "Event event 42"
+                                        Button "Event event 43"
+                                        Button "Event event 44"
+                                        Button "Event event 45"
+                                        Button "Event event 46"
+                                        Button "Event event 47"
+                                        Button "Event event 48"
+                                        Button "Event event 49"
+                                        Button "Event event 5"
+                                        Button "Event event 50"
+                                        Button "Event event 51"
+                                        Button "Event event 52"
+                                        Button "Event event 53"
+                                        Button "Event event 54"
+                                        Button "Event event 55"
+                                        Button "Event event 56"
+                                        Button "Event event 57"
+                                        Button "Event event 58"
+                                        Button "Event event 59"
+                                        Button "Event event 6"
+                                        Button "Event event 60"
+                                        Button "Event event 61"
+                                        Button "Event event 62"
+                                        Button "Event event 63"
+                                        Button "Event event 64"
+                                        Button "Event event 65"
+                                        Button "Event event 66"
+                                        Button "Event event 67"
+                                        Button "Event event 68"
+                                        Button "Event event 69"
+                                        Button "Event event 7"
+                                        Button "Event event 70"
+                                        Button "Event event 71"
+                                        Button "Event event 72"
+                                        Button "Event event 73"
+                                        Button "Event event 74"
+                                        Button "Event event 75"
+                                        Button "Event event 76"
+                                        Button "Event event 77"
+                                        Button "Event event 78"
+                                        Button "Event event 79"
+                                        Button "Event event 8"
+                                        Button "Event event 9"
+                                        DisclosureTriangle "Music"
+                                        GenericContainer
+                                          Button "Add Music"
+                                        Button "Music calm"
+                                        Button "Music fight"
+                                        DisclosureTriangle "Transitions"
+                                        GenericContainer
+                                          Button "Add Transition"
+                                        Button "Transition calm to fight"
+                                        DisclosureTriangle "Playlists"
+                                        GenericContainer
+                                          Button "Add Playlist"
+                                        DisclosureTriangle "Music States"
+                                        GenericContainer
+                                          Button "Add Music State"
+                                        DisclosureTriangle "Mixer Snapshots"
+                                        GenericContainer
+                                          Button "Add Snapshot"
+                                        Button "Snapshot underwater"
+                                        DisclosureTriangle "Parameters"
+                                        GenericContainer
+                                          Button "Add Parameter"
+                                        Button "Parameter danger"
+                                        DisclosureTriangle "Limits"
+                                        GenericContainer
+                                          Button "Add Limit"
+                                    ScrollBar
+                                Splitter "Resize panel" #0.5940374135971069
+                                GenericContainer
+                                  GenericContainer
+                                    Form "Properties"
+                                      DisclosureTriangle "Plays"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Its sounds" = "All Together"
+                                      DisclosureTriangle "Event"
+                                      GenericContainer
+                                        TextInput "Name" = "event 0"
+                                          TextRun = "event 0"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Goes to" = "Effects"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Plays" = "Again and again"
+                                      GenericContainer
+                                        SpinButton "Importance" = "128" #128
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Limit" = "None"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Unheard" = "Plays all the same"
+                                      DisclosureTriangle "Sound"
+                                      GenericContainer
+                                        SpinButton "Volume" = "0 dB" #0
+                                      GenericContainer
+                                        SpinButton "Volume ±" = "0 dB" #0
+                                      GenericContainer
+                                        SpinButton "Pitch" = "0 st" #0
+                                      GenericContainer
+                                        SpinButton "Pitch ±" = "0 st" #0
+                                      GenericContainer
+                                        SpinButton "Waits" = "0 s" #0
+                                      GenericContainer
+                                        SpinButton "At most" = "0 s" #0
+                                      GenericContainer
+                                        SpinButton "Reverb" = "0%" #0
+                                      DisclosureTriangle "Distance"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Gets quieter" = "As usual"
+                                      DisclosureTriangle "Direction"
+                                      GenericContainer
+                                        GenericContainer
+                                          CheckBox "In front"
+                                      DisclosureTriangle "Follows parameters"
+                                      DisclosureTriangle "A layer by danger"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Parameter" = "danger"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Changes" = "A layer"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Layer" = "hard"
+                                      ListBox "Curve"
+                                        GenericContainer
+                                          ListBoxOption "Point 1" = "0, 0" (selected)
+                                          ListBoxOption "Point 2" = "4, 20"
+                                          ListBoxOption "Point 3" = "10, 100"
+                                      GenericContainer
+                                        SpinButton "danger" = "0" #0
+                                        SpinButton "Loudness" = "0%" #0
+                                      GenericContainer
+                                        Button "Remove A layer by danger"
+                                      Button "Add Curve"
+                                    Splitter "Name column width" #36
+                                ScrollBar
+                            Splitter "Resize panel" #0.5077142119407654
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  Label "event 0" = "event 0"
+                                  Button "Add Sound"
+                                Tree "Sounds"
+                                  GenericContainer
+                                    GenericContainer
+                                      TreeItem "All Together" (selected)
+                                      TreeItem "soft: low.wav"
+                                      TreeItem "hard: high.wav"
+                                Canvas "Picture of low.wav"
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "Project Files" (selected)
+                              Button "Close Project Files"
+                              Tab "Messages"
+                              Button "Close Messages"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "Project Files"
+                          GenericContainer
+                            GenericContainer
+                              Button "Back" (disabled)
+                              Button "Forward" (disabled)
+                              Button "Folder Above" (disabled)
+                              GenericContainer
+                                Button "More for files"
+                                TextInput "Find a file" = ""
+                                  TextRun = ""
+                                GenericContainer
+                                  Button "pictures"
+                            GenericContainer
+                              ComboBox "Kind of file" = "Any kind"
+                              ComboBox "Label" = "Any label"
+                              ComboBox "Show" = "All files"
+                              ComboBox "Sort by" = "Best match"
+                              Button "Ascending"
+                              Button "Pictures"
+                              Button "List"
+                              Slider "Picture size" #72
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    GenericContainer
+                                      GenericContainer
+                                        DisclosureTriangle "Collections"
+                                        GenericContainer
+                                          Button "New Collection from the Selected Files"
+                                        DisclosureTriangle "Saved Searches"
+                                        GenericContainer
+                                          Button "Save This Search"
+                                Splitter "Resize panel" #0.8089514970779419
+                                Tree "Folders"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      TreeItem "pictures"
+                            Splitter "Resize panel" #0.3018532991409302
+                            Pane
+                              GenericContainer
+                                ListBox "Project files"
+                                  GenericContainer
+                                    ScrollBar #0
+                                    GenericContainer
+                                      ListBoxOption "decals"
+                                      ListBoxOption "effects"
+                                      ListBoxOption "films"
+                                      ListBoxOption "levels"
+                                Label "12 folders   ·   1 file" = "12 folders   ·   1 file"
+                Splitter "Resize panels"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        Button "Scroll tabs right"
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Properties" (selected)
+                          Button "Close Properties"
+                          Tab "Ground"
+                          Button "Close Ground"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Properties"
+                      GenericContainer
+                        TextInput "Filter properties" = ""
+                          TextRun = ""
+                        GenericContainer
+                          GenericContainer
+                            Form "Level"
+                              DisclosureTriangle "Level"
+                              GenericContainer
+                                TextInput "Name" = "The gate"
+                                  TextRun = "The gate"
+                              GenericContainer
+                                SpinButton "Extent X" = "24 m" #24
+                                SpinButton "Extent Y" = "8 m" #8
+                                SpinButton "Extent Z" = "24 m" #24
+                              GenericContainer
+                                SpinButton "Gravity X" = "0" #0
+                                SpinButton "Gravity Y" = "-9.81" #-9.81
+                                SpinButton "Gravity Z" = "0" #0
+                              GenericContainer
+                                SpinButton "Wind X" = "0" #0
+                                SpinButton "Wind Y" = "0" #0
+                                SpinButton "Wind Z" = "0" #0
+                              DisclosureTriangle "Sky"
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "Follows Sun"
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Above" = "#76A2DD"
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Horizon" = "#CEDFF1"
+                              GenericContainer
+                                SpinButton "Light" = "0.3" #0.3
+                              GenericContainer
+                                SpinButton "Bounced Light" = "0" #0
+                              GenericContainer
+                                SpinButton "Mirrors" = "0" #0
+                              GenericContainer
+                                ComboBox "Panorama" = "None"
+                              DisclosureTriangle "Sun"
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "Shines"
+                              GenericContainer
+                                SpinButton "Height" = "63.43°" #63.43494827650687
+                              GenericContainer
+                                SpinButton "From" = "53.13°" #53.13010167113708
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Color" = "#FFFAF3"
+                              GenericContainer
+                                SpinButton "Strength" = "3" #3
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "Shadows"
+                              DisclosureTriangle "Fog"
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "Covers"
+                              DisclosureTriangle "Mist"
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "In the Air"
+                              DisclosureTriangle "Look"
+                              GenericContainer
+                                GenericContainer
+                                  ComboBox "Colors" = "Neutral"
+                              GenericContainer
+                                SpinButton "Exposure" = "0" #0
+                              GenericContainer
+                                SpinButton "White (K)" = "6500" #6500
+                              GenericContainer
+                                SpinButton "Eyes Adapt" = "0" #0
+                              GenericContainer
+                                SpinButton "Even Out Dark" = "0" #0
+                              GenericContainer
+                                SpinButton "Even Out Bright" = "0" #0
+                              DisclosureTriangle "Finish"
+                              GenericContainer
+                                SpinButton "Exposure" = "1" #1
+                              GenericContainer
+                                SpinButton "Saturation" = "1" #1
+                              GenericContainer
+                                SpinButton "Contrast" = "1" #1
+                              GenericContainer
+                                SpinButton "Bloom" = "0.05" #0.05
+                              GenericContainer
+                                SpinButton "Dark Corners" = "0" #0
+                              GenericContainer
+                                SpinButton "Warmth" = "0" #0
+                              GenericContainer
+                                SpinButton "Tint" = "0" #0
+                              GenericContainer
+                                SpinButton "Grain" = "0" #0
+                              GenericContainer
+                                SpinButton "Color Fringes" = "0" #0
+                              GenericContainer
+                                SpinButton "Motion Blur" = "0" #0
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Dark Parts" = "#FFFFFF"
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Middle Parts" = "#FFFFFF"
+                              GenericContainer
+                                GenericContainer
+                                  ColorWell "Bright Parts" = "#FFFFFF"
+                              GenericContainer
+                                ComboBox "Color Table" = "None"
+                              DisclosureTriangle "Navigation"
+                              GenericContainer
+                                GenericContainer
+                                  CheckBox "Walkable"
+                              DisclosureTriangle "Files for Scripts"
+                              GenericContainer
+                                TextInput "alarm.wav" = "alarm"
+                                  TextRun = "alarm"
+                                Button "Remove alarm.wav"
+                              GenericContainer
+                                TextInput "door_open.wav" = "door_open"
+                                  TextRun = "door_open"
+                                Button "Remove door_open.wav"
+                              GenericContainer
+                                TextInput "pickup.wav" = "pickup"
+                                  TextRun = "pickup"
+                                Button "Remove pickup.wav"
+                              GenericContainer
+                                ComboBox "Add" = "None"
+                            Splitter "Name column width" #36
+                        ScrollBar
+            Splitter "Resize panels"
+            Splitter "Resize panels"

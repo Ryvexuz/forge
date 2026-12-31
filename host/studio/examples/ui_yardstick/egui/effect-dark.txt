@@ -1,0 +1,651 @@
+Window
+  GenericContainer
+    Pane
+      GenericContainer
+        MenuBar "Main menu"
+          GenericContainer
+            Menu
+              MenuItem "File"
+              MenuItem "Edit"
+              MenuItem "Create"
+              MenuItem "Tools"
+              MenuItem "View"
+              MenuItem "Play"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            Toolbar "Tools"
+              Button "Save"
+              Button "Undo" (disabled)
+              Button "Redo" (disabled)
+              Button "Move"
+              Button "Rotate"
+              Button "Scale"
+              Button "Shape Ground"
+              Button "Draw Path"
+              Button "Use Own Axes"
+              Button "Snap to Steps"
+              Button "Grid"
+              Button "All Physics Shapes"
+              Button "Find Command…"
+              Button "Play"
+              Button "Pause" (disabled)
+              Button "One Step" (disabled)
+          ComboBox "Player's Language" = "English (en)"
+    Pane
+      GenericContainer
+        Label "Camera   ·   shows first.bsseq" = "Camera   ·   shows first.bsseq"
+    Pane
+      GenericContainer
+        GenericContainer
+          GenericContainer
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Objects" (selected)
+                          Button "Close Objects"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Objects"
+                      GenericContainer
+                        Tree "Objects"
+                          GenericContainer
+                            GenericContainer
+                              TreeItem "Rules"
+                              TreeItem "Camera" (selected)
+                              TreeItem "Player"
+                              TreeItem "Floor"
+                              TreeItem "North wall"
+                              TreeItem "South wall"
+                              TreeItem "West wall"
+                              TreeItem "East wall"
+                              TreeItem "Gate wall left"
+                              TreeItem "Gate wall right"
+                              TreeItem "Door"
+                              TreeItem "Exit"
+                              TreeItem "Key"
+                              TreeItem "Guard"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Button "Scroll tabs left"
+                          GenericContainer
+                            GenericContainer
+                              Tab "The gate"
+                              Tab "rules.luau"
+                              Button "Close rules.luau"
+                              Tab "large.bsanim"
+                              Button "Close large.bsanim"
+                              Tab "large.bsbank"
+                              Button "Close large.bsbank"
+                              Tab "door.bsmat"
+                              Button "Close door.bsmat"
+                              Tab "guard.bsmind"
+                              Button "Close guard.bsmind"
+                              Tab "first.bsui"
+                              Button "Close first.bsui"
+                              Tab "hole.bsdecal"
+                              Button "Close hole.bsdecal"
+                              Tab "smoke.bsfx" (focused) (selected)
+                              Button "Close smoke.bsfx"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "smoke.bsfx"
+                          GenericContainer
+                            Pane
+                              GenericContainer
+                                Pane
+                                  GenericContainer
+                                    Form "Try It"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Moves" = "Stands Still"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Light" = "Dusk"
+                                      GenericContainer
+                                        SpinButton "Height" = "0 m" #0
+                                      GenericContainer
+                                        SpinButton "Wind" = "0 m/s" #0
+                                      GenericContainer
+                                        SpinButton "Speed" = "100%" #100
+                                      GenericContainer
+                                        GenericContainer
+                                          CheckBox "Ground"
+                                    Splitter "Name column width" #36
+                                    GenericContainer
+                                      GenericContainer
+                                        Button "Effect Settings"
+                                        DisclosureTriangle "Emitters"
+                                        GenericContainer
+                                          Button "Add Emitter"
+                                        GenericContainer
+                                          Button "Hide puffs"
+                                          Button "Emitter puffs" (selected)
+                                Splitter "Resize panel" #0.4499775767326355
+                                GenericContainer
+                                  GenericContainer
+                                    Form "Properties"
+                                      DisclosureTriangle "Emitter"
+                                      GenericContainer
+                                        TextInput "Name" = "puffs"
+                                          TextRun = "puffs"
+                                      DisclosureTriangle "Appears"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Begins" = "By Itself"
+                                      GenericContainer
+                                        SpinButton "Per second" = "10" #10
+                                      GenericContainer
+                                        SpinButton "Per metre" = "0" #0
+                                      GenericContainer
+                                        SpinButton "Delay" = "0 s" #0
+                                      GenericContainer
+                                        SpinButton "Duration" = "1 s" #1
+                                      GenericContainer
+                                        GenericContainer
+                                          CheckBox "Repeats"
+                                      GenericContainer
+                                        SpinButton "At most" = "1000" #1000
+                                      GenericContainer
+                                        SpinButton "Life least" = "1 s" #1
+                                        SpinButton "Life most" = "1 s" #1
+                                      DisclosureTriangle "Bursts"
+                                      Button "Add Burst"
+                                      DisclosureTriangle "Rate over duration"
+                                      ListBox "Rate over duration"
+                                        GenericContainer
+                                          ListBoxOption "Point 1" = "0, 1" (selected)
+                                      GenericContainer
+                                        SpinButton "Duration" = "0%" #0
+                                        SpinButton "Times" = "1" #1
+                                      DisclosureTriangle "Shape"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Form" = "Cone"
+                                      GenericContainer
+                                        SpinButton "Radius" = "0 m" #0
+                                      GenericContainer
+                                        SpinButton "Opening angle" = "15°" #15
+                                      GenericContainer
+                                        GenericContainer
+                                          CheckBox "Attached"
+                                      DisclosureTriangle "Motion"
+                                      GenericContainer
+                                        SpinButton "Speed least" = "1 m/s" #1
+                                        SpinButton "Speed most" = "1 m/s" #1
+                                      GenericContainer
+                                        SpinButton "Sideways least" = "0 m/s" #0
+                                        SpinButton "Sideways most" = "0 m/s" #0
+                                      GenericContainer
+                                        SpinButton "Upwards least" = "0 m/s" #0
+                                        SpinButton "Upwards most" = "0 m/s" #0
+                                      GenericContainer
+                                        SpinButton "Forwards least" = "0 m/s" #0
+                                        SpinButton "Forwards most" = "0 m/s" #0
+                                      GenericContainer
+                                        SpinButton "Keeps velocity" = "0%" #0
+                                      GenericContainer
+                                        SpinButton "Gravity" = "0%" #0
+                                      GenericContainer
+                                        SpinButton "Drag" = "0" #0
+                                      GenericContainer
+                                        SpinButton "Wind" = "100%" #100
+                                      DisclosureTriangle "Size"
+                                      GenericContainer
+                                        SpinButton "Size least" = "0.1 m" #0.10000000149011612
+                                        SpinButton "Size most" = "0.1 m" #0.10000000149011612
+                                      GenericContainer
+                                        SpinButton "Height" = "100%" #100
+                                      GenericContainer
+                                        SpinButton "Angle least" = "0°" #0
+                                        SpinButton "Angle most" = "0°" #0
+                                      GenericContainer
+                                        SpinButton "Spin least" = "0 °/s" #0
+                                        SpinButton "Spin most" = "0 °/s" #0
+                                      DisclosureTriangle "Size over life"
+                                      ListBox "Size over life"
+                                        GenericContainer
+                                          ListBoxOption "Point 1" = "0, 1" (selected)
+                                      GenericContainer
+                                        SpinButton "Life" = "0%" #0
+                                        SpinButton "Times" = "1" #1
+                                      DisclosureTriangle "Colour"
+                                      GenericContainer
+                                        GenericContainer
+                                          ColorWell "From" = "#FFFFFF"
+                                      GenericContainer
+                                        GenericContainer
+                                          ColorWell "To" = "#FFFFFF"
+                                      GenericContainer
+                                        SpinButton "Glow" = "1" #1
+                                      DisclosureTriangle "Colour over life"
+                                      ListBox "Colour over life"
+                                        GenericContainer
+                                          ListBoxOption "Colour 1" = "0, #FFFFFFFF" (selected)
+                                          ListBoxOption "Colour 2" = "100, #FFFFFF00"
+                                      GenericContainer
+                                        SpinButton "Colour over life place" = "0%" #0
+                                        GenericContainer
+                                          ColorWell "Colour over life colour" = "#FFFFFF"
+                                      DisclosureTriangle "Look"
+                                      GenericContainer
+                                        ComboBox "Picture" = "None"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Blending" = "Transparent"
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "Faces" = "The Camera"
+                                      GenericContainer
+                                        SpinButton "Lit" = "0%" #0
+                                      GenericContainer
+                                        SpinButton "Soft edge" = "0 m" #0
+                                      Button "Add to Emitter"
+                                    Splitter "Name column width" #36
+                                ScrollBar
+                            Splitter "Resize panel" #0.3386920690536499
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  GenericContainer
+                                    Button "Pause"
+                                    Button "Start Over"
+                                    Button "Let It End"
+                                    GenericContainer
+                                      Button "One Step" (disabled)
+                                    Label "8 particles, 0.01 ms" = "8 particles, 0.01 ms"
+                                Canvas "Effect"
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Tab "Project Files"
+                              Button "Close Project Files"
+                              Tab "Messages"
+                              Button "Close Messages"
+                              Tab "first.bsseq" (selected)
+                              Button "Close first.bsseq"
+                    GenericContainer
+                      GenericContainer
+                        TabPanel "first.bsseq"
+                          GenericContainer
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  Button "Add"
+                                  GenericContainer
+                                    Toolbar "Cutscene"
+                                      Button "To the Start"
+                                      Button "To the Key or Edge Before"
+                                      Button "One Frame Back"
+                                      Button "Play"
+                                      Button "Stop and Put Everything Back"
+                                      Button "One Frame On"
+                                      Button "To the Next Key or Edge"
+                                      Button "To the End"
+                                      Button "Loop"
+                                      Button "Key Everything Here"
+                                      Button "Key What Is Moved"
+                                      Button "Show in the Level"
+                                      Button "Look Through the Camera"
+                                      Button "Snap"
+                                      Button "Curves"
+                                      Button "Properties"
+                                  Button "More"
+                                  TextInput "Time" = "00:00:00:00"
+                                    TextRun = "00:00:00:00"
+                                  Button "Time Code"
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  GenericContainer
+                                    Form "Properties"
+                                      DisclosureTriangle "Sequence"
+                                      GenericContainer
+                                        SpinButton "Length" = "300 s" #300
+                                      GenericContainer
+                                        SpinButton "Frames per Second" = "30" #30
+                                      GenericContainer
+                                        GenericContainer
+                                          ComboBox "At the End" = "Everything Goes Back"
+                                      GenericContainer
+                                        GenericContainer
+                                          ColorWell "Colour of the Fade" = "#000000"
+                                      Label "12 roles, 1188 keys" = "12 roles, 1188 keys"
+                                    Splitter "Name column width" #36
+                            Splitter "Resize panel" #0.26769477128982544
+                            Pane
+                              GenericContainer
+                                GenericContainer
+                                  GenericContainer
+                                    TextInput "Search Tracks" = ""
+                                      TextRun = ""
+                                    Button "Only Tracks With Something On Them"
+                                GenericContainer
+                                  Canvas "Timeline"
+                                  ListBoxOption "Cut Role 0" = "00:00:00:00 to 00:00:05:00"
+                                  ListBoxOption "Cut Role 1" = "00:00:05:00 to 00:00:10:00"
+                                  ListBoxOption "Cut Role 2" = "00:00:10:00 to 00:00:15:00"
+                                  ListBoxOption "Cut Role 3" = "00:00:15:00 to 00:00:20:00"
+                                  ListBoxOption "Cut Role 4" = "00:00:20:00 to 00:00:25:00"
+                                  ListBoxOption "Cut Role 5" = "00:00:25:00 to 00:00:30:00"
+                                  ListBoxOption "Cut Role 6" = "00:00:30:00 to 00:00:35:00"
+                                  ListBoxOption "Cut Role 7" = "00:00:35:00 to 00:00:40:00"
+                                  ListBoxOption "Cut Role 8" = "00:00:40:00 to 00:00:45:00"
+                                  ListBoxOption "Cut Role 9" = "00:00:45:00 to 00:00:50:00"
+                                  ListBoxOption "Cut Role 10" = "00:00:50:00 to 00:00:55:00"
+                                  ListBoxOption "Cut Role 11" = "00:00:55:00 to 00:01:00:00"
+                                  ListBoxOption "Cut Role 0" = "00:01:00:00 to 00:01:05:00"
+                                  ListBoxOption "Cut Role 1" = "00:01:05:00 to 00:01:10:00"
+                                  ListBoxOption "Cut Role 2" = "00:01:10:00 to 00:01:15:00"
+                                  ListBoxOption "Cut Role 3" = "00:01:15:00 to 00:01:20:00"
+                                  ListBoxOption "Cut Role 4" = "00:01:20:00 to 00:01:25:00"
+                                  ListBoxOption "Cut Role 5" = "00:01:25:00 to 00:01:30:00"
+                                  ListBoxOption "Cut Role 6" = "00:01:30:00 to 00:01:35:00"
+                                  ListBoxOption "Cut Role 7" = "00:01:35:00 to 00:01:40:00"
+                                  ListBoxOption "Cut Role 8" = "00:01:40:00 to 00:01:45:00"
+                                  ListBoxOption "Cut Role 9" = "00:01:45:00 to 00:01:50:00"
+                                  ListBoxOption "Cut Role 10" = "00:01:50:00 to 00:01:55:00"
+                                  ListBoxOption "Cut Role 11" = "00:01:55:00 to 00:02:00:00"
+                                  ListBoxOption "Cut Role 0" = "00:02:00:00 to 00:02:05:00"
+                                  ListBoxOption "Cut Role 1" = "00:02:05:00 to 00:02:10:00"
+                                  ListBoxOption "Cut Role 2" = "00:02:10:00 to 00:02:15:00"
+                                  ListBoxOption "Cut Role 3" = "00:02:15:00 to 00:02:20:00"
+                                  ListBoxOption "Cut Role 4" = "00:02:20:00 to 00:02:25:00"
+                                  ListBoxOption "Cut Role 5" = "00:02:25:00 to 00:02:30:00"
+                                  ListBoxOption "Cut Role 6" = "00:02:30:00 to 00:02:35:00"
+                                  ListBoxOption "Cut Role 7" = "00:02:35:00 to 00:02:40:00"
+                                  ListBoxOption "Cut Role 8" = "00:02:40:00 to 00:02:45:00"
+                                  ListBoxOption "Cut Role 9" = "00:02:45:00 to 00:02:50:00"
+                                  ListBoxOption "Cut Role 10" = "00:02:50:00 to 00:02:55:00"
+                                  ListBoxOption "Cut Role 11" = "00:02:55:00 to 00:03:00:00"
+                                  ListBoxOption "Cut Role 0" = "00:03:00:00 to 00:03:05:00"
+                                  ListBoxOption "Cut Role 1" = "00:03:05:00 to 00:03:10:00"
+                                  ListBoxOption "Cut Role 2" = "00:03:10:00 to 00:03:15:00"
+                                  ListBoxOption "Cut Role 3" = "00:03:15:00 to 00:03:20:00"
+                                  ListBoxOption "Cut Role 4" = "00:03:20:00 to 00:03:25:00"
+                                  ListBoxOption "Cut Role 5" = "00:03:25:00 to 00:03:30:00"
+                                  ListBoxOption "Cut Role 6" = "00:03:30:00 to 00:03:35:00"
+                                  ListBoxOption "Cut Role 7" = "00:03:35:00 to 00:03:40:00"
+                                  ListBoxOption "Cut Role 8" = "00:03:40:00 to 00:03:45:00"
+                                  ListBoxOption "Cut Role 9" = "00:03:45:00 to 00:03:50:00"
+                                  ListBoxOption "Cut Role 10" = "00:03:50:00 to 00:03:55:00"
+                                  ListBoxOption "Cut Role 11" = "00:03:55:00 to 00:04:00:00"
+                                  ListBoxOption "Cut Role 0" = "00:04:00:00 to 00:04:05:00"
+                                  ListBoxOption "Cut Role 1" = "00:04:05:00 to 00:04:10:00"
+                                  ListBoxOption "Cut Role 2" = "00:04:10:00 to 00:04:15:00"
+                                  ListBoxOption "Cut Role 3" = "00:04:15:00 to 00:04:20:00"
+                                  ListBoxOption "Cut Role 4" = "00:04:20:00 to 00:04:25:00"
+                                  ListBoxOption "Cut Role 5" = "00:04:25:00 to 00:04:30:00"
+                                  ListBoxOption "Cut Role 6" = "00:04:30:00 to 00:04:35:00"
+                                  ListBoxOption "Cut Role 7" = "00:04:35:00 to 00:04:40:00"
+                                  ListBoxOption "Cut Role 8" = "00:04:40:00 to 00:04:45:00"
+                                  ListBoxOption "Cut Role 9" = "00:04:45:00 to 00:04:50:00"
+                                  ListBoxOption "Cut Role 10" = "00:04:50:00 to 00:04:55:00"
+                                  ListBoxOption "Cut Role 11" = "00:04:55:00 to 00:05:00:00"
+                                  ListBoxOption "Sound bell" = "00:00:00:00"
+                                  ListBoxOption "Sound bell" = "00:00:03:00"
+                                  ListBoxOption "Sound bell" = "00:00:06:00"
+                                  ListBoxOption "Sound bell" = "00:00:09:00"
+                                  ListBoxOption "Sound bell" = "00:00:12:00"
+                                  ListBoxOption "Sound bell" = "00:00:15:00"
+                                  ListBoxOption "Sound bell" = "00:00:18:00"
+                                  ListBoxOption "Sound bell" = "00:00:21:00"
+                                  ListBoxOption "Sound bell" = "00:00:24:00"
+                                  ListBoxOption "Sound bell" = "00:00:27:00"
+                                  ListBoxOption "Sound bell" = "00:00:30:00"
+                                  ListBoxOption "Sound bell" = "00:00:33:00"
+                                  ListBoxOption "Sound bell" = "00:00:36:00"
+                                  ListBoxOption "Sound bell" = "00:00:39:00"
+                                  ListBoxOption "Sound bell" = "00:00:42:00"
+                                  ListBoxOption "Sound bell" = "00:00:45:00"
+                                  ListBoxOption "Sound bell" = "00:00:48:00"
+                                  ListBoxOption "Sound bell" = "00:00:51:00"
+                                  ListBoxOption "Sound bell" = "00:00:54:00"
+                                  ListBoxOption "Sound bell" = "00:00:57:00"
+                                  ListBoxOption "Sound bell" = "00:01:00:00"
+                                  ListBoxOption "Sound bell" = "00:01:03:00"
+                                  ListBoxOption "Sound bell" = "00:01:06:00"
+                                  ListBoxOption "Sound bell" = "00:01:09:00"
+                                  ListBoxOption "Sound bell" = "00:01:12:00"
+                                  ListBoxOption "Sound bell" = "00:01:15:00"
+                                  ListBoxOption "Sound bell" = "00:01:18:00"
+                                  ListBoxOption "Sound bell" = "00:01:21:00"
+                                  ListBoxOption "Sound bell" = "00:01:24:00"
+                                  ListBoxOption "Sound bell" = "00:01:27:00"
+                                  ListBoxOption "Sound bell" = "00:01:30:00"
+                                  ListBoxOption "Sound bell" = "00:01:33:00"
+                                  ListBoxOption "Sound bell" = "00:01:36:00"
+                                  ListBoxOption "Sound bell" = "00:01:39:00"
+                                  ListBoxOption "Sound bell" = "00:01:42:00"
+                                  ListBoxOption "Sound bell" = "00:01:45:00"
+                                  ListBoxOption "Sound bell" = "00:01:48:00"
+                                  ListBoxOption "Sound bell" = "00:01:51:00"
+                                  ListBoxOption "Sound bell" = "00:01:54:00"
+                                  ListBoxOption "Sound bell" = "00:01:57:00"
+                                  ListBoxOption "Sound bell" = "00:02:00:00"
+                                  ListBoxOption "Sound bell" = "00:02:03:00"
+                                  ListBoxOption "Sound bell" = "00:02:06:00"
+                                  ListBoxOption "Sound bell" = "00:02:09:00"
+                                  ListBoxOption "Sound bell" = "00:02:12:00"
+                                  ListBoxOption "Sound bell" = "00:02:15:00"
+                                  ListBoxOption "Sound bell" = "00:02:18:00"
+                                  ListBoxOption "Sound bell" = "00:02:21:00"
+                                  ListBoxOption "Sound bell" = "00:02:24:00"
+                                  ListBoxOption "Sound bell" = "00:02:27:00"
+                                  ListBoxOption "Sound bell" = "00:02:30:00"
+                                  ListBoxOption "Sound bell" = "00:02:33:00"
+                                  ListBoxOption "Sound bell" = "00:02:36:00"
+                                  ListBoxOption "Sound bell" = "00:02:39:00"
+                                  ListBoxOption "Sound bell" = "00:02:42:00"
+                                  ListBoxOption "Sound bell" = "00:02:45:00"
+                                  ListBoxOption "Sound bell" = "00:02:48:00"
+                                  ListBoxOption "Sound bell" = "00:02:51:00"
+                                  ListBoxOption "Sound bell" = "00:02:54:00"
+                                  ListBoxOption "Sound bell" = "00:02:57:00"
+                                  ListBoxOption "Sound bell" = "00:03:00:00"
+                                  ListBoxOption "Sound bell" = "00:03:03:00"
+                                  ListBoxOption "Sound bell" = "00:03:06:00"
+                                  ListBoxOption "Sound bell" = "00:03:09:00"
+                                  ListBoxOption "Sound bell" = "00:03:12:00"
+                                  ListBoxOption "Sound bell" = "00:03:15:00"
+                                  ListBoxOption "Sound bell" = "00:03:18:00"
+                                  ListBoxOption "Sound bell" = "00:03:21:00"
+                                  ListBoxOption "Sound bell" = "00:03:24:00"
+                                  ListBoxOption "Sound bell" = "00:03:27:00"
+                                  ListBoxOption "Sound bell" = "00:03:30:00"
+                                  ListBoxOption "Sound bell" = "00:03:33:00"
+                                  ListBoxOption "Sound bell" = "00:03:36:00"
+                                  ListBoxOption "Sound bell" = "00:03:39:00"
+                                  ListBoxOption "Sound bell" = "00:03:42:00"
+                                  ListBoxOption "Sound bell" = "00:03:45:00"
+                                  ListBoxOption "Sound bell" = "00:03:48:00"
+                                  ListBoxOption "Sound bell" = "00:03:51:00"
+                                  ListBoxOption "Sound bell" = "00:03:54:00"
+                                  ListBoxOption "Sound bell" = "00:03:57:00"
+                                  ListBoxOption "Sound bell" = "00:04:00:00"
+                                  ListBoxOption "Sound bell" = "00:04:03:00"
+                                  ListBoxOption "Sound bell" = "00:04:06:00"
+                                  ListBoxOption "Sound bell" = "00:04:09:00"
+                                  ListBoxOption "Sound bell" = "00:04:12:00"
+                                  ListBoxOption "Sound bell" = "00:04:15:00"
+                                  ListBoxOption "Sound bell" = "00:04:18:00"
+                                  ListBoxOption "Sound bell" = "00:04:21:00"
+                                  ListBoxOption "Sound bell" = "00:04:24:00"
+                                  ListBoxOption "Sound bell" = "00:04:27:00"
+                                  ListBoxOption "Sound bell" = "00:04:30:00"
+                                  ListBoxOption "Sound bell" = "00:04:33:00"
+                                  ListBoxOption "Sound bell" = "00:04:36:00"
+                                  ListBoxOption "Sound bell" = "00:04:39:00"
+                                  ListBoxOption "Sound bell" = "00:04:42:00"
+                                  ListBoxOption "Sound bell" = "00:04:45:00"
+                                  ListBoxOption "Sound bell" = "00:04:48:00"
+                                  ListBoxOption "Sound bell" = "00:04:51:00"
+                                  ListBoxOption "Sound bell" = "00:04:54:00"
+                                  ListBoxOption "Sound bell" = "00:04:57:00"
+                                  ListBoxOption "Role 0 Key 00:00:00:00" = ""
+                                  ListBoxOption "Role 0 Key 00:00:27:08" = ""
+                                  ListBoxOption "Role 0 Key 00:00:54:16" = ""
+                                  ListBoxOption "Role 0 Key 00:01:21:25" = ""
+                                  ListBoxOption "Role 0 Key 00:01:49:03" = ""
+                                  ListBoxOption "Role 0 Key 00:02:16:11" = ""
+                                  ListBoxOption "Role 0 Key 00:02:43:19" = ""
+                                  ListBoxOption "Role 0 Key 00:03:10:27" = ""
+                                  ListBoxOption "Role 0 Key 00:03:38:05" = ""
+                                  ListBoxOption "Role 0 Key 00:04:05:14" = ""
+                                  ListBoxOption "Role 0 Key 00:04:32:22" = ""
+                                GenericContainer
+                                  Slider "Playhead" = "00:00:00:00" #0
+                                  Slider "End of the Sequence" = "00:05:00:00" #9000
+                                GenericContainer
+                                  Tree "Tracks"
+                                  TreeItem "Camera Cuts"
+                                  Button "Add to Camera Cuts"
+                                  Button "Turn Off Camera Cuts"
+                                  Button "Lock Camera Cuts"
+                                  TreeItem "Shots"
+                                  Button "Add to Shots"
+                                  Button "Turn Off Shots"
+                                  Button "Lock Shots"
+                                  TreeItem "Sounds"
+                                  Button "Add to Sounds"
+                                  Button "Turn Off Sounds"
+                                  Button "Lock Sounds"
+                                  TreeItem "Lines"
+                                  Button "Add to Lines"
+                                  Button "Turn Off Lines"
+                                  Button "Lock Lines"
+                                  TreeItem "Marks"
+                                  Button "Add to Marks"
+                                  Button "Turn Off Marks"
+                                  Button "Lock Marks"
+                                  TreeItem "Fade"
+                                  GenericContainer
+                                    SpinButton "Fade" = "0%" #0
+                                  Button "Key Fade"
+                                  Button "Turn Off Fade"
+                                  Button "Lock Fade"
+                                  TreeItem "Black Bars"
+                                  GenericContainer
+                                    SpinButton "Black Bars" = "0%" #0
+                                  Button "Key Black Bars"
+                                  Button "Turn Off Black Bars"
+                                  Button "Lock Black Bars"
+                                  TreeItem "Role 0"
+                                  Button "Open Role 0"
+                                  Button "Key Role 0"
+                                  Button "Turn Off Role 0"
+                                  Button "Lock Role 0"
+                                ScrollBar #0
+                                ScrollBar #0
+                                Unknown
+                Splitter "Resize panels"
+            GenericContainer
+              GenericContainer
+                GenericContainer
+                  GenericContainer
+                    GenericContainer
+                      GenericContainer
+                        GenericContainer
+                          Tab "Properties" (selected)
+                          Button "Close Properties"
+                          Tab "Ground"
+                          Button "Close Ground"
+                GenericContainer
+                  GenericContainer
+                    TabPanel "Properties"
+                      GenericContainer
+                        TextInput "Filter properties" = ""
+                          TextRun = ""
+                        GenericContainer
+                          GenericContainer
+                            GenericContainer
+                              Form "Properties"
+                                DisclosureTriangle "Object"
+                                GenericContainer
+                                  TextInput "Name" = "Camera"
+                                    TextRun = "Camera"
+                                GenericContainer
+                                  TextInput "Tags" = ""
+                                    TextRun = ""
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Hidden at Start"
+                                DisclosureTriangle "Place"
+                                GenericContainer
+                                  SpinButton "Position X" = "0 m" #0
+                                  SpinButton "Position Y" = "0 m" #0
+                                  SpinButton "Position Z" = "0 m" #0
+                                GenericContainer
+                                  SpinButton "Turn X" = "0°" #0
+                                  SpinButton "Turn Y" = "0°" #0
+                                  SpinButton "Turn Z" = "0°" #0
+                                GenericContainer
+                                  SpinButton "Scale X" = "1" #1
+                                  SpinButton "Scale Y" = "1" #1
+                                  SpinButton "Scale Z" = "1" #1
+                                DisclosureTriangle "Camera"
+                                GenericContainer
+                                  SpinButton "Height of view °" = "60" #60
+                                GenericContainer
+                                  SpinButton "Sees from" = "0.1 m" #0.1
+                                GenericContainer
+                                  SpinButton "Sees to" = "1000 m" #1000
+                                GenericContainer
+                                  GenericContainer
+                                    ComboBox "Is sharp" = "Everywhere"
+                                GenericContainer
+                                  GenericContainer
+                                    CheckBox "Used at start"
+                                GenericContainer
+                                  Button "Remove Camera"
+                                DisclosureTriangle "Script"
+                                GenericContainer
+                                  ComboBox "Script file" = "scripts/camera.luau"
+                                  GenericContainer
+                                    Button "Clear Script file"
+                                GenericContainer
+                                  Button "Reset Script file"
+                                GenericContainer
+                                  Button "Edit Script"
+                                GenericContainer
+                                  Button "Remove Script"
+                                DisclosureTriangle "Values"
+                                GenericContainer
+                                  TextInput "New value" = ""
+                                    TextRun = ""
+                                DisclosureTriangle "Add Part"
+                                GenericContainer
+                                  Button "Add part"
+                                GenericContainer
+                                  ComboBox "Model" = "None"
+                                GenericContainer
+                                  ComboBox "Effect" = "None"
+                                GenericContainer
+                                  ComboBox "Decal" = "None"
+                                GenericContainer
+                                  ComboBox "Sound" = "None"
+                                GenericContainer
+                                  ComboBox "Sound bank" = "None"
+                                GenericContainer
+                                  ComboBox "Cutscene" = "None"
+                                GenericContainer
+                                  ComboBox "Mind" = "None"
+                              Splitter "Name column width" #36
+            Splitter "Resize panels"
+            Splitter "Resize panels"
