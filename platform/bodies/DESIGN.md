@@ -178,8 +178,8 @@ the numbers (`MOST_SPIN`), and nobody sweeps it. All other turning may be a quar
   contacts if it was near when the step began, not when a later part of the way did. What runs along the ground is left to
   contacts, and so is what hangs on a joint. `tests/all/spin.rs` asks that no end gets three centimetres
   through a wall or a sheet and that nothing sticks in it. Of 9,000 other throws, at up to 370 rad/s or
-  400 m/s, half against a wall and half against a sheet, 5 had an end deeper than that: one of them for
-  four steps, the worst 13 cm.
+  400 m/s, half against a wall and half against a sheet, 2 had an end deeper than that, for one step
+  each, the worst 13 cm.
 
 ## On meshes and ground from heights
 
