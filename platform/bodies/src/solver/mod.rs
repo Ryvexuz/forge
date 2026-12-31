@@ -45,6 +45,9 @@ const STOPPED_FROM: f32 = -SURFACE_REST - SLOP;
 /// How much a point that is far away still counts for the middle of friction. Not zero, so that there
 /// always is one.
 const LEAST_WEIGHT: f32 = 1e-10;
+/// Four less the square of how far the tip of an axle has gone is taken as this at least. Zero would be an
+/// axle that points the other way now, to which there is no shortest turn.
+const LEAST_TURNED: f32 = 0.01;
 /// The points of a contact first get what they share: one after the other they would give a box that lands
 /// flat a spin. Between two loose bodies they only do if what they want differs by less than this part of
 /// it. Where it differs more that pushes less in each pass, and heaps would be squeezed more.

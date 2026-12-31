@@ -15,7 +15,7 @@
 #[allow(unused_imports)] // Named in a comment.
 use super::plain::Plain;
 use super::sym::SMALLEST;
-use super::{ALIKE, Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
+use super::{ALIKE, Bodies, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
 use std::ops::Range;
 
 use crate::NONE;
@@ -240,8 +240,8 @@ pub struct Fly {
 
 /// A manifold of something round, or of something that turns far in a substep.
 ///
-/// The arm of a point does not turn with a round body about its axle, only the part of it that goes
-/// along the axle swings with that.
+/// The arm of a point does not turn with a round body about its axle, it only swings with the axle: see
+/// [`swung`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Turning {
     /// Of both bodies, when the step began; zero for a ball.
@@ -872,7 +872,10 @@ impl<W: Wide> Shift<W> {
         let (mut na, mut nb) = (a.turn_back(normal) - normal, b.turn_back(normal) - normal);
         let mut middle = frame.middle[0];
         if let Some(turning) = turning {
-            (na, nb) = (turning.swinging(0, na), turning.swinging(1, nb));
+            (na, nb) = (
+                turning.swinging(0, normal, na, a),
+                turning.swinging(1, normal, nb, b),
+            );
             middle = turning.middle.get();
             between = turning.between.get();
         }
@@ -1546,7 +1549,7 @@ unsafe fn prepare_wide<W: Wide>(
                     *work.turnings.get_mut(head.first[0] as usize + t) = turning;
                     let arms = [middle, middle + between];
                     for (arm, (axle, swing)) in arms.into_iter().zip(swings) {
-                        middle = middle + *swing * axle.dot(arm);
+                        middle = middle + swung(*axle, *swing, arm);
                     }
                 }
                 touch.normal.set(normal);
@@ -1828,17 +1831,35 @@ impl Turning {
     #[inline(always)]
     fn change<W: Wide>(&self, side: usize, arm: Wide3<W>, moved: &Moved8<W>) -> Wide3<W> {
         let axle: Wide3<W> = self.axles[side].get();
-        let swung = (moved.turn(axle) - axle) * axle.dot(arm);
+        let swung = swung(axle, moved.turn(axle) - axle, arm);
         Wide3::pick(self.are[side].get(), swung, moved.turn(arm) - arm)
     }
 
-    /// The other way round: with `v` how a direction has changed as the body sees it, an arm times this
-    /// is how far the arm has changed along that direction.
+    /// The other way round: how the direction `n` has changed as the body sees it, which is `v` for what is
+    /// not round. An arm times this is how far the arm has changed along `n`.
     #[inline(always)]
-    fn swinging<W: Wide>(&self, side: usize, v: Wide3<W>) -> Wide3<W> {
+    fn swinging<W: Wide>(
+        &self,
+        side: usize,
+        n: Wide3<W>,
+        v: Wide3<W>,
+        moved: &Moved8<W>,
+    ) -> Wide3<W> {
         let axle: Wide3<W> = self.axles[side].get();
-        Wide3::pick(self.are[side].get(), axle * axle.dot(v), v)
+        let now = moved.turn(axle);
+        Wide3::pick(self.are[side].get(), swung(now, axle - now, n), v)
     }
+}
+
+/// See [`super::plain::swung`].
+#[inline(always)]
+fn swung<W: Wide>(axle: Wide3<W>, by: Wide3<W>, arm: Wide3<W>) -> Wide3<W> {
+    let (along, more) = (axle.dot(arm), W::all(0.5).mul(by.dot(arm)));
+    let sq = by.dot(by);
+    let bent = along
+        .add(more)
+        .mul(sq.div(W::all(4.0).sub(sq).max(W::all(LEAST_TURNED))));
+    by * along.sub(more) - axle * more.add(more) - (axle + axle + by) * bent
 }
 
 /// Fills in the axles of `turning`. Gives the axles and how far their ends will have swung

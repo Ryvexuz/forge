@@ -291,3 +291,46 @@ fn a_barrel_that_rocks_between_two_others_comes_to_rest() {
     assert!(most < 0.03, "{most}");
     assert!(rests.is_some());
 }
+
+/// How deep the lowest place of a cylinder is below zero.
+fn sunk(pose: &Pose, radius: f32, half: f32) -> f32 {
+    let up = pose.way(Vec3::Y).y.abs();
+    half * up + radius * (1.0 - up * up).max(0.0).sqrt() - pose.at.y
+}
+
+/// While a barrel tips over, the rim it stands on goes down as it leans, not only its middle.
+#[test]
+fn a_barrel_that_tips_over_stays_on_the_floor() {
+    let (radius, half) = (0.3, 0.45);
+    let mut wrong = 0;
+    for (name, ground) in [("box", floor as fn(&mut World) -> BodyId), ("tiles", tiles)] {
+        // Any faster and it jumps, and is in the floor by what it falls in a step.
+        for spin in [2.0f32, 3.0, 3.5, 4.0] {
+            let mut world = world();
+            ground(&mut world);
+            let start = NewBody {
+                spin: v(0.0, 0.0, -spin),
+                // It turns about its rim.
+                velocity: v(0.0, 0.0, -spin).cross(v(-radius, half, 0.0)),
+                ..dynamic(at(0.0, half, 0.0))
+            };
+            let (body, _) = add(&mut world, &start, upright(radius, radius, half));
+            let mut deepest = (0f32, 0, 0.0);
+            for i in 0..90 {
+                steps(&mut world, 1);
+                let pose = world.body(body).unwrap().pose;
+                // From here on it falls on its side.
+                if pose.way(Vec3::Y).y < 0.1 {
+                    break;
+                }
+                let deep = sunk(&pose, radius, half);
+                if deep > deepest.0 {
+                    deepest = (deep, i, pose.way(Vec3::Y).y.acos().to_degrees());
+                }
+            }
+            println!("{name} {spin} rad/s: {deepest:?}");
+            wrong += usize::from(deepest.0 > 0.005);
+        }
+    }
+    assert_eq!(wrong, 0);
+}

@@ -7,7 +7,7 @@
 //! − (b − a))`, where `a` and `b` point from the centres to where they touch.
 
 use super::sym::{SMALLEST, Sym};
-use super::{ALIKE, Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
+use super::{ALIKE, Bodies, LEAST_TURNED, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight};
 use crate::NONE;
 use crate::axle::across;
 use crate::body::{State, flag};
@@ -145,7 +145,7 @@ impl Both {
         let went = |i: usize, state: &State, arm: Vec3| {
             let turned = match pair.axles[i] {
                 None => state.turn().rotate_vec(arm) - arm,
-                Some(axle) => (state.turn().rotate_vec(axle) - axle) * axle.dot(arm),
+                Some(axle) => swung(axle, state.turn().rotate_vec(axle) - axle, arm),
             };
             state.moved + turned
         };
@@ -157,6 +157,16 @@ impl Both {
         let apart = b - a;
         apart.dot(normal) + point.base
     }
+}
+
+/// How an arm changes with an axle that changes by `by`: it takes the shortest turn there. So where a
+/// barrel touches stays below it as it rolls, but goes down with the rim that it leans over. Nothing
+/// changes for a ball, whose axle is zero.
+pub(super) fn swung(axle: Vec3, by: Vec3, arm: Vec3) -> Vec3 {
+    let (along, more) = (axle.dot(arm), 0.5 * by.dot(arm));
+    let sq = by.length_sq();
+    let bent = (along + more) * (sq / (4.0 - sq).max(LEAST_TURNED));
+    by * (along - more) - axle * (2.0 * more) - (axle * 2.0 + by) * bent
 }
 
 fn one_over(v: f32) -> f32 {
@@ -628,7 +638,7 @@ fn halfway(pair: &Pair, both: &Both, arms: [Vec3; 2]) -> Vec3 {
         {
             let there = axle + state.spin.cross(axle) * (0.5 * pair.dt);
             let there = there * one_over(there.length());
-            far += (there - axle) * axle.dot(arms[i]);
+            far += swung(axle, there - axle, arms[i]);
         }
     }
     far
