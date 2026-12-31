@@ -6,7 +6,7 @@ use crate::common::*;
 use bodies::body::{BodyId, Kind};
 use bodies::collider::ColliderId;
 use bodies::events::Event;
-use bodies::math::Vec3;
+use bodies::math::{Aabb, Vec3};
 use bodies::shape::Shape;
 use bodies::surface::Height;
 use bodies::world::{Error, NewBody, NewCollider, Weight, World};
@@ -184,4 +184,62 @@ fn ground_changes_under_those_that_sleep() {
     assert_eq!(world.collider(own), Some(&before));
     assert!(!awake(&world, body));
     assert_eq!(world.body(below).unwrap().kind, Kind::Static);
+}
+
+/// A crate that a hand carried and lets go of flies on, and what pushes it then counts.
+#[test]
+fn what_is_let_go_after_it_was_carried_flies_on() {
+    for speed in [0.3, 3.0, 12.0] {
+        for more in [0.0, 10.0] {
+            let mut world = world();
+            let hand = NewBody {
+                kind: Kind::Kinematic,
+                ..dynamic(at(0.0, 5.0, 0.0))
+            };
+            let (body, _) = add(&mut world, &hand, cube(Vec3::splat(0.2)));
+            for i in 1..=10 {
+                let to = at(speed * DT * i as f32, 5.0, 0.0);
+                world.carry(body, to).unwrap();
+                steps(&mut world, 1);
+            }
+            world.set_kind(body, Kind::Dynamic).unwrap();
+            let mass = 1.0 / world.body(body).unwrap().inverse_mass;
+            world.push(body, Vec3::X * (more * mass), None).unwrap();
+            steps(&mut world, 1);
+            let now = world.body(body).unwrap().velocity.x;
+            let wanted = speed + more;
+            assert!(
+                (now - wanted).abs() < 1e-3 * wanted,
+                "{now} m/s of {wanted}"
+            );
+        }
+    }
+}
+
+/// With one thing alone the tree is a single leaf, with nothing next to it.
+#[test]
+fn whoever_asks_without_end_finds_all() {
+    for count in [0, 1, 2, 3, 9] {
+        let mut world = world();
+        for i in 0..count {
+            let place = NewBody {
+                pose: at(4.0 * i as f32, 0.0, 0.0),
+                ..NewBody::default()
+            };
+            add(&mut world, &place, cube(Vec3::splat(1.0)));
+        }
+        steps(&mut world, 1);
+        let mut found = Vec::new();
+        let small = cube(Vec3::splat(0.1));
+        for reach in [f32::INFINITY, f32::MAX, 1e30] {
+            let space = world.space();
+            space.overlaps(&small, &at(0.0, 5.0, 0.0), reach, |_, _| true, &mut found);
+            assert_eq!(found.len(), count, "within {reach} m");
+            let near = space.closest(Vec3::Y * 5.0, reach, |_, _| true);
+            assert_eq!(near.is_some(), count > 0, "within {reach} m");
+        }
+        let all = Aabb::new(Vec3::splat(f32::NEG_INFINITY), Vec3::splat(f32::INFINITY));
+        world.space().in_box(&all, |_, _| true, &mut found);
+        assert_eq!(found.len(), count, "in a box without end");
+    }
 }

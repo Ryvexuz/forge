@@ -327,6 +327,8 @@ impl World {
         self.leave(index);
         let body = &mut self.bodies[index as usize];
         body.kind = kind;
+        // Whoever was carried would be stopped in the next step as one that arrived, whatever it is now.
+        body.flags &= !(flag::CARRIED | flag::WENT);
         set(&mut body.flags, flag::DYNAMIC, kind == Kind::Dynamic);
         if kind != Kind::Static {
             (body.velocity, body.spin) = moved;
