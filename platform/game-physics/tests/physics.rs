@@ -1010,6 +1010,35 @@ fn the_same_calls_give_the_same_state_on_any_thread_count() {
     }
 }
 
+/// Scripts ask who sleeps, and what they ask of went on with the limit that Rapier had: 0.1 m/s for the
+/// farthest point, though it was called 0.05.
+#[test]
+fn what_drifts_slowly_falls_asleep() {
+    for (speed, spin, sleeps) in [
+        (0.03, 0.0, true),
+        (0.06, 0.0, true),
+        (0.095, 0.0, true),
+        (0.12, 0.0, false),
+        (0.0, 0.1, true),
+        (0.0, 0.2, false),
+    ] {
+        let mut w = World::new(Config {
+            gravity: Vec3::ZERO,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut body = dynamic(cube(Vec3::ONE), 10.0, Vec3::ZERO);
+        body.velocity = v(speed, 0.0, 0.0);
+        body.angular_velocity = v(0.0, spin, 0.0);
+        w.add(1, &body).unwrap();
+        for _ in 0..60 {
+            w.step(DT).unwrap();
+        }
+        let asleep = w.body(1).unwrap().sleeping;
+        assert_eq!(asleep, sleeps, "{speed} m/s, {spin} rad/s");
+    }
+}
+
 /// CI runs this on Linux and Windows against the same recorded value.
 /// The value belongs to the engine as it is: whoever changes how `bodies` solves
 /// or finds contacts records it anew, after the test above has passed.

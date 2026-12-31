@@ -180,7 +180,7 @@ impl BodySpec {
             velocity: Vec3::ZERO,
             angular_velocity: Vec3::ZERO,
             can_sleep: true,
-            sleep_speed: 0.05,
+            sleep_speed: 0.1,
             sleep_after: 0.5,
             continuous: false,
             locked_rotation: [false; 3],

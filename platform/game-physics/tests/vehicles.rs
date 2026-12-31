@@ -418,7 +418,11 @@ fn a_blow_moves_a_parked_car_as_far_asleep_as_awake() {
         let aside = 0.1 * start as f32 - 0.4;
         let hit = |awake: bool| {
             let mut w = road(&spec());
-            for _ in 0..240 {
+            // Until it stands quite still.
+            for i in 0..300 {
+                if i < 240 {
+                    w.wake(CAR);
+                }
                 w.step(DT).unwrap();
             }
             assert!(w.body(CAR).unwrap().sleeping, "{aside}");
