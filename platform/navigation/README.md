@@ -67,8 +67,8 @@ our own way were timed in turns, five times each, and this is the best of each:
 | One tile built again, median | 1.13 ms | 0.45 ms |
 | Saved | 3.8 MiB | 2.1 MiB |
 | Loaded from that | 18 ms | 17 ms |
-| Paths a second within 30 m, one thread | 16,455 | 19,058 |
-| Paths a second within 300 m, one thread | 10,122 | 12,344 |
+| Paths a second within 30 m, one thread | 16,554 | 18,336 |
+| Paths a second within 300 m, one thread | 10,244 | 12,225 |
 | 1,000 agents a step, one thread, median | 1.19 ms | 1.12 ms |
 | 1,000 agents a step, 4 threads, median | 0.60 ms | 0.58 ms |
 
