@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use foundation::vec::Vec3;
 use game_runtime::world::{Game, GameOptions, NetSettings, Project, STEP, Saves, Source, rehearse};
 use game_script::{GameHost as _, MindHost as _, NavHost as _, ScriptValue, Walking};
+use threads::Pool;
 
 use crate::net::{self, Table, no_line, printed};
 use crate::support::{Folder, position, start, step, wait};
@@ -555,13 +556,19 @@ fn a_crowd_thinks_within_half_a_step_without_optimization() {
         { "do": "wait", "name": "Far", "seconds": 1, "when": ["target", "distance target > 5"] },
         { "do": "wait", "name": "Near", "seconds": 1, "when": ["target", "sees target"] },
         { "do": "wait", "seconds": 1 } ] }"#;
-    let (_case, mut game) = play("crowd", &[("guard", mind)], &entities);
+    let case = Case::new("crowd", &[("guard", mind)], &entities);
+    // All on this thread, whose own time can be told from that of the others on this computer.
+    let options = GameOptions {
+        pool: Pool::one(),
+        ..GameOptions::default()
+    };
+    let mut game = Game::new(Project::open(&case.level).unwrap(), options).unwrap();
     wait(&mut game, 60);
     let targets = (0..400).filter(|i| known(&game, &format!("G{i}"), "target").is_some());
     assert!(targets.count() > 300);
-    game.count_costs(true);
-    // Everything comes round once a second. Other programs only ever add to the time, so the second
-    // that they disturbed least is the closest to what minds cost.
+    game.count_own_costs();
+    // Everything comes round once a second. Other programs still slow down memory and share the
+    // processor's cores, so the second that they disturbed least is the closest to what minds cost.
     let second = |game: &mut Game| {
         game.take_costs();
         wait(game, 60);

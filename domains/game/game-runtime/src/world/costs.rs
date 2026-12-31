@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
-use game_script::ScriptCost;
+use game_script::{ScriptCost, thread_time};
 
 /// Lines about scripts in a report. The rest hardly matters.
 const MOST_SCRIPTS: usize = 8;
@@ -13,6 +13,8 @@ const MOST_LONG: usize = 5;
 /// Counts while a game runs. Without it, a step only asks whether it is there.
 #[derive(Debug, Default)]
 pub(super) struct Costs {
+    /// Counts for how long this thread had a processor, not what the clock says.
+    own: bool,
     parts: Vec<(&'static str, Duration)>,
     steps: Vec<Duration>,
     /// The parts of the step that is being counted.
@@ -40,26 +42,48 @@ fn add(parts: &mut Vec<(&'static str, Duration)>, part: &'static str, time: Dura
 /// A step, or none when nobody wants to know.
 #[derive(Clone, Copy)]
 pub(super) struct Lap {
-    begin: Instant,
-    last: Instant,
+    since: Instant,
+    begin: Duration,
+    last: Duration,
 }
 
 impl Costs {
+    pub(super) fn new(own: bool) -> Self {
+        Self {
+            own,
+            ..Self::default()
+        }
+    }
+
+    /// What there is so far. Goes on from nothing.
+    pub(super) fn take(&mut self) -> Self {
+        let own = self.own;
+        std::mem::replace(self, Self::new(own))
+    }
+
     /// What happened since the last call for this step belongs to `part`.
     pub(super) fn lap(costs: &mut Option<Self>, lap: &mut Option<Lap>, part: &'static str) {
         let Some(costs) = costs else {
             return;
         };
-        let now = Instant::now();
+        let own = costs.own;
+        let now = |since: Instant| {
+            let own = own.then(thread_time).flatten();
+            own.unwrap_or_else(|| since.elapsed())
+        };
         // The first call of a step only looks at the clock.
         let Some(lap) = lap else {
             costs.step.clear();
+            let since = Instant::now();
+            let begin = now(since);
             *lap = Some(Lap {
-                begin: now,
-                last: now,
+                since,
+                begin,
+                last: begin,
             });
             return;
         };
+        let now = now(lap.since);
         let passed = now - std::mem::replace(&mut lap.last, now);
         add(&mut costs.parts, part, passed);
         add(&mut costs.step, part, passed);
@@ -342,6 +366,27 @@ mod tests {
             long.is_some_and(|line| line.contains(" = physics ")),
             "{text}"
         );
+    }
+
+    #[test]
+    fn time_in_which_a_thread_waits_is_not_its_own() {
+        if thread_time().is_none() {
+            return;
+        }
+        let mut costs = Some(Costs::new(true));
+        let mut lap = None;
+        Costs::lap(&mut costs, &mut lap, "");
+        std::thread::sleep(Duration::from_millis(50));
+        Costs::lap(&mut costs, &mut lap, "waits");
+        let began = thread_time();
+        while thread_time().zip(began).map(|(now, began)| now - began)
+            < Some(Duration::from_millis(5))
+        {}
+        Costs::lap(&mut costs, &mut lap, "works");
+        let parts = costs.unwrap().parts;
+        assert_eq!((parts[0].0, parts[1].0), ("waits", "works"));
+        assert!(parts[0].1 < Duration::from_millis(5), "{parts:?}");
+        assert!(parts[1].1 >= Duration::from_millis(5), "{parts:?}");
     }
 
     #[test]

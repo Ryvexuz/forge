@@ -671,9 +671,18 @@ impl Game {
         self.scripts.count_costs(on);
     }
 
+    /// Counts for how long this thread had a processor in place of how long its steps took. What
+    /// other programs do hardly adds to that, but what other threads do for a step is not in it:
+    /// for all of it, the game needs a pool of one thread. By the clock where the system does not
+    /// tell.
+    pub fn count_own_costs(&mut self) {
+        self.count_costs(true);
+        self.costs = Some(Costs::new(true));
+    }
+
     /// What steps cost since the last call. Empty unless [`Self::count_costs`] is on.
     pub fn take_costs(&mut self) -> CostReport {
-        let costs = self.costs.as_mut().map(std::mem::take);
+        let costs = self.costs.as_mut().map(Costs::take);
         costs.unwrap_or_default().report(self.scripts.take_costs())
     }
 

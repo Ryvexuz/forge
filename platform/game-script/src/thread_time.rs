@@ -5,7 +5,7 @@ use std::time::Duration;
 /// The time of the thread so far, without that in which it waited, was stopped, or the computer
 /// slept. Asking takes far longer than reading the clock. `None` where the system does not tell.
 #[cfg(unix)]
-pub(crate) fn thread_time() -> Option<Duration> {
+pub fn thread_time() -> Option<Duration> {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
@@ -17,7 +17,7 @@ pub(crate) fn thread_time() -> Option<Duration> {
 }
 
 #[cfg(windows)]
-pub(crate) fn thread_time() -> Option<Duration> {
+pub fn thread_time() -> Option<Duration> {
     use windows_sys::Win32::Foundation::FILETIME;
     use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
 
@@ -46,6 +46,6 @@ pub(crate) fn thread_time() -> Option<Duration> {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) fn thread_time() -> Option<Duration> {
+pub fn thread_time() -> Option<Duration> {
     None
 }
