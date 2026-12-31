@@ -124,6 +124,10 @@ impl World {
                 }
                 None => {
                     self.contacts.push(contact);
+                    // Room for all to end, so that no later step has to ask for memory.
+                    let all = self.contacts.capacity();
+                    self.free_contacts.reserve(all);
+                    self.spare.reserve(all.saturating_sub(self.spare.len()));
                     self.contacts.len() as u32 - 1
                 }
             };
