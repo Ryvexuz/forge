@@ -1155,7 +1155,9 @@ impl Crowd {
                 if agent.wanted == before {
                     clear[index] = turns.now;
                 } else {
+                    // Along the wall it may close in on somebody else.
                     turns.turned(index);
+                    changed = true;
                 }
             }
             if !changed {
@@ -2114,6 +2116,33 @@ mod tests {
     /// The ground is where z is larger.
     fn wall(ax: f32, az: f32, bx: f32, bz: f32) -> (Vec2, Vec2) {
         (Vec2::new(ax, az), Vec2::new(bx, bz))
+    }
+
+    /// Somebody at a wall goes only along it, and so into a second one who squeezes past.
+    /// The two then have to agree again, or both would stop for ever.
+    #[test]
+    fn a_wall_that_turns_one_to_another_stops_neither() {
+        let mut crowd = Crowd::new(CrowdSettings::default());
+        let away = Vec2::new(0.866, 0.5);
+        let params = AgentParams {
+            radius: 0.3,
+            ..AgentParams::default()
+        };
+        for (id, at) in [(1, Vec2::ZERO), (2, away * 0.601)] {
+            let at = Vec3::new(at.x, 0.0, at.y);
+            crowd.add(id, params.clone(), at).unwrap();
+        }
+        crowd.agents[0].walls = vec![wall(-5.0, 0.0, 5.0, 0.0)];
+        crowd.agents[0].wanted = Vec2::new(1.0, -2.0);
+        crowd.agents[1].wanted = Vec2::new(-0.6, 0.8);
+        let neighborhood = crowd.neighborhood();
+        crowd.part(&neighborhood, STEP);
+        let [first, second] = [0, 1].map(|index| crowd.agents[index].wanted);
+        assert!(
+            (first - second).dot(away) * STEP < 1.1e-3,
+            "{first:?} {second:?}"
+        );
+        assert!(second.length() > 0.8, "{first:?} {second:?}");
     }
 
     /// Whoever was pushed a few centimetres over a wall gets no further, however long the wall is.
