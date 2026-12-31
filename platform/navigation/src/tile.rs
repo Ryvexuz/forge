@@ -127,6 +127,14 @@ impl Doors {
         self.start.push(self.all.len() as u32);
     }
 
+    /// Empty, with the memory of these for those that come instead: mostly as many.
+    pub(crate) fn emptied(mut self) -> Self {
+        self.start.clear();
+        self.all.clear();
+        self.ends.clear();
+        self
+    }
+
     pub(crate) fn shrink(&mut self) {
         self.start.shrink_to_fit();
         self.all.shrink_to_fit();
@@ -218,6 +226,8 @@ pub(crate) struct Tile {
     pub bounds: Vec<(Vec3, Vec3)>,
     /// Around every [`TOGETHER`] of the finer triangles, seen from above.
     boxes: Vec<[Vec2; 2]>,
+    /// The edges on its sides: of which polygon, which one, and on which side.
+    borders: Box<[(u16, u8, u8)]>,
     pub doors: Doors,
 }
 
@@ -250,10 +260,19 @@ impl Tile {
             let slack = (high - low) * 1.0e-3 + Vec2::splat(1.0e-3);
             [low - slack, high + slack]
         });
+        let mut borders = Vec::new();
+        for (index, poly) in data.polys.iter().enumerate() {
+            for (edge, &behind) in poly.neighbors[..poly.count()].iter().enumerate() {
+                if behind != NO_NEIGHBOR && behind & BORDER != 0 {
+                    borders.push((index as u16, edge as u8, (behind & 3) as u8));
+                }
+            }
+        }
         Self {
             coord,
             input_hash,
             boxes: boxes.collect(),
+            borders: borders.into(),
             data,
             bounds,
             doors: Doors::default(),
@@ -269,6 +288,7 @@ impl Tile {
             + size_of_val(&data.detail_triangles[..])
             + size_of_val(&self.bounds[..])
             + size_of_val(&self.boxes[..])
+            + size_of_val(&self.borders[..])
             + size_of_val(&self.doors.start[..])
             + size_of_val(&self.doors.all[..])
             + size_of_val(&self.doors.ends[..])
@@ -286,6 +306,13 @@ impl Tile {
             0
         };
         (self.corner(poly, edge), self.corner(poly, next))
+    }
+
+    /// The polygons that have an edge on a side of the tile, and which edge.
+    pub(crate) fn border(&self, side: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let edges = self.borders.iter();
+        let edges = edges.filter(move |border| usize::from(border.2) == side);
+        edges.map(|&(poly, edge, _)| (usize::from(poly), usize::from(edge)))
     }
 
     pub(crate) fn portals(&self, poly: usize) -> impl Iterator<Item = Portal> + '_ {

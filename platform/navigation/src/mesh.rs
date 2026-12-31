@@ -900,15 +900,17 @@ impl NavMesh {
             let Some(&slot) = self.coords.get(&coord) else {
                 continue;
             };
-            let doors = self.doors_of(slot);
+            let tile = self.slots[slot as usize].tile.as_mut();
+            let before = tile.map(|tile| std::mem::take(&mut tile.doors));
+            let doors = self.doors_of(slot, before.unwrap_or_default().emptied());
             if let Some(tile) = self.slots[slot as usize].tile.as_mut() {
                 tile.doors = doors;
             }
         }
     }
 
-    fn doors_of(&self, slot: u32) -> Doors {
-        let mut doors = Doors::default();
+    /// The ways out of a tile, in the memory of `doors`.
+    fn doors_of(&self, slot: u32, mut doors: Doors) -> Doors {
         let Some(tile) = self.slots[slot as usize].tile.as_ref() else {
             return doors;
         };
@@ -950,7 +952,6 @@ impl NavMesh {
         let Some(other) = self.slots[slot as usize].tile.as_ref() else {
             return;
         };
-        let facing = BORDER | ((side as u16 + 2) % 4);
         // The coordinate that runs along this side.
         let along = |at: Vec3| if dx != 0 { at.z } else { at.x };
         let at_point = |from: Vec3, to: Vec3, value: f32| {
@@ -963,30 +964,26 @@ impl NavMesh {
             from.lerp(to, t)
         };
         let tolerance = self.shape.max_climb + self.grid.cell_height;
-        for (index, poly) in other.data.polys.iter().enumerate() {
-            for (their, &behind) in poly.neighbors.iter().enumerate().take(poly.count()) {
-                if behind != facing {
-                    continue;
-                }
-                let (c, d) = other.edge(index, their);
-                let low = along(a).min(along(b)).max(along(c).min(along(d)));
-                let high = along(a).max(along(b)).min(along(c).max(along(d)));
-                if high - low < 1.0e-3 {
-                    continue;
-                }
-                let middle = 0.5 * (low + high);
-                if (at_point(a, b, middle).y - at_point(c, d, middle).y).abs() > tolerance {
-                    continue;
-                }
-                // The edge runs from the right end to the left end.
-                let (first, second) = if along(a) <= along(b) {
-                    (low, high)
-                } else {
-                    (high, low)
-                };
-                let ends = [at_point(a, b, first), at_point(a, b, second)];
-                doors.part(self.reference(slot, index), edge, poly.area, ends);
+        for (index, their) in other.border((side + 2) % 4) {
+            let (c, d) = other.edge(index, their);
+            let low = along(a).min(along(b)).max(along(c).min(along(d)));
+            let high = along(a).max(along(b)).min(along(c).max(along(d)));
+            if high - low < 1.0e-3 {
+                continue;
             }
+            let middle = 0.5 * (low + high);
+            if (at_point(a, b, middle).y - at_point(c, d, middle).y).abs() > tolerance {
+                continue;
+            }
+            // The edge runs from the right end to the left end.
+            let (first, second) = if along(a) <= along(b) {
+                (low, high)
+            } else {
+                (high, low)
+            };
+            let ends = [at_point(a, b, first), at_point(a, b, second)];
+            let area = other.data.polys[index].area;
+            doors.part(self.reference(slot, index), edge, area, ends);
         }
     }
 
