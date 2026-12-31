@@ -10,10 +10,11 @@ time. How to run it is at the top of `main.rs`.
   label may differ.
 - Previews show empty places, for these pictures are made without a graphics card.
 
-## With egui, 31 December 2026
+## With egui as it comes, 31 December 2026
 
 Ryzen with Radeon 740M and RTX 4050, release build, 1920 by 1080, all builds held still. Best of 3
-to 7 runs. Frames follow each other without a pause, so the processor runs at full speed.
+to 5 runs for the time of the thread, 2 for the Radeon, 1 for the RTX and for 3840 by 2160. Frames
+follow each other without a pause, so the processor runs at full speed.
 
 ### Time on the thread of the window, ms per frame
 
@@ -70,9 +71,11 @@ The frame that gets the event is 1. "Last" is when the picture stands still agai
 | an edge is dragged | 1 | 1 |
 | a letter in a script | 1 | the caret blinks |
 
-From nothing to the level on the screen: 0.45 s on the Radeon and 0.75 s on the RTX 4050, nearly
-all of it the start of the driver. The first picture of the start page takes 4 to 7 ms, that of
-the level 14 to 25 ms.
+From nothing to the level on the screen: 0.27 to 0.32 s on the Radeon and 0.31 to 0.63 s on the RTX
+4050, 3 and 5 runs, without the first one after a pause. Most of it is the start of the driver;
+fonts, theme and pipelines take 9 to 22 ms. (The first version of this yardstick connected to the
+card twice and gave 0.45 and 0.75 s.) The first picture of the start page takes 3 to 13 ms, that of
+the level 11 to 30 ms.
 
 ### Text and shapes against their outlines
 
@@ -107,3 +110,33 @@ Share of the samples of a profiler; memory work counts for whoever asked for it.
 | level | 54% | 46% |
 | sequence | 46% | 53% |
 | script | 23% | 74% |
+
+## With what studio-ui puts right beside egui, 31 December 2026
+
+Before and after in turns, 6 to 9 runs, best of each. `platform/ui/DESIGN.md` says what was done.
+
+| Screen | Case | middle | worst |
+|---|---|---|---|
+| graph | nothing happens | 2.03 → 0.51 | 2.31 → 0.57 |
+| | drag a state | 2.03 → 0.57 | 2.60 → 1.31 |
+| | move the board | 1.79 → 0.96 | 2.25 → 1.24 |
+| | zoom | 1.77 → 1.80 | 4.17 → 3.63 |
+| sound | nothing happens | 0.70 → 0.47 | 0.84 → 0.55 |
+| | drag a number | 1.02 → 0.67 | 1.26 → 0.84 |
+| | playing | 0.92 → 0.46 | 1.08 → 0.52 |
+| level | nothing happens | 0.85 → 0.90 | 1.10 → 1.07 |
+| | drag a number | 0.98 → 0.93 | 2.16 → 2.10 |
+| | drag a panel edge | 1.15 → 1.10 | 1.53 → 1.23 |
+| sequence | nothing happens | 0.91 → 0.92 | 1.82 → 1.82 |
+| | scroll, all open | 0.86 → 0.87 | 1.83 → 2.04 |
+| script | typing | 0.14 → 0.14 | 0.20 → 0.22 |
+| project | scroll fast | 1.06 → 1.04 | 1.74 → 1.75 |
+| | pointer over files, a tip opens | 0.34 → 0.34 | 0.43 → 0.69 |
+
+Memory at the end, and at most, in MB: level 86, 149 → 74, 134; project 146, 156 → 59, 148;
+sequence 33, 48 → 32, 47; graph 31, 37 → 37, 37; sound 29, 32 → 33, 33; script 41, 51 → 53, 53.
+The end of the project screen differs from run to run by as much as that.
+
+A menu opens in frame 1 and not 2. The pictures are the same but for number fields in narrow
+panels, whose letter and number lay over each other: `script-125` and `sound-150` in `egui/` are
+the new ones.

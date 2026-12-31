@@ -1,7 +1,8 @@
 # studio-ui
 
 The interface layer all of Studio's screens are built from. Studio code uses
-only this crate; it re-exports the parts of egui it needs.
+only this crate; it re-exports the parts of egui it needs. [DESIGN.md](DESIGN.md) says why it is
+egui and not a toolkit of our own, and what would change that.
 
 | Part | What it gives |
 |---|---|
@@ -15,6 +16,7 @@ only this crate; it re-exports the parts of egui it needs.
 | `gpu_output` | Draws the interface with egui-wgpu on the application's own device, and shows 3D views in panels |
 | `gpu_screens` | Real windows drawn that way, all on one shared device |
 | `app` | One or more real windows, and frames only when something changes |
+| `memory` | Keeps a frame's memory for the next one. Each program with a window calls it, `app` does |
 | `access` | Screen readers: AT-SPI on Linux, UI Automation on Windows |
 | `software`, `software_screens` | A slow, exact renderer for tests and pictures. Not for the application |
 | `harness` | Runs interface code without a window, through input events only |

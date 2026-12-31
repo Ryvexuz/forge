@@ -9,6 +9,12 @@
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 const STAYS: std::ffi::c_int = 16 << 20;
 
+/// Pieces from this size on are got from the system one by one and given back at once. The lists of
+/// a frame are smaller even at 3840 by 2160 pixels. With a larger limit, files that are read stay
+/// behind as holes: 4 MB made the level editor keep 40 MB more, 16 MB made it 100 MB.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const LARGE: std::ffi::c_int = 3 << 20;
+
 /// For programs with a window. [`crate::app::Runner`] does it itself; a second time changes nothing.
 pub fn keep_for_frames() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -21,12 +27,12 @@ pub fn keep_for_frames() {
         }
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
-            for what in [M_TRIM_THRESHOLD, M_MMAP_THRESHOLD] {
+            for (what, bytes) in [(M_TRIM_THRESHOLD, STAYS), (M_MMAP_THRESHOLD, LARGE)] {
                 // SAFETY: `mallopt` takes any two numbers and changes nothing if it does not know
                 // them. It holds the lock of the main arena and writes one whole number. A thread
                 // that asks for memory meanwhile only compares sizes with it, and either value
                 // will do for that.
-                unsafe { mallopt(what, STAYS) };
+                unsafe { mallopt(what, bytes) };
             }
         });
     }

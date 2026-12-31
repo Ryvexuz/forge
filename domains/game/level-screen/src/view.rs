@@ -21,7 +21,7 @@ use studio_ui::lines;
 use studio_ui::stamps::Stamps;
 use studio_ui::{
     Align2, Color32, CommandSet, Icon, Id, Key, Modifiers, Palette, PointerButton, Pos2, Rect,
-    Sense, Stroke, TextureId, Ui, accesskit, pos2, theme, vec2,
+    Sense, Stroke, TextureId, Ui, Vec2, accesskit, pos2, theme, vec2,
 };
 use viewport_tools::{Axis, Handle, View};
 
@@ -531,8 +531,35 @@ fn outside(rect: Rect, at: [f64; 2]) -> Pos2 {
 
 /// Where a line of the level is in the view, if it can be seen there.
 fn ends_in(rect: Rect, view: &View, &[a, b]: &[DVec3; 2]) -> Option<[Pos2; 2]> {
-    let ends = view.project_line(a, b)?.map(|at| outside(rect, at));
-    (rect.intersects(Rect::from_two_pos(ends[0], ends[1]))).then_some(ends)
+    let ends = within(rect.size(), view.project_line(a, b)?)?;
+    Some(ends.map(|at| outside(rect, at)))
+}
+
+/// The part of a line that can show in a view of this size. A line from behind the camera ends
+/// hundreds of millions of points away, too far for anything to draw it exactly.
+fn within(size: Vec2, [a, b]: [[f64; 2]; 2]) -> Option<[[f64; 2]; 2]> {
+    // Beyond the edge of the view, so that the ends of a thick line do not show.
+    const AROUND: f64 = 16.0;
+    let (mut from, mut to) = (0.0f64, 1.0f64);
+    for (axis, side) in [size.x, size.y].into_iter().enumerate() {
+        let (start, way) = (a[axis], b[axis] - a[axis]);
+        let edges = [-AROUND, f64::from(side) + AROUND];
+        if way == 0.0 {
+            if start < edges[0] || start > edges[1] {
+                return None;
+            }
+            continue;
+        }
+        let [one, other] = edges.map(|edge| (edge - start) / way);
+        from = from.max(one.min(other));
+        to = to.min(one.max(other));
+    }
+    let at = |along: f64| [0, 1].map(|axis| a[axis] + (b[axis] - a[axis]) * along);
+    let ends = [
+        if from > 0.0 { at(from) } else { a },
+        if to < 1.0 { at(to) } else { b },
+    ];
+    (from <= to).then_some(ends)
 }
 
 /// Draws lines of the level into the view.
@@ -665,4 +692,29 @@ fn edges(bounds: DAabb3, to_world: DMat4) -> Vec<[DVec3; 2]> {
         .filter(|(from, to)| from != to)
         .map(|(from, to)| [corner(from), corner(to)])
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_end_near_the_view() {
+        let size = vec2(800.0, 600.0);
+        let inside = [[10.0, 20.0], [700.5, 1.25]];
+        assert_eq!(within(size, inside), Some(inside));
+        // From inside to very far away: the same start, the same direction.
+        let far = [[400.0, 300.0], [4e8, 2e8]];
+        let [start, end] = within(size, far).expect("it shows");
+        assert_eq!(start, far[0]);
+        assert_eq!(end[0], 816.0);
+        assert!((end[1] - 508.0).abs() < 1e-3, "{end:?}");
+        // Through the view with both ends outside, either way round.
+        let [start, end] = within(size, [[400.0, 1e9], [400.0, -1e9]]).expect("it shows");
+        assert!((start[1] - 616.0).abs() < 1e-3 && (end[1] + 16.0).abs() < 1e-3);
+        // Past a corner, beside it, and a point.
+        assert_eq!(within(size, [[-500.0, 100.0], [100.0, -500.0]]), None);
+        assert_eq!(within(size, [[900.0, 0.0], [900.0, 600.0]]), None);
+        assert_eq!(within(size, [[5.0, 5.0]; 2]), Some([[5.0, 5.0]; 2]));
+    }
 }
