@@ -164,10 +164,19 @@ impl World {
         }
     }
 
-    /// Puts a body somewhere else at once, without touching what lies between.
+    /// Puts a body somewhere else at once, without touching what lies between. What hangs on it by joints
+    /// is there as well when the next step begins, unless it was put elsewhere or is held by something else.
     pub fn set_pose(&mut self, id: BodyId, pose: Pose) -> Result<(), Error> {
         let index = self.find_body(id)?;
         check_pose(&pose)?;
+        self.set_down(index, pose);
+        if !self.bodies[index as usize].joints.is_empty() {
+            self.jumped.push(id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_down(&mut self, index: u32, pose: Pose) {
         self.wake_touching(index);
         self.wake_body(index);
         let body = &mut self.bodies[index as usize];
@@ -179,7 +188,6 @@ impl World {
         body.inverse_inertia = outside(body.pose.turn, &body.local_inverse_inertia);
         self.looked_at.extend(&body.contacts);
         self.show_again(index);
-        Ok(())
     }
 
     /// Sets the speed of the centre of mass and the rate of turning. A kinematic body keeps them.
@@ -234,7 +242,15 @@ impl World {
             let (id, to) = self.going[i];
             let from = self.bodies[id.index()].pose;
             let velocity = (to.at - from.at) * (1.0 / dt);
-            self.drift(id.index, velocity, rate(from.turn, to.turn, dt));
+            let spin = rate(from.turn, to.turn, dt);
+            if self.jumps(id.index, velocity, spin) {
+                self.set_down(id.index, to);
+                self.bodies[id.index()].flags |= flag::CARRIED;
+                self.jumped.push(id);
+                self.drift(id.index, Vec3::ZERO, Vec3::ZERO);
+            } else {
+                self.drift(id.index, velocity, spin);
+            }
         }
     }
 
@@ -244,6 +260,7 @@ impl World {
         if (velocity, spin) != (body.velocity, body.spin) {
             self.wake_touching(index);
             self.wake_body(index);
+            self.jerk(index, velocity);
             let body = &mut self.bodies[index as usize];
             (body.velocity, body.spin) = (velocity, spin);
         }

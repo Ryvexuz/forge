@@ -22,8 +22,6 @@ pub const BOX_MARGIN_PART: f32 = 0.125;
 /// Most turning in one substep, in radians, other than about an axle: a whole turn in four of them.
 /// Contacts are followed through a step as if points moved straight on in each.
 pub const MOST_TURN: f32 = 0.5 * std::f32::consts::PI;
-/// The same in a whole step for what has joints, which keep their arms for as long.
-pub const MOST_JOINTED_TURN: f32 = 0.25 * std::f32::consts::PI;
 /// What turns by more than this in a substep is not pushed as if it still lay as it did when the step
 /// began: that would give long things energy from nowhere.
 pub const FAR_TURN: f32 = 0.05;
@@ -47,6 +45,17 @@ pub const SIDES_BLUR: f32 = 0.4;
 pub const SWEEP_TURN: f32 = 0.25 * std::f32::consts::PI;
 /// Fastest that anything moves unless a world says otherwise, in metres per second.
 pub const MOST_SPEED: f32 = 400.0;
+/// What hangs on a carried body that starts or stops faster than this in one step, in metres and radians per
+/// second, takes part in that: nobody goes so suddenly, it was put there.
+pub const JUMP_SPEED: f32 = 20.0;
+pub const JUMP_SPIN: f32 = 20.0;
+/// Fastest that a joint pulls its ends together where they are apart, in metres per second, and most that
+/// it turns one of the two by that in a substep, in radians. See `joint::Common::ease`.
+pub const CLOSING_SPEED: f32 = 15.0;
+pub const CLOSING_TURN: f32 = 0.1;
+/// Joints of what was put somewhere are closed by moving if they are open further than this, or a tenth
+/// of what hangs on them.
+pub const JUMP_WAY: f32 = 0.1;
 /// Slower impacts than this do not bounce.
 pub const BOUNCE_SPEED: f32 = 1.0;
 /// Slow is what moves less than so many times the speed below which it sleeps. With less, pushing apart

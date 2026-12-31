@@ -77,9 +77,8 @@ impl Fixed {
         if a + b == 0.0 {
             return;
         }
-        // From where the joint is on the first.
-        let to_b = common.delta_centre - common.r_a;
-        let to = (-common.r_a * a + to_b * b) * (1.0 / (a + b));
+        // Not across a gap between the two, or the way to the joint would grow with it.
+        let to = (common.r_a * a + common.r_b * b) * (-1.0 / (a + b));
         let turned = common.q_b * common.q_a.conjugate();
         common.r_a += to;
         common.r_b += turned.rotate_vec(to);
@@ -96,6 +95,7 @@ impl Fixed {
         if self.linear_hertz == 0.0 && self.angular_hertz == 0.0 {
             self.move_in(common);
         }
+        common.ease(common.apart(), step);
         self.weigh(common);
         self.linear_spring = if self.linear_hertz == 0.0 {
             common.soft

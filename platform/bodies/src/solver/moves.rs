@@ -10,9 +10,7 @@ use crate::body::{Body, Kind, State, flag};
 use crate::math::{Mat3, Vec3, outside, unit};
 use crate::math::{Quat, atan2, quat_between, turned};
 use crate::step::Step;
-use crate::tuning::{
-    FAR_TURN, FAR_TURN_IN_HEAP, MOST_JOINTED_TURN, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR,
-};
+use crate::tuning::{FAR_TURN, FAR_TURN_IN_HEAP, MOST_SPIN, MOST_TURN, ROLL_TURN, SIDES_BLUR};
 
 /// What changes how fast a body is in every substep, the same in all of them. Rows like the first
 /// half of a [`State`].
@@ -194,9 +192,9 @@ pub fn advance(state: &mut State, step: &Step, axle: Vec3, in_heap: bool) {
     state.flags |= turns(state, step, axle, || in_heap);
 }
 
-/// The fastest spin of what is not round, without and with joints.
-pub fn most_spins(step: &Step) -> [f32; 2] {
-    [MOST_TURN * step.per_h, MOST_JOINTED_TURN / step.dt].map(|most| most.min(MOST_SPIN))
+/// The fastest spin of what is not round.
+pub fn most_spin(step: &Step) -> f32 {
+    (MOST_TURN * step.per_h).min(MOST_SPIN)
 }
 
 /// [`flag::TURNS`] and [`flag::AFRESH`], if they are for how it moves now. `in_heap` tells
@@ -259,7 +257,7 @@ pub fn renew(
 /// the step began, but not turn that over faster than others turn.
 pub fn limit(state: &mut State, step: &Step, axle: Vec3) {
     state.velocity = at_most(state.velocity, step.most_speed);
-    let most = most_spins(step)[usize::from(state.flags & flag::JOINTED != 0)];
+    let most = most_spin(step);
     state.spin = if state.flags & flag::ROUND == 0 {
         at_most(state.spin, most)
     } else if axle == Vec3::ZERO {

@@ -624,7 +624,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -748,7 +748,7 @@ impl BallWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -955,7 +955,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -1350,7 +1350,7 @@ impl HingeWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
@@ -1633,7 +1633,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             self.body_a[lane] = joint.bodies[0];
             self.body_b[lane] = joint.bodies[1];
             self.inv_m_a[lane] = c.inv_m_a.x;
@@ -2089,7 +2089,7 @@ impl SwingTwistWide8 {
             } else {
                 &bodies[joint.bodies[1] as usize]
             };
-            let c = Common::prepare(a, b, &joint.frames, joint.softness, step);
+            let c = Common::of_ends(a, b, &joint.frames, joint.softness, step);
             block.body_a[lane] = joint.bodies[0];
             block.body_b[lane] = joint.bodies[1];
             block.inv_m_a[lane] = c.inv_m_a.x;
