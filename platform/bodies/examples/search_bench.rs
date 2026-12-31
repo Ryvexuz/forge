@@ -551,6 +551,18 @@ fn pairs(input: &Input) {
 fn rays(input: &Input) {
     let mut space = fill(input);
     space.broad.pairs(&Pool::one(), |_, _| false);
+    // As in a game that asks for so many in each step: from the second step on it is known.
+    for &(from, way) in &input.rays {
+        black_box(space.space().ray(from, way, 1.0, |_, _| true));
+    }
+    for threads in [1, 6] {
+        let (pool, mut broad) = (pool(threads), space.broad.clone());
+        let start = Instant::now();
+        broad.pairs(&pool, |_, _| false);
+        let ms = start.elapsed().as_secs_f64() * 1e3;
+        println!("getting ready for rays, {threads} threads: {ms:.3} ms");
+    }
+    space.broad.pairs(&Pool::one(), |_, _| false);
     let space = space.space();
     let mut hits = 0;
     let mut far = 0.0;
@@ -576,10 +588,14 @@ fn rays(input: &Input) {
     let mut many: Vec<Ray> = (input.rays.iter())
         .map(|&(from, way)| Ray::new(from, way, 1.0))
         .collect();
-    let six = pool(6);
-    let times = rounds(|| space.rays(&six, &mut many, |_, _| true));
-    let ns = best_and_middle(times, RAYS as f64 * 1e-9);
-    println!("rays, nearest, 6 threads: {ns} ns");
+    for threads in [1, 6] {
+        let pool = pool(threads);
+        let times = rounds(|| space.rays(&pool, &mut many, |_, _| true));
+        let ns = best_and_middle(times, RAYS as f64 * 1e-9);
+        let hits = many.iter().flat_map(|ray| ray.found);
+        let far: f64 = hits.map(|found| f64::from(found.hit.part)).sum();
+        println!("many rays, {threads} threads: {ns} ns; sum of parts {far:.3}");
+    }
 }
 
 fn ground(input: &Input) -> Any<()> {

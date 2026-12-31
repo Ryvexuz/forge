@@ -8,8 +8,9 @@
 use threads::Pool;
 
 use crate::body::Kind;
+use crate::eights::Eights;
 use crate::math::Aabb;
-use crate::tree::{Node, Stack, Tree};
+use crate::tree::{Line, Node, Stack, Tree};
 
 /// Places where two branches are to be held against each other: which trees, and which nodes.
 #[derive(Debug, Clone, Copy)]
@@ -50,6 +51,8 @@ fn place(kind: Kind) -> usize {
 #[derive(Debug, Clone, Default)]
 pub struct Broad {
     trees: [Tree; 3],
+    /// What stands once more, for lines, where that pays.
+    eights: Eights,
     starts: Vec<Start>,
     shares: Vec<Share>,
     keys: Vec<u64>,
@@ -82,11 +85,17 @@ impl Broad {
     /// there already is found.
     pub fn insert(&mut self, kind: Kind, area: Aabb, collider: u32) -> u32 {
         let tree = place(kind);
+        if tree == STANDS {
+            self.eights.insert(collider, &area);
+        }
         leaf(tree, self.trees[tree].insert(area, collider, true))
     }
 
     pub fn remove(&mut self, leaf: u32) {
         let (tree, leaf) = split(leaf);
+        if tree == STANDS {
+            self.eights.remove(self.trees[tree].item(leaf));
+        }
         self.trees[tree].remove(leaf);
     }
 
@@ -95,6 +104,9 @@ impl Broad {
         let (tree, leaf) = split(leaf);
         if tree == STANDS {
             // This tree is not built again, so the leaf has to find its place now.
+            let item = self.trees[tree].item(leaf);
+            self.eights.remove(item);
+            self.eights.insert(item, &area);
             self.trees[tree].replace(leaf, area, true);
         } else {
             self.trees[tree].enlarge(leaf, area);
@@ -126,6 +138,50 @@ impl Broad {
         self.trees[tree].area_of(leaf)
     }
 
+    /// Calls `each` with every collider whose box a line meets before `most`, the nearest boxes first within
+    /// a branch, and how far it still goes. `each` gives back the new `most`, or a negative one to stop.
+    pub(crate) fn along(&self, line: &Line, from: f32, mut each: impl FnMut(u32, f32) -> f32) {
+        let mut most = from;
+        let first = |index: u32, now: f32| {
+            most = each(index, now);
+            most
+        };
+        if let Some(eights) = self.eights(1) {
+            eights.along(line, from, first);
+        } else {
+            self.trees[STANDS].along(line, from, first);
+        }
+        self.along_moving(line, most, each);
+    }
+
+    /// The same without what stands.
+    pub(crate) fn along_moving(
+        &self,
+        line: &Line,
+        mut most: f32,
+        mut each: impl FnMut(u32, f32) -> f32,
+    ) {
+        for tree in [ITSELF, PUSHED] {
+            if most < 0.0 {
+                return;
+            }
+            self.trees[tree].along(line, most, |index, now| {
+                most = each(index, now);
+                most
+            });
+        }
+    }
+
+    /// What stands, if there is a tree of it for lines. If not, that is remembered: so many lines would
+    /// have gone through it.
+    pub(crate) fn eights(&self, lines: u32) -> Option<&Eights> {
+        if self.eights.is_there() {
+            return Some(&self.eights);
+        }
+        self.eights.missed(lines);
+        None
+    }
+
     /// Every pair of colliders whose boxes overlap, of which at least one moved or was added since the
     /// last time, and that `keep` wants: the lower number first, in ascending order, each once. `keep`
     /// is asked from several threads, and says no to pairs that are known already. Two that stand are no
@@ -136,10 +192,11 @@ impl Broad {
         self.begin();
         // New things that stand are few starts and much work.
         let alone = self.starts.len() < ALONE && !self.trees[STANDS].has_moved();
-        let one = Pool::one();
+        let (one, all_threads) = (Pool::one(), pool);
         let pool = if alone { &one } else { pool };
         let Self {
             trees,
+            eights,
             starts,
             shares,
             keys,
@@ -181,6 +238,7 @@ impl Broad {
                 tree.take_over();
             }
         }
+        eights.think(&trees[STANDS], all_threads);
         pairs
     }
 

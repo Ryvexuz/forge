@@ -12,6 +12,10 @@ use crate::tuning::{SLOP, SPECULATIVE};
 /// Overlap from which on the best axis is searched in every step.
 const DEEP: f32 = 2.0 * SPECULATIVE;
 
+/// A corner that lies this much deeper than the points, but beside the face they are on, shows that a face
+/// of the last step is no longer where the two touch: they tip over its edge.
+pub const BESIDE: f32 = 2.0 * SLOP;
+
 /// What to do where the deepest corner lies beside the face, so that the points on it are not quite as
 /// deep as the hulls are in each other between two edges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -106,6 +110,10 @@ fn remember(cache: &mut Cache, axis: &Axis, gap: f32) {
 /// Tries the axis of the last step alone. True if that is enough: they are apart along it, or their
 /// points on it are about as deep as they were. Deep inside each other they may have come closer to
 /// another way out meanwhile, so then it never is.
+///
+/// The points alone do not tell how deep that is. What tips over the edge of a face has points at the
+/// edge that stay as they were, while a corner beside the face goes down and down. Box3D does not ask
+/// for that, and has things resting 0.2 m in each other in heaps.
 #[inline(always)]
 fn again<W: Wide>(
     a: &Hull,
@@ -142,7 +150,9 @@ fn again<W: Wide>(
     } else {
         face_points::<W>(a, b, between, &axis, out)
     };
-    least.is_some_and(|least| (least - was).abs() < SLOP && least > -DEEP)
+    least.is_some_and(|least| {
+        (least - was).abs() < SLOP && least > -DEEP && axis.gap > least - BESIDE
+    })
 }
 
 /// Where the two edges pass each other. None if they do so beyond their ends.

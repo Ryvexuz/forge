@@ -22,13 +22,13 @@ use threads::Pool;
 
 use crate::NONE;
 use crate::body::{Body, State, flag};
-use crate::contact::Contact;
+use crate::contact::{Contact, flag as contact_flag};
 use crate::graph::{Graph, OVERFLOW};
 use crate::joint::{Joint, world_body};
 use crate::math::Vec3;
 use crate::shared::Shared;
 use crate::step::Step;
-use crate::tuning::{SLOP, SURFACE_REST};
+use crate::tuning::{HEAP, SLOP, SURFACE_REST};
 use many::Tumble;
 use moves::Drive;
 pub(crate) use moves::{free, free_to_turn, short_way, swing};
@@ -45,6 +45,10 @@ const STOPPED_FROM: f32 = -SURFACE_REST - SLOP;
 /// How much a point that is far away still counts for the middle of friction. Not zero, so that there
 /// always is one.
 const LEAST_WEIGHT: f32 = 1e-10;
+/// The points of a contact first get what they share: one after the other they would give a box that lands
+/// flat a spin. Between two loose bodies they only do if what they want differs by less than this part of
+/// it. Where it differs more that pushes less in each pass, and heaps would be squeezed more.
+const ALIKE: f32 = 0.1;
 /// How often bounces are gone through, so that they reach through stacks.
 const BOUNCE_ROUNDS: usize = 2;
 /// Solver-local bit on [`State::flags`]: a jointed body took a hard contact impulse in this
@@ -484,7 +488,8 @@ impl Run<'_> {
                 Stage::Advance => {
                     let (tumbles, before) =
                         (self.tumbles.part(start, len), self.before.part(start, len));
-                    if many::advance(states, tumbles, before, self.step) {
+                    let in_heap = |i: usize| self.in_heap(self.awake[start + i]);
+                    if many::advance(states, tumbles, before, self.step, &in_heap) {
                         let all = range.zip(states).zip(before).zip(tumbles);
                         for (((place, state), before), tumble) in all {
                             if state.flags & flag::AFRESH != 0 {
@@ -507,6 +512,22 @@ impl Run<'_> {
                 _ => {}
             }
         }
+    }
+
+    /// Whether a body touches something that can be pushed and is held by others.
+    fn in_heap(&self, index: u32) -> bool {
+        // SAFETY: only [`Stage::Begin`] and [`Stage::End`] change what is read of a body here, and only
+        // [`Stage::Store`] a contact.
+        let solid = |body: u32| unsafe {
+            let contacts = self.bodies.get(body as usize).contacts.iter();
+            let contacts = contacts.map(|&c| self.contacts.get(c as usize));
+            contacts.filter(|c| c.is_solid())
+        };
+        solid(index).any(|contact| {
+            let other = contact.bodies[usize::from(contact.bodies[0] == index)];
+            let fixed = contact.flags & contact_flag::FIXED != 0;
+            !fixed && solid(other).nth(HEAP - 1).is_some()
+        })
     }
 
     /// Asks for a body that is needed soon.

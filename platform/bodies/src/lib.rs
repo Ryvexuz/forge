@@ -16,6 +16,7 @@ pub mod collide;
 pub mod collider;
 pub mod contact;
 pub mod distance;
+mod eights;
 pub mod events;
 pub mod graph;
 mod hidden;

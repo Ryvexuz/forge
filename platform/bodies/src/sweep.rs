@@ -12,7 +12,7 @@ use crate::axle::Axle;
 use crate::body::{Body, Kind, flag};
 use crate::broad::Broad;
 use crate::collider::Collider;
-use crate::contact::Contact;
+use crate::contact::{self, Contact};
 use crate::distance::{Cloud, Place, cores, cores_wide, exact};
 use crate::hidden::{Around, Floors};
 use crate::joint::Joint;
@@ -212,7 +212,7 @@ impl From<&Sweep> for Path {
 }
 
 impl Path {
-    #[inline]
+    #[inline(always)]
     pub fn at(&self, part: f64) -> Place {
         let mut place = self.first;
         if !self.still {
@@ -236,6 +236,8 @@ pub struct Impact {
     pub normal: Vec3,
     /// In the world.
     pub point: Vec3,
+    /// See [`Stop::pokes`].
+    pub(crate) pokes: bool,
 }
 
 /// The first moment, before `most` of the way, at which `b` comes as close to `a` as things rest on each
@@ -294,6 +296,7 @@ fn meet_wide<W: Wide>(
                 part: part as f32,
                 normal: place_a.way(near.normal).into(),
                 point: place_a.point(middle).into(),
+                pokes: false,
             })
         };
         // If it takes too long, which happens to a capsule that turns around the corner of a triangle,
@@ -362,7 +365,15 @@ struct Between<'a> {
     face: DVec3,
 }
 
+/// Which way it goes from the first of these points to the second.
+#[inline(always)]
+fn edge(of: &Cloud, i: [u8; 3]) -> DVec3 {
+    let edge = of.point(i[1]) - of.point(i[0]);
+    edge * (1.0 / edge.length())
+}
+
 /// All that are different, in front; the rest are repetitions.
+#[inline(always)]
 fn different(all: [u8; 3], count: usize) -> ([u8; 3], usize) {
     let (mut found, mut n) = ([all[0]; 3], 1);
     for &i in &all[1..count] {
@@ -413,7 +424,7 @@ impl<'a> Between<'a> {
             } else {
                 (b, ib, place_b)
             };
-            let [p, q, r] = i.map(|i| of.point(i));
+            let [p, q, r] = [of.point(i[0]), of.point(i[1]), of.point(i[2])];
             let up = (q - p).cross(r - p);
             let length = up.length();
             if length <= 1e-10 * (q - p).length() * (r - p).length() {
@@ -429,11 +440,8 @@ impl<'a> Between<'a> {
                 Direction::OfB(up)
             };
         } else if of_a == 2 && of_b == 2 {
-            let edge = |of: &Cloud, i: [u8; 3]| {
-                let edge = of.point(i[1]) - of.point(i[0]);
-                edge * (1.0 / edge.length())
-            };
-            let (edge_a, mut edge_b) = (edge(a, ia), edge(b, ib));
+            let edge_a = edge(a, ia);
+            let mut edge_b = edge(b, ib);
             let cross = |a: &Place, b: &Place, eb| a.way(edge_a).cross(b.way(eb));
             let across = cross(&place_a, &place_b, edge_b);
             // Edges side by side have no direction of their own.
@@ -532,6 +540,8 @@ pub struct Stop {
     /// Of length one, from what it met to the body.
     pub normal: Vec3,
     pub point: Vec3,
+    /// An end of it is in there and spins further in, so that it cannot be left to contacts.
+    pub pokes: bool,
 }
 
 /// Some of the fast bodies, for one thread, and what stops them.
@@ -549,16 +559,27 @@ struct Share {
 pub struct Scratch {
     shares: Vec<Share>,
     stops: Vec<Stop>,
-    /// Jointed neighbours rewound together with a stopped limb.
-    rewound: Vec<u32>,
-    queue: Vec<u32>,
+    /// What moved together with a limb.
+    moved: Vec<u32>,
+    lifts: Vec<Lift>,
+    group: Vec<u32>,
 }
 
 impl Scratch {
-    /// Dynamic bodies rewound alongside a stopped jointed limb in the last [`stop_fast`] call.
-    pub fn rewound(&self) -> &[u32] {
-        &self.rewound
+    /// What the last [`stop_fast`] moved because something it hangs together with met something.
+    pub fn moved(&self) -> &[u32] {
+        &self.moved
     }
+}
+
+/// How far from a plane the middle of a limb has to stay.
+#[derive(Debug, Clone)]
+struct Lift {
+    body: u32,
+    /// In the body.
+    middle: Vec3,
+    least: f32,
+    normal: Vec3,
 }
 
 /// So many bodies go to a thread at once.
@@ -568,6 +589,10 @@ const FAST_PART: f32 = 0.5;
 /// What would sink in no deeper than this part of its inner radius, or than the other, is left to contacts.
 const LITTLE_PART: f64 = 0.2;
 const LITTLE: f64 = 2.0 * SLOP as f64;
+/// No end of what spins gets deeper into something thin than this.
+const POKES: f64 = 0.02;
+/// So many times in a part of its way somebody looks how deep an end is behind a triangle.
+const LOOKS: u32 = 8;
 /// What runs into something at no more than this angle (its sine) is not stopped by it, only turned.
 pub(crate) const GRAZES: f64 = 0.25;
 /// The middle of a shape goes no further towards something that is as close as this already.
@@ -612,6 +637,8 @@ pub struct Stopping<'a> {
 ///
 /// What a body touches already does not stop it, or nothing could slide along the ground; contacts take
 /// care of that. But the middle of a shape never gets to the other side of anything.
+///
+/// What hangs together on joints stays together: see [`lies_on`].
 pub fn stop_fast<'s>(
     stopping: Stopping,
     keep: impl Fn(&[Body], u32, u32) -> bool + Sync,
@@ -651,67 +678,118 @@ pub fn stop_fast<'s>(
         }
     });
     scratch.stops.clear();
-    scratch.rewound.clear();
+    scratch.moved.clear();
+    scratch.lifts.clear();
     for share in shares {
         scratch.stops.extend_from_slice(&share.stops);
     }
-    let has_jointed = scratch
-        .stops
-        .iter()
-        .any(|stop| !bodies[stop.body as usize].joints.is_empty());
-    if !has_jointed {
-        for stop in &scratch.stops {
-            put_back(&mut bodies[stop.body as usize], stop.part, step, true);
+    let Scratch {
+        stops,
+        moved,
+        lifts,
+        group,
+        ..
+    } = scratch;
+    let stops = &*stops;
+    for stop in stops {
+        if lies_on(stop, bodies, contacts) {
+            let body = &bodies[stop.body as usize];
+            let middle = middle_of(&colliders[stop.collider as usize].shape);
+            lifts.push(Lift {
+                body: stop.body,
+                middle,
+                least: Way::of(body).at(stop.part).point(middle).dot(stop.normal),
+                normal: stop.normal,
+            });
         }
-    } else {
-        for i in 0..scratch.stops.len() {
-            let stop = scratch.stops[i];
-            if bodies[stop.body as usize].joints.is_empty() {
-                put_back(&mut bodies[stop.body as usize], stop.part, step, true);
-                continue;
+    }
+    for i in 0..stops.len() {
+        let stop = stops[i];
+        if bodies[stop.body as usize].joints.is_empty() {
+            put_back(&mut bodies[stop.body as usize], stop.part, step);
+            bodies[stop.body as usize].flags |= flag::STOPPED;
+            continue;
+        }
+        let done = bodies[stop.body as usize].flags & flag::STOPPED != 0;
+        if done || lies_on(&stop, bodies, contacts) {
+            continue;
+        }
+        // All that hangs together goes back to the first moment at which any of it met something, or
+        // the joints between what is put back and what is not would open.
+        hanging_together(stop.body, bodies, joints, group);
+        let mut part = stop.part;
+        for other in stops {
+            if group.contains(&other.body) && !lies_on(other, bodies, contacts) {
+                part = part.min(other.part);
+                bodies[other.body as usize].flags |= flag::STOPPED;
             }
-            if bodies[stop.body as usize].flags & flag::STOPPED != 0 {
-                continue;
-            }
-            // Rewind the whole connected dynamic joint group to the earliest stop in it so a
-            // stopped limb is never put back to an earlier instant than its parent.
-            scratch.queue.clear();
-            scratch.queue.push(stop.body);
-            let mut head = 0;
-            while head < scratch.queue.len() {
-                let cur = scratch.queue[head];
-                head += 1;
-                for &j_idx in &bodies[cur as usize].joints {
-                    let pair = joints[j_idx as usize].bodies;
-                    let other = if pair[0] == cur { pair[1] } else { pair[0] };
-                    if other != NONE
-                        && bodies[other as usize].kind == Kind::Dynamic
-                        && bodies[other as usize].is_awake()
-                        && !scratch.queue.contains(&other)
-                    {
-                        scratch.queue.push(other);
-                    }
-                }
-            }
-            let mut min_part = stop.part;
-            for other in &scratch.stops {
-                if scratch.queue.contains(&other.body) {
-                    min_part = min_part.min(other.part);
-                }
-            }
-            for &b in &scratch.queue {
-                let stopped = scratch.stops.iter().any(|s| s.body == b);
-                put_back(&mut bodies[b as usize], min_part, step, stopped);
-                if !stopped {
-                    scratch.rewound.push(b);
-                }
+        }
+        for &body in &*group {
+            put_back(&mut bodies[body as usize], part, step);
+        }
+        moved.extend_from_slice(group);
+    }
+    for lift in &*lifts {
+        let now = bodies[lift.body as usize].pose.point(lift.middle);
+        let by = lift.least - now.dot(lift.normal);
+        if by <= 0.0 {
+            continue;
+        }
+        hanging_together(lift.body, bodies, joints, group);
+        for &body in &*group {
+            let body = &mut bodies[body as usize];
+            body.pose.at += lift.normal * by;
+            body.centre += lift.normal * by;
+        }
+        moved.extend_from_slice(group);
+    }
+    // What hangs on a joint never pokes, so each of these lies where it was when it struck.
+    for stop in stops.iter().filter(|stop| stop.pokes) {
+        let against = &bodies[colliders[stop.against as usize].body as usize];
+        let speed = against.velocity + against.spin.cross(stop.point - against.centre);
+        hold_up(&mut bodies[stop.body as usize], stop, speed);
+    }
+    stops
+}
+
+/// Whether a limb touched what stopped it before the step already. Then it is not put back in time: one
+/// with much weight on it is stopped in every step, and a figure put back in every step would stand
+/// still in time and weigh nothing, so it would glide over the ground as over ice. Instead the figure is
+/// lifted by as much as the middle of the limb went in.
+fn lies_on(stop: &Stop, bodies: &[Body], contacts: &[Contact]) -> bool {
+    let body = &bodies[stop.body as usize];
+    let pair = [stop.collider, stop.against];
+    !body.joints.is_empty()
+        && body.contacts.iter().any(|&index| {
+            let contact = &contacts[index as usize];
+            contact.flags & contact::flag::TOUCHING != 0
+                && pair.iter().all(|one| contact.colliders.contains(one))
+        })
+}
+
+/// All bodies that move and that joints tie to this one, itself first.
+fn hanging_together(body: u32, bodies: &[Body], joints: &[Joint], group: &mut Vec<u32>) {
+    group.clear();
+    group.push(body);
+    let mut next = 0;
+    while next < group.len() {
+        let one = group[next];
+        next += 1;
+        for &joint in &bodies[one as usize].joints {
+            let [a, b] = joints[joint as usize].bodies;
+            let other = if a == one { b } else { a };
+            if other != NONE
+                && bodies[other as usize].kind == Kind::Dynamic
+                && bodies[other as usize].is_awake()
+                && !group.contains(&other)
+            {
+                group.push(other);
             }
         }
     }
-    &scratch.stops
 }
 
-fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
+fn put_back(body: &mut Body, part: f32, step: &Step) {
     let way = Way::of(body);
     let then = body.pose.turn;
     body.pose = way.at(part);
@@ -721,13 +799,33 @@ fn put_back(body: &mut Body, part: f32, step: &Step, stopped: bool) {
     body.spin = free(spin, (body.flags & flag::LOCKED) >> 3);
     body.centre = way.whole.centre(part);
     body.whole_turns = 0;
-    if stopped {
-        body.flags |= flag::STOPPED;
-    }
     let inertia = crate::math::outside(body.pose.turn, &body.local_inverse_inertia);
     body.inverse_inertia = free_to_turn(inertia, body.flags);
     // It fell for a shorter time than gravity pulled.
     body.velocity -= step.gravity * (body.gravity_scale * (1.0 - part) * step.dt);
+}
+
+/// Takes away how fast the end of a body that pokes into something goes further in.
+///
+/// Contacts push what turns far in a substep for how it lies after that, or it would get energy from
+/// nowhere. If its end is out again by then, they leave its spin as it was, and it would come round
+/// again and again. Here it lies as it does when it strikes, so the blow is right, and as it does not
+/// bounce it only ever takes energy.
+fn hold_up(body: &mut Body, stop: &Stop, speed: Vec3) {
+    let arm = stop.point - body.centre;
+    let enters = (speed - body.velocity - body.spin.cross(arm)).dot(stop.normal);
+    if enters <= 0.0 {
+        return;
+    }
+    let lever = arm.cross(stop.normal);
+    let turns = body.inverse_inertia.mul_vec3(lever);
+    let moves = free(stop.normal * body.inverse_mass, body.flags & flag::LOCKED);
+    let gives = moves.dot(stop.normal) + turns.dot(lever);
+    if gives > 0.0 {
+        let push = enters / gives;
+        body.velocity += moves * push;
+        body.spin += turns * push;
+    }
 }
 
 fn first_stop(
@@ -803,6 +901,7 @@ fn stop_in_part(
                             part: hit.part,
                             normal: hit.normal,
                             point: hit.point,
+                            pokes: hit.pokes,
                         });
                     }
                 }
@@ -828,6 +927,14 @@ fn deepest(cloud: &Cloud, place: &Place, point: DVec3, normal: DVec3) -> f64 {
     let points = (0..cloud.count()).map(|i| place.point(cloud.point(i as u8)));
     let deep = points.map(|p| (point - p).dot(normal));
     deep.fold(f64::NEG_INFINITY, f64::max) + f64::from(cloud.radius)
+}
+
+/// How far the second of two points is behind the face of something through which the way from the first
+/// to it goes in, and which way that face looks. `None` if nothing is between them.
+fn behind(other: &Cloud, [from, to]: [DVec3; 2]) -> Option<(f64, DVec3)> {
+    let way = to - from;
+    let (part, normal) = other.enters(from, way)?;
+    (part > 0.0 && part < 1.0).then(|| ((part - 1.0) * way.dot(normal), normal))
 }
 
 /// A shape on its way.
@@ -971,6 +1078,9 @@ impl<'a> Mover<'a> {
         // Whatever is met is all behind the plane through the point.
         let ways = self.middles.map(|m| (m - point).dot(normal));
         let thick = deepest(other, there, point, normal);
+        if !self.held && other.count() != 3 && self.deepest(point, normal) > thick + POKES {
+            return false;
+        }
         (self.held || gentle) && self.left_to_contacts(ways, point, normal, thick)
     }
 
@@ -993,13 +1103,90 @@ impl<'a> Mover<'a> {
         let there = place.at(0.0);
         let hit = meet(other, place, &self.cloud, &self.path, most.into(), gap)?;
         if hit.part > 0.0 && !self.is_hidden(&hit, other, &there) {
-            return (!self.goes_on(&hit, other, &there)).then_some(hit);
+            if !self.goes_on(&hit, other, &there) {
+                return Some(hit);
+            }
+            // A triangle has no back at which too much would come out, so its depth is looked at here.
+            let thin = other.count() == 3;
+            return thin.then(|| self.pokes(other, place, most)).flatten();
         }
         // They touch already, or would not. Then at least the middle must stay on its side, and who
         // lies on one end can still come down on the other.
         let middle = self.middle_meets(other, place, most);
         let most = middle.map_or(most, |hit| hit.part);
-        self.comes_down(other, place, most).or(middle)
+        let down = self.comes_down(other, place, most).or(middle);
+        let most = down.map_or(most, |hit| hit.part);
+        self.pokes(other, place, most).or(down)
+    }
+
+    /// The first moment at which an end of it is too deep in something that is between that end and the
+    /// middle. Whoever touches is left to contacts, but those are worked out for where it was when
+    /// the step began: what spins fast has its ends through a thin wall before they notice.
+    fn pokes(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {
+        let moves = self.middles[0].distance(self.middles[1]) + self.turned;
+        if self.held || moves < self.little() {
+            return None;
+        }
+        let spins = self.turned >= self.little();
+        let there = place.at(0.0);
+        let mut first: Option<Impact> = None;
+        for i in 0..self.cloud.count() {
+            let corner = self.cloud.point(i as u8);
+            let deep = |part: f64| {
+                let own = self.path.at(part);
+                let ends = [own.point(self.middle.into()), own.point(corner)];
+                behind(other, ends.map(|p| there.point_in(p)))
+            };
+            let limit = (POKES - f64::from(self.cloud.radius)).max(0.0);
+            let limit = deep(0.0).map_or(limit, |deep| deep.0.max(limit));
+            let most = f64::from(first.map_or(most, |hit| hit.part));
+            // What goes in through one triangle may be behind the next by the end, so with those somebody
+            // looks on the way too. What only slides and sinks a little into the ground is for contacts,
+            // unless it comes out at the back.
+            let sheet = other.count() == 3;
+            let looks = if sheet { LOOKS } else { 1 };
+            let begins = self.path.at(0.0).point(corner);
+            let too_deep = (1..=looks).find_map(|i| {
+                let part = most * f64::from(i) / f64::from(looks);
+                let (deep, normal) = deep(part).filter(|deep| deep.0 > limit)?;
+                let (end, up) = (self.path.at(part).point(corner), there.way(normal));
+                let face = end + up * deep;
+                let counts = if sheet {
+                    let way = end - begins;
+                    (spins && i == looks) || -way.dot(up) > GRAZES * way.length()
+                } else {
+                    spins || deep > deepest(other, &there, face, up) + limit
+                };
+                counts.then_some((part, face, up, normal))
+            });
+            let Some((then, face, up, mut normal)) = too_deep else {
+                continue;
+            };
+            // It may have gone in through the triangle next to this one, so the face counts as if it
+            // had no end, unless it was behind that from the beginning.
+            let below = |part: f64| (face - self.path.at(part).point(corner)).dot(up);
+            let flat = below(0.0) <= limit;
+            let (mut before, mut after) = (0.0, then);
+            for _ in 0..12 {
+                let part = 0.5 * (before + after);
+                let now = if flat {
+                    Some((below(part), normal))
+                } else {
+                    deep(part)
+                };
+                match now {
+                    Some((now, face)) if now > limit => (after, normal) = (part, face),
+                    _ => before = part,
+                }
+            }
+            first = Some(Impact {
+                part: before as f32,
+                normal: there.way(normal).into(),
+                point: self.path.at(before).point(corner).into(),
+                pokes: true,
+            });
+        }
+        first
     }
 
     fn middle_meets(&self, other: &Cloud, place: &Path, most: f32) -> Option<Impact> {

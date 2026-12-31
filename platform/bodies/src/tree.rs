@@ -220,6 +220,13 @@ impl<T: Copy> Stack<T> {
         }
     }
 
+    /// What [`Stack::pop`] would give.
+    #[inline]
+    pub fn last(&self) -> Option<T> {
+        let near = || self.near[..self.count].last();
+        self.more.last().or_else(near).copied()
+    }
+
     #[inline]
     pub fn pop(&mut self) -> Option<T> {
         if let Some(item) = self.more.pop() {
@@ -256,6 +263,13 @@ impl Line {
             from: [Four::of(from + reach, 0.0), Four::of(from - reach, 0.0)],
             per: Four::of(Vec3::new(per(way.x), per(way.y), per(way.z)), 0.0),
         }
+    }
+
+    /// What to take off the low and the high sides of boxes, and what to multiply that with, to get where
+    /// it crosses them.
+    #[inline(always)]
+    pub(crate) fn parts(&self) -> [[f32; 4]; 3] {
+        [self.from[0], self.from[1], self.per].map(Four::to_array)
     }
 
     /// Where it enters the box, if it does before `most`. Zero if it begins inside.

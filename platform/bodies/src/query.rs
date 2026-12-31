@@ -12,14 +12,14 @@ use crate::broad::Broad;
 use crate::cast::{Cast, Hit, Near};
 use crate::collider::Collider;
 use crate::distance::Apart;
+use crate::eights::{Eights, PACKET, Packet};
 use crate::math::{Aabb, Pose, Vec3, boxed};
 use crate::shape::Shape;
-use crate::tree::{Line, Tree};
+use crate::simd::fetch;
+use crate::tree::Line;
 
 /// Boxes are met this much earlier than what is in them, so that rounding hides nobody.
 const EARLIER: f32 = 1e-4;
-/// So many rays go to a thread at once.
-const RAYS: usize = 32;
 
 /// All colliders and where they are.
 #[derive(Clone, Copy)]
@@ -56,6 +56,10 @@ impl Ray {
             found: None,
         }
     }
+
+    fn line(&self) -> Line {
+        Line::new(self.from, self.way, Vec3::splat(EARLIER))
+    }
 }
 
 impl Space<'_> {
@@ -71,14 +75,25 @@ impl Space<'_> {
         most: f32,
         wants: impl Fn(u32, &Collider) -> bool,
     ) -> Option<Found> {
-        let line = Line::new(from, way, Vec3::splat(EARLIER));
-        self.first(&line, most, |index, most| {
-            let collider = &self.colliders[index as usize];
-            if !wants(index, collider) {
-                return None;
-            }
-            (collider.shape).ray_at(self.pose(collider), from, way, most)
+        let ray = Ray::new(from, way, most);
+        self.first(&ray.line(), most, |index, most| {
+            self.ray_at(&ray, index, most, &wants)
         })
+    }
+
+    #[inline]
+    fn ray_at(
+        &self,
+        ray: &Ray,
+        index: u32,
+        most: f32,
+        wants: &impl Fn(u32, &Collider) -> bool,
+    ) -> Option<Hit> {
+        let collider = &self.colliders[index as usize];
+        if !wants(index, collider) {
+            return None;
+        }
+        (collider.shape).ray_at(self.pose(collider), ray.from, ray.way, most)
     }
 
     /// Whether a ray meets anything at all, which is quicker than what it meets first.
@@ -91,7 +106,7 @@ impl Space<'_> {
     ) -> bool {
         let line = Line::new(from, way, Vec3::splat(EARLIER));
         let mut meets = false;
-        self.along(&line, most, |index, most| {
+        self.broad.along(&line, most, |index, most| {
             let collider = &self.colliders[index as usize];
             meets = wants(index, collider)
                 && (collider.shape)
@@ -113,7 +128,7 @@ impl Space<'_> {
     ) {
         let line = Line::new(from, way, Vec3::splat(EARLIER));
         found.clear();
-        self.along(&line, most, |index, most| {
+        self.broad.along(&line, most, |index, most| {
             let collider = &self.colliders[index as usize];
             if wants(index, collider) {
                 let hit = (collider.shape).ray_at(self.pose(collider), from, way, most);
@@ -127,16 +142,69 @@ impl Space<'_> {
         in_order(found);
     }
 
-    /// Asks [`Space::ray`] for each of them, side by side, and writes the answers into them.
+    /// [`Space::ray`] for each of them, in much less time than one by one, with the answers written into
+    /// them.
     pub fn rays(
         &self,
         pool: &Pool,
         rays: &mut [Ray],
         wants: impl Fn(u32, &Collider) -> bool + Sync,
     ) {
-        pool.change(rays, RAYS, |ray| {
-            ray.found = self.ray(ray.from, ray.way, ray.most, &wants);
+        let eights = self.broad.eights(rays.len() as u32);
+        let (packets, rest) = rays.as_chunks_mut::<PACKET>();
+        pool.change(packets, 1, |rays| {
+            if let Some(eights) = eights {
+                self.packet(eights, rays, &wants);
+            } else {
+                for ray in rays {
+                    ray.found = self.ray(ray.from, ray.way, ray.most, &wants);
+                }
+            }
         });
+        for ray in rest {
+            ray.found = self.ray(ray.from, ray.way, ray.most, &wants);
+        }
+    }
+
+    /// While one of them waits for something out of memory, the others go on.
+    fn packet(
+        &self,
+        eights: &Eights,
+        rays: &mut [Ray; PACKET],
+        wants: &impl Fn(u32, &Collider) -> bool,
+    ) {
+        let lines = rays.each_ref().map(Ray::line);
+        let mut firsts = rays.each_ref().map(|ray| First::new(ray.most));
+        let mut packet = Packet::new(rays.each_ref().map(|ray| ray.most));
+        loop {
+            let (found, count) = packet.go(eights, &lines);
+            let found = &found[..count];
+            if found.is_empty() {
+                break;
+            }
+            for &(_, index) in found {
+                fetch(&self.colliders[index as usize]);
+            }
+            for &(_, index) in found {
+                let collider = &self.colliders[index as usize];
+                fetch(self.pose(collider));
+                if let Shape::Hull(hull) = &collider.shape {
+                    fetch(&**hull);
+                }
+            }
+            for &(ray, index) in found {
+                let ray = usize::from(ray);
+                let first = &mut firsts[ray];
+                first.take(index, self.ray_at(&rays[ray], index, first.most, wants));
+                packet.set_most(ray, first.most);
+            }
+        }
+        for ((ray, line), first) in rays.iter_mut().zip(&lines).zip(&mut firsts) {
+            self.broad.along_moving(line, first.most, |index, most| {
+                first.take(index, self.ray_at(ray, index, most, wants))
+            });
+            ray.found = first.found;
+        }
     }
 
     /// The first thing that a shape meets which begins at `pose` and moves without turning.
@@ -163,14 +231,15 @@ impl Space<'_> {
         found: &mut Vec<Found>,
     ) {
         found.clear();
-        self.along(&line_of(mover, pose, cast), cast.most, |index, most| {
-            let hit = self.cast_at(mover, pose, cast, index, &wants);
-            found.extend(hit.map(|hit| Found {
-                collider: index,
-                hit,
-            }));
-            most
-        });
+        self.broad
+            .along(&line_of(mover, pose, cast), cast.most, |index, most| {
+                let hit = self.cast_at(mover, pose, cast, index, &wants);
+                found.extend(hit.map(|hit| Found {
+                    collider: index,
+                    hit,
+                }));
+                most
+            });
         in_order(found);
     }
 
@@ -322,44 +391,46 @@ impl Space<'_> {
         best
     }
 
-    /// Goes through the trees along a line. `each` is asked and answers as in [`Tree::along`].
-    fn along(&self, line: &Line, most: f32, mut each: impl FnMut(u32, f32) -> f32) {
-        let mut most = most;
-        let trees: &[Tree; 3] = self.broad.trees();
-        for tree in trees {
-            if most < 0.0 {
-                return;
-            }
-            tree.along(line, most, |index, now| {
-                most = each(index, now);
-                most
-            });
-        }
-    }
-
     fn first(
         &self,
         line: &Line,
         most: f32,
         ask: impl Fn(u32, f32) -> Option<Hit>,
     ) -> Option<Found> {
-        let mut best: Option<Found> = None;
-        self.along(line, most, |index, most| {
-            let Some(hit) = ask(index, most) else {
-                return most;
-            };
-            let better = best.is_none_or(|best| {
-                hit.part < best.hit.part || hit.part == best.hit.part && index < best.collider
+        let mut first = First::new(most);
+        (self.broad).along(line, most, |index, most| {
+            first.take(index, ask(index, most))
+        });
+        first.found
+    }
+}
+
+/// The first thing on a way, as far as is known.
+struct First {
+    found: Option<Found>,
+    /// How far it is still worth to look.
+    most: f32,
+}
+
+impl First {
+    fn new(most: f32) -> Self {
+        Self { found: None, most }
+    }
+
+    /// Hears what one more gave, and answers how far to go on.
+    #[inline]
+    fn take(&mut self, collider: u32, hit: Option<Hit>) -> f32 {
+        if let Some(hit) = hit {
+            let better = self.found.is_none_or(|first| {
+                let (new, old) = (hit.part, first.hit.part);
+                new < old || new == old && collider < first.collider
             });
             if better {
-                best = Some(Found {
-                    collider: index,
-                    hit,
-                });
+                self.found = Some(Found { collider, hit });
             }
-            most.min(hit.part)
-        });
-        best
+            self.most = self.most.min(hit.part);
+        }
+        self.most
     }
 }
 

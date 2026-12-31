@@ -12,6 +12,7 @@ use bodies::joint::{Hinge, JointKind};
 use bodies::math::{Pose, Vec3, outside, quat_from_axis_angle};
 use bodies::round::Round;
 use bodies::shape::Shape;
+use bodies::surface::Mesh;
 use bodies::world::{Config, NewBody, NewCollider, NewJoint, World};
 use common::*;
 
@@ -118,12 +119,30 @@ fn balls_and_barrels_roll_as_fast_as_the_slope_makes_them() {
 }
 
 /// Sticks, plates and barrels that tumble as fast as they can are thrown at a wall of one centimetre.
-/// No middle ever gets behind it. An end may, as only the middle is stopped once something touches, but
-/// hardly ever stays there.
+/// No middle ever gets behind it, no end more than a few centimetres, and nobody sticks in it.
 #[test]
 fn what_tumbles_goes_through_no_wall() {
+    let deep = throw_tumblers(&cube(v(0.005, 5.0, 5.0)));
+    assert!(deep.iter().all(|&deep| deep < 0.03), "{deep:?}");
+}
+
+/// The same with a sheet of two triangles, whose seam is where everything arrives.
+#[test]
+fn what_tumbles_goes_through_no_sheet() {
+    let corners = [(-5.0, -5.0), (5.0, -5.0), (5.0, 5.0), (-5.0, 5.0)];
+    let points = corners.map(|(y, z)| v(-0.005, y, z));
+    let mesh = Mesh::new(&points, &[[0, 2, 1], [0, 3, 2]]).expect("a sheet");
+    let deep = throw_tumblers(&Shape::Mesh {
+        mesh: Arc::new(mesh),
+        scale: Vec3::splat(1.0),
+    });
+    assert!(deep.iter().all(|&deep| deep < 0.03), "{deep:?}");
+}
+
+/// Throws them and says how far an end of each was behind the wall at most.
+fn throw_tumblers(wall_shape: &Shape) -> Vec<f32> {
     let mut dice = Dice(8);
-    let (mut met, mut left, mut worst) = (0, 0, 0f32);
+    let (mut met, mut left, mut all) = (0, 0, Vec::new());
     let barrel = Round::cylinder(0.06, 0.4, Pose::IDENTITY).expect("a barrel");
     let shapes = [
         cube(v(0.6, 0.02, 0.02)),
@@ -137,7 +156,7 @@ fn what_tumbles_goes_through_no_wall() {
         let fast = [100.0, 250.0, 370.0][i % 3];
         let speed = [3.0, 15.0, 60.0, 200.0][i % 4];
         let mut world = restless(Vec3::ZERO);
-        let wall = put(&mut world, &NewBody::default(), cube(v(0.005, 5.0, 5.0)));
+        let wall = put(&mut world, &NewBody::default(), wall_shape.clone());
         let body = NewBody {
             velocity: v(speed, dice.side(), dice.side()),
             spin: dice.way().normalize() * fast,
@@ -147,7 +166,7 @@ fn what_tumbles_goes_through_no_wall() {
             ))
         };
         let id = put(&mut world, &body, shape.clone());
-        let (mut touched, mut pokes) = (false, 0f32);
+        let (mut touched, mut pokes, mut worst) = (false, 0f32, 0f32);
         for _ in 0..(2.0 / speed * 60.0) as usize + 20 {
             steps(&mut world, 1);
             let body = world.body(id).expect("it is there");
@@ -159,10 +178,13 @@ fn what_tumbles_goes_through_no_wall() {
         }
         met += usize::from(touched);
         left += usize::from(pokes > 0.02);
+        all.push(worst);
     }
+    let worst = all.iter().copied().fold(0.0, f32::max);
     println!("{met} met it, ends were {worst} behind it, {left} of them at the end");
     assert!(met > 290, "{met} of 300 met it");
-    assert!(left < 10, "{left} still stick in it");
+    assert_eq!(left, 0, "they still stick in it");
+    all
 }
 
 /// How far along x it reaches.
@@ -235,6 +257,59 @@ fn what_falls_spinning_on_the_floor_gains_nothing() {
     println!("gained at most {worst} of what it had");
     // Pushing out an end that got into the floor takes a little.
     assert!(worst < 0.03, "{worst}");
+}
+
+/// In a corner two things push at once, and one or two boxes that lie loose are pushed themselves. In a heap
+/// pushes are kept from one substep to the next although arms are not what they were, and that must not
+/// happen where something falls that spins fast and is nearly alone.
+#[test]
+fn what_falls_spinning_into_a_corner_or_on_something_loose_gains_little() {
+    let mut dice = Dice(5);
+    let shapes = [
+        cube(v(0.6, 0.02, 0.02)),
+        cube(v(0.3, 0.3, 0.02)),
+        capsule(0.3, 0.05),
+    ];
+    let mut worst = [[0f32; 4]; 3];
+    for i in 0..720 {
+        let (loose, fast) = (i % 3, i / 3 % 4);
+        let mut world = restless(v(0.0, -9.81, 0.0));
+        floor(&mut world);
+        let mut ids = Vec::new();
+        if loose > 0 {
+            for x in [0.0, 0.36].into_iter().take(loose) {
+                let below = dynamic(at(x, 0.15, 0.0));
+                ids.push(put(
+                    &mut world,
+                    &below,
+                    cube(v(0.35 / loose as f32, 0.15, 0.5)),
+                ));
+            }
+        } else {
+            let wall = NewBody {
+                pose: at(-1.0, 1.0, 0.0),
+                ..NewBody::default()
+            };
+            put(&mut world, &wall, cube(v(0.5, 2.0, 5.0)));
+        }
+        let body = NewBody {
+            velocity: v(if loose == 0 { -3.0 } else { 0.0 }, -5.0, 0.0),
+            spin: dice.way().normalize() * [24.0, 45.0, 100.0, 370.0][fast],
+            ..dynamic(Pose::new(v(0.2, 1.1, 0.0), dice.turn()))
+        };
+        ids.push(put(&mut world, &body, shapes[i / 12 % 3].clone()));
+        let energy = |world: &World| ids.iter().map(|&id| energy(world, id, 9.81)).sum::<f32>();
+        let begun = energy(&world);
+        let mut least = begun;
+        for _ in 0..180 {
+            steps(&mut world, 1);
+            let now = energy(&world);
+            worst[loose][fast] = worst[loose][fast].max((now - least) / begun);
+            least = least.min(now);
+        }
+    }
+    println!("gained at most {worst:?} of what it had");
+    assert!(worst.as_flattened().iter().all(|&w| w < 0.05), "{worst:?}");
 }
 
 /// A wheel on a hinge that makes eighty turns in a second.

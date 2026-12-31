@@ -7,7 +7,7 @@
 use foundation::vec::DVec3;
 
 use super::seams::LEAN;
-use crate::collide::opposite_face;
+use crate::collide::{BESIDE, opposite_face};
 use crate::distance::{Cloud, Cores, Place, cores};
 use crate::hull::{Hull, Plane};
 use crate::manifold::{AxisKind, Cache, Feature};
@@ -847,7 +847,8 @@ fn again<W: Wide>(
                 return Some(None);
             }
             let (least, flat) = on_front(t, hull, corner, work, out)?;
-            steady(Some(least)).then_some(Some(Touch {
+            let beside = gap < least - BESIDE;
+            (steady(Some(least)) && !beside).then_some(Some(Touch {
                 flat,
                 apart: gap,
                 ..Touch::new(t.plane.normal, Part::Front)

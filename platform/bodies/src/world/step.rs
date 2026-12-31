@@ -339,7 +339,7 @@ impl World {
             body.roam = room(body, colliders);
             scratch.bodies[body.awake as usize].left = body.roam < 0.0;
         }
-        for &index in scratch.sweep.rewound() {
+        for &index in scratch.sweep.moved() {
             let body = &mut self.bodies[index as usize];
             body.roam = room(body, colliders);
             scratch.bodies[body.awake as usize].left = body.roam < 0.0;

@@ -10,6 +10,7 @@ use threads::Pool;
 use super::build;
 use super::ray::{Ray, RayHit};
 use crate::NONE;
+use crate::eights::Boxes;
 use crate::math::{Aabb, Vec3};
 use crate::shape::ShapeError;
 use crate::simd::{Wide, Wide3, on_widest};
@@ -41,12 +42,7 @@ pub struct Mesh {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub(super) struct Node {
-    /// The corner of its box, and how much one step of a byte is along each axis.
-    pub low: [f32; 3],
-    pub step: [f32; 3],
-    /// The boxes in it as `min.x`, `min.y`, `min.z`, `max.x`, `max.y`, `max.z` of all eight, rounded
-    /// outwards.
-    pub boxes: [[u8; 8]; 6],
+    pub boxes: Boxes,
     /// The first of its nodes and the first of its triangles. Both lie one after the other in the
     /// order of the places that have them.
     pub node: u32,
@@ -56,16 +52,6 @@ pub(super) struct Node {
 }
 
 pub(super) const INNER: u8 = u8::MAX;
-
-impl Node {
-    /// The box at a place, as large as it is stored.
-    #[inline(always)]
-    pub fn side<W: Wide>(&self, side: usize) -> W {
-        let axis = side % 3;
-        let bytes = W::from_array(self.boxes[side].map(f32::from));
-        W::all(self.low[axis]).add(W::all(self.step[axis]).mul(bytes))
-    }
-}
 
 impl Mesh {
     /// Corners go against the clock seen from the front, which is the side that holds things.
@@ -226,12 +212,12 @@ fn near_wide<W: Wide>(mesh: &Mesh, area: &Aabb, out: &mut Vec<u32>) {
     while count > 0 {
         count -= 1;
         let node = &mesh.nodes[waiting[count] as usize];
-        let hit = (node.side::<W>(0).at_most(max.x))
-            .and(node.side::<W>(1).at_most(max.y))
-            .and(node.side::<W>(2).at_most(max.z))
-            .and(min.x.at_most(node.side(3)))
-            .and(min.y.at_most(node.side(4)))
-            .and(min.z.at_most(node.side(5)))
+        let hit = (node.boxes.side::<W>(0).at_most(max.x))
+            .and(node.boxes.side::<W>(1).at_most(max.y))
+            .and(node.boxes.side::<W>(2).at_most(max.z))
+            .and(min.x.at_most(node.boxes.side(3)))
+            .and(min.y.at_most(node.boxes.side(4)))
+            .and(min.z.at_most(node.boxes.side(5)))
             .bits();
         let first = count;
         places(node, hit, |_, inner, at, triangles| {
@@ -324,8 +310,8 @@ fn along_wide<W: Wide>(mesh: &Mesh, from: Vec3, way: Vec3, most: f32) -> Option<
         let (mut enter, mut leave) = (W::zero(), W::all(most));
         for axis in 0..3 {
             let (from, per) = (W::all(start[axis]), W::all(per[axis]));
-            let a = node.side::<W>(axis).sub(from).mul(per);
-            let b = node.side::<W>(axis + 3).sub(from).mul(per);
+            let a = node.boxes.side::<W>(axis).sub(from).mul(per);
+            let b = node.boxes.side::<W>(axis + 3).sub(from).mul(per);
             enter = enter.max(a.min(b));
             leave = leave.min(a.max(b));
         }

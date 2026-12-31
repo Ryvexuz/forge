@@ -15,7 +15,7 @@
 #[allow(unused_imports)] // Named in a comment.
 use super::plain::Plain;
 use super::sym::SMALLEST;
-use super::{Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
+use super::{ALIKE, Bodies, LEAST_WEIGHT, STOPPED_FROM, STOPPED_GAP, Weight, fetch};
 use std::ops::Range;
 
 use crate::NONE;
@@ -574,6 +574,13 @@ struct Both<W> {
 }
 
 impl<W: Wide> Both<W> {
+    /// How far what the points of a contact want may differ for them to share a push, see [`ALIKE`].
+    #[inline(always)]
+    fn alike(&self) -> W {
+        let fixed = self.a.mass.min(self.b.mass).at_most(W::zero());
+        fixed.pick(W::all(f32::MAX), W::all(ALIKE))
+    }
+
     /// # Safety
     /// Nobody changes the bodies of `head` meanwhile.
     #[inline(always)]
@@ -749,11 +756,11 @@ fn sum_levers<W: Wide, const N: usize>(spots: &[Spot], more: &[W; N]) -> Wide3<W
     }
 }
 
-/// Common signed increment across all active spots: positive if every active spot wants to grow,
-/// negative if every active spot wants to shrink, zero otherwise; clamped so no active spot goes
-/// below zero.
+/// Common signed increment across all active spots, if what they want differs by less than the part
+/// `alike` of it: positive if every active spot wants to grow, negative if every active spot wants to
+/// shrink, zero otherwise; clamped so no active spot goes below zero.
 #[inline(always)]
-fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N]) -> W {
+fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N], alike: W) -> W {
     let zero = W::zero();
     let big = W::all(f32::MAX);
     let neg_big = W::all(-f32::MAX);
@@ -764,8 +771,9 @@ fn common_step<W: Wide, const N: usize>(c: &[W; N], cur: &[W; N], active: &[W; N
         min_cur = min_cur.min(active[j].pick(cur[j], big));
     }
     let any = c_min.less(big);
-    let step = c_min.max(zero).add(c_max.min(zero)).max(min_cur.neg());
-    any.and(step)
+    let step = c_min.max(zero).add(c_max.min(zero));
+    let alike = c_max.sub(c_min).less(step.abs().mul(alike));
+    any.and(alike).and(step.max(min_cur.neg()))
 }
 
 /// Pushes at the first `N` points: first extracts the exact shared symmetric push across all active
@@ -781,6 +789,7 @@ fn push_points<W: Wide, const N: usize>(
     tilt: Wide3<W>,
     spots: &mut [Spot],
     limits: &[[W; POINTS]; 2],
+    alike: W,
 ) -> (Wide3<W>, [W; N]) {
     let zero = W::zero();
     let mut speeds = [zero; N];
@@ -813,7 +822,7 @@ fn push_points<W: Wide, const N: usize>(
             .sub(olds[j]);
         c_each[j] = d.div(denom);
     }
-    let common = common_step(&c_each, &olds, &active);
+    let common = common_step(&c_each, &olds, &active, alike);
 
     let (mut news, mut delta, mut more) = ([zero; N], [zero; N], [zero; N]);
     for j in 0..N {
@@ -1000,6 +1009,7 @@ unsafe fn push_wide<W: Wide>(
             let fixed = both.a.mass.min(both.b.mass).at_most(zero);
             let [rate, mass, lets_go]: [W; 3] =
                 std::array::from_fn(|i| fixed.pick(soft[0][i], soft[1][i]));
+            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1018,10 +1028,10 @@ unsafe fn push_wide<W: Wide>(
                     limits[1][i] = heavy.mul(part);
                 }
                 let given = match spots.len() {
-                    4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits).0,
-                    3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits).0,
-                    2 => push_points::<W, 2>(&touch.pairs, tilt, spots, &limits).0,
-                    _ => push_points::<W, 1>(&touch.pairs, tilt, spots, &limits).0,
+                    4 => push_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike).0,
+                    3 => push_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike).0,
+                    2 => push_points::<W, 2>(&touch.pairs, tilt, spots, &limits, alike).0,
+                    _ => push_points::<W, 1>(&touch.pairs, tilt, spots, &limits, alike).0,
                 };
                 frame.give_points(&mut both, given);
             }
@@ -1038,8 +1048,9 @@ fn hold_points<W: Wide, const N: usize>(
     tilt: Wide3<W>,
     spots: &mut [Spot],
     limits: &[[W; POINTS]; 2],
+    alike: W,
 ) -> (Wide3<W>, W, W) {
-    let (given, news) = push_points::<W, N>(pairs, tilt, spots, limits);
+    let (given, news) = push_points::<W, N>(pairs, tilt, spots, limits, alike);
     let (mut pushed, mut levers) = (W::zero(), W::zero());
     for (spot, new) in spots.iter_mut().zip(news) {
         spot.total.set(spot.total.get::<W>().add(new));
@@ -1088,6 +1099,7 @@ unsafe fn hold_wide<W: Wide>(
             }
             let head = work.heads.get(i);
             let rubs: W = head.friction.get();
+            let alike = both.alike();
             let mut next = head.first[1] as usize;
             for t in 0..head.touches as usize {
                 let (touch, spots) = touch(work, head, t, &mut next);
@@ -1114,10 +1126,10 @@ unsafe fn hold_wide<W: Wide>(
                 let mut apart = frame.apart(&both);
                 let tilt = frame.tilt(&apart);
                 let (mut given, pushed, levers) = match spots.len() {
-                    4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits),
-                    3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits),
-                    2 => hold_points::<W, 2>(&touch.pairs, tilt, spots, &limits),
-                    _ => hold_points::<W, 1>(&touch.pairs, tilt, spots, &limits),
+                    4 => hold_points::<W, 4>(&touch.pairs, tilt, spots, &limits, alike),
+                    3 => hold_points::<W, 3>(&touch.pairs, tilt, spots, &limits, alike),
+                    2 => hold_points::<W, 2>(&touch.pairs, tilt, spots, &limits, alike),
+                    _ => hold_points::<W, 1>(&touch.pairs, tilt, spots, &limits, alike),
                 };
 
                 if head.rolls {
@@ -1262,7 +1274,7 @@ fn bounce_points<W: Wide, const N: usize>(
         let target = flies_mask[j].pick(unc.min(stops.add(most)), unc);
         c_each[j] = target.div(denom);
     }
-    let common = common_step(&c_each, &olds, &active);
+    let common = common_step(&c_each, &olds, &active, W::all(f32::MAX));
 
     let (mut gave, mut delta) = ([zero; N], [zero; N]);
     for j in 0..N {

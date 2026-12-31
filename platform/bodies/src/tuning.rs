@@ -24,6 +24,11 @@ pub const MOST_JOINTED_TURN: f32 = 0.25 * std::f32::consts::PI;
 /// What turns by more than this in a substep is not pushed as if it still lay as it did when the step
 /// began: that would give long things energy from nowhere.
 pub const FAR_TURN: f32 = 0.05;
+/// The same for what pushes a thing in a heap. There pushes have to add up from one substep to the next, or
+/// whatever is below gets squeezed. Sticks that spin faster would gain energy even there.
+pub const FAR_TURN_IN_HEAP: f32 = 0.15;
+/// What touches so many things is held by them, and what falls on it falls on a heap.
+pub const HEAP: usize = 3;
 /// What rolls by more than this in a step has the arms of its contacts worked out anew in each
 /// substep. How fast its ends come down depends on where its axle points times how fast it rolls, and
 /// what steers by where that pointed half a turn ago steers the wrong way: thin barrels began to

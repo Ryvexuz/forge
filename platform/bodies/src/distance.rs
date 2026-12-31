@@ -11,6 +11,7 @@ use foundation::mat::DMat3;
 use foundation::quat::DQuat;
 use foundation::vec::DVec3;
 
+use crate::cast::ray_hull;
 use crate::hull::Hull;
 use crate::manifold::Cache;
 use crate::math::{Pose, Quat, Vec3};
@@ -140,6 +141,28 @@ impl<'a> Cloud<'a> {
         }
     }
 
+    /// Where a line comes into it from outside, and out of which face. Nothing with less than three
+    /// corners has one.
+    pub(crate) fn enters(&self, from: DVec3, way: DVec3) -> Option<(f64, DVec3)> {
+        match &self.points {
+            Points::Hull(hull) => ray_hull(hull, from, way),
+            Points::Few([a, b, c], 3) => {
+                let [a, b, c] = [a, b, c].map(|&p| DVec3::from(p));
+                let up = (b - a).cross(c - a);
+                let up = up * (1.0 / up.length());
+                let speed = way.dot(up);
+                if speed >= 0.0 {
+                    return None;
+                }
+                let part = (a - from).dot(up) / speed;
+                let p = from + way * part;
+                let inside = |a: DVec3, b: DVec3| (b - a).cross(p - a).dot(up) >= 0.0;
+                (inside(a, b) && inside(b, c) && inside(c, a)).then_some((part, up))
+            }
+            Points::Few(..) => None,
+        }
+    }
+
     /// Which of its points is farthest along `way`, the first of them if several are.
     #[inline(always)]
     pub(crate) fn farthest<W: Wide>(&self, way: DVec3) -> u8 {
@@ -250,6 +273,15 @@ struct Corner {
     ib: u8,
 }
 
+impl Corner {
+    /// No closure in the kernel: the compiler would not put one into the function for wide registers.
+    #[inline(always)]
+    fn of((a, b, b_in_a): (&Cloud, &Cloud, &Place), ia: u8, ib: u8) -> Self {
+        let w = b_in_a.point(b.point(ib)) - a.point(ia);
+        Self { w, ia, ib }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Simplex {
     corners: [Corner; 4],
@@ -266,13 +298,9 @@ pub(crate) fn cores_wide<W: Wide>(
     cache: &mut Cache,
     most: f64,
 ) -> Cores {
-    let corner = |ia: u8, ib: u8| {
-        let (pa, pb) = (a.point(ia), b_in_a.point(b.point(ib)));
-        let w = pb - pa;
-        Corner { w, ia, ib }
-    };
+    let shapes = (a, b, b_in_a);
     let mut now = Simplex {
-        corners: [corner(0, 0); 4],
+        corners: [Corner::of(shapes, 0, 0); 4],
         count: 1,
     };
     if let Cache::Simplex {
@@ -288,7 +316,7 @@ pub(crate) fn cores_wide<W: Wide>(
         let there = |i: u8, of: &Cloud| usize::from(i) < of.count();
         if (0..count).all(|i| there(ia[i], a) && there(ib[i], b)) {
             for i in 0..count {
-                now.corners[i] = corner(ia[i], ib[i]);
+                now.corners[i] = Corner::of(shapes, ia[i], ib[i]);
             }
             now.count = count;
         }
@@ -324,7 +352,8 @@ pub(crate) fn cores_wide<W: Wide>(
         if rounds > MOST_ROUNDS {
             break;
         }
-        let next = corner(a.farthest::<W>(v), b.farthest::<W>(b_in_a.way_in(-v)));
+        let ends = (a.farthest::<W>(v), b.farthest::<W>(b_in_a.way_in(-v)));
+        let next = Corner::of(shapes, ends.0, ends.1);
         // Nothing of the two is closer than this, along `v`.
         let bound = next.w.dot(v);
         if square - bound <= 1e-10 * square {
