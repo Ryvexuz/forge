@@ -228,9 +228,12 @@ them, and what players could walk through after one blast may need a second one.
   So they first share what all want (`common_step` in `solver/wide.rs`). Between loose bodies only those do
   that met faster than `HARD_LANDING`; asking all would cost a calm pyramid a sixth of its time. Contacts
   with fixed things always do.
-- **Blows on what has joints.** A body with joints that contacts push hard in a substep is `HIT`, and
-  its joints are gone through three times more. That is also so for a limb at rest that carries more than eight
-  times its weight. Without it a thin arm under a heavy trunk creeps away.
+- **Blows on what has joints.** Where contacts push a body with joints hard in a substep, its joints and
+  those at most three joints away are gone through three times more (`solver/struck.rs`). That is also so for a
+  limb at rest that carries more than eight times its weight. Without it a thin arm under a heavy trunk
+  creeps away. These joints are copied into eights of their own, colour by colour, so that nobody else
+  pays: all joints that share an eight or a colour with one that was hit once went along, which was a
+  third of the time of a heap of ragdolls.
 
 ## Things that turn fast
 
