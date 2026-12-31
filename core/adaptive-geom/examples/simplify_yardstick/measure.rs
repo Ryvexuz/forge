@@ -280,8 +280,18 @@ pub struct Off {
     pub slid: f32,
 }
 
-/// From places on one surface to the other. `length` is how long one unit of the pictures is for each material.
-pub fn off(from: &[Place], to: &Tree, length: &[f32]) -> Off {
+/// The corners of all triangles, each once. Something small can lie between all places, but not between these.
+pub fn tips(vertices: &[Vertex], indices: &[u32]) -> Vec<V3> {
+    let mut used = vec![false; vertices.len()];
+    for i in indices {
+        used[*i as usize] = true;
+    }
+    let all = vertices.iter().zip(used);
+    all.filter(|(_, used)| *used).map(|(v, _)| v.at).collect()
+}
+
+/// From places on one surface to the other, and from its corners for the greatest distance. `length` is how long one unit of the pictures is for each material.
+pub fn off(from: &[Place], tips: &[V3], to: &Tree, length: &[f32]) -> Off {
     const TOO_FAR: f32 = 0.1;
     let parts = threads::each(from.len().div_ceil(2000), |i| {
         let mut sum = [0.0_f64; 4];
@@ -314,10 +324,18 @@ pub fn off(from: &[Place], to: &Tree, length: &[f32]) -> Off {
         }
         sum
     });
+    let tips = threads::each(tips.len().div_ceil(2000), |i| {
+        let far = |p: &V3| {
+            to.nearest(*p, f32::MAX, |_| true)
+                .map_or(f32::MAX, |hit| hit.squared)
+        };
+        let all = tips[i * 2000..].iter().take(2000).map(far);
+        f64::from(all.fold(0.0, f32::max).sqrt())
+    });
     let count = from.len().max(1) as f64;
     let total = |k: usize| parts.iter().map(|p| p[k]).sum::<f64>() / count;
     Off {
-        most: parts.iter().map(|p| p[0]).fold(0.0, f64::max) as f32 * 1e3,
+        most: parts.iter().map(|p| p[0]).chain(tips).fold(0.0, f64::max) as f32 * 1e3,
         mean: total(1) as f32 * 1e3,
         turned: total(2) as f32,
         slid: total(3) as f32 * 1e3,

@@ -1,7 +1,8 @@
 //! How good simpler versions of models are, seen from outside: what they are off from the model at the same number of
 //! triangles, what somebody sees of that where they would be shown, how long making them takes and how much memory.
 //!
-//! `simplify_yardstick quality [case…] [out=FOLDER]`: with a folder it writes pictures side by side.
+//! `simplify_yardstick quality [case…] [method=N] [out=FOLDER]`: with a folder it writes pictures side by side. With a
+//! method only that one next to what the renderer has today.
 //! `simplify_yardstick time [case…]`: what the renderer asks for when it loads the model. `FORGE_THREADS=1` for one thread.
 //! `simplify_yardstick memory [case…]`: the most that is held on top of the model, each in a program of its own.
 //!
@@ -15,7 +16,7 @@ mod methods;
 mod models;
 mod picture;
 
-use measure::{Off, Tree, off, places};
+use measure::{Off, Tree, off, places, tips};
 use methods::{Maker, Method, Version, lengths};
 use models::{ALL, Shape, Vertex, load};
 use picture::{Picture, Seen, VIEWS, compare, draw};
@@ -53,13 +54,13 @@ fn main() -> Result<(), Box<dyn Error>> {
                 "Lengths in 1/1000 of the radius. from: from places on the model to the version, to: the other way.\n"
             );
             for case in &cases {
-                quality(&load(case)?, out.as_deref())?;
+                quality(&load(case)?, only, out.as_deref())?;
             }
         }
         "time" => {
             println!("| case | triangles | what | best ms | middle ms |\n|---|--:|---|--:|--:|");
             for case in &cases {
-                time(&load(case)?);
+                time(&load(case)?, only);
             }
         }
         "memory" => {
@@ -101,15 +102,21 @@ fn vertices<'a>(shape: &'a Shape, version: &'a Version) -> &'a [Vertex] {
     version.vertices.as_deref().unwrap_or(&shape.vertices)
 }
 
-fn quality(shape: &Shape, out: Option<&str>) -> Result<(), Box<dyn Error>> {
+fn quality(shape: &Shape, only: Option<usize>, out: Option<&str>) -> Result<(), Box<dyn Error>> {
     let count = shape.indices.len() / 3;
-    let methods: Vec<Method> = Method::ALL.into_iter().filter(|m| m.suits(shape)).collect();
+    let mut methods: Vec<Method> = Method::ALL.into_iter().filter(|m| m.suits(shape)).collect();
+    // The first is what the renderer has today, which says how large the pictures are.
+    if let Some(only) = only {
+        let first = methods[0];
+        methods.retain(|m| *m == first || *m == Method::ALL[only]);
+    }
     let makers = threads::each(methods.len(), |i| Maker::new(methods[i], shape));
     let made = threads::each(methods.len() * SHARES.len(), |i| {
         makers[i % methods.len()].version(count * SHARES[i / methods.len()] / 100)
     });
     let length = lengths(shape);
     let own = places(&shape.vertices, &shape.indices, PLACES);
+    let own_tips = tips(&shape.vertices, &shape.indices);
     let tree = Tree::new(&shape.vertices, &shape.indices);
     let bent = (!shape.pose.is_empty()).then(|| shape.posed(&shape.vertices));
     // What the renderer uses today says how large the pictures are.
@@ -140,17 +147,20 @@ fn quality(shape: &Shape, out: Option<&str>) -> Result<(), Box<dyn Error>> {
         let share = i / methods.len();
         let vertices = vertices(shape, &version);
         let there = Tree::new(vertices, &version.indices);
-        let from = off(&own, &there, &length);
-        let to = off(&places(vertices, &version.indices, PLACES), &tree, &length);
+        let from = off(&own, &own_tips, &there, &length);
+        let made = places(vertices, &version.indices, PLACES);
+        let to = off(&made, &tips(vertices, &version.indices), &tree, &length);
         let posed = bent.as_ref().map(|bent| {
             let posed = shape.posed(vertices);
             let one = off(
                 &places(bent, &shape.indices, PLACES),
+                &[],
                 &Tree::new(&posed, &version.indices),
                 &length,
             );
             let two = off(
                 &places(&posed, &version.indices, PLACES),
+                &[],
                 &Tree::new(bent, &shape.indices),
                 &length,
             );
@@ -254,7 +264,12 @@ fn check() -> Result<(), Box<dyn Error>> {
     let shape = load("trunk")?;
     let length = lengths(&shape);
     let measured = |a: &[Vertex], i: &[u32], b: &[Vertex], j: &[u32]| {
-        off(&places(a, i, PLACES), &Tree::new(b, j), &length)
+        off(
+            &places(a, i, PLACES),
+            &tips(a, i),
+            &Tree::new(b, j),
+            &length,
+        )
     };
     let (own, all) = (&shape.vertices, &shape.indices);
     let same = measured(own, all, own, all);
@@ -321,15 +336,28 @@ fn often<T>(what: impl Fn() -> T) -> (f64, f64) {
     (all[0], all[all.len() / 2])
 }
 
-fn time(shape: &Shape) {
+fn time(shape: &Shape, only: Option<usize>) {
     let count = shape.indices.len() / 3;
-    for method in Method::ALL.into_iter().filter(|m| m.suits(shape)) {
+    let wanted = |m: &Method| only.is_none_or(|only| Method::ALL[only] == *m);
+    for method in Method::ALL
+        .into_iter()
+        .filter(|m| m.suits(shape) && wanted(m))
+    {
         let (best, middle) = often(|| work(shape, method));
         println!(
             "| {} | {count} | {} | {best:.1} | {middle:.1} |",
             shape.name,
             method.name()
         );
+        if let Method::Ours | Method::OursMoved = method {
+            let moving = method == Method::OursMoved;
+            let (best, middle) = often(|| methods::ours_nine(shape, moving));
+            println!(
+                "| {} | {count} | {}, nine versions | {best:.1} | {middle:.1} |",
+                shape.name,
+                method.name()
+            );
+        }
     }
 }
 
@@ -347,10 +375,12 @@ fn work(shape: &Shape, method: Method) -> usize {
             Maker::Pieces(_, made) => made.iter().map(|p| p.all.len()).sum(),
             _ => 0,
         },
-        Method::Whole | Method::Moved => Maker::new(method, shape)
-            .version(shape.indices.len() / 30)
-            .indices
-            .len(),
+        Method::Whole | Method::Moved | Method::Ours | Method::OursMoved => {
+            Maker::new(method, shape)
+                .version(shape.indices.len() / 30)
+                .indices
+                .len()
+        }
     }
 }
 

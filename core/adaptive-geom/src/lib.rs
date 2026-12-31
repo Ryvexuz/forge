@@ -12,6 +12,7 @@ pub mod pieces;
 pub mod quant;
 pub mod scene;
 pub mod scenery;
+pub mod simpler;
 mod trig;
 pub mod voxel;
 

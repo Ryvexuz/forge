@@ -1,5 +1,6 @@
 //! Everything that makes a simpler version of a model, each called as a game would call it.
 use crate::models::{Shape, V3, Vertex};
+use adaptive_geom::simpler::{TINT, TURN, Until, Whole};
 use adaptive_geom::{Bound, Pieces, Surface};
 use meshopt::{
     SimplifyOptions, VertexDataAdapter, simplify_with_attributes_and_locks, simplify_with_update,
@@ -26,10 +27,21 @@ pub enum Method {
     Whole,
     /// The same, and it may move the vertices that are left.
     Moved,
+    /// Ours, asked for a number of triangles of the whole model. The vertices stay.
+    Ours,
+    /// Ours, and the vertices that are left may move.
+    OursMoved,
 }
 
 impl Method {
-    pub const ALL: [Self; 4] = [Self::Versions, Self::Pieces, Self::Whole, Self::Moved];
+    pub const ALL: [Self; 6] = [
+        Self::Versions,
+        Self::Pieces,
+        Self::Whole,
+        Self::Moved,
+        Self::Ours,
+        Self::OursMoved,
+    ];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -37,6 +49,8 @@ impl Method {
             Self::Pieces => "meshopt, pieces",
             Self::Whole => "meshopt, whole",
             Self::Moved => "meshopt, moved",
+            Self::Ours => "ours, whole",
+            Self::OursMoved => "ours, moved",
         }
     }
 
@@ -47,7 +61,7 @@ impl Method {
         match self {
             Self::Versions => triangles <= 200_000,
             Self::Pieces => triangles >= 30_000 && shape.pose.is_empty(),
-            Self::Whole | Self::Moved => true,
+            Self::Whole | Self::Moved | Self::Ours | Self::OursMoved => true,
         }
     }
 }
@@ -147,6 +161,7 @@ pub enum Maker<'a> {
     Versions(Vec<Part>),
     Pieces(Vec<Part>, Vec<Pieces>),
     Whole(&'a Shape, bool),
+    Ours(&'a Shape, bool),
 }
 
 impl<'a> Maker<'a> {
@@ -163,6 +178,8 @@ impl<'a> Maker<'a> {
             }
             Method::Whole => Self::Whole(shape, false),
             Method::Moved => Self::Whole(shape, true),
+            Method::Ours => Self::Ours(shape, false),
+            Method::OursMoved => Self::Ours(shape, true),
         }
     }
 
@@ -177,9 +194,12 @@ impl<'a> Maker<'a> {
                 Self::Pieces(parts, made) => {
                     with(parts, error, |i, error| standing(&made[i], error))
                 }
-                Self::Whole(..) => Vec::new(),
+                Self::Whole(..) | Self::Ours(..) => Vec::new(),
             }
         };
+        if let Self::Ours(shape, moving) = self {
+            return ours(shape, *moving, triangles);
+        }
         if let Self::Whole(shape, moved) = self {
             return whole(shape, *moved, triangles);
         }
@@ -334,16 +354,99 @@ pub fn lengths(shape: &Shape) -> Vec<f32> {
     areas.iter().map(length).collect()
 }
 
+/// How far the versions that the renderer makes may stray.
+const STRAYS: [f32; 9] = [
+    0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
+];
+
 /// The nine versions that the renderer makes, each from the model itself. How many indices they have in all.
 pub fn nine(parts: &[Part]) -> usize {
-    let strays = [
-        0.0005, 0.001, 0.002, 0.004, 0.008, 0.016, 0.032, 0.064, 0.128,
-    ];
     let of = |error: f32| {
         let own = parts
             .iter()
             .map(|p| p.surface(&p.indices).coarser(error).len());
         own.sum::<usize>()
     };
-    strays.map(of).iter().sum()
+    STRAYS.map(of).iter().sum()
+}
+
+/// Ours, with a number of triangles.
+fn ours(shape: &Shape, moving: bool, triangles: usize) -> Version {
+    let error = f32::MAX;
+    let made = ours_all(shape, moving, &[Until { triangles, error }]);
+    made.into_iter().next().expect("one version")
+}
+
+/// The nine versions that the renderer makes, but in one go. How many indices they have in all.
+pub fn ours_nine(shape: &Shape, moving: bool) -> usize {
+    let until = STRAYS.map(|error| Until {
+        triangles: 0,
+        error,
+    });
+    let made = ours_all(shape, moving, &until);
+    made.iter().map(|v| v.indices.len()).sum()
+}
+
+/// Ours, with all that the vertices have.
+fn ours_all(shape: &Shape, moving: bool, until: &[Until]) -> Vec<Version> {
+    let bends = !shape.pose.is_empty();
+    let length = lengths(shape);
+    let positions: Vec<V3> = shape.vertices.iter().map(|v| v.at).collect();
+    let lit = |v: &Vertex| {
+        let [x, y, z] = v.normal.map(|c| c * TURN);
+        let [r, g, b] = v.color.map(|c| c * TINT);
+        [x, y, z, r, g, b]
+    };
+    let far = if bends { 6 } else { 2 };
+    let slid = |v: &Vertex| {
+        let [a, b] = v.uv.map(|c| c * length[v.part as usize]);
+        let [c, d, e, f] = moves(v);
+        [a, b, c, d, e, f].into_iter().take(far)
+    };
+    let made = Whole {
+        indices: &shape.indices,
+        positions: &positions,
+        lit: &shape.vertices.iter().flat_map(lit).collect::<Vec<_>>(),
+        light: 6,
+        slid: &shape.vertices.iter().flat_map(slid).collect::<Vec<_>>(),
+        far,
+        parts: &shape.vertices.iter().map(|v| v.part).collect::<Vec<_>>(),
+        held: &[],
+        moving,
+    }
+    .simpler(until)
+    .expect("a model that fits");
+    let made = made.into_iter().map(|made| {
+        if !moving {
+            return Version {
+                indices: made.indices,
+                vertices: None,
+                says: made.strays,
+            };
+        }
+        let mut all = shape.vertices.clone();
+        let new = &made.moved;
+        let more = new.lit.chunks(6).zip(new.slid.chunks(far));
+        for ((was, at), (lit, slid)) in new.was.iter().zip(&new.positions).zip(more) {
+            let from = shape.vertices[*was as usize];
+            let long = length[from.part as usize];
+            all.push(Vertex {
+                at: *at,
+                normal: crate::models::unit([lit[0], lit[1], lit[2]]),
+                uv: if long > 0.0 {
+                    [slid[0] / long, slid[1] / long]
+                } else {
+                    from.uv
+                },
+                color: [lit[3], lit[4], lit[5]].map(|c| c / TINT),
+                ..from
+            });
+        }
+        Version {
+            indices: made.indices,
+            vertices: Some(all),
+            says: made.strays,
+        }
+    });
+    made.collect()
 }
