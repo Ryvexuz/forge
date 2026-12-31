@@ -54,9 +54,10 @@ Each scene, the better of Intel's two / ours:
 
 Ours is better for text (`page`), people and hard metal (`helmet`), and in the mean at a single sample.
 
-At 1920x1080 on a Ryzen 7 7445HS with six threads, best and middle of runs in turns: ours 0.79 and 0.80 s with
-1.6 GB of memory, Intel's 0.97 to 1.02 and 0.98 to 1.03 s with 1.7 GB. With its details put back, as film jobs use
-it, Intel's takes 2.3 s, and the a-trous filter 1.3 s. On an RTX 4050 ours takes 0.35 s.
+At 1920x1080 on a Ryzen 7 7445HS with six threads, runs in turns: ours 0.79 to 0.82 s at best and 0.80 to 0.84 s in
+the middle, with 1.6 GB of memory; Intel's 0.99 and 0.99 to 1.01 s, with 1.7 GB. While other programs kept the
+processor busy it was the other way round, 1.15 to 1.27 against 1.03 to 1.08 s at best. With its details put back,
+as film jobs use it, Intel's takes 2.2 s, and the a-trous filter 1.3 to 1.5 s. On an RTX 4050 ours takes 0.35 s.
 
 ## The net
 
