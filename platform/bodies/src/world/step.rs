@@ -104,14 +104,16 @@ impl Times {
     }
 }
 
-struct Clock(Instant);
+struct Clock(Option<Instant>);
 
 impl Clock {
     fn lap(&mut self) -> f32 {
-        let now = Instant::now();
-        let ms = (now - self.0).as_secs_f32() * 1000.0;
-        self.0 = now;
-        ms
+        self.0.as_mut().map_or(0.0, |last| {
+            let now = Instant::now();
+            let ms = (now - *last).as_secs_f32() * 1000.0;
+            *last = now;
+            ms
+        })
     }
 }
 
@@ -123,7 +125,7 @@ fn solver_follows(team: &Team) -> bool {
 }
 
 impl World {
-    /// The same for the parts of `solve`.
+    /// The same for the parts of `solve`, and also only with [`Config::times`](super::Config::times).
     pub fn solver_times(&self) -> &solver::Times {
         self.scratch.solver.times()
     }
@@ -139,7 +141,7 @@ impl World {
         Ok(())
     }
 
-    /// How long the last step took, part by part.
+    /// How long the last step took, part by part, if [`Config::times`](super::Config::times) says so.
     pub fn times(&self) -> &Times {
         &self.times
     }
@@ -148,7 +150,7 @@ impl World {
         let step = self.told(dt);
         self.dt = dt;
         let mut scratch = std::mem::take(&mut self.scratch);
-        let mut clock = Clock(Instant::now());
+        let mut clock = Clock(self.config.times.then(Instant::now));
         self.events.clear();
         self.events.append(&mut self.waiting);
 
@@ -167,6 +169,7 @@ impl World {
         let briefs = scratch.contacts.iter().copied().zip(briefs);
         scratch.solver.tell(self.contacts.len(), briefs);
         let gaps_are_old = solver_follows(team);
+        scratch.solver.timed = self.config.times;
         solver::solve(Solving {
             step: &step,
             team,
