@@ -162,6 +162,22 @@ def main():
         [*cargo, "--no-run", "--message-format=json"], encoding="utf-8"
     )
     executables = artifacts(metadata, messages.splitlines(), required)
+    if "--inventory-only" in sys.argv[1:]:
+        # Sharded CI: record each required native suite's binary and hash here; the
+        # aggregate job checks the shard results against this report.
+        report = {"suites": []}
+        for exe, suite in sorted(executables.items(), key=lambda kv: kv[1]):
+            report["suites"].append({
+                "package": suite[0],
+                "target": suite[1],
+                "minimum": required[suite],
+                "binary_id": f"{suite[0]}::{suite[1]}",
+                "sha256": fingerprints([exe])[exe],
+            })
+            print(f"native suite {'::'.join(suite)}: minimum={required[suite]}, executable={exe}")
+        if "--report" in sys.argv:
+            Path(sys.argv[sys.argv.index("--report") + 1]).write_text(json.dumps(report, indent=1))
+        return 0
     before = fingerprints(executables)
     lines = []
     # Run every test program, so one failure does not hide the ones after it.
