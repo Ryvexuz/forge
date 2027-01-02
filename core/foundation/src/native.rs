@@ -1192,3 +1192,88 @@ where
 
     std::env::temp_dir().join("forge-scratch")
 }
+
+/// Pinned FFmpeg major.minor release (`9.1` / `n9.1`).
+pub const FFMPEG_PINNED_MAJOR_MINOR: &str = "9.1";
+
+/// Why an `ffmpeg -version` / `ffprobe -version` output is not the pinned LGPL build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FfmpegVersionError {
+    /// The reported release is not the pinned 9.1 (`9.10` is another release).
+    UnpinnedVersion(String),
+    /// The build enables GPL or nonfree components.
+    GplOrNonfree,
+}
+
+impl std::fmt::Display for FfmpegVersionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnpinnedVersion(v) => write!(
+                f,
+                "ffmpeg version '{v}' does not match pinned {FFMPEG_PINNED_MAJOR_MINOR} / n{FFMPEG_PINNED_MAJOR_MINOR}"
+            ),
+            Self::GplOrNonfree => {
+                f.write_str("refusing ffmpeg binary built with --enable-gpl or --enable-nonfree")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FfmpegVersionError {}
+
+/// Validates raw `ffmpeg -version` or `ffprobe -version` stdout for the pinned 9.1 release and
+/// the zero-GPL/nonfree policy. `uilds report `9.1`, `9.1.x`, `n9.1` or `n9.1-<suffix>`;
+/// `9.10` and `9.11` are other releases and are rejected. Returns the version without a leading `n`.
+pub fn validate_ffmpeg_version_output(stdout: &str) -> Result<String, FfmpegVersionError> {
+    let first_line = stdout.lines().next().unwrap_or("").trim();
+    let raw_version = first_line.split_whitespace().nth(2).unwrap_or("unknown");
+    let normalized = raw_version.strip_prefix('n').unwrap_or(raw_version);
+    let pinned = normalized
+        .strip_prefix(FFMPEG_PINNED_MAJOR_MINOR)
+        .is_some_and(|rest| !rest.starts_with(|c: char| c.is_ascii_digit()));
+    if !pinned {
+        return Err(FfmpegVersionError::UnpinnedVersion(raw_version.to_string()));
+    }
+    if stdout.contains("--enable-gpl") || stdout.contains("--enable-nonfree") {
+        return Err(FfmpegVersionError::GplOrNonfree);
+    }
+    Ok(normalized.to_string())
+}
+
+#[cfg(test)]
+mod ffmpeg_version_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_9_1_builds_are_accepted_and_9_10_is_rejected() {
+        for ok in [
+            "ffprobe version 9.1 Copyright",
+            "ffmpeg version n9.1-15-gf808c539ae Copyright",
+            "ffmpeg version 9.1.1 Copyright",
+            "ffmpeg version n9.1 Copyright",
+        ] {
+            assert!(validate_ffmpeg_version_output(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "ffprobe version 9.10 Copyright",
+            "ffmpeg version n9.10-1 Copyright",
+            "ffmpeg version 9.11 Copyright",
+            "ffmpeg version 7.1.6-0ubuntu0.24.04.1 Copyright",
+            "ffmpeg version",
+        ] {
+            assert!(
+                matches!(
+                    validate_ffmpeg_version_output(bad),
+                    Err(FfmpegVersionError::UnpinnedVersion(_))
+                ),
+                "{bad}"
+            );
+        }
+        assert_eq!(
+            validate_ffmpeg_version_output(
+                "ffmpeg version n9.1-15 Copyright\nconfiguration: --enable-gpl"
+            ),
+            Err(FfmpegVersionError::GplOrNonfree)
+        );
+    }
+}
