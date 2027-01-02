@@ -7,6 +7,9 @@
 - OSM XML subset loader (`node`, `way`, `nd`, `tag`) with geodesic polyline length measurement
 - Slippy map tile coordinate conversions (`z/x/y`)
 - 2D spatial Quadtree index for bounding-box and nearest-neighbor queries
+- Owned planar overlay, buffer, validity and topology (`overlay`) as the
+  in-house successor to GEOS-backed GDAL geometry operations. GEOS remains
+  the comparison provider until retirement.
 
 ## Pure Rust import limits
 
