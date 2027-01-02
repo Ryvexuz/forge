@@ -76,10 +76,8 @@ pub fn decode_format(
             ));
         }
     };
-    if apply_exif {
-        if let Some(o) = orientation {
-            apply_orientation(&mut picture, o)?;
-        }
+    if apply_exif && let Some(o) = orientation {
+        apply_orientation(&mut picture, o)?;
     }
     Ok(picture)
 }

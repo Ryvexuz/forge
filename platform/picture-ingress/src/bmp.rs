@@ -160,7 +160,7 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Picture, Error> {
     }
 
     let mut data = Vec::with_capacity(w * h * color.channels());
-    for px in rgba.chunks_exact(4) {
+    for px in rgba.as_chunks::<4>().0 {
         if color == Color::Rgba {
             data.extend_from_slice(px);
         } else {
