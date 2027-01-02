@@ -1,0 +1,130 @@
+#usda 1.0
+(
+    defaultPrim = "Materials"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+
+def Scope "Materials"
+{
+    def Material "BrushedSteel"
+    {
+        token outputs:surface.connect = </Materials/BrushedSteel/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.76, 0.78, 0.81)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0.9
+            float inputs:opacity = 1
+            float inputs:roughness = 0.24
+            token outputs:surface
+        }
+    }
+    def Material "CastIron"
+    {
+        token outputs:surface.connect = </Materials/CastIron/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.22, 0.23, 0.25)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0.85
+            float inputs:opacity = 1
+            float inputs:roughness = 0.56
+            token outputs:surface
+        }
+    }
+    def Material "OiledOak"
+    {
+        token outputs:surface.connect = </Materials/OiledOak/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.52, 0.34, 0.19)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0
+            float inputs:opacity = 1
+            float inputs:roughness = 0.48
+            token outputs:surface
+        }
+    }
+    def Material "SlateStone"
+    {
+        token outputs:surface.connect = </Materials/SlateStone/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.28, 0.31, 0.35)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0
+            float inputs:opacity = 1
+            float inputs:roughness = 0.66
+            token outputs:surface
+        }
+    }
+    def Material "ConcreteFloor"
+    {
+        token outputs:surface.connect = </Materials/ConcreteFloor/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.56, 0.55, 0.52)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0
+            float inputs:opacity = 1
+            float inputs:roughness = 0.82
+            token outputs:surface
+        }
+    }
+    def Material "PaintedNavy"
+    {
+        token outputs:surface.connect = </Materials/PaintedNavy/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.14, 0.23, 0.38)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0.1
+            float inputs:opacity = 1
+            float inputs:roughness = 0.36
+            token outputs:surface
+        }
+    }
+    def Material "BrassAccent"
+    {
+        token outputs:surface.connect = </Materials/BrassAccent/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.82, 0.66, 0.28)
+            color3f inputs:emissiveColor = (0, 0, 0)
+            float inputs:metallic = 0.95
+            float inputs:opacity = 1
+            float inputs:roughness = 0.22
+            token outputs:surface
+        }
+    }
+    def Material "FrostedGlass"
+    {
+        token outputs:surface.connect = </Materials/FrostedGlass/PreviewSurface.outputs:surface>
+
+        def Shader "PreviewSurface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.86, 0.92, 0.96)
+            color3f inputs:emissiveColor = (0.02, 0.03, 0.04)
+            float inputs:metallic = 0
+            float inputs:opacity = 0.45
+            float inputs:roughness = 0.12
+            token outputs:surface
+        }
+    }
+}

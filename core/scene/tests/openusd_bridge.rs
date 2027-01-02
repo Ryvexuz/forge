@@ -142,6 +142,219 @@ fn kitchen_set_and_instanced_full_composition() {
     }
 }
 
+fn original_stage_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("original_stage")
+}
+
+#[test]
+fn original_atelier_stage_and_instanced_full_composition() {
+    let stage_dir = original_stage_dir();
+    let stage_path = stage_dir.join("atelier_stage.usda");
+    let instanced_path = stage_dir.join("atelier_stage_instanced.usda");
+    assert!(stage_path.is_file(), "missing {}", stage_path.display());
+    assert!(
+        instanced_path.is_file(),
+        "missing {}",
+        instanced_path.display()
+    );
+
+    let opts = UsdLoadOptions::default();
+
+    let t0 = Instant::now();
+    let snap = load_stage(&stage_path, &opts).expect("load atelier_stage.usda");
+    let stage_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    let snap_inst = load_stage(&instanced_path, &opts).expect("load atelier_stage_instanced.usda");
+    let inst_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let vis_meshes = snap.meshes.iter().filter(|m| m.visible).count();
+    let vis_meshes_inst = snap_inst.meshes.iter().filter(|m| m.visible).count();
+
+    println!(
+        "[atelier_stage.usda] time={stage_ms:.2}ms prims={} meshes={} (visible={vis_meshes}) verts={} faces={} tris={} mats={} comp_errors={}",
+        snap.prims.len(),
+        snap.meshes.len(),
+        snap.total_vertex_count(),
+        snap.total_face_count(),
+        snap.total_triangle_count(),
+        snap.materials.len(),
+        snap.composition_errors.len()
+    );
+    println!(
+        "[atelier_stage_instanced.usda] time={inst_ms:.2}ms prims={} meshes={} (visible={vis_meshes_inst}) verts={} faces={} tris={} mats={} comp_errors={}",
+        snap_inst.prims.len(),
+        snap_inst.meshes.len(),
+        snap_inst.total_vertex_count(),
+        snap_inst.total_face_count(),
+        snap_inst.total_triangle_count(),
+        snap_inst.materials.len(),
+        snap_inst.composition_errors.len()
+    );
+
+    // Exact deterministic counts from generate_original_stage.py:
+    assert_eq!(snap.composition_errors, Vec::<String>::new());
+    assert_eq!(snap.prims.len(), 5372);
+    assert_eq!(snap.meshes.len(), 2188);
+    assert!(snap.meshes.len() >= 1788);
+    assert_eq!(vis_meshes, 2188);
+    assert_eq!(snap.total_vertex_count(), 102_154);
+    assert_eq!(snap.total_face_count(), 46_402);
+    assert_eq!(snap.total_triangle_count(), 98_124);
+    assert_eq!(snap.materials.len(), 1248);
+
+    assert_eq!(snap_inst.composition_errors, Vec::<String>::new());
+    assert_eq!(snap_inst.prims.len(), 5372);
+    assert_eq!(snap_inst.meshes.len(), 2188);
+    assert_eq!(vis_meshes_inst, 2188);
+    assert_eq!(snap_inst.total_vertex_count(), 102_154);
+    assert_eq!(snap_inst.total_face_count(), 46_402);
+    assert_eq!(snap_inst.total_triangle_count(), 98_124);
+    assert_eq!(snap_inst.materials.len(), 1248);
+
+    // Verify prim paths and world transforms match between uninstanced and instanced stages.
+    let mut max_diff = 0.0_f64;
+    for (p, pi) in snap.prims.iter().zip(snap_inst.prims.iter()) {
+        assert_eq!(p.path, pi.path);
+        max_diff = max_diff.max(mat_max_abs_diff(
+            &p.world_transform_f64,
+            &pi.world_transform_f64,
+        ));
+    }
+    assert!(
+        max_diff <= 1e-12,
+        "instanced vs uninstanced transform drift {max_diff:e} > 1e-12"
+    );
+
+    // Verify material bindings match on every mesh across both stages.
+    for (m, mi) in snap.meshes.iter().zip(snap_inst.meshes.iter()) {
+        assert_eq!(m.path, mi.path);
+        assert_eq!(
+            m.material_path, mi.material_path,
+            "material binding mismatch at {}",
+            m.path
+        );
+        let bound = m
+            .material_path
+            .as_deref()
+            .unwrap_or_else(|| panic!("expected material binding on {}", m.path));
+        assert!(
+            bound.starts_with("/Atelier/Materials/") || bound.contains("/Looks/"),
+            "unexpected material path {bound} on {}",
+            m.path
+        );
+    }
+
+    // Verify sublayer overrides (variants, transforms, and inherited/variant material bindings).
+    for s in [&snap, &snap_inst] {
+        assert!(
+            s.mesh("/Atelier/Furnishings/Bay_01/Workbench_01/SteelOverlay")
+                .is_some(),
+            "overrides.usda must switch Workbench_01 to HeavyDuty variant"
+        );
+        assert!(
+            s.mesh("/Atelier/Furnishings/StorageAisles/StorageRack_04/CrateA0")
+                .is_some(),
+            "overrides.usda must switch StorageRack_04 to Loaded variant"
+        );
+        assert!(
+            s.mesh("/Atelier/Architecture/WallsNorth/Wall_01/GlassPane")
+                .is_some(),
+            "overrides.usda must switch Wall_01 to Windowed variant"
+        );
+        assert!(
+            s.mesh("/Atelier/Furnishings/PartsBench/PartsTray_15/HexNut0")
+                .is_some(),
+            "overrides.usda must switch PartsTray_15 to Fasteners variant"
+        );
+
+        let wb1 = s
+            .prim("/Atelier/Furnishings/Bay_01/Workbench_01")
+            .expect("Workbench_01");
+        assert!((wb1.world_transform_f64[0][3] - (-7.65)).abs() < 1e-9);
+        assert!((wb1.world_transform_f64[2][3] - (-4.15)).abs() < 1e-9);
+
+        let plinth1_pedestal = s
+            .mesh("/Atelier/Furnishings/ShowcaseGallery/DisplayPlinth_01/Pedestal")
+            .expect("DisplayPlinth_01/Pedestal");
+        assert_eq!(
+            plinth1_pedestal.material_path.as_deref(),
+            Some("/Atelier/Materials/OiledOak")
+        );
+        let plinth2_pedestal = s
+            .mesh("/Atelier/Furnishings/ShowcaseGallery/DisplayPlinth_02/Pedestal")
+            .expect("DisplayPlinth_02/Pedestal");
+        assert_eq!(
+            plinth2_pedestal.material_path.as_deref(),
+            Some("/Atelier/Furnishings/ShowcaseGallery/DisplayPlinth_02/Looks/SlateStone")
+        );
+
+        let tile1 = s
+            .mesh("/Atelier/Architecture/FloorGrid/Tile_01/Slab")
+            .expect("Tile_01/Slab");
+        assert_eq!(
+            tile1.material_path.as_deref(),
+            Some("/Atelier/Architecture/FloorGrid/Tile_01/Looks/SlateStone")
+        );
+        let tile2 = s
+            .mesh("/Atelier/Architecture/FloorGrid/Tile_02/Slab")
+            .expect("Tile_02/Slab");
+        assert_eq!(
+            tile2.material_path.as_deref(),
+            Some("/Atelier/Architecture/FloorGrid/Tile_02/Looks/ConcreteFloor")
+        );
+    }
+
+    // Also verify default non-proxy traversal on instanced stage stops at instance roots.
+    let snap_no_proxies = load_stage(
+        &instanced_path,
+        &UsdLoadOptions {
+            traverse_instance_proxies: false,
+            ..Default::default()
+        },
+    )
+    .expect("load instanced atelier without proxies");
+    assert_eq!(snap_no_proxies.prims.len(), 348);
+    assert_eq!(snap_no_proxies.meshes.len(), 0);
+}
+
+#[test]
+fn original_atelier_stage_missing_reference_reports_composition_error() {
+    let missing_ref_path = original_stage_dir().join("atelier_stage_missing_ref.usda");
+    assert!(
+        missing_ref_path.is_file(),
+        "missing {}",
+        missing_ref_path.display()
+    );
+
+    let snap = load_stage(&missing_ref_path, &UsdLoadOptions::default())
+        .expect("load atelier_stage_missing_ref.usda");
+
+    assert_eq!(snap.prims.len(), 5373);
+    assert_eq!(snap.meshes.len(), 2188);
+    assert_eq!(snap.total_vertex_count(), 102_154);
+    assert_eq!(snap.total_face_count(), 46_402);
+    assert_eq!(snap.total_triangle_count(), 98_124);
+    assert!(
+        snap.prim("/Atelier/MissingReferenceProbe").is_some(),
+        "missing reference probe prim should still compose as an empty Xform"
+    );
+    assert!(
+        !snap.composition_errors.is_empty(),
+        "deliberately missing reference must record at least one composition error"
+    );
+    assert!(
+        snap.composition_errors
+            .iter()
+            .any(|err| err.contains("deliberately_missing_asset.usda")),
+        "composition errors should mention missing asset, got: {:?}",
+        snap.composition_errors
+    );
+}
+
 fn dump_snapshot_json(snap: &UsdSceneSnapshot, load_ms: f64, out_path: &Path) {
     let mut s = String::with_capacity(512 * 1024);
     writeln!(s, "{{").unwrap();
