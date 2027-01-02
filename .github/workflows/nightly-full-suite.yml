@@ -164,6 +164,7 @@ jobs:
           @{ runs = $runs } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 "$env:RUNNER_TEMP\harness-results.json"
           if ($failed) { exit 1 }
       - name: Upload test archive, native SDKs and inventory
+        if: always()
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: forge-windows-tests
@@ -175,6 +176,7 @@ jobs:
           retention-days: 3
           compression-level: 0
       - name: Upload staged native SDKs and bridges
+        if: always()
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: forge-windows-native
@@ -236,6 +238,13 @@ jobs:
         run: |
           if (-not (Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" -ErrorAction SilentlyContinue)) { throw "native SDK artifact is empty" }
           Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" | Select-Object Name
+      - name: Restore Cargo registry and target for tests that build helper binaries
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: projects/forge -> ../../build
+          prefix-key: win-build-test
+          shared-key: win-full-suite
+          save-if: false
       - name: Install pinned cargo-nextest
         shell: pwsh
         run: |
@@ -254,6 +263,7 @@ jobs:
           $archive = Get-ChildItem -Recurse "$env:RUNNER_TEMP\forge-windows-tests" -Filter forge-tests.tar.zst | Select-Object -First 1
           if (-not $archive) { throw "test archive missing" }
           $extract = "$env:RUNNER_TEMP\extract"
+          New-Item -ItemType Directory -Force -Path $extract | Out-Null
           # Extract first so helper binaries and examples are in the build target
           # directory before any test looks for its compile-time CARGO_BIN_EXE path.
           cargo nextest list --archive-file $archive.FullName --extract-to $extract | Out-Null
