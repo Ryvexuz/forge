@@ -236,9 +236,17 @@ fn ring_winding(ring: &LinearRing, p: Coord) -> i32 {
 /// Errors from overlay construction and operations.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OverlayError {
-    NonFinite { index: usize },
+    NonFinite {
+        index: usize,
+    },
     TooFewVertices,
-    InvalidGeometry { reason: String },
+    InvalidGeometry {
+        reason: String,
+    },
+    /// The operation cannot be computed correctly for this input.
+    Unsupported {
+        reason: String,
+    },
     EmptyInput,
 }
 
@@ -248,6 +256,7 @@ impl fmt::Display for OverlayError {
             Self::NonFinite { index } => write!(f, "non-finite coordinate at index {index}"),
             Self::TooFewVertices => write!(f, "ring must have at least 3 distinct vertices"),
             Self::InvalidGeometry { reason } => write!(f, "invalid geometry: {reason}"),
+            Self::Unsupported { reason } => write!(f, "unsupported: {reason}"),
             Self::EmptyInput => write!(f, "overlay input is empty"),
         }
     }
@@ -363,35 +372,26 @@ pub fn bbox(geom: &MultiPolygon) -> Option<(Coord, Coord)> {
     any.then_some((min, max))
 }
 
+/// True when a ring crosses, touches or retraces itself.
 pub fn ring_self_intersects(ring: &LinearRing) -> bool {
-    let pts = ring.closed_coords();
-    let n = pts.len().saturating_sub(1);
-    if n < 4 {
+    let mut pts = ring.open_coords();
+    pts.dedup_by(|a, b| predicates::points_equal(*a, *b));
+    let n = pts.len();
+    if n < 3 {
         return false;
     }
     for i in 0..n {
         let a0 = pts[i];
-        let a1 = pts[i + 1];
+        let a1 = pts[(i + 1) % n];
         for j in (i + 1)..n {
-            if j == i || j == i + 1 || (i == 0 && j == n - 1) {
-                continue;
-            }
-            if (j + 1) % n == i {
-                continue;
-            }
             let b0 = pts[j];
-            let b1 = pts[j + 1];
+            let b1 = pts[(j + 1) % n];
+            let adjacent = j == i + 1 || (i == 0 && j == n - 1);
             match predicates::segment_intersection(a0, a1, b0, b1) {
                 predicates::SegmentHit::None => {}
-                predicates::SegmentHit::Point(p) => {
-                    let shared_vertex = (predicates::points_equal(p, a0)
-                        || predicates::points_equal(p, a1))
-                        && (predicates::points_equal(p, b0) || predicates::points_equal(p, b1));
-                    if !shared_vertex {
-                        return true;
-                    }
-                }
-                predicates::SegmentHit::Overlap { .. } => return true,
+                // Neighbouring edges always share their common vertex.
+                predicates::SegmentHit::Point(_) if adjacent => {}
+                _ => return true,
             }
         }
     }
@@ -407,17 +407,11 @@ pub fn edges_of_ring(ring: &LinearRing) -> Vec<(Coord, Coord)> {
         .collect()
 }
 
+/// Signed area relative to the first vertex, so small shapes far from the
+/// origin keep their sign and size.
 pub fn signed_area_coords(pts: &[Coord]) -> f64 {
-    if pts.len() < 3 {
-        return 0.0;
-    }
-    let mut acc = 0.0;
-    for i in 0..pts.len() {
-        let a = pts[i];
-        let b = pts[(i + 1) % pts.len()];
-        acc += a.x * b.y - b.x * a.y;
-    }
-    0.5 * acc
+    let slice: Vec<[f64; 2]> = pts.iter().map(|c| c.as_array()).collect();
+    planar_polygon::signed_area(&slice).unwrap_or(0.0)
 }
 
 #[allow(dead_code)]

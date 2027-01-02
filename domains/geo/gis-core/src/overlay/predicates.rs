@@ -234,10 +234,10 @@ pub fn segment_intersection(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> Segme
         return SegmentHit::Point(proper_intersection_point(a0, a1, b0, b1));
     }
 
+    if o1 == 0 && o2 == 0 {
+        return collinear_overlap(a0, a1, b0, b1);
+    }
     if o1 == 0 && on_segment(a0, a1, b0) {
-        if o2 == 0 && on_segment(a0, a1, b1) {
-            return collinear_overlap(a0, a1, b0, b1);
-        }
         return SegmentHit::Point(b0);
     }
     if o2 == 0 && on_segment(a0, a1, b1) {
@@ -275,15 +275,30 @@ pub fn on_segment(a: Coord, b: Coord, p: Coord) -> bool {
     p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
 }
 
+/// Shared interval of two collinear segments. Lexicographic order is monotone
+/// along a line, so the overlap runs from the later start to the earlier end.
 fn collinear_overlap(a0: Coord, a1: Coord, b0: Coord, b1: Coord) -> SegmentHit {
-    let mut pts = [a0, a1, b0, b1];
-    pts.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
-    let start = pts[1];
-    let end = pts[2];
+    let order = |p: &Coord, q: &Coord| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y));
+    let mut a = [a0, a1];
+    let mut b = [b0, b1];
+    a.sort_by(order);
+    b.sort_by(order);
+    let start = if order(&a[0], &b[0]).is_lt() {
+        b[0]
+    } else {
+        a[0]
+    };
+    let end = if order(&a[1], &b[1]).is_lt() {
+        a[1]
+    } else {
+        b[1]
+    };
     if points_equal(start, end) {
         SegmentHit::Point(start)
-    } else {
+    } else if order(&start, &end).is_lt() {
         SegmentHit::Overlap { start, end }
+    } else {
+        SegmentHit::None
     }
 }
 

@@ -1,12 +1,15 @@
 //! Polygon buffer / offset.
 //!
 //! Positive distance expands a polygon; negative distance shrinks it.
-//! Construction offsets every edge, joins corners, then dissolves the
-//! resulting coverage with the overlay union so self-intersections collapse.
+//! Round buffers add the buffered boundary to the polygon, or subtract it.
+//! Mitre and bevel joins are limited to shapes they are correct for; anything
+//! else returns [`OverlayError::Unsupported`].
 
-use super::boolean::union;
+use super::boolean::{collect_edges, select_faces, union};
 use super::geom::{Coord, LinearRing, MultiPolygon, OverlayError, Polygon, normalize_multi};
-use super::predicates::{dist, points_equal};
+use super::noding::{Edge, node_edges, snap_tolerance};
+use super::predicates::{dist, orient2d_sign, points_equal};
+use super::validity::is_valid;
 
 /// End-cap style for line buffers. Polygon buffers ignore caps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,153 +65,146 @@ pub fn buffer(
         return Ok(geom);
     }
 
-    let segs = options.quadrant_segments.max(1);
-    let mut pieces = Vec::new();
-    for poly in &geom.polygons {
-        pieces.push(buffer_polygon(poly, distance, segs, options)?);
+    let check = is_valid(&geom);
+    if !check.valid {
+        return Err(OverlayError::Unsupported {
+            reason: format!(
+                "buffer of invalid input: {}",
+                check.reason.unwrap_or_default()
+            ),
+        });
     }
-    let mut acc = MultiPolygon::empty();
-    for piece in pieces {
-        acc = union(&acc, &piece)?;
-    }
-    if distance < 0.0 {
-        // Negative buffer of a polygon is the original minus the exterior offset
-        // already handled per polygon. Union of empty pieces stays empty.
-    }
-    Ok(acc)
-}
 
-fn buffer_polygon(
-    poly: &Polygon,
-    distance: f64,
-    segs: usize,
-    options: BufferOptions,
-) -> Result<MultiPolygon, OverlayError> {
-    if distance > 0.0 {
-        let grown = offset_ring(&poly.exterior, distance, segs, options)?;
-        let mut holes = Vec::new();
-        for hole in &poly.holes {
-            match offset_ring(hole, -distance, segs, options) {
-                Ok(shrunk) if shrunk.area() > 0.0 => {
-                    if let Some(p) = shrunk.polygons.first() {
-                        holes.push(p.exterior.ensure_cw());
-                    }
+    if options.join != JoinStyle::Round {
+        // Without reflex corners or holes every join style erodes identically.
+        if !geom.polygons.iter().all(is_convex) {
+            return Err(OverlayError::Unsupported {
+                reason: "mitre and bevel joins need convex polygons without holes".into(),
+            });
+        }
+        if distance > 0.0 {
+            let mut acc = MultiPolygon::empty();
+            for poly in &geom.polygons {
+                acc = union(&acc, &offset_convex(&poly.exterior, distance, options)?)?;
+            }
+            return Ok(acc);
+        }
+    }
+
+    let segs = options.quadrant_segments.max(1);
+    let mut bands = Vec::new();
+    for poly in &geom.polygons {
+        for ring in poly.rings() {
+            for pair in ring.closed_coords().windows(2) {
+                if !points_equal(pair[0], pair[1]) {
+                    bands.push(round_capsule(pair[0], pair[1], distance.abs(), segs)?);
                 }
-                _ => {}
             }
         }
-        let mut out = grown;
-        if let Some(p) = out.polygons.first_mut() {
-            p.holes = holes;
-        }
-        Ok(out)
-    } else {
-        let shrunk = offset_ring(&poly.exterior, distance, segs, options)?;
-        if shrunk.is_empty() {
-            return Ok(MultiPolygon::empty());
-        }
-        let mut result = shrunk;
-        for hole in &poly.holes {
-            let grown_hole = offset_ring(hole, -distance, segs, options)?;
-            result = super::boolean::difference(&result, &grown_hole)?;
-        }
-        Ok(result)
     }
+    combine(&geom, &bands, distance)
 }
 
-fn offset_ring(
+/// Add (`distance > 0`) or subtract the bands in one arrangement.
+fn combine(
+    geom: &MultiPolygon,
+    bands: &[MultiPolygon],
+    distance: f64,
+) -> Result<MultiPolygon, OverlayError> {
+    let mut edges: Vec<Edge> = Vec::new();
+    collect_edges(geom, 0, &mut edges);
+    for band in bands {
+        collect_edges(band, 1, &mut edges);
+    }
+    // Vertex snapping would swallow an offset close to its tolerance.
+    if distance.abs() < 100.0 * snap_tolerance(&edges) {
+        return Err(OverlayError::Unsupported {
+            reason: "buffer distance is too small for these coordinates".into(),
+        });
+    }
+    select_faces(&node_edges(&edges), |p| {
+        let near = bands.iter().any(|band| band.contains_point(p));
+        if distance > 0.0 {
+            near || geom.contains_point(p)
+        } else {
+            !near && geom.contains_point(p)
+        }
+    })
+}
+
+fn is_convex(poly: &Polygon) -> bool {
+    let pts = poly.exterior.open_coords();
+    let n = pts.len();
+    poly.holes.is_empty()
+        && (0..n).all(|i| orient2d_sign(pts[(i + n - 1) % n], pts[i], pts[(i + 1) % n]) >= 0)
+}
+
+/// All points within `radius` of segment `a-b`. The flat sides are exact; arc
+/// vertices sit on a shared angle grid so neighbouring capsules coincide.
+fn round_capsule(
+    a: Coord,
+    b: Coord,
+    radius: f64,
+    segs: usize,
+) -> Result<MultiPolygon, OverlayError> {
+    let step = std::f64::consts::FRAC_PI_2 / segs as f64;
+    // Direction of the right-hand normal, where the counter-clockwise walk starts.
+    let right = (b.y - a.y).atan2(b.x - a.x) - std::f64::consts::FRAC_PI_2;
+    let mut pts = Vec::new();
+    for (center, from) in [(b, right), (a, right + std::f64::consts::PI)] {
+        let to = from + std::f64::consts::PI;
+        let at = |ang: f64| [center.x + radius * ang.cos(), center.y + radius * ang.sin()];
+        pts.push(at(from));
+        let mut k = (from / step).floor() + 1.0;
+        while k * step < to - 1e-9 {
+            if k * step > from + 1e-9 {
+                let slot = k.rem_euclid((segs * 4) as f64);
+                pts.push(at(slot * step));
+            }
+            k += 1.0;
+        }
+        pts.push(at(to));
+    }
+    Ok(MultiPolygon::from_polygon(Polygon::from_exterior(&pts)?))
+}
+
+/// Mitre or bevel offset of a convex ring, outward.
+fn offset_convex(
     ring: &LinearRing,
     distance: f64,
-    segs: usize,
     options: BufferOptions,
 ) -> Result<MultiPolygon, OverlayError> {
-    let pts = ring.open_coords();
-    if pts.len() < 3 {
-        return Ok(MultiPolygon::empty());
-    }
-    let ccw = ring.ensure_ccw();
-    let pts = ccw.open_coords();
+    let mut pts = ring.ensure_ccw().open_coords();
+    pts.dedup_by(|a, b| points_equal(*a, *b));
     let n = pts.len();
-    let mut out = Vec::new();
+    let mut out: Vec<Coord> = Vec::new();
 
     for i in 0..n {
         let prev = pts[(i + n - 1) % n];
         let cur = pts[i];
         let next = pts[(i + 1) % n];
-        let Some(n0) = left_normal(prev, cur) else {
-            continue;
-        };
-        let Some(n1) = left_normal(cur, next) else {
+        let (Some(n0), Some(n1)) = (left_normal(prev, cur), left_normal(cur, next)) else {
             continue;
         };
         // CCW ring: left normal points inward. Outward offset uses the opposite.
-        let outward = -distance;
-        let p0 = Coord::new(cur.x + n0.x * outward, cur.y + n0.y * outward);
-        let p1 = Coord::new(cur.x + n1.x * outward, cur.y + n1.y * outward);
-        if distance < 0.0 {
-            // Inward offsets meet at the intersection of adjacent offset lines.
-            // Round joins do not arc around the original convex corner.
-            if let Some(m) = mitre_point(prev, cur, next, distance, 1.0e9) {
-                if out.last().copied() != Some(m) {
-                    out.push(m);
-                }
-            } else if out.last().copied() != Some(p0) {
-                out.push(p0);
-                out.push(p1);
-            }
-            continue;
-        }
-        match options.join {
-            JoinStyle::Round => {
-                append_round_join(&mut out, cur, p0, p1, distance.abs(), segs, true);
-            }
-            JoinStyle::Bevel => {
-                if out.last().copied() != Some(p0) {
-                    out.push(p0);
-                }
-                out.push(p1);
-            }
-            JoinStyle::Mitre => {
-                if let Some(m) = mitre_point(prev, cur, next, distance, options.mitre_limit) {
-                    if out.last().copied() != Some(m) {
-                        out.push(m);
-                    }
-                } else {
-                    if out.last().copied() != Some(p0) {
-                        out.push(p0);
-                    }
-                    out.push(p1);
-                }
-            }
+        if options.join == JoinStyle::Mitre {
+            let Some(m) = mitre_point(prev, cur, next, distance, options.mitre_limit) else {
+                return Err(OverlayError::Unsupported {
+                    reason: "corner exceeds the mitre limit".into(),
+                });
+            };
+            out.push(m);
+        } else {
+            out.push(Coord::new(cur.x - n0.x * distance, cur.y - n0.y * distance));
+            out.push(Coord::new(cur.x - n1.x * distance, cur.y - n1.y * distance));
         }
     }
 
-    if out.len() < 3 {
-        return Ok(MultiPolygon::empty());
-    }
-    let ring = LinearRing::new(out)?;
-    let poly = Polygon {
-        exterior: ring.ensure_ccw(),
+    out.dedup_by(|a, b| points_equal(*a, *b));
+    Ok(MultiPolygon::from_polygon(Polygon {
+        exterior: LinearRing::new(out)?,
         holes: Vec::new(),
-    };
-    if poly.area() <= 0.0 {
-        return Ok(MultiPolygon::empty());
-    }
-    // Offset rings can self-intersect; repair with make_valid / unary union of the ring.
-    let repaired = super::validity::make_valid(&MultiPolygon::from_polygon(poly))?;
-    if distance < 0.0 {
-        let original = MultiPolygon::from_polygon(Polygon {
-            exterior: ring_ccw_copy(&ccw),
-            holes: Vec::new(),
-        });
-        super::boolean::intersection(&original, &repaired)
-    } else {
-        Ok(repaired)
-    }
-}
-
-fn ring_ccw_copy(ring: &LinearRing) -> LinearRing {
-    ring.ensure_ccw()
+    }))
 }
 
 fn left_normal(a: Coord, b: Coord) -> Option<Coord> {
@@ -220,50 +216,6 @@ fn left_normal(a: Coord, b: Coord) -> Option<Coord> {
     } else {
         Some(Coord::new(-dy / len, dx / len))
     }
-}
-
-fn append_round_join(
-    out: &mut Vec<Coord>,
-    center: Coord,
-    from: Coord,
-    to: Coord,
-    radius: f64,
-    segs: usize,
-    expanding: bool,
-) {
-    if out.last().copied() != Some(from) {
-        out.push(from);
-    }
-    if points_equal(from, to) {
-        return;
-    }
-    let a0 = (from.y - center.y).atan2(from.x - center.x);
-    let mut a1 = (to.y - center.y).atan2(to.x - center.x);
-    let mut delta = a1 - a0;
-    if expanding {
-        while delta <= 0.0 {
-            delta += std::f64::consts::TAU;
-        }
-    } else {
-        while delta >= 0.0 {
-            delta -= std::f64::consts::TAU;
-        }
-    }
-    let steps = ((delta.abs() / std::f64::consts::FRAC_PI_2) * segs as f64)
-        .ceil()
-        .max(1.0) as usize;
-    for i in 1..steps {
-        let t = i as f64 / steps as f64;
-        let ang = a0 + delta * t;
-        out.push(Coord::new(
-            center.x + radius * ang.cos(),
-            center.y + radius * ang.sin(),
-        ));
-    }
-    out.push(to);
-    let _ = a1;
-    a1 = a0;
-    let _ = a1;
 }
 
 fn mitre_point(prev: Coord, cur: Coord, next: Coord, distance: f64, limit: f64) -> Option<Coord> {
@@ -314,73 +266,43 @@ pub fn buffer_linestring(
         return Err(OverlayError::TooFewVertices);
     }
     let segs = options.quadrant_segments.max(1);
-    let mut acc = MultiPolygon::empty();
-    for pair in points.windows(2) {
-        let piece = capsule(pair[0], pair[1], distance, segs, options.cap)?;
-        acc = union(&acc, &piece)?;
+    let round = options.cap == CapStyle::Round && options.join == JoinStyle::Round;
+    if !round && points.len() > 2 {
+        return Err(OverlayError::Unsupported {
+            reason: "multi-segment line buffers need round caps and joins".into(),
+        });
     }
-    Ok(acc)
+    let mut pieces = Vec::new();
+    for pair in points.windows(2) {
+        pieces.push(if points_equal(pair[0], pair[1]) {
+            disk(pair[0], distance, segs)?
+        } else if options.cap == CapStyle::Round {
+            round_capsule(pair[0], pair[1], distance, segs)?
+        } else {
+            capsule(pair[0], pair[1], distance, options.cap)?
+        });
+    }
+    combine(&MultiPolygon::empty(), &pieces, distance)
 }
 
-fn capsule(
-    a: Coord,
-    b: Coord,
-    radius: f64,
-    segs: usize,
-    cap: CapStyle,
-) -> Result<MultiPolygon, OverlayError> {
+/// Single segment with flat or square ends.
+fn capsule(a: Coord, b: Coord, radius: f64, cap: CapStyle) -> Result<MultiPolygon, OverlayError> {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len = dx.hypot(dy);
-    if len == 0.0 {
-        return disk(a, radius, segs);
-    }
     let nx = -dy / len * radius;
     let ny = dx / len * radius;
-    let mut pts = Vec::new();
-    pts.push(Coord::new(a.x + nx, a.y + ny));
-    pts.push(Coord::new(b.x + nx, b.y + ny));
-    match cap {
-        CapStyle::Round => append_round_join(
-            &mut pts,
-            b,
-            Coord::new(b.x + nx, b.y + ny),
-            Coord::new(b.x - nx, b.y - ny),
-            radius,
-            segs,
-            true,
-        ),
-        CapStyle::Square => {
-            let ex = dx / len * radius;
-            let ey = dy / len * radius;
-            pts.push(Coord::new(b.x + nx + ex, b.y + ny + ey));
-            pts.push(Coord::new(b.x - nx + ex, b.y - ny + ey));
-        }
-        CapStyle::Flat => {
-            pts.push(Coord::new(b.x - nx, b.y - ny));
-        }
-    }
-    pts.push(Coord::new(a.x - nx, a.y - ny));
-    match cap {
-        CapStyle::Round => append_round_join(
-            &mut pts,
-            a,
-            Coord::new(a.x - nx, a.y - ny),
-            Coord::new(a.x + nx, a.y + ny),
-            radius,
-            segs,
-            true,
-        ),
-        CapStyle::Square => {
-            let ex = dx / len * radius;
-            let ey = dy / len * radius;
-            pts.push(Coord::new(a.x - nx - ex, a.y - ny - ey));
-            pts.push(Coord::new(a.x + nx - ex, a.y + ny - ey));
-        }
-        CapStyle::Flat => {}
-    }
-    let poly = Polygon::from_exterior(&pts.iter().map(|c| c.as_array()).collect::<Vec<_>>())?;
-    Ok(MultiPolygon::from_polygon(poly))
+    let (ex, ey) = if cap == CapStyle::Square {
+        (dx / len * radius, dy / len * radius)
+    } else {
+        (0.0, 0.0)
+    };
+    Ok(MultiPolygon::from_polygon(Polygon::from_exterior(&[
+        [a.x - nx - ex, a.y - ny - ey],
+        [b.x - nx + ex, b.y - ny + ey],
+        [b.x + nx + ex, b.y + ny + ey],
+        [a.x + nx - ex, a.y + ny - ey],
+    ])?))
 }
 
 fn disk(center: Coord, radius: f64, segs: usize) -> Result<MultiPolygon, OverlayError> {

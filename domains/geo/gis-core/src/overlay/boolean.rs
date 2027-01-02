@@ -1,6 +1,6 @@
 //! Boolean overlay via a noded planar arrangement and face classification.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::geom::{
     Coord, LinearRing, MultiPolygon, OverlayError, Polygon, interior_point, normalize_multi,
@@ -68,37 +68,33 @@ pub fn overlay(
         return Ok(MultiPolygon::empty());
     }
 
-    let noded = node_edges(&edges);
-    let faces = nest_cycles(extract_faces(&noded));
-    let mut kept = Vec::new();
-    for poly in faces {
-        let Some(sample) = sample_in_polygon(&poly) else {
-            continue;
-        };
+    select_faces(&node_edges(&edges), |sample| {
         let in_a = a.contains_point(sample);
         let in_b = b.contains_point(sample);
-        let keep = match op {
+        match op {
             BooleanOp::Union => in_a || in_b,
             BooleanOp::Intersection => in_a && in_b,
             BooleanOp::Difference => in_a && !in_b,
             BooleanOp::SymmetricDifference => in_a != in_b,
-        };
-        if keep {
-            kept.push(poly);
         }
-    }
-
-    Ok(dissolve_polygons(kept))
+    })
 }
 
-fn dissolve_polygons(polys: Vec<Polygon>) -> MultiPolygon {
-    if polys.is_empty() {
-        return MultiPolygon::empty();
-    }
-    if polys.len() == 1 {
-        return MultiPolygon { polygons: polys };
-    }
+/// Dissolve the arrangement faces of `noded` whose interior point passes `keep`.
+pub(super) fn select_faces(
+    noded: &[Edge],
+    keep: impl Fn(Coord) -> bool,
+) -> Result<MultiPolygon, OverlayError> {
+    let faces = nest_cycles(extract_faces(noded));
+    let kept = faces
+        .into_iter()
+        .filter(|poly| sample_in_polygon(poly).is_some_and(&keep))
+        .collect();
+    dissolve_polygons(kept)
+}
 
+/// Merge faces into shells and holes by dropping the edges they share.
+fn dissolve_polygons(polys: Vec<Polygon>) -> Result<MultiPolygon, OverlayError> {
     let mut directed: HashMap<(VKey, VKey), (Coord, Coord, i32)> = HashMap::new();
     for poly in &polys {
         for ring in poly.rings() {
@@ -119,76 +115,91 @@ fn dissolve_polygons(polys: Vec<Polygon>) -> MultiPolygon {
     let mut boundary = Vec::new();
     for ((ka, kb), (a, b, count)) in &directed {
         let reverse = directed.get(&(*kb, *ka)).map(|e| e.2).unwrap_or(0);
-        let remain = count - reverse;
-        for _ in 0..remain.max(0) {
+        if count - reverse > 0 {
             boundary.push((*a, *b));
         }
     }
-    if boundary.is_empty() {
-        return MultiPolygon::empty();
-    }
-
-    let mut adj: HashMap<VKey, Vec<Coord>> = HashMap::new();
-    for &(a, b) in &boundary {
-        adj.entry(vkey(a)).or_default().push(b);
-    }
-    for outs in adj.values_mut() {
-        outs.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
-    }
-
-    let mut used = HashMap::new();
-    for &(a, b) in &boundary {
-        used.insert((vkey(a), vkey(b)), false);
-    }
-
-    let mut rings = Vec::new();
-    for &(start_a, start_b) in &boundary {
-        if used
-            .get(&(vkey(start_a), vkey(start_b)))
-            .copied()
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        let mut ring = vec![start_a];
-        let mut cur = start_a;
-        let mut nxt = start_b;
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > boundary.len() + 4 {
-                break;
-            }
-            used.insert((vkey(cur), vkey(nxt)), true);
-            ring.push(nxt);
-            if points_equal(nxt, start_a) {
-                break;
-            }
-            let Some(candidates) = adj.get(&vkey(nxt)) else {
-                break;
-            };
-            let mut chosen = None;
-            // Prefer the unused outgoing edge that continues the walk.
-            for &cand in candidates {
-                if !used.get(&(vkey(nxt), vkey(cand))).copied().unwrap_or(true) {
-                    chosen = Some(cand);
-                    break;
-                }
-            }
-            let Some(next) = chosen else {
-                break;
-            };
-            cur = nxt;
-            nxt = next;
-        }
-        if ring.len() >= 4 {
-            rings.push(ring);
-        }
-    }
-    nest_oriented_rings(rings)
+    // Hash iteration order is random; the result must not be.
+    boundary.sort_by(|p, q| {
+        p.0.x
+            .total_cmp(&q.0.x)
+            .then(p.0.y.total_cmp(&q.0.y))
+            .then(p.1.x.total_cmp(&q.1.x))
+            .then(p.1.y.total_cmp(&q.1.y))
+    });
+    nest_oriented_rings(trace_rings(&boundary)?)
 }
 
-fn nest_oriented_rings(rings: Vec<Vec<Coord>>) -> MultiPolygon {
+/// Walk directed boundary edges, interior on the left. At a vertex with several
+/// exits take the first one clockwise from the way back, which stays on the same
+/// piece of interior. Rings that revisit a vertex are split there.
+fn trace_rings(boundary: &[(Coord, Coord)]) -> Result<Vec<Vec<Coord>>, OverlayError> {
+    let mut exits: HashMap<VKey, Vec<usize>> = HashMap::new();
+    for (i, &(a, _)) in boundary.iter().enumerate() {
+        exits.entry(vkey(a)).or_default().push(i);
+    }
+    let open = || OverlayError::Unsupported {
+        reason: "overlay boundary does not close".into(),
+    };
+    let mut used = HashSet::new();
+    let mut rings = Vec::new();
+    for start in 0..boundary.len() {
+        if used.contains(&start) {
+            continue;
+        }
+        let mut walk = Vec::new();
+        let mut edge = start;
+        loop {
+            if !used.insert(edge) {
+                return Err(open());
+            }
+            let (prev, cur) = boundary[edge];
+            walk.push(prev);
+            let back = angle(cur, prev);
+            let turn = |i: &usize| {
+                let delta = (back - angle(cur, boundary[*i].1)).rem_euclid(std::f64::consts::TAU);
+                if delta == 0.0 {
+                    std::f64::consts::TAU
+                } else {
+                    delta
+                }
+            };
+            edge = exits
+                .get(&vkey(cur))
+                .and_then(|out| {
+                    out.iter()
+                        .copied()
+                        .min_by(|a, b| turn(a).total_cmp(&turn(b)))
+                })
+                .ok_or_else(open)?;
+            if edge == start {
+                break;
+            }
+        }
+        split_at_repeats(walk, &mut rings);
+    }
+    Ok(rings)
+}
+
+fn split_at_repeats(walk: Vec<Coord>, rings: &mut Vec<Vec<Coord>>) {
+    let mut stack: Vec<Coord> = Vec::new();
+    let mut seen: HashMap<VKey, usize> = HashMap::new();
+    for p in walk {
+        if let Some(&at) = seen.get(&vkey(p)) {
+            rings.push(stack[at..].to_vec());
+            for q in stack.drain(at + 1..) {
+                seen.remove(&vkey(q));
+            }
+        } else {
+            seen.insert(vkey(p), stack.len());
+            stack.push(p);
+        }
+    }
+    rings.push(stack);
+    rings.retain(|r| r.len() >= 3);
+}
+
+fn nest_oriented_rings(rings: Vec<Vec<Coord>>) -> Result<MultiPolygon, OverlayError> {
     let mut exteriors = Vec::new();
     let mut holes = Vec::new();
     for ring in rings {
@@ -222,8 +233,9 @@ fn nest_oriented_rings(rings: Vec<Vec<Coord>>) -> MultiPolygon {
         };
         let probe = interior_point(&hole_poly).unwrap_or(sample);
         let hole_area = hole_poly.area();
+        let mut placed = false;
         for exterior in exteriors.iter_mut().rev() {
-            if exterior.exterior.signed_area().abs() + 1e-12 < hole_area {
+            if exterior.exterior.signed_area().abs() < hole_area {
                 continue;
             }
             let shell = MultiPolygon::from_polygon(Polygon {
@@ -236,13 +248,19 @@ fn nest_oriented_rings(rings: Vec<Vec<Coord>>) -> MultiPolygon {
                 .all(|&c| shell.contains_point(c) || shell.on_boundary(c));
             if ring_inside && (shell.contains_point(probe) || shell.on_boundary(probe)) {
                 exterior.holes.push(hole.ensure_cw());
+                placed = true;
                 break;
             }
         }
+        if !placed {
+            return Err(OverlayError::Unsupported {
+                reason: "overlay hole has no containing shell".into(),
+            });
+        }
     }
-    MultiPolygon {
+    Ok(MultiPolygon {
         polygons: exteriors,
-    }
+    })
 }
 
 fn nest_cycles(faces: Vec<Vec<Coord>>) -> Vec<Polygon> {
@@ -323,7 +341,7 @@ fn sample_in_polygon(poly: &Polygon) -> Option<Coord> {
         .find(|&p| mp.contains_point(p) && !mp.on_boundary(p))
 }
 
-fn collect_edges(geom: &MultiPolygon, source: u8, out: &mut Vec<Edge>) {
+pub(super) fn collect_edges(geom: &MultiPolygon, source: u8, out: &mut Vec<Edge>) {
     for poly in &geom.polygons {
         for ring in poly.rings() {
             for (a, b) in ring.closed_coords().windows(2).map(|w| (w[0], w[1])) {
@@ -357,7 +375,7 @@ fn vkey(c: Coord) -> VKey {
     }
 }
 
-fn extract_faces(edges: &[Edge]) -> Vec<Vec<Coord>> {
+pub(super) fn extract_faces(edges: &[Edge]) -> Vec<Vec<Coord>> {
     let mut adj: HashMap<VKey, Vec<(Coord, Coord)>> = HashMap::new();
     let mut coords: HashMap<VKey, Coord> = HashMap::new();
     for e in edges {

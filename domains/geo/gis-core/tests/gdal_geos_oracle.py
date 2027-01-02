@@ -82,8 +82,28 @@ class CtypesOracle:
     def area(self, geom: c_void_p) -> float:
         return float(self.lib.OGR_G_Area(geom))
 
+    def count(self, geom: c_void_p, metric: str) -> int:
+        """Number of non-empty polygons ("parts") or interior rings ("holes")."""
+        lib = self.lib
+        lib.OGR_G_GetGeometryName.argtypes = [c_void_p]
+        lib.OGR_G_GetGeometryName.restype = c_char_p
+        lib.OGR_G_GetGeometryCount.argtypes = [c_void_p]
+        lib.OGR_G_GetGeometryRef.argtypes = [c_void_p, c_int]
+        lib.OGR_G_GetGeometryRef.restype = c_void_p
+        lib.OGR_G_IsEmpty.argtypes = [c_void_p]
+        if lib.OGR_G_IsEmpty(geom):
+            return 0
+        if lib.OGR_G_GetGeometryName(geom) == b"POLYGON":
+            return 1 if metric == "parts" else lib.OGR_G_GetGeometryCount(geom) - 1
+        return sum(
+            self.count(lib.OGR_G_GetGeometryRef(geom, i), metric)
+            for i in range(lib.OGR_G_GetGeometryCount(geom))
+            if lib.OGR_G_GetGeometryName(lib.OGR_G_GetGeometryRef(geom, i))
+            in (b"POLYGON", b"MULTIPOLYGON", b"GEOMETRYCOLLECTION")
+        )
 
-def run_ctypes(op: str, wkt_a: str, wkt_b: str, extra: str) -> float:
+
+def run_ctypes(op: str, wkt_a: str, wkt_b: str, extra: str, metric: str) -> float:
     found = staged_lib()
     if found is None:
         raise RuntimeError("staged GEOS-backed GDAL not found")
@@ -123,8 +143,8 @@ def run_ctypes(op: str, wkt_a: str, wkt_b: str, extra: str) -> float:
         else:
             raise SystemExit(f"unknown op {op}")
         if not out:
-            return 0.0
-        return oracle.area(out)
+            raise RuntimeError(f"GDAL returned NULL for {op}")
+        return oracle.area(out) if metric == "area" else oracle.count(out, metric)
     finally:
         if out:
             oracle.lib.OGR_G_DestroyGeometry(out)
@@ -172,7 +192,7 @@ def run_osgeo(op: str, wkt_a: str, wkt_b: str, extra: str) -> float:
     else:
         raise SystemExit(f"unknown op {op}")
     if out is None:
-        return 0.0
+        raise RuntimeError(f"GDAL returned NULL for {op}")
     return float(out.GetArea())
 
 
@@ -184,11 +204,15 @@ def main() -> None:
     parser.add_argument("--a", required=True)
     parser.add_argument("--b", default="")
     parser.add_argument("--extra", default="")
+    parser.add_argument("--metric", default="area", choices=["area", "parts", "holes"])
     args = parser.parse_args()
     try:
-        print(run_ctypes(args.op, args.a, args.b, args.extra))
+        print(run_ctypes(args.op, args.a, args.b, args.extra, args.metric))
         return
     except Exception as ctypes_err:
+        # The osgeo fallback only measures area.
+        if args.metric != "area":
+            raise
         try:
             print(run_osgeo(args.op, args.a, args.b, args.extra))
             return

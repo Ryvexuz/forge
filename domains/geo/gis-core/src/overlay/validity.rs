@@ -1,8 +1,14 @@
 //! Polygon validity and a conservative make-valid repair.
 
-use super::boolean::{BooleanOp, overlay, union};
-use super::geom::{MultiPolygon, OverlayError, Polygon, normalize_multi, ring_self_intersects};
+use std::collections::{HashMap, HashSet};
+
+use super::boolean::{collect_edges, extract_faces, intersection, select_faces};
+use super::geom::{
+    Coord, LinearRing, MultiPolygon, OverlayError, Polygon, normalize_multi, ring_self_intersects,
+    signed_area_coords,
+};
 use super::noding::{Edge, node_edges};
+use super::predicates::{SegmentHit, points_equal, segment_intersection};
 
 /// Validity report for a multipolygon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,48 +34,140 @@ impl Validity {
 }
 
 pub fn is_valid(geom: &MultiPolygon) -> Validity {
-    if geom.polygons.is_empty() {
-        return Validity::ok();
-    }
     for (pi, poly) in geom.polygons.iter().enumerate() {
-        if poly.exterior.open_coords().len() < 3 {
-            return Validity::fail(format!("polygon {pi} exterior has fewer than 3 vertices"));
+        if poly
+            .rings()
+            .any(|r| r.coords.iter().any(|c| !c.is_finite()))
+        {
+            return Validity::fail(format!("polygon {pi} has a non-finite coordinate"));
         }
-        if poly.exterior.signed_area().abs() == 0.0 {
-            return Validity::fail(format!("polygon {pi} exterior has zero area"));
-        }
-        if ring_self_intersects(&poly.exterior) {
-            return Validity::fail(format!("polygon {pi} exterior self-intersects"));
-        }
-        for (hi, hole) in poly.holes.iter().enumerate() {
-            if hole.open_coords().len() < 3 {
-                return Validity::fail(format!("polygon {pi} hole {hi} has fewer than 3 vertices"));
+        for (ri, ring) in poly.rings().enumerate() {
+            let name = if ri == 0 {
+                format!("polygon {pi} exterior")
+            } else {
+                format!("polygon {pi} hole {}", ri - 1)
+            };
+            if ring.open_coords().len() < 3 {
+                return Validity::fail(format!("{name} has fewer than 3 vertices"));
             }
-            if ring_self_intersects(hole) {
-                return Validity::fail(format!("polygon {pi} hole {hi} self-intersects"));
+            if ring_self_intersects(ring) {
+                return Validity::fail(format!("{name} self-intersects"));
             }
-            let hole_mp = MultiPolygon::from_polygon(Polygon {
-                exterior: hole.ensure_ccw(),
-                holes: Vec::new(),
-            });
-            let shell = MultiPolygon::from_polygon(Polygon {
-                exterior: poly.exterior.clone(),
-                holes: Vec::new(),
-            });
-            if !super::topology::contains(&shell, &hole_mp) {
+            if ring.signed_area() == 0.0 {
+                return Validity::fail(format!("{name} has zero area"));
+            }
+        }
+    }
+
+    // No two rings anywhere may run along each other.
+    let rings: Vec<&LinearRing> = geom.polygons.iter().flat_map(Polygon::rings).collect();
+    for (i, a) in rings.iter().enumerate() {
+        for b in &rings[i + 1..] {
+            if rings_share_segment(a, b) {
+                return Validity::fail("rings share an edge");
+            }
+        }
+    }
+
+    for (pi, poly) in geom.polygons.iter().enumerate() {
+        let shell = simple(&poly.exterior);
+        let holes: Vec<MultiPolygon> = poly.holes.iter().map(simple).collect();
+        for (hi, hole) in holes.iter().enumerate() {
+            if !super::topology::contains(&shell, hole) {
                 return Validity::fail(format!("polygon {pi} hole {hi} is outside the exterior"));
             }
+            if holes[..hi].iter().any(|other| interiors_meet(hole, other)) {
+                return Validity::fail(format!("polygon {pi} holes overlap"));
+            }
         }
-        for c in &poly.exterior.coords {
-            if !c.is_finite() {
-                return Validity::fail(format!("polygon {pi} has a non-finite coordinate"));
+        if touches_split_interior(poly) {
+            return Validity::fail(format!("polygon {pi} interior is disconnected"));
+        }
+        let this = MultiPolygon::from_polygon(poly.clone());
+        for other in &geom.polygons[..pi] {
+            if interiors_meet(&this, &MultiPolygon::from_polygon(other.clone())) {
+                return Validity::fail(format!("polygon {pi} overlaps another polygon"));
             }
         }
     }
     Validity::ok()
 }
 
-/// Repair invalid polygonal input by noding every ring and extracting positive-area faces.
+fn simple(ring: &LinearRing) -> MultiPolygon {
+    MultiPolygon::from_polygon(Polygon {
+        exterior: ring.ensure_ccw(),
+        holes: Vec::new(),
+    })
+}
+
+/// True when the shared area is more than rounding noise, or cannot be computed.
+fn interiors_meet(a: &MultiPolygon, b: &MultiPolygon) -> bool {
+    let noise = 1e-10 * a.area().min(b.area());
+    intersection(a, b).map_or(true, |g| g.area() > noise)
+}
+
+fn rings_share_segment(a: &LinearRing, b: &LinearRing) -> bool {
+    let b = b.closed_coords();
+    a.closed_coords().windows(2).any(|p| {
+        b.windows(2).any(|q| {
+            matches!(
+                segment_intersection(p[0], p[1], q[0], q[1]),
+                SegmentHit::Overlap { .. }
+            )
+        })
+    })
+}
+
+/// Rings of one polygon may touch at points, but a closed chain of touches
+/// cuts the interior in two.
+fn touches_split_interior(poly: &Polygon) -> bool {
+    let rings: Vec<Vec<Coord>> = poly.rings().map(LinearRing::closed_coords).collect();
+    let mut points: Vec<(Coord, Vec<usize>)> = Vec::new();
+    for i in 0..rings.len() {
+        for j in (i + 1)..rings.len() {
+            for a in rings[i].windows(2) {
+                for b in rings[j].windows(2) {
+                    let SegmentHit::Point(p) = segment_intersection(a[0], a[1], b[0], b[1]) else {
+                        continue;
+                    };
+                    let k = match points.iter().position(|(q, _)| points_equal(*q, p)) {
+                        Some(k) => k,
+                        None => {
+                            points.push((p, Vec::new()));
+                            points.len() - 1
+                        }
+                    };
+                    for ring in [i, j] {
+                        if !points[k].1.contains(&ring) {
+                            points[k].1.push(ring);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Merge ring groups point by point; meeting the same group twice is a cycle.
+    let mut group: Vec<usize> = (0..rings.len()).collect();
+    for (_, members) in points {
+        let mut joined: Vec<usize> = Vec::new();
+        for ring in members {
+            if joined.contains(&group[ring]) {
+                return true;
+            }
+            joined.push(group[ring]);
+        }
+        for g in &mut group {
+            if joined.contains(g) {
+                *g = joined[0];
+            }
+        }
+    }
+    false
+}
+
+/// Repair invalid polygonal input from its noded linework, as GEOS does:
+/// repeatedly peel off the outline of the remaining edges, then fill by
+/// even-odd crossing of the peeled edges.
 pub fn make_valid(geom: &MultiPolygon) -> Result<MultiPolygon, OverlayError> {
     if is_valid(geom).valid {
         return normalize_multi(geom);
@@ -77,89 +175,63 @@ pub fn make_valid(geom: &MultiPolygon) -> Result<MultiPolygon, OverlayError> {
     let mut edges = Vec::new();
     for poly in &geom.polygons {
         for ring in poly.rings() {
-            for pair in ring.closed_coords().windows(2) {
-                if pair[0] != pair[1] {
-                    edges.push(Edge {
-                        a: pair[0],
-                        b: pair[1],
-                        source: 0,
-                    });
-                }
+            if ring.coords.iter().any(|c| !c.is_finite()) {
+                return Err(OverlayError::InvalidGeometry {
+                    reason: "non-finite coordinate".into(),
+                });
             }
         }
     }
+    collect_edges(geom, 0, &mut edges);
     if edges.is_empty() {
         return Ok(MultiPolygon::empty());
     }
-    let noded = node_edges(&edges);
-    // Rebuild by overlaying the original (possibly invalid) coverage with itself
-    // after noding: union of reconstructed simple rings from noded edges.
-    let rebuilt = faces_from_noded(&noded);
-    let mut acc = MultiPolygon::empty();
-    for face in rebuilt {
-        acc = union(&acc, &MultiPolygon::from_polygon(face))?;
-    }
-    // Drop holes that were originally holes: difference with hole interiors.
-    let mut result = acc;
-    for poly in &geom.polygons {
-        for hole in &poly.holes {
-            if hole.open_coords().len() >= 3 && hole.signed_area().abs() > 0.0 {
-                let hole_poly = MultiPolygon::from_polygon(Polygon {
-                    exterior: hole.ensure_ccw(),
-                    holes: Vec::new(),
-                });
-                result = overlay(&result, &hole_poly, BooleanOp::Difference)?;
+    let mut noded = node_edges(&edges);
+    let mut seen = HashSet::new();
+    noded.retain(|e| seen.insert(edge_key(e.a, e.b)));
+
+    let mut remaining = noded.clone();
+    let mut peeled: Vec<Edge> = Vec::new();
+    loop {
+        // An outline edge has a bounded face on exactly one side.
+        let mut sides = HashMap::new();
+        for face in extract_faces(&remaining) {
+            if signed_area_coords(&face) <= 0.0 {
+                continue;
+            }
+            for i in 0..face.len() {
+                *sides
+                    .entry(edge_key(face[i], face[(i + 1) % face.len()]))
+                    .or_insert(0) += 1;
             }
         }
+        let (outline, rest): (Vec<Edge>, Vec<Edge>) = remaining
+            .into_iter()
+            .partition(|e| sides.get(&edge_key(e.a, e.b)) == Some(&1));
+        if outline.is_empty() {
+            break;
+        }
+        peeled.extend(outline);
+        remaining = rest;
     }
-    Ok(result)
+
+    select_faces(&noded, |p| {
+        let crossings = peeled
+            .iter()
+            .filter(|e| {
+                (e.a.y > p.y) != (e.b.y > p.y)
+                    && p.x < e.a.x + (p.y - e.a.y) / (e.b.y - e.a.y) * (e.b.x - e.a.x)
+            })
+            .count();
+        crossings % 2 == 1
+    })
 }
 
-fn faces_from_noded(noded: &[Edge]) -> Vec<Polygon> {
-    // Use a self-union of tiny? Simpler: walk unique edges as a multipolygon of
-    // independent rings is wrong. Reuse overlay by converting noded edges back
-    // into a single even-odd coverage via successive unions of segment buffers
-    // is too heavy. Instead, reconstruct rings greedily.
-    let mut unused: Vec<(super::geom::Coord, super::geom::Coord)> =
-        noded.iter().map(|e| (e.a, e.b)).collect();
-    let mut faces = Vec::new();
-    while let Some((start_a, start_b)) = unused.pop() {
-        let mut ring = vec![start_a, start_b];
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > noded.len() + 2 {
-                break;
-            }
-            let cur = *ring.last().unwrap();
-            if cur == ring[0] && ring.len() > 3 {
-                ring.pop();
-                break;
-            }
-            let mut found = None;
-            for (i, (a, b)) in unused.iter().enumerate() {
-                if *a == cur {
-                    found = Some((i, *b));
-                    break;
-                }
-                if *b == cur {
-                    found = Some((i, *a));
-                    break;
-                }
-            }
-            let Some((idx, next)) = found else {
-                break;
-            };
-            unused.swap_remove(idx);
-            ring.push(next);
-        }
-        if ring.len() >= 3
-            && let Ok(poly) =
-                Polygon::from_exterior(&ring.iter().map(|c| c.as_array()).collect::<Vec<_>>())
-            && poly.area() > 0.0
-        {
-            faces.push(poly);
-        }
-    }
-    faces
+fn edge_key(a: Coord, b: Coord) -> [u64; 4] {
+    let (a, b) = if (a.x, a.y) <= (b.x, b.y) {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    [a.x, a.y, b.x, b.y].map(f64::to_bits)
 }

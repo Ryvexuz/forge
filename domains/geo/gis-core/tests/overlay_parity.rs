@@ -5,14 +5,22 @@ use std::path::Path;
 use std::process::Command;
 
 use gis_core::overlay::{
-    BufferOptions, LinearRing, MultiPolygon, Polygon, buffer, contains, difference, intersection,
-    intersects, is_valid, make_valid, overlaps, touches, union, within,
+    BufferOptions, CapStyle, Coord, JoinStyle, LinearRing, MultiPolygon, OverlayError, Polygon,
+    buffer, buffer_linestring, contains, difference, intersection, intersects, is_valid,
+    make_valid, overlaps, symmetric_difference, touches, union, within,
 };
 
 fn python_oracle(op: &str, wkt_a: &str, wkt_b: &str, extra: &str) -> f64 {
+    oracle_metric("area", op, wkt_a, wkt_b, extra)
+}
+
+/// `metric` picks what to report about a constructed result: area, parts or holes.
+fn oracle_metric(metric: &str, op: &str, wkt_a: &str, wkt_b: &str, extra: &str) -> f64 {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/gdal_geos_oracle.py");
     let output = Command::new("python3")
         .arg(&script)
+        .arg("--metric")
+        .arg(metric)
         .arg("--op")
         .arg(op)
         .arg("--a")
@@ -354,4 +362,270 @@ fn wkt_to_multi(wkt: &str) -> MultiPolygon {
         pts.pop();
     }
     poly_from_wkt_ring(&pts)
+}
+
+/// Polygons as lists of rings, exterior first.
+fn multi(polygons: &[&[&[[f64; 2]]]]) -> MultiPolygon {
+    MultiPolygon::new(
+        polygons
+            .iter()
+            .map(|rings| {
+                let mut poly = Polygon::from_exterior(rings[0]).unwrap();
+                for hole in &rings[1..] {
+                    poly.holes.push(LinearRing::from_xy(hole).unwrap());
+                }
+                poly
+            })
+            .collect(),
+    )
+}
+
+fn to_wkt(geom: &MultiPolygon) -> String {
+    if geom.polygons.is_empty() {
+        return "MULTIPOLYGON EMPTY".into();
+    }
+    let ring = |r: &LinearRing| {
+        let pts: Vec<String> = r
+            .closed_coords()
+            .iter()
+            .map(|c| format!("{} {}", c.x, c.y))
+            .collect();
+        format!("({})", pts.join(", "))
+    };
+    let polys: Vec<String> = geom
+        .polygons
+        .iter()
+        .map(|p| format!("({})", p.rings().map(ring).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("MULTIPOLYGON ({})", polys.join(", "))
+}
+
+/// Area, polygon count, hole count and validity of `owned` against GEOS.
+fn assert_matches(
+    owned: &MultiPolygon,
+    op: &str,
+    wkt_a: &str,
+    wkt_b: &str,
+    extra: &str,
+    tol: f64,
+    label: &str,
+) {
+    assert_close(
+        owned.area(),
+        python_oracle(op, wkt_a, wkt_b, extra),
+        tol,
+        label,
+    );
+    let parts = oracle_metric("parts", op, wkt_a, wkt_b, extra);
+    assert_eq!(owned.polygons.len() as f64, parts, "{label}: polygon count");
+    let holes: usize = owned.polygons.iter().map(|p| p.holes.len()).sum();
+    let geos_holes = oracle_metric("holes", op, wkt_a, wkt_b, extra);
+    assert_eq!(holes as f64, geos_holes, "{label}: hole count");
+    let validity = is_valid(owned);
+    assert!(validity.valid, "{label}: {:?}", validity.reason);
+    if !owned.polygons.is_empty() {
+        let geos_valid = python_oracle("valid", &to_wkt(owned), "", "");
+        assert_eq!(geos_valid, 1.0, "{label}: GEOS rejects {}", to_wkt(owned));
+    }
+}
+
+fn assert_booleans_match(a: &MultiPolygon, b: &MultiPolygon, label: &str) {
+    type Op = fn(&MultiPolygon, &MultiPolygon) -> Result<MultiPolygon, OverlayError>;
+    let ops: [(&str, Op); 4] = [
+        ("union", union),
+        ("intersection", intersection),
+        ("difference", difference),
+        ("xor", symmetric_difference),
+    ];
+    for (name, op) in ops {
+        let owned = op(a, b).unwrap();
+        for _ in 0..4 {
+            assert_eq!(op(a, b).unwrap(), owned, "{label} {name} varies by run");
+        }
+        assert_matches(
+            &owned,
+            name,
+            &to_wkt(a),
+            &to_wkt(b),
+            "",
+            1e-6,
+            &format!("{label} {name}"),
+        );
+    }
+}
+
+const SQUARE_2: [[f64; 2]; 4] = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]];
+const SQUARE_4: [[f64; 2]; 4] = [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]];
+const DIAMOND_IN_4: [[f64; 2]; 4] = [[2.0, 0.0], [4.0, 2.0], [2.0, 4.0], [0.0, 2.0]];
+
+#[test]
+fn parity_partial_collinear_edges() {
+    let a = multi(&[&[&[[4.0, 4.0], [3.0, 0.0], [4.0, 1.0], [4.0, 3.0]]]]);
+    let b = multi(&[&[&[[4.0, 1.0], [0.0, 1.0], [4.0, 4.0]]]]);
+    assert_booleans_match(&a, &b, "collinear");
+    assert_booleans_match(&b, &a, "collinear swapped");
+}
+
+#[test]
+fn parity_rings_through_shared_vertices() {
+    let square = multi(&[&[&SQUARE_2]]);
+    let corner = multi(&[&[&[[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]]]]);
+    assert_booleans_match(&square, &corner, "corner touch");
+    let shifted = multi(&[&[&[[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]]]]);
+    assert_booleans_match(&square, &shifted, "overlapping squares");
+    let big = multi(&[&[&SQUARE_4]]);
+    let diamond = multi(&[&[&DIAMOND_IN_4]]);
+    assert_booleans_match(&big, &diamond, "inscribed diamond");
+    let notch = multi(&[&[&[[2.0, 0.0], [3.0, 2.0], [1.0, 2.0]]]]);
+    assert_booleans_match(&big, &notch, "hole touching shell");
+}
+
+#[test]
+fn parity_buffer_collapse_holes_and_concave() {
+    let unit: &[[f64; 2]] = &[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+    let bar: &[[f64; 2]] = &[[0.0, 0.0], [4.0, 0.0], [4.0, 1.0], [0.0, 1.0]];
+    let triangle: &[[f64; 2]] = &[[0.0, 0.0], [4.0, 0.0], [0.0, 3.0]];
+    let six: &[[f64; 2]] = &[[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]];
+    let small: &[[f64; 2]] = &[[2.5, 2.5], [2.5, 3.5], [3.5, 3.5], [3.5, 2.5]];
+    let wide: &[[f64; 2]] = &[[1.0, 1.0], [1.0, 5.0], [5.0, 5.0], [5.0, 1.0]];
+    let cases: [(&str, MultiPolygon, f64); 12] = [
+        ("unit", multi(&[&[unit]]), -0.75),
+        ("unit", multi(&[&[unit]]), -1.0),
+        ("unit", multi(&[&[unit]]), -2.0),
+        ("bar", multi(&[&[bar]]), -0.6),
+        ("triangle", multi(&[&[triangle]]), -1.5),
+        ("L", multi(&[&[&CONCAVE_L]]), -0.6),
+        ("L", multi(&[&[&CONCAVE_L]]), -0.25),
+        ("L", multi(&[&[&CONCAVE_L]]), 0.5),
+        ("small hole closes", multi(&[&[six, small]]), 1.0),
+        ("wide hole closes", multi(&[&[six, wide]]), 3.0),
+        ("hole survives", multi(&[&[six, wide]]), 0.5),
+        ("holed erosion", multi(&[&[six, small]]), -0.5),
+    ];
+    for (name, geom, distance) in cases {
+        let owned = buffer(&geom, distance, BufferOptions::default()).unwrap();
+        assert_matches(
+            &owned,
+            "buffer",
+            &to_wkt(&geom),
+            "",
+            &distance.to_string(),
+            0.01,
+            &format!("{name} buffer {distance}"),
+        );
+    }
+}
+
+#[test]
+fn buffer_mitre_and_bevel_are_limited_to_convex_shapes() {
+    for join in [JoinStyle::Mitre, JoinStyle::Bevel] {
+        let options = BufferOptions {
+            join,
+            ..BufferOptions::default()
+        };
+        let square = multi(&[&[&SQUARE_2]]);
+        let shrunk = buffer(&square, -0.25, options).unwrap();
+        assert!((shrunk.area() - 2.25).abs() < 1e-9, "{join:?}");
+        assert!(buffer(&square, -2.0, options).unwrap().is_empty());
+        let grown = buffer(&square, 0.5, options).unwrap();
+        let expected = if join == JoinStyle::Mitre { 9.0 } else { 8.5 };
+        assert!((grown.area() - expected).abs() < 1e-9, "{join:?}");
+        for distance in [-0.25, 0.25] {
+            assert!(matches!(
+                buffer(&multi(&[&[&CONCAVE_L]]), distance, options),
+                Err(OverlayError::Unsupported { .. })
+            ));
+        }
+    }
+}
+
+#[test]
+fn parity_round_line_buffer() {
+    let line = [
+        Coord::new(0.0, 0.0),
+        Coord::new(3.0, 0.0),
+        Coord::new(3.0, 2.0),
+    ];
+    let owned = buffer_linestring(&line, 0.5, BufferOptions::default()).unwrap();
+    assert_matches(
+        &owned,
+        "buffer",
+        "LINESTRING (0 0, 3 0, 3 2)",
+        "",
+        "0.5",
+        0.01,
+        "line buffer",
+    );
+    let flat = BufferOptions {
+        cap: CapStyle::Flat,
+        ..BufferOptions::default()
+    };
+    assert!(matches!(
+        buffer_linestring(&line, 0.5, flat),
+        Err(OverlayError::Unsupported { .. })
+    ));
+}
+
+#[test]
+fn parity_predicates_on_tiny_disjoint_squares() {
+    // About half a metre wide in lon/lat degrees.
+    let square = |x: f64| {
+        let s = 5e-6;
+        multi(&[&[&[[x, 50.0], [x + s, 50.0], [x + s, 50.0 + s], [x, 50.0 + s]]]])
+    };
+    let (a, b) = (square(10.0), square(10.001));
+    let (wa, wb) = (to_wkt(&a), to_wkt(&b));
+    for (name, owned) in [
+        ("contains", contains(&a, &b)),
+        ("intersects", intersects(&a, &b)),
+        ("touches", touches(&a, &b)),
+        ("overlaps", overlaps(&a, &b)),
+    ] {
+        assert_eq!(owned, python_oracle(name, &wa, &wb, "") > 0.5, "{name}");
+    }
+    assert!(contains(&a, &a));
+}
+
+#[test]
+fn parity_validity_and_make_valid() {
+    let two: &[[f64; 2]] = &SQUARE_2;
+    let shifted: &[[f64; 2]] = &[[1.0, 1.0], [3.0, 1.0], [3.0, 3.0], [1.0, 3.0]];
+    let adjacent: &[[f64; 2]] = &[[2.0, 0.0], [4.0, 0.0], [4.0, 2.0], [2.0, 2.0]];
+    let corner: &[[f64; 2]] = &[[2.0, 2.0], [4.0, 2.0], [4.0, 4.0], [2.0, 4.0]];
+    let six: &[[f64; 2]] = &[[0.0, 0.0], [6.0, 0.0], [6.0, 6.0], [0.0, 6.0]];
+    let hole_a: &[[f64; 2]] = &[[1.0, 1.0], [1.0, 4.0], [4.0, 4.0], [4.0, 1.0]];
+    let hole_b: &[[f64; 2]] = &[[2.0, 2.0], [2.0, 5.0], [5.0, 5.0], [5.0, 2.0]];
+    let touching: &[[f64; 2]] = &[[2.0, 0.0], [1.0, 2.0], [3.0, 2.0]];
+    let pinched: &[[f64; 2]] = &[
+        [0.0, 0.0],
+        [2.0, 0.0],
+        [2.0, 2.0],
+        [4.0, 2.0],
+        [4.0, 4.0],
+        [2.0, 4.0],
+        [2.0, 2.0],
+        [0.0, 2.0],
+    ];
+    let cases: [(&str, MultiPolygon); 7] = [
+        ("overlapping polygons", multi(&[&[two], &[shifted]])),
+        ("edge-sharing polygons", multi(&[&[two], &[adjacent]])),
+        ("corner-touching polygons", multi(&[&[two], &[corner]])),
+        ("overlapping holes", multi(&[&[six, hole_a, hole_b]])),
+        ("hole touching shell", multi(&[&[&SQUARE_4, touching]])),
+        ("disconnecting hole", multi(&[&[&SQUARE_4, &DIAMOND_IN_4]])),
+        ("pinched ring", multi(&[&[pinched]])),
+    ];
+    for (name, geom) in cases {
+        let wkt = to_wkt(&geom);
+        let geos_valid = python_oracle("valid", &wkt, "", "") > 0.5;
+        assert_eq!(is_valid(&geom).valid, geos_valid, "{name}");
+        let repaired = make_valid(&geom).unwrap();
+        assert!(is_valid(&repaired).valid, "{name}: repair is invalid");
+        assert_close(
+            repaired.area(),
+            python_oracle("make_valid", &wkt, "", ""),
+            1e-6,
+            name,
+        );
+    }
 }

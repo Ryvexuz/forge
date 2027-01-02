@@ -74,7 +74,7 @@ pub fn node_edges(edges: &[Edge]) -> Vec<Edge> {
     noded
 }
 
-fn snap_tolerance(edges: &[Edge]) -> f64 {
+pub fn snap_tolerance(edges: &[Edge]) -> f64 {
     let mut scale: f64 = 1.0;
     for e in edges {
         scale = scale

@@ -3,6 +3,9 @@
 use super::boolean::intersection;
 use super::geom::{Coord, MultiPolygon};
 
+/// Leftover area treated as rounding noise, as a fraction of the input area.
+const AREA_TOLERANCE: f64 = 1e-10;
+
 pub fn intersects(a: &MultiPolygon, b: &MultiPolygon) -> bool {
     if a.is_empty() || b.is_empty() {
         return false;
@@ -43,7 +46,7 @@ pub fn contains(a: &MultiPolygon, b: &MultiPolygon) -> bool {
     let Ok(leftover) = super::boolean::difference(b, a) else {
         return false;
     };
-    leftover.area() <= 1e-10 * b.area().max(1.0)
+    leftover.area() <= AREA_TOLERANCE * b.area()
 }
 
 pub fn within(a: &MultiPolygon, b: &MultiPolygon) -> bool {
@@ -51,9 +54,10 @@ pub fn within(a: &MultiPolygon, b: &MultiPolygon) -> bool {
 }
 
 pub fn touches(a: &MultiPolygon, b: &MultiPolygon) -> bool {
+    let noise = AREA_TOLERANCE * a.area().min(b.area());
     intersects(a, b)
         && intersection(a, b)
-            .map(|g| g.area() <= 1e-12)
+            .map(|g| g.area() <= noise)
             .unwrap_or(false)
 }
 
@@ -61,8 +65,9 @@ pub fn overlaps(a: &MultiPolygon, b: &MultiPolygon) -> bool {
     let Ok(i) = intersection(a, b) else {
         return false;
     };
+    let noise = AREA_TOLERANCE * a.area().min(b.area());
     let ia = i.area();
-    ia > 1e-12 && ia < a.area() - 1e-12 && ia < b.area() - 1e-12
+    ia > noise && ia < a.area() - noise && ia < b.area() - noise
 }
 
 #[allow(dead_code)]
