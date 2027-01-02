@@ -5,6 +5,7 @@ pub mod gdal_native;
 pub mod geohash;
 pub mod great_circle;
 pub mod osm;
+pub mod overlay;
 pub mod planar_polygon;
 pub mod polyline_codec;
 pub mod proj;
@@ -25,6 +26,12 @@ pub use facade::{
 pub use facade::{PixelWindow, RasterTile, StreamingRasterStats, TiledGeoRaster};
 
 pub use osm::{OsmDataset, OsmNode, OsmWay};
+pub use overlay::{
+    BooleanOp, BufferOptions, CapStyle, Coord as OverlayCoord, JoinStyle, LinearRing, MultiPolygon,
+    OverlayError, Polygon as OverlayPolygon, Validity, area as overlay_area, buffer, contains,
+    difference, disjoint, intersection, intersects, is_valid, make_valid, overlaps,
+    overlay as overlay_boolean, symmetric_difference, touches, union, within,
+};
 pub use proj::{
     Crs, LonLat, MercatorPoint, TileCoord, UtmCoord, haversine_distance_m, lonlat_to_tile,
     reproject_point, tile_bounds_wgs84, utm_to_wgs84, utm_zone_for_lon, vincenty_distance_m,
