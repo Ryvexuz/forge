@@ -32,6 +32,9 @@ All Rust dependencies are pinned to exact versions in `Cargo.toml` and resolved 
   - Runtime: `microsoft/onnxruntime` `v1.32.0` (`MIT`), `onnxruntime-win-x64-1.32.0.zip` (`96,945,131` B / `92.45 MB`), C-ABI `OrtGetApiBase()` via `foundation::dynlib::DynLib`
   - Model: `RealESRGAN_x4plus.onnx` (`BSD-3-Clause`), NCHW `[1, 3, H, W]` FP32 tile inference with `16px` overlap halo
 
-## External Video Codec Tooling (H.264 Exception)
-- **Program:** `ffmpeg` (`version 9.1`, Gyan.dev full build with `libx264` and multi-threaded `h264` decoder)
-- **Discovery:** Resolved dynamically via `BROADSWORD_FFMPEG`, `PATH`, or `%LOCALAPPDATA%\Microsoft\WinGet\Packages\Gyan.FFmpeg*\*\bin\ffmpeg.exe` on Windows (fails with named `H264Error` if missing, never skips).
+## FFmpeg and H.264
+- **FFmpeg:** the `ffmpeg-lgpl` 9.1 package pinned in `native/manifest.toml` (`LGPL-3.0-or-later`, `dynamic-lgpl`: unmodified shared libraries, loaded at run time). Linux builds it from the pinned `ffmpeg-9.1.tar.xz`; Windows uses a pinned LGPL shared build.
+- **H.264 encoder:** Cisco `openh264` 2.6.0 (`BSD-2-Clause`, `dynamic-permissive`) through FFmpeg's `libopenh264`. On Linux it is a pinned source of the same package. `libx264` and other GPL encoders are not used.
+- **Discovery:** only through `foundation::native::NativeLocator` (`NativeLib::Ffmpeg`), for both the libraries (`ffmpeg_native.rs`) and the `ffmpeg` / `ffprobe` programs (`ffmpeg_cli.rs`). `PATH` and package managers are never searched.
+- **Checks:** builds with `--enable-gpl` or `--enable-nonfree` are refused. The programs must report version 9.1, and the libraries must have the expected ABI majors. A missing or refused build is a named error, never a skip.
+- **Temporary fallback:** `FfmpegBundledLegacy` (`codec/ffmpeg_legacy.rs`) uses FFmpeg's own decoders for H.264, HEVC and AAC. It only decodes, is always the last choice, and is scheduled for removal in WP-1b.

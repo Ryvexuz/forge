@@ -452,12 +452,16 @@ sources = [
     { id = "geos", version = "3.14.1", license = "LGPL-2.1-only", linkage = "dynamic-lgpl", url = "https://download.osgeo.org/geos/geos-3.14.1.tar.bz2", sha256 = "3c20919cda9a505db07b5216baa980bacdaa0702da715b43f176fb07eff7e716" },
 ]
 
+# Pixar's USD Kitchen Asset EULA, not OpenUSD's own license: personal, non-commercial USD testing only.
+# Do not redistribute it or keep it in a CI cache. Optional, so `fetch all` leaves it out; get it with
+# `fetch openusd-fixtures`.
 [[packages]]
 id = "openusd-fixtures"
 version = "Kitchen_set"
 platform = "any"
-license = "TOST-1.0"
+license = "Pixar-USD-Kitchen-Asset-EULA-NonCommercial"
 linkage = "header-only"
+optional = true
 broadsword_key = "native_usd_fixtures_dir"
 url = "https://openusd.org/files/Kitchen_set.zip"
 sha256 = "5ebb2de6bce973af9ab96da362ad2e7732337062acf3a4b8e782d076aec1625f"
