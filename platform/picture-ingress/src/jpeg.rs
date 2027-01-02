@@ -283,20 +283,24 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                     bytes,
                     pos,
                     &mut comps,
-                    &scan_ids,
-                    &dc,
-                    &ac,
-                    progressive,
-                    ss,
-                    se,
-                    ahal >> 4,
-                    ahal & 0x0f,
-                    restart,
-                    width,
-                    height,
+                    &ScanContext {
+                        scan_ids: &scan_ids,
+                        dc: &dc,
+                        ac: &ac,
+                        mode: ScanMode {
+                            progressive,
+                            ss,
+                            se,
+                            ah: ahal >> 4,
+                            al: ahal & 0x0f,
+                        },
+                        restart,
+                        width,
+                        height,
+                    },
                 )?;
             }
-            0xc0 | 0xc1 | 0xc2 => {
+            0xc0..=0xc2 => {
                 progressive = marker == 0xc2;
                 let (w, h, c, next) = parse_sof(bytes, pos, limits)?;
                 width = w;
@@ -522,22 +526,38 @@ fn parse_dht(
     Ok(end)
 }
 
-fn decode_scan(
-    bytes: &[u8],
-    pos: usize,
-    comps: &mut [Comp],
-    scan_ids: &[u8],
-    dc: &[Option<Huff>; 4],
-    ac: &[Option<Huff>; 4],
+#[derive(Clone, Copy)]
+struct ScanMode {
     progressive: bool,
     ss: u8,
     se: u8,
     ah: u8,
     al: u8,
+}
+
+struct ScanContext<'a> {
+    scan_ids: &'a [u8],
+    dc: &'a [Option<Huff>; 4],
+    ac: &'a [Option<Huff>; 4],
+    mode: ScanMode,
     restart: u16,
     width: u32,
     height: u32,
+}
+
+fn decode_scan(
+    bytes: &[u8],
+    pos: usize,
+    comps: &mut [Comp],
+    scan: &ScanContext<'_>,
 ) -> Result<usize, Error> {
+    let &ScanContext {
+        scan_ids,
+        restart,
+        width,
+        height,
+        ..
+    } = scan;
     let interleaved = scan_ids.len() > 1;
     let mut h_max = 1;
     let mut v_max = 1;
@@ -570,7 +590,7 @@ fn decode_scan(
 
     for my in 0..mcus_y {
         for mx in 0..mcus_x {
-            if restart > 0 && mcu_count > 0 && mcu_count % u32::from(restart) == 0 {
+            if restart > 0 && mcu_count > 0 && mcu_count.is_multiple_of(u32::from(restart)) {
                 bits.hit_marker = false;
                 bits.n = 0;
                 bits.buf = 0;
@@ -599,13 +619,7 @@ fn decode_scan(
                                 &mut comps[ci],
                                 mx * hs + hx,
                                 my * vs + vy,
-                                dc,
-                                ac,
-                                progressive,
-                                ss,
-                                se,
-                                ah,
-                                al,
+                                scan,
                                 &mut eobrun,
                             )?;
                         }
@@ -613,20 +627,7 @@ fn decode_scan(
                 }
             } else {
                 let ci = comps.iter().position(|c| c.id == scan_ids[0]).unwrap();
-                decode_block(
-                    &mut bits,
-                    &mut comps[ci],
-                    mx,
-                    my,
-                    dc,
-                    ac,
-                    progressive,
-                    ss,
-                    se,
-                    ah,
-                    al,
-                    &mut eobrun,
-                )?;
+                decode_block(&mut bits, &mut comps[ci], mx, my, scan, &mut eobrun)?;
             }
             mcu_count += 1;
         }
@@ -649,15 +650,18 @@ fn decode_block(
     comp: &mut Comp,
     bx: usize,
     by: usize,
-    dc_tables: &[Option<Huff>; 4],
-    ac_tables: &[Option<Huff>; 4],
-    progressive: bool,
-    ss: u8,
-    se: u8,
-    ah: u8,
-    al: u8,
+    scan: &ScanContext<'_>,
     eobrun: &mut u32,
 ) -> Result<(), Error> {
+    let dc_tables = scan.dc;
+    let ac_tables = scan.ac;
+    let ScanMode {
+        progressive,
+        ss,
+        se,
+        ah,
+        al,
+    } = scan.mode;
     if bx >= comp.blocks_x || by >= comp.blocks_y {
         return Err(malformed("JPEG block out of range"));
     }
@@ -758,7 +762,7 @@ fn decode_block(
         return Ok(());
     }
 
-    refine_ac(bits, comp, base, ac, ss, se, al, eobrun)
+    refine_ac(bits, comp, base, ac, scan.mode, eobrun)
 }
 
 fn refine_ac(
@@ -766,11 +770,10 @@ fn refine_ac(
     comp: &mut Comp,
     base: usize,
     ac: &Huff,
-    ss: u8,
-    se: u8,
-    al: u8,
+    mode: ScanMode,
     eobrun: &mut u32,
 ) -> Result<(), Error> {
+    let ScanMode { ss, se, al, .. } = mode;
     if ss > se || se > 63 || al > 13 {
         return Err(malformed("JPEG progressive scan parameters"));
     }
@@ -896,7 +899,7 @@ fn render(
                 }
             }
         }
-        let up = upsample(&plane, pw, ph, w, h, c.h, c.v, h_max, v_max);
+        let up = upsample(&plane, c, Sampling { w, h, h_max, v_max });
         planes.push(up);
     }
 
@@ -963,20 +966,23 @@ fn ycbcr(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
     (r, g, b)
 }
 
+#[derive(Clone, Copy)]
+struct Sampling {
+    w: usize,
+    h: usize,
+    h_max: usize,
+    v_max: usize,
+}
+
 /// Expands one component plane to the picture size. `pw` and `ph` are the
 /// padded plane dimensions: as in zune-jpeg, the filters run over the whole
 /// padded plane and the result is cropped afterwards.
-fn upsample(
-    plane: &[u8],
-    pw: usize,
-    ph: usize,
-    w: usize,
-    h: usize,
-    hs: usize,
-    vs: usize,
-    h_max: usize,
-    v_max: usize,
-) -> Vec<u8> {
+fn upsample(plane: &[u8], c: &Comp, sampling: Sampling) -> Vec<u8> {
+    let pw = c.blocks_x * 8;
+    let ph = c.blocks_y * 8;
+    let hs = c.h;
+    let vs = c.v;
+    let Sampling { w, h, h_max, v_max } = sampling;
     let hx = h_max / hs;
     let vx = v_max / vs;
     let mut out = vec![0_u8; w * h];

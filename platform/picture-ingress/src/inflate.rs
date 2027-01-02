@@ -69,9 +69,9 @@ impl Huff {
             }
         }
         let mut left = 1_i32;
-        for len in 1..=15 {
+        for &count in &counts[1..] {
             left <<= 1;
-            left -= i32::from(counts[len]);
+            left -= i32::from(count);
             if left < 0 {
                 return Err(malformed("oversubscribed Huffman tree"));
             }
