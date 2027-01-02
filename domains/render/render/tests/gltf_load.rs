@@ -1,10 +1,14 @@
 //! The glTF loader reads a hand-written triangle and refuses bad files by name.
 
-use render::{load_gltf, GltfError, Mat4, Vec3};
+use render::{GltfError, Mat4, Vec3, load_gltf};
 use std::fs;
 
 fn fixture() -> Vec<u8> {
-    fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/triangle.gltf")).expect("triangle.gltf")
+    fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/fixtures/triangle.gltf"
+    ))
+    .expect("triangle.gltf")
 }
 
 #[test]
@@ -17,9 +21,17 @@ fn gltf_reads_the_triangle_fixture() {
     assert_eq!(p.mesh.positions.len(), 3);
     assert_eq!(p.mesh.normals.len(), 3);
     let origin = p.model.transform_point3(p.mesh.positions[0]);
-    assert!((origin.x - 1.0).abs() < 1.0e-5 && (origin.y - 2.0).abs() < 1.0e-5 && origin.z.abs() < 1.0e-5, "{origin:?}");
+    assert!(
+        (origin.x - 1.0).abs() < 1.0e-5
+            && (origin.y - 2.0).abs() < 1.0e-5
+            && origin.z.abs() < 1.0e-5,
+        "{origin:?}"
+    );
     let corner = p.model.transform_point3(p.mesh.positions[1]);
-    assert!((corner.x - 2.0).abs() < 1.0e-5 && (corner.y - 2.0).abs() < 1.0e-5, "{corner:?}");
+    assert!(
+        (corner.x - 2.0).abs() < 1.0e-5 && (corner.y - 2.0).abs() < 1.0e-5,
+        "{corner:?}"
+    );
     assert!((p.material.base_color[0] - 0.8).abs() < 1.0e-6);
     assert!((p.material.base_color[1] - 0.1).abs() < 1.0e-6);
     assert!((p.material.metallic - 0.25).abs() < 1.0e-6);
@@ -82,7 +94,10 @@ fn gltf_reads_a_base_color_texture() {
 fn gltf_rejects_bad_files_by_name() {
     let version = r#"{"asset":{"version":"1.0"}}"#;
     let err = load_gltf(version.as_bytes()).unwrap_err();
-    assert!(matches!(err, GltfError::Parse(_) | GltfError::BadData(_)), "{err}");
+    assert!(
+        matches!(err, GltfError::Parse(_) | GltfError::BadData(_)),
+        "{err}"
+    );
     assert!(err.to_string().contains("glTF"), "{err}");
 
     let short = r#"{
@@ -116,9 +131,34 @@ fn gltf_rejects_bad_files_by_name() {
     }"#;
     let err = load_gltf(overrun.as_bytes()).unwrap_err();
     match err {
-        GltfError::BadData(msg) => assert!(msg.contains("out of range") || msg.contains("index"), "{msg}"),
+        GltfError::BadData(msg) => assert!(
+            msg.contains("out of range") || msg.contains("index"),
+            "{msg}"
+        ),
         other => panic!("expected a bad-data error for the out-of-range index, got {other}"),
     }
+}
+
+#[test]
+fn gltf_refuses_an_external_image_path() {
+    let json = r#"{
+        "asset": {"version": "2.0"},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"mesh": 0}],
+        "meshes": [{"primitives": [{"attributes": {"POSITION": 0}, "material": 0}]}],
+        "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
+        "textures": [{"source": 0}],
+        "images": [{"uri": "missing.png"}],
+        "accessors": [{"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]}],
+        "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 36}],
+        "buffers": [{"byteLength": 36, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}]
+    }"#;
+    let err = load_gltf(json.as_bytes()).unwrap_err();
+    assert!(
+        err.to_string().contains("external image"),
+        "external image paths must stay refused, got {err}"
+    );
 }
 
 #[test]
@@ -152,7 +192,8 @@ fn a_y_rotation_matches_the_renderers_matrix() {
     );
     let prims = load_gltf(json.as_bytes()).unwrap();
     let rotated = prims[0].model.transform_point3(Vec3::new(1.0, 0.0, 0.0));
-    let expect = Mat4::rotation_y(std::f32::consts::FRAC_PI_2).transform_point3(Vec3::new(1.0, 0.0, 0.0));
+    let expect =
+        Mat4::rotation_y(std::f32::consts::FRAC_PI_2).transform_point3(Vec3::new(1.0, 0.0, 0.0));
     let d = (rotated - expect).length();
     assert!(d < 1.0e-5, "gltf {rotated:?} vs Mat4 {expect:?}");
 }
@@ -162,7 +203,12 @@ fn geom_b64() -> String {
     // Computed to match the accessors in gltf_reads_a_base_color_texture.
     use std::io::Write;
     let mut buf = Vec::new();
-    for (x, y, _z) in [(-1.0f32, -1.0f32, 0.0f32), (1.0, -1.0, 0.0), (1.0, 1.0, 0.0), (-1.0, 1.0, 0.0)] {
+    for (x, y, _z) in [
+        (-1.0f32, -1.0f32, 0.0f32),
+        (1.0, -1.0, 0.0),
+        (1.0, 1.0, 0.0),
+        (-1.0, 1.0, 0.0),
+    ] {
         buf.write_all(&x.to_le_bytes()).unwrap();
         buf.write_all(&y.to_le_bytes()).unwrap();
         buf.write_all(&0.0f32.to_le_bytes()).unwrap();
@@ -191,7 +237,12 @@ fn base64_encode(data: &[u8]) -> String {
         i += 3;
     }
     if i < data.len() {
-        let n = (data[i] as u32) << 16 | if i + 1 < data.len() { (data[i + 1] as u32) << 8 } else { 0 };
+        let n = (data[i] as u32) << 16
+            | if i + 1 < data.len() {
+                (data[i + 1] as u32) << 8
+            } else {
+                0
+            };
         out.push(T[((n >> 18) & 63) as usize] as char);
         out.push(T[((n >> 12) & 63) as usize] as char);
         if i + 1 < data.len() {

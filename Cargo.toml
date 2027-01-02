@@ -20,7 +20,7 @@ ctt-bc7f = "0.7.1"
 basisu = "0.1.1"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 faer = { version = "0.24.4", default-features = false, features = ["std", "sparse-linalg"] }
-gltf = { version = "=1.4.1", default-features = false, features = ["import", "names", "utils"] }
+gltf = { version = "=1.4.1", default-features = false, features = ["names", "utils"] }
 image = { version = "=0.25.2", default-features = false, features = ["png", "jpeg"] }
 libm = "0.2.16"
 lz4_flex = "0.14.2"
