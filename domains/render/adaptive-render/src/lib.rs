@@ -16,8 +16,9 @@ use std::sync::Arc;
 
 use adaptive_geom::{CameraView, ClusterDag, CutConfig, CutSelection, DagScene, VoxelGiGrid};
 use bytemuck::{Pod, Zeroable};
-use gpu::{GpuContext, GpuError, shared_context};
+use gpu::{GpuContext, GpuError, VISBUFFER_SHARED_WGSL, shared_context};
 
+/// The part of the visibility buffer shader that is not in [`VISBUFFER_SHARED_WGSL`].
 const VISBUFFER_WGSL: &str = include_str!("../shaders/visbuffer.wgsl");
 const CULL_HIZ_WGSL: &str = include_str!("../shaders/cull_hiz.wgsl");
 const DAG_CUT_WGSL: &str = include_str!("../shaders/dag_cut.wgsl");
@@ -409,7 +410,9 @@ impl AdaptiveVisRenderer {
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("visbuffer-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(VISBUFFER_WGSL.into()),
+            source: wgpu::ShaderSource::Wgsl(
+                [VISBUFFER_WGSL, VISBUFFER_SHARED_WGSL].concat().into(),
+            ),
         });
         let cull_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cull-hiz-wgsl"),

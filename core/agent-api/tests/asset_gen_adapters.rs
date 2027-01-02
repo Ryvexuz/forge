@@ -325,8 +325,17 @@ fn valid_remove_bg_req() -> RemoveBgRequest {
     }
 }
 
+#[cfg(unix)]
 fn single_quoted_sh(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+const WORKER: &str = env!("CARGO_BIN_EXE_fake-asset-worker");
+
+/// Arguments that make the worker answer `text` to a request containing every
+/// one of `needles`.
+fn reply(needles: &[&str], text: &str) -> Vec<String> {
+    vec!["reply".to_owned(), needles.join("\n"), text.to_owned()]
 }
 
 fn artifact_json_inline(id: &str, kind: &str, mime: &str, filename: &str, bytes: &[u8]) -> String {
@@ -608,16 +617,16 @@ fn diffusers_subprocess_round_trip_missing_binary_and_nonzero_exit() {
         r#"{{"job_id":"diff-sub-1","status":"completed","seed_used":7,"artifacts":[{art}]}}"#
     );
     let health_resp = r#"{"status":"healthy","active_jobs":0,"message":"worker ok"}"#;
-    let script = format!(
-        "IFS= read -r line || exit 1; case \"$line\" in *'\"op\":\"health\"'*) printf '%s\\n' {} ;; *'\"op\":\"generate_image\"'*'\"prompt\":\"crystal\"'*) printf '%s\\n' {} ;; *) printf '%s\\n' 'unexpected request' >&2; exit 3 ;; esac",
-        single_quoted_sh(health_resp),
-        single_quoted_sh(&gen_resp),
-    );
+    let rules = [
+        reply(&[r#""op":"health""#], health_resp),
+        reply(&[r#""op":"generate_image""#, r#""prompt":"crystal""#], &gen_resp),
+    ]
+    .concat();
 
     let adapter = DiffusersAdapter::new(DiffusersConfig::subprocess(
         "diff-sub",
-        "/bin/sh",
-        vec!["-c".to_owned(), script],
+        WORKER,
+        rules,
     ));
     assert_eq!(adapter.health_check().state, AssetGenHealthState::Healthy);
 
@@ -642,11 +651,8 @@ fn diffusers_subprocess_round_trip_missing_binary_and_nonzero_exit() {
     // Non-zero exit => BackendFailure.
     let failing = DiffusersAdapter::new(DiffusersConfig::subprocess(
         "diff-fail",
-        "/bin/sh",
-        vec![
-            "-c".to_owned(),
-            "IFS= read -r _line; printf '%s\\n' 'simulated crash' >&2; exit 2".to_owned(),
-        ],
+        WORKER,
+        ["fail", "2", "simulated crash"].map(str::to_owned).to_vec(),
     ));
     let err = failing.generate_image(&valid_generate_req("crystal")).unwrap_err();
     assert_eq!(err.kind, AssetGenErrorKind::BackendFailure);
@@ -664,14 +670,15 @@ fn onnx_trt_cli_inline_base64_artifact_path_and_missing_binary() {
     let inline_resp = format!(
         r#"{{"job_id":"onnx-job-inline","operation":"generate_image","state":"succeeded","artifacts":[{inline_art}]}}"#
     );
-    let inline_script = format!(
-        "IFS= read -r line || exit 1; case \"$line\" in *'\"op\":\"health\"'*) printf '%s\\n' '{{\"state\":\"healthy\",\"message\":\"onnx ready\"}}' ;; *'\"op\":\"generate_image\"'*) printf '%s\\n' {} ;; *) exit 4 ;; esac",
-        single_quoted_sh(&inline_resp),
-    );
+    let rules = [
+        reply(&[r#""op":"health""#], r#"{"state":"healthy","message":"onnx ready"}"#),
+        reply(&[r#""op":"generate_image""#], &inline_resp),
+    ]
+    .concat();
     let inline_adapter = OnnxTrtAdapter::new(OnnxTrtConfig::cli(
         "onnx-cli-inline",
-        "/bin/sh",
-        vec!["-c".to_owned(), inline_script],
+        WORKER,
+        rules,
     ));
     assert_eq!(inline_adapter.info().kind, "onnx_trt");
     assert_eq!(inline_adapter.health_check().state, AssetGenHealthState::Healthy);
@@ -688,14 +695,10 @@ fn onnx_trt_cli_inline_base64_artifact_path_and_missing_binary() {
     let file_resp = format!(
         r#"{{"job_id":"onnx-job-file","operation":"remove_bg","state":"completed","artifacts":[{{"id":"onnx-file-1","kind":"image_png","mime_type":"image/png","filename":"cutout.png","path":"onnx-cutout.png","sha256_hex":"{expected_sha}"}}]}}"#
     );
-    let file_script = format!(
-        "IFS= read -r line || exit 1; printf '%s\\n' {}",
-        single_quoted_sh(&file_resp),
-    );
     let mut file_cfg = OnnxTrtConfig::cli(
         "onnx-cli-file",
-        "/bin/sh",
-        vec!["-c".to_owned(), file_script],
+        WORKER,
+        reply(&[], &file_resp),
     );
     if let OnnxTrtTransport::Cli { work_dir, .. } = &mut file_cfg.transport {
         *work_dir = Some(dir_guard.path().to_path_buf());
@@ -1044,11 +1047,7 @@ fn onnx_trt_cli_path_confinement_and_valid_relative_path() {
             r#"{{"job_id":"onnx-conf","operation":"generate_image","state":"succeeded","artifacts":[{{"id":"a0","kind":"image_png","mime_type":"image/png","filename":"out.png","{key}":{}}}]}}"#,
             json_string(raw_path),
         );
-        let script = format!(
-            "IFS= read -r _line || exit 1; printf '%s\\n' {}",
-            single_quoted_sh(&resp),
-        );
-        let mut cfg = OnnxTrtConfig::cli("onnx-conf", "/bin/sh", vec!["-c".to_owned(), script]);
+        let mut cfg = OnnxTrtConfig::cli("onnx-conf", WORKER, reply(&[], &resp));
         if let OnnxTrtTransport::Cli { work_dir, .. } = &mut cfg.transport {
             *work_dir = cfg_work_dir;
         }
@@ -1115,11 +1114,7 @@ fn onnx_trt_cli_enforces_max_artifacts_and_total_byte_budget() {
         let resp = format!(
             r#"{{"job_id":"onnx-cap","operation":"generate_image","state":"succeeded","artifacts":[{artifacts_json}]}}"#
         );
-        let script = format!(
-            "IFS= read -r _line || exit 1; printf '%s\\n' {}",
-            single_quoted_sh(&resp),
-        );
-        let mut cfg = OnnxTrtConfig::cli("onnx-cap", "/bin/sh", vec!["-c".to_owned(), script]);
+        let mut cfg = OnnxTrtConfig::cli("onnx-cap", WORKER, reply(&[], &resp));
         if let OnnxTrtTransport::Cli { work_dir, .. } = &mut cfg.transport {
             *work_dir = cfg_work_dir;
         }
