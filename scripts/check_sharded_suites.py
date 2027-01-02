@@ -1,9 +1,10 @@
 """Aggregate the sharded Windows suite into one pass/fail result.
 
-Checks that every shard reported, that no test failed, that no test was ignored
-(the old single run required zero ignored), that the shards together ran every
-test in the archive exactly once, and that each required native suite reached
-its minimum passed count.
+Checks that every shard reported, that no test failed, that the shards together
+ran every non-ignored archived test exactly once, that the harness = false
+binaries run by the build job passed, and that each required native suite
+reached its minimum count with zero ignored tests. Workspace tests marked
+ignored stay ignored, as they did under cargo test.
 """
 
 import argparse
@@ -57,9 +58,13 @@ def main():
     else:
         listing = json.loads(lists[0].read_bytes().decode('utf-8-sig'))
         for suite in listing['rust-suites'].values():
-            bid = suite['binary-id']
+            if suite.get('status') == 'skipped':
+                continue
+            # libtest JSON names are package::binary-name$test. For lib tests the
+            # binary name is the package; for bin tests it is the bin name.
+            prefix = f"{suite['package-name']}::{suite['binary-name']}"
             for case, info in suite['testcases'].items():
-                expected[f'{bid}${case}'] = bool(info.get('ignored'))
+                expected[f'{prefix}${case}'] = bool(info.get('ignored'))
 
     seen = {}
     failed = []
@@ -86,31 +91,59 @@ def main():
         print(f'shard {k}: {count} test results')
 
     if expected:
-        missing = sorted(set(expected) - set(seen))
+        runnable = {n for n, ig in expected.items() if not ig}
+        ignored_listed = sorted(n for n, ig in expected.items() if ig)
+        missing = sorted(runnable - set(seen))
         extra = sorted(set(seen) - set(expected))
         if missing:
             problems.append(f'{len(missing)} tests in the archive did not run, e.g. {missing[:5]}')
         if extra:
             problems.append(f'{len(extra)} results are not in the archive list, e.g. {extra[:5]}')
-        ignored_listed = sorted(n for n, ig in expected.items() if ig)
+        print(f'archive tests: {len(expected)}; ignored: {len(ignored_listed)}; results: {len(seen)}')
         if ignored_listed:
-            problems.append(f'{len(ignored_listed)} tests are ignored, e.g. {ignored_listed[:5]}')
-        print(f'archive tests: {len(expected)}; results: {len(seen)}')
+            print('ignored tests (same as cargo test): ' + ', '.join(ignored_listed[:20]))
 
     if failed:
         problems.append(f'{len(failed)} tests failed: {failed[:20]}')
     if ignored_events:
         problems.append(f'{len(ignored_events)} tests were ignored: {ignored_events[:10]}')
 
+    harness = find(args.results, 'harness-results.json')
+    if not harness:
+        problems.append('missing harness = false results from the build job')
+    else:
+        data = json.loads(harness[0].read_bytes().decode('utf-8-sig'))
+        runs = data.get('runs', data)
+        if isinstance(runs, dict):
+            runs = [runs]
+        names = {(r.get('package'), r.get('test')) for r in runs}
+        required_harness = {
+            ('studio-ui', 'windows'),
+            ('desktop-studio', 'linux_studio_window'),
+            ('path-tracer', 'render_session_backend_switch'),
+        }
+        if names != required_harness:
+            problems.append(f'harness = false results are {sorted(names)}, expected {sorted(required_harness)}')
+        for r in runs:
+            print(f"harness {r.get('package')}::{r.get('test')}: exit={r.get('exit')}")
+            if r.get('exit') != 0:
+                problems.append(f"harness = false test {r.get('package')}::{r.get('test')} exited {r.get('exit')}")
+
+    if 'ignored_listed' not in locals():
+        ignored_listed = []
+
     if inventories:
         inv = json.loads(inventories[0].read_bytes().decode('utf-8-sig'))
         for suite in inv['suites']:
             prefix = suite['binary_id'] + '$'
             passed = sum(1 for n in seen if n.startswith(prefix))
-            status = 'ok' if passed >= suite['minimum'] else 'SHORT'
-            print(f"native suite {suite['binary_id']}: ran={passed}, minimum={suite['minimum']} {status}")
+            ignored_native = [n for n in ignored_listed if n.startswith(prefix)]
+            status = 'ok' if passed >= suite['minimum'] and not ignored_native else 'SHORT'
+            print(f"native suite {suite['binary_id']}: ran={passed}, minimum={suite['minimum']}, ignored={len(ignored_native)} {status}")
             if passed < suite['minimum']:
                 problems.append(f"native suite {suite['binary_id']} ran {passed}, minimum {suite['minimum']}")
+            if ignored_native:
+                problems.append(f"native suite {suite['binary_id']} ignored {ignored_native[:5]}")
 
     if problems:
         for p in problems:

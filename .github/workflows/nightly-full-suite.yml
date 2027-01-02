@@ -76,6 +76,7 @@ jobs:
         with:
           workspaces: projects/forge -> ../../build
           prefix-key: win-build-test
+          shared-key: win-full-suite
       - name: Provision native dependencies (SHA-256 + License Gate)
         shell: pwsh
         run: |
@@ -136,10 +137,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I -B scripts/check_native_suites.py --inventory-only --report "$env:RUNNER_TEMP\native-inventory.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo nextest archive --locked --workspace --archive-file "$env:RUNNER_TEMP\forge-tests.tar.zst"
+          # harness = false binaries do not speak the libtest list protocol, so nextest
+          # cannot archive them. They are run below with cargo test, as the old job did.
+          $filter = 'not (binary(windows) | binary(linux_studio_window) | binary(render_session_backend_switch))'
+          cargo nextest archive --locked --workspace -E $filter --archive-file "$env:RUNNER_TEMP\forge-tests.tar.zst"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo nextest list --archive-file "$env:RUNNER_TEMP\forge-tests.tar.zst" --message-format json | Out-File -Encoding utf8 "$env:RUNNER_TEMP\nextest-list.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run harness = false test binaries
+        working-directory: projects/forge
+        shell: pwsh
+        run: |
+          $runs = @()
+          $failed = $false
+          $cases = @(
+            @{ pkg = 'studio-ui'; test = 'windows' },
+            @{ pkg = 'desktop-studio'; test = 'linux_studio_window' },
+            @{ pkg = 'path-tracer'; test = 'render_session_backend_switch' }
+          )
+          foreach ($c in $cases) {
+            cargo test --locked -p $c.pkg --test $c.test -- --nocapture
+            $code = $LASTEXITCODE
+            $runs += @{ package = $c.pkg; test = $c.test; exit = $code }
+            if ($code -ne 0) { $failed = $true }
+          }
+          @{ runs = $runs } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 "$env:RUNNER_TEMP\harness-results.json"
+          if ($failed) { exit 1 }
       - name: Upload test archive, native SDKs and inventory
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
@@ -148,9 +171,16 @@ jobs:
             ${{ runner.temp }}\forge-tests.tar.zst
             ${{ runner.temp }}\native-inventory.json
             ${{ runner.temp }}\nextest-list.json
-            ${{ github.workspace }}\shared\native
+            ${{ runner.temp }}\harness-results.json
           retention-days: 3
           compression-level: 0
+      - name: Upload staged native SDKs and bridges
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+        with:
+          name: forge-windows-native
+          path: ${{ github.workspace }}\shared\native
+          retention-days: 3
+          if-no-files-found: error
 
   test:
     name: Test shard ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -169,6 +199,17 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
+      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+        shell: pwsh
+        run: |
+          choco install ffmpeg --version=9.1.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
+          if ($tarVer -notmatch 'zstd') {
+            choco install zstandard --version=1.6.0.20261206 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Stage Forge CI native & scratch directories
         shell: pwsh
         run: |
@@ -180,24 +221,21 @@ jobs:
           "FORGE_NATIVE_ROOT=$nativeRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Download test archive and native SDKs
+      - name: Download test archive
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: forge-windows-tests
           path: ${{ runner.temp }}\forge-windows-tests
-      - name: Put the built native SDKs and bridges in place
+      - name: Download staged native SDKs and bridges
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: forge-windows-native
+          path: ${{ github.workspace }}\shared\native
+      - name: Check the native SDKs arrived
         shell: pwsh
         run: |
-          $src = "$env:RUNNER_TEMP\forge-windows-tests\shared\native"
-          if (-not (Test-Path $src)) { $src = "$env:RUNNER_TEMP\forge-windows-tests\native" }
-          Copy-Item -Recurse -Force "$src\*" "$env:GITHUB_WORKSPACE\shared\native\"
+          if (-not (Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" -ErrorAction SilentlyContinue)) { throw "native SDK artifact is empty" }
           Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" | Select-Object Name
-      - name: Restore Cargo target for tests that build helper binaries
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: projects/forge -> ../../build
-          prefix-key: win-build-test
-          save-if: false
       - name: Install pinned cargo-nextest
         shell: pwsh
         run: |
@@ -214,8 +252,17 @@ jobs:
         shell: pwsh
         run: |
           $archive = Get-ChildItem -Recurse "$env:RUNNER_TEMP\forge-windows-tests" -Filter forge-tests.tar.zst | Select-Object -First 1
+          if (-not $archive) { throw "test archive missing" }
+          $extract = "$env:RUNNER_TEMP\extract"
+          # Extract first so helper binaries and examples are in the build target
+          # directory before any test looks for its compile-time CARGO_BIN_EXE path.
+          cargo nextest list --archive-file $archive.FullName --extract-to $extract | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path "$extract\target")) { throw "archive extraction did not produce target/" }
+          New-Item -ItemType Directory -Force -Path "$env:CARGO_TARGET_DIR" | Out-Null
+          Copy-Item -Recurse -Force "$extract\target\*" "$env:CARGO_TARGET_DIR\"
           # JSON lines go to the shard report; a readable summary goes to the log.
-          cargo nextest run --archive-file $archive.FullName --workspace-remap (Get-Location).Path --partition "hash:${{ matrix.shard }}/$env:SHARD_COUNT" --no-fail-fast --message-format libtest-json-plus > "$env:RUNNER_TEMP\shard.jsonl"
+          cargo nextest run --archive-file $archive.FullName --extract-to $extract --extract-overwrite --workspace-remap (Get-Location).Path --partition "hash:${{ matrix.shard }}/$env:SHARD_COUNT" --no-fail-fast --message-format libtest-json-plus > "$env:RUNNER_TEMP\shard.jsonl"
           $rc = $LASTEXITCODE
           Get-Content "$env:RUNNER_TEMP\shard.jsonl" | ForEach-Object {
             try { $o = $_ | ConvertFrom-Json } catch { Write-Host $_; return }
@@ -243,6 +290,17 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: projects/forge
+      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+        shell: pwsh
+        run: |
+          choco install ffmpeg --version=9.1.0 -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
+          if ($tarVer -notmatch 'zstd') {
+            choco install zstandard --version=1.6.0.20261206 -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          echo "C:\ProgramData\chocolatey\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
       - name: Stage Forge CI native & scratch directories
         shell: pwsh
         run: |
@@ -251,22 +309,17 @@ jobs:
           "FORGE_NATIVE_ROOT=$((Resolve-Path "$env:GITHUB_WORKSPACE\shared\native").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FORGE_SCRATCH_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\build").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Download native SDKs
+      - name: Download staged native SDKs and bridges
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: forge-windows-tests
-          path: ${{ runner.temp }}\forge-windows-tests
-      - name: Put the built native SDKs and bridges in place
-        shell: pwsh
-        run: |
-          $src = "$env:RUNNER_TEMP\forge-windows-tests\shared\native"
-          if (-not (Test-Path $src)) { $src = "$env:RUNNER_TEMP\forge-windows-tests\native" }
-          Copy-Item -Recurse -Force "$src\*" "$env:GITHUB_WORKSPACE\shared\native\"
+          name: forge-windows-native
+          path: ${{ github.workspace }}\shared\native
       - name: Restore Cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: projects/forge -> ../../build
           prefix-key: win-build-test
+          shared-key: win-full-suite
           save-if: false
       - name: Doctests
         working-directory: projects/forge
@@ -282,10 +335,16 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: projects/forge
-      - name: Download shard results and inventory
+      - name: Download shard results
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
+          pattern: shard-*
           path: ${{ runner.temp }}\results
+      - name: Download build metadata
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: forge-windows-tests
+          path: ${{ runner.temp }}\results\build-meta
       - name: Aggregate
         working-directory: projects/forge
         shell: pwsh

@@ -1,0 +1,5 @@
+# CI archive extras: example binaries and cdylibs that tests load from the target dir.
+[profile.default.archive]
+include = [
+  { path = "debug/examples", relative-to = "target" },
+]
