@@ -6,6 +6,9 @@ use crash_sim::vec3::Vec3;
 use crash_sim::Config;
 use std::process::Command;
 
+mod staged_ffprobe;
+use staged_ffprobe::staged_ffprobe;
+
 fn camera() -> Camera {
     Camera::new(
         Vec3::new(0.0, 1.2, 8.0),
@@ -32,6 +35,7 @@ fn cfg() -> Config {
 
 #[test]
 fn accent_pipeline_models_crashes_and_exports() {
+    let ffprobe = staged_ffprobe();
     let report = run(
         "scenarios/validation_wall.bsn",
         cfg(),
@@ -103,7 +107,7 @@ fn accent_pipeline_models_crashes_and_exports() {
 
     let path = std::env::temp_dir().join(format!("crash-sim-pipeline-{}.mp4", std::process::id()));
     std::fs::write(&path, &report.mp4).unwrap();
-    let probe = Command::new("ffprobe")
+    let probe = Command::new(&ffprobe)
         .args([
             "-v",
             "error",
@@ -116,7 +120,7 @@ fn accent_pipeline_models_crashes_and_exports() {
             path.to_str().unwrap(),
         ])
         .output()
-        .expect("ffprobe");
+        .expect("run the staged ffprobe");
     let _ = std::fs::remove_file(&path);
     assert!(
         probe.status.success(),
