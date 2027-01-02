@@ -1,8 +1,8 @@
 //! Sounds kept small on disk: FLAC, Ogg Vorbis, Ogg Opus and MP3.
 //!
 //! The decoders are part of the program, so a game plays these on a computer that has nothing
-//! installed. Symphonia reads the files and decodes FLAC, Vorbis and MP3; `rusty-opus` decodes
-//! Opus.
+//! installed. FLAC and Ogg Vorbis use the in-house readers. Symphonia still reads MP3, and still
+//! demuxes Ogg Opus for `rusty-opus`. Symphonia also stays available as the comparison provider.
 //!
 //! Frames are counted from the first one that is meant to be heard: what an encoder put before
 //! and after the sound is left out, so loops have no gap.
@@ -29,9 +29,12 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Timestamp;
 
-use crate::decode::AudioFileFormat;
+use crate::decode::{AudioFileFormat, detect_format_magic};
 use crate::error::AudioError;
 use crate::limits::AudioLimits;
+use crate::owned::flac::FlacReader;
+use crate::owned::ogg::OggReader;
+use crate::owned::vorbis::VorbisReader;
 
 /// The rate Opus is always decoded at.
 const OPUS_RATE: i32 = 48_000;
@@ -61,6 +64,18 @@ enum Decoder {
 
 /// A compressed sound file being read.
 pub(crate) struct CompressedReader {
+    inner: Inner,
+}
+
+enum Inner {
+    Flac(FlacReader),
+    Vorbis(VorbisReader),
+    Provider(ProviderReader),
+}
+
+/// Symphonia-backed reader. MP3 and Ogg Opus still use this path. Tests open it
+/// directly when they compare the in-house FLAC and Vorbis readers.
+struct ProviderReader {
     /// Kept only for FLAC so `seek` can reopen a fresh `FormatReader` when needed.
     file: Option<File>,
     format: Box<dyn FormatReader>,
@@ -331,6 +346,17 @@ impl CompressedReader {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open_provider(path: &Path, limits: &AudioLimits) -> Result<Self, AudioError> {
+        guarded(|| {
+            let file =
+                File::open(path).map_err(|e| AudioError::Io(format!("{}: {e}", path.display())))?;
+            Ok(Self {
+                inner: Inner::Provider(ProviderReader::begin(file, None, limits)?),
+            })
+        })
+    }
+
     pub(crate) fn open_file(
         file: File,
         fmt: AudioFileFormat,
@@ -339,6 +365,104 @@ impl CompressedReader {
         guarded(|| Self::begin(file, Some(fmt), limits))
     }
 
+    fn begin(
+        mut file: File,
+        fmt: Option<AudioFileFormat>,
+        limits: &AudioLimits,
+    ) -> Result<Self, AudioError> {
+        let fmt = match fmt {
+            Some(fmt) => fmt,
+            None => sniff_format(&mut file)?,
+        };
+        let inner = match fmt {
+            AudioFileFormat::Flac => Inner::Flac(FlacReader::open(file, limits)?),
+            AudioFileFormat::Ogg if ogg_is_vorbis(&file)? => {
+                Inner::Vorbis(VorbisReader::open(file, limits)?)
+            }
+            AudioFileFormat::Ogg | AudioFileFormat::Mp3 => {
+                Inner::Provider(ProviderReader::begin(file, Some(fmt), limits)?)
+            }
+            AudioFileFormat::Wav => {
+                return Err(AudioError::UnsupportedFormat(
+                    "WAV is decoded on its own path".into(),
+                ));
+            }
+        };
+        Ok(Self { inner })
+    }
+
+    pub(crate) fn sample_rate(&self) -> u32 {
+        match &self.inner {
+            Inner::Flac(r) => r.sample_rate(),
+            Inner::Vorbis(r) => r.sample_rate(),
+            Inner::Provider(r) => r.sample_rate(),
+        }
+    }
+
+    pub(crate) fn channels(&self) -> u16 {
+        match &self.inner {
+            Inner::Flac(r) => r.channels(),
+            Inner::Vorbis(r) => r.channels(),
+            Inner::Provider(r) => r.channels(),
+        }
+    }
+
+    pub(crate) fn length(&self) -> Option<u64> {
+        match &self.inner {
+            Inner::Flac(r) => r.length(),
+            Inner::Vorbis(r) => r.length(),
+            Inner::Provider(r) => r.length(),
+        }
+    }
+
+    pub(crate) fn at(&self) -> u64 {
+        match &self.inner {
+            Inner::Flac(r) => r.at(),
+            Inner::Vorbis(r) => r.at(),
+            Inner::Provider(r) => r.at(),
+        }
+    }
+
+    pub(crate) fn read(&mut self, out: &mut Vec<f32>) -> Result<usize, AudioError> {
+        guarded(|| match &mut self.inner {
+            Inner::Flac(r) => r.read(out),
+            Inner::Vorbis(r) => r.read(out),
+            Inner::Provider(r) => r.read(out),
+        })
+    }
+
+    pub(crate) fn seek(&mut self, frame: u64) -> Result<(), AudioError> {
+        guarded(|| match &mut self.inner {
+            Inner::Flac(r) => r.seek(frame),
+            Inner::Vorbis(r) => r.seek(frame),
+            Inner::Provider(r) => r.seek(frame),
+        })
+    }
+}
+
+fn sniff_format(file: &mut File) -> Result<AudioFileFormat, AudioError> {
+    use std::io::{Read, Seek};
+    file.rewind().map_err(|e| AudioError::Io(e.to_string()))?;
+    let mut header = [0u8; 12];
+    let n = file
+        .read(&mut header)
+        .map_err(|e| AudioError::Io(e.to_string()))?;
+    file.rewind().map_err(|e| AudioError::Io(e.to_string()))?;
+    detect_format_magic(&header[..n])
+}
+
+fn ogg_is_vorbis(file: &File) -> Result<bool, AudioError> {
+    let cloned = file
+        .try_clone()
+        .map_err(|e| AudioError::Io(e.to_string()))?;
+    let mut ogg = OggReader::open(cloned)?;
+    let Some(packet) = ogg.next_packet()? else {
+        return Err(AudioError::DamagedFile("Ogg file has no packets".into()));
+    };
+    Ok(packet.data.len() >= 7 && packet.data[0] == 1 && &packet.data[1..7] == b"vorbis")
+}
+
+impl ProviderReader {
     fn begin(
         file: File,
         fmt: Option<AudioFileFormat>,
