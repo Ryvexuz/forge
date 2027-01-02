@@ -68,8 +68,9 @@ jobs:
           git config --global user.email "ci@example.invalid"
       - name: Lay out the workspace like the laptop (Broadsword root, Forge in projects/forge)
         run: |
-          mkdir -p "$RUNNER_TEMP/ws/projects" "$RUNNER_TEMP/native" "$RUNNER_TEMP/scratch"
+          mkdir -p "$RUNNER_TEMP/native" "$RUNNER_TEMP/scratch"
           git clone --quiet --filter=blob:none --no-checkout https://github.com/Ryvexuz/Broadsword "$RUNNER_TEMP/ws"
+          mkdir -p "$RUNNER_TEMP/ws/projects"
           git -C "$RUNNER_TEMP/ws" checkout --quiet "$BROADSWORD_REF"
           ln -s "$GITHUB_WORKSPACE" "$RUNNER_TEMP/ws/projects/forge"
           echo "BS_WS=$RUNNER_TEMP/ws" >> "$GITHUB_ENV"
