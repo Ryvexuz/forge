@@ -406,14 +406,14 @@ w0 = pathlib.Path("/home/theobeast/.cache/bs-native-wave0")
 for pkg in mf["packages"]:
     t = pkg.get("targets", {}).get("linux-x86_64")
     if t:
-        d = sdk / t.get("install_prefix", f"{pkg[\"id\"]}-{t.get(\"version\", pkg[\"version\"])}-linux-x86_64")
+        d = sdk / t.get("install_prefix", f"{pkg['id']}-{t.get(\"version\", pkg[\"version\"])}-linux-x86_64")
         lfs = t.get("license_files", pkg.get("license_files", []))
-    elif pkg["id"] == "sdl3":
+    elif pkg['id'] == "sdl3":
         d, lfs = sdk / "sdl3-3.4.22-linux-x86_64", pkg.get("license_files", [])
     else:
         d, lfs = w0 / pathlib.Path(pkg["rel_dir"]).name, pkg.get("license_files", [])
     missing = [lf for lf in lfs if not (d / lf).exists()]
-    print(pkg["id"], "dir=", d, "missing_license_files=", missing)
+    print(pkg['id'], "dir=", d, "missing_license_files=", missing)
 '
 
 # 3. FFmpeg version, build flags, license, codecs, encoders, and ELF dependencies
