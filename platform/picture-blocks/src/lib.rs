@@ -4,6 +4,7 @@
 //! disk, and [`read`] turns blocks back into pixels, also those of DDS and KTX2 files.
 //! Nothing here needs a graphics card.
 
+pub mod bc7;
 mod file;
 mod light;
 mod one;

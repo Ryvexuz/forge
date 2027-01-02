@@ -19,7 +19,7 @@ pub enum Care {
 }
 
 impl Care {
-    const fn flags(self) -> u32 {
+    pub(crate) const fn flags(self) -> u32 {
         match self {
             Self::Quick => ctt_bc7f::bindings::cPackBC7FlagDefaultFaster,
             // Tries everything that is worked out rather than searched for.
@@ -283,7 +283,7 @@ fn pack_on(
 
 /// The pixels of a row of blocks, one block after the other. What is beyond the edge is like the
 /// pixels at the edge.
-fn gather(cells: &mut Vec<u8>, pixels: &[u8], [w, h]: [usize; 2], row: usize) {
+pub(crate) fn gather(cells: &mut Vec<u8>, pixels: &[u8], [w, h]: [usize; 2], row: usize) {
     let across = w.div_ceil(4);
     cells.resize(across * 64, 0);
     if w.is_multiple_of(4) && row * 4 + 3 < h {
