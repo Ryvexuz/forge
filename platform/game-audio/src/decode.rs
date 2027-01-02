@@ -1,7 +1,8 @@
 //! In-memory audio asset decoding for WAV, FLAC, Ogg Vorbis, Ogg Opus, and MP3.
 //!
 //! - WAV is decoded directly via `mediaio::wav::decode_wav` (U8, I16, I24, I32, F32).
-//! - The compressed ones are decoded by [`crate::compressed`]; nothing needs to be installed.
+//! - FLAC and Ogg Vorbis use the in-house readers. MP3 and Ogg Opus still go through
+//!   [`crate::compressed`]; nothing needs to be installed.
 //!
 //! All paths enforce [`AudioLimits`] on file size, decoded memory, duration, sample rate, and
 //! channel count, and refuse damaged, truncated, empty, or non-finite inputs with clear errors.

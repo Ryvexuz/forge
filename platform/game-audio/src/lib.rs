@@ -35,6 +35,7 @@ pub mod limits;
 pub mod mixer;
 pub mod music;
 pub mod output;
+mod owned;
 pub mod queue;
 pub mod resampler;
 pub mod spatial;
