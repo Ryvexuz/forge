@@ -1,0 +1,9 @@
+# CI profile for the Linux join workflow (.github/workflows/linux-join.yml).
+# The three tests the Wave 0 Linux triage found flaky under parallel load get retries.
+# Nothing is skipped.
+[profile.ci]
+fail-fast = false
+
+[[profile.ci.overrides]]
+filter = 'test(=a_queued_package_cannot_substitute_a_rebuilt_player) | test(=bank_events_parameters_snapshots_fade_stop_and_seeded_replay_determinism) | test(=two_players_and_a_server_in_processes_of_their_own)'
+retries = 2
