@@ -78,7 +78,14 @@ fn load_buffers(
             gltf::buffer::Source::Bin => blob
                 .take()
                 .ok_or_else(|| GltfError::BadData("GLB is missing its binary chunk".into()))?,
-            gltf::buffer::Source::Uri(uri) => read_uri(uri)?,
+            gltf::buffer::Source::Uri(uri) => {
+                if !uri.starts_with("data:") {
+                    return Err(GltfError::Parse(
+                        "external buffer references are not supported".into(),
+                    ));
+                }
+                read_uri(uri)?
+            }
         };
         while data.len() % 4 != 0 {
             data.push(0);
@@ -115,10 +122,18 @@ fn load_images(
                     })?
                     .to_vec()
             }
-            gltf::image::Source::Uri { uri, .. } => read_uri(uri)?,
+            gltf::image::Source::Uri { uri, .. } => {
+                // `gltf::import_slice` refused filesystem image paths. Keep that refusal.
+                if !uri.starts_with("data:") {
+                    return Err(GltfError::Parse(
+                        "external image references are not supported".into(),
+                    ));
+                }
+                read_uri(uri)?
+            }
         };
         let picture =
-            picture_ingress::decode(&encoded, &picture_ingress::Limits::standard(), false)
+            picture_ingress::decode(&encoded, &picture_ingress::Limits::textures(), false)
                 .map_err(|e| GltfError::BadData(format!("image {}: {e}", image.index())))?;
         images.push(RgbaTexture {
             width: picture.width,

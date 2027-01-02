@@ -107,7 +107,8 @@ impl<'a> Bits<'a> {
                     self.buf = (self.buf << 8) | 0xff;
                     self.n += 8;
                 } else if m == 0xff {
-                    // keep scanning
+                    // A fill byte. Consume it so a run of 0xFF cannot stall the reader.
+                    self.pos += 1;
                 } else {
                     self.pos -= 1;
                     self.hit_marker = true;
@@ -241,6 +242,16 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                 let ss = bytes[pos + 3 + ns * 2];
                 let se = bytes[pos + 4 + ns * 2];
                 let ahal = bytes[pos + 5 + ns * 2];
+                if progressive {
+                    if ss > 63 || se > 63 || ss > se || (ahal >> 4) > 13 || (ahal & 0x0f) > 13 {
+                        return Err(malformed("JPEG progressive scan parameters"));
+                    }
+                    if ss == 0 && se != 0 {
+                        return Err(malformed("JPEG DC scan must have Se = 0"));
+                    }
+                } else if ss != 0 || se != 63 || ahal != 0 {
+                    return Err(malformed("JPEG baseline scan parameters"));
+                }
                 pos += len;
                 pos = decode_scan(
                     bytes,
@@ -261,13 +272,12 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
             }
             0xc0 | 0xc1 | 0xc2 => {
                 progressive = marker == 0xc2;
-                let (w, h, c, next) = parse_sof(bytes, pos)?;
+                let (w, h, c, next) = parse_sof(bytes, pos, limits)?;
                 width = w;
                 height = h;
                 comps = c;
                 pos = next;
                 seen_sof = true;
-                limits.check(width, height, if comps.len() == 1 { 1 } else { 3 })?;
             }
             0xc4 => pos = parse_dht(bytes, pos, &mut dc, &mut ac)?,
             0xdb => pos = parse_dqt(bytes, pos, &mut qt)?,
@@ -293,7 +303,8 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                 }
                 let payload = &bytes[pos + 2..pos + len];
                 if marker == 0xe1 {
-                    if let Some(o) = orientation_from_exif(payload)? {
+                    // Bad EXIF must not reject a picture the old decoder accepted.
+                    if let Ok(Some(o)) = orientation_from_exif(payload) {
                         orientation = Some(o);
                     }
                 }
@@ -329,7 +340,11 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
     Ok((render(&comps, &qt, width, height, adobe)?, orientation))
 }
 
-fn parse_sof(bytes: &[u8], pos: usize) -> Result<(u32, u32, Vec<Comp>, usize), Error> {
+fn parse_sof(
+    bytes: &[u8],
+    pos: usize,
+    limits: &Limits,
+) -> Result<(u32, u32, Vec<Comp>, usize), Error> {
     if pos + 8 > bytes.len() {
         return Err(malformed("JPEG SOF truncated"));
     }
@@ -349,6 +364,9 @@ fn parse_sof(bytes: &[u8], pos: usize) -> Result<(u32, u32, Vec<Comp>, usize), E
     if width == 0 || height == 0 {
         return Err(malformed("JPEG zero dimension"));
     }
+    // Check limits before allocating coefficient buffers.
+    let channels = if nf == 1 { 1 } else { 3 };
+    limits.check(width, height, channels)?;
     let mut comps = Vec::new();
     let mut h_max = 1;
     let mut v_max = 1;
@@ -663,10 +681,14 @@ fn decode_block(
             .ok_or_else(|| malformed("JPEG missing DC table"))?;
         if ah == 0 {
             let t = bits.decode_huff(dc)?;
-            comp.dc_pred += bits.receive_extend(t)?;
-            comp.coeffs[base] = (comp.dc_pred << al) as i16;
+            if t > 15 {
+                return Err(malformed("JPEG DC size"));
+            }
+            comp.dc_pred = comp.dc_pred.saturating_add(bits.receive_extend(t)?);
+            let shifted = comp.dc_pred.checked_shl(u32::from(al)).unwrap_or(0);
+            comp.coeffs[base] = shifted.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         } else if bits.take(1)? == 1 {
-            comp.coeffs[base] |= 1 << al;
+            comp.coeffs[base] |= 1i16.checked_shl(u32::from(al)).unwrap_or(0);
         }
         return Ok(());
     }
@@ -696,10 +718,13 @@ fn decode_block(
                 continue;
             }
             k += r as usize;
-            if k > usize::from(se) {
+            if k > usize::from(se) || k > 63 {
                 return Err(malformed("JPEG progressive AC index"));
             }
-            comp.coeffs[base + ZZ[k]] = (bits.receive_extend(s)? << al) as i16;
+            let value = bits.receive_extend(s)?;
+            let shifted = value.checked_shl(u32::from(al)).unwrap_or(0);
+            comp.coeffs[base + ZZ[k]] =
+                shifted.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
             k += 1;
         }
         return Ok(());
@@ -718,6 +743,9 @@ fn refine_ac(
     al: u8,
     eobrun: &mut u32,
 ) -> Result<(), Error> {
+    if ss > se || se > 63 || al > 13 {
+        return Err(malformed("JPEG progressive scan parameters"));
+    }
     let p1 = 1_i16 << al;
     let m1 = -p1;
     let mut k = usize::from(ss);
@@ -736,6 +764,9 @@ fn refine_ac(
 
     if *eobrun > 0 {
         while k <= se {
+            if k > 63 {
+                return Err(malformed("JPEG progressive AC index"));
+            }
             corr(bits, &mut comp.coeffs[base + ZZ[k]])?;
             k += 1;
         }
@@ -751,6 +782,9 @@ fn refine_ac(
             if r < 15 {
                 *eobrun = (1 << r) + bits.take(u32::from(r))?;
                 while k <= se {
+                    if k > 63 {
+                        return Err(malformed("JPEG progressive AC index"));
+                    }
                     corr(bits, &mut comp.coeffs[base + ZZ[k]])?;
                     k += 1;
                 }
@@ -759,6 +793,9 @@ fn refine_ac(
             }
             let mut zeros = 16;
             while k <= se && zeros > 0 {
+                if k > 63 {
+                    return Err(malformed("JPEG progressive AC index"));
+                }
                 let coef = &mut comp.coeffs[base + ZZ[k]];
                 if *coef != 0 {
                     corr(bits, coef)?;
@@ -774,6 +811,9 @@ fn refine_ac(
         }
         let newv = if bits.take(1)? == 1 { p1 } else { m1 };
         while k <= se {
+            if k > 63 {
+                return Err(malformed("JPEG progressive AC index"));
+            }
             let coef = &mut comp.coeffs[base + ZZ[k]];
             if *coef != 0 {
                 corr(bits, coef)?;
@@ -835,6 +875,9 @@ fn render(
     if comps.len() == 1 {
         return Picture::new(width, height, Color::Grey, Depth::U8, planes.remove(0));
     }
+    if comps.len() == 4 {
+        return cmyk_to_rgb(&planes, width, height, adobe);
+    }
     if comps.len() < 3 {
         return Err(unsupported("JPEG with two components"));
     }
@@ -843,23 +886,44 @@ fn render(
     let cb = &planes[1];
     let cr = &planes[2];
     let mut rgb = vec![0_u8; w * h * 3];
-    let ycck = adobe == Some(2);
-    let rgb_direct = adobe == Some(0) || (comps.len() >= 3 && comps[0].id == b'R');
+    let rgb_direct = adobe == Some(0) || comps[0].id == b'R';
     for i in 0..w * h {
         let (r, g, b) = if rgb_direct {
             (y[i], cb[i], cr[i])
         } else {
             ycbcr(y[i], cb[i], cr[i])
         };
-        let (r, g, b) = if ycck {
-            // Rare; treat as YCC after inversion already applied by Adobe APP14 transform 2.
-            ycbcr(y[i], cb[i], cr[i])
-        } else {
-            (r, g, b)
-        };
         rgb[i * 3] = r;
         rgb[i * 3 + 1] = g;
         rgb[i * 3 + 2] = b;
+    }
+    Picture::new(width, height, Color::Rgb, Depth::U8, rgb)
+}
+
+fn blinn_8x8(a: u8, b: u8) -> u8 {
+    let t = i32::from(a) * i32::from(b) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
+fn cmyk_to_rgb(
+    planes: &[Vec<u8>],
+    width: u32,
+    height: u32,
+    adobe: Option<u8>,
+) -> Result<Picture, Error> {
+    let n = (width as usize) * (height as usize);
+    let mut rgb = vec![0_u8; n * 3];
+    let ycck = adobe != Some(0);
+    for i in 0..n {
+        let (c, m, y, k) = if ycck {
+            let (r, g, b) = ycbcr(planes[0][i], planes[1][i], planes[2][i]);
+            (255 - r, 255 - g, 255 - b, planes[3][i])
+        } else {
+            (planes[0][i], planes[1][i], planes[2][i], planes[3][i])
+        };
+        rgb[i * 3] = blinn_8x8(c, k);
+        rgb[i * 3 + 1] = blinn_8x8(m, k);
+        rgb[i * 3 + 2] = blinn_8x8(y, k);
     }
     Picture::new(width, height, Color::Rgb, Depth::U8, rgb)
 }
@@ -914,6 +978,41 @@ fn upsample(
     out
 }
 
+fn blend(a: u8, b: u8) -> u8 {
+    ((3 * u16::from(a) + u16::from(b) + 2) >> 2) as u8
+}
+
+fn upsample_h_row(input: &[u8], output: &mut [u8]) {
+    let n = input.len();
+    let out_w = output.len();
+    if n == 0 || out_w == 0 {
+        return;
+    }
+    if n == 1 || out_w == 1 {
+        output[0] = input[0];
+        return;
+    }
+    output[0] = input[0];
+    if out_w > 1 {
+        output[1] = blend(input[0], input[1.min(n - 1)]);
+    }
+    let pairs = out_w / 2;
+    for i in 1..pairs.saturating_sub(1) {
+        if i + 1 >= n {
+            break;
+        }
+        output[i * 2] = blend(input[i], input[i - 1]);
+        if i * 2 + 1 < out_w {
+            output[i * 2 + 1] = blend(input[i], input[i + 1]);
+        }
+    }
+    if out_w >= 2 {
+        let last = n - 1;
+        output[out_w - 2] = blend(input[last - 1], input[last]);
+        output[out_w - 1] = input[last];
+    }
+}
+
 fn fancy_upsample(
     plane: &[u8],
     pw: usize,
@@ -924,41 +1023,35 @@ fn fancy_upsample(
     vx: usize,
     out: &mut [u8],
 ) {
-    // Horizontal then vertical triangle filter, matching common JPEG fancy upsample.
-    let mut tmp = vec![0_u8; w * ph];
-    for y in 0..ph {
-        for x in 0..w {
-            tmp[y * w + x] = if hx == 1 {
-                plane[y * pw + x.min(pw - 1)]
+    // Match the image crate's JPEG upsampler: vertical filter first, then horizontal.
+    let mut mid = vec![0_u8; pw * h];
+    for y in 0..h {
+        for x in 0..pw {
+            let sample = if vx == 1 {
+                plane[y.min(ph - 1) * pw + x]
             } else {
-                let i = x / 2;
-                let left =
-                    plane[y * pw + i.saturating_sub(if x % 2 == 0 { 1 } else { 0 }).min(pw - 1)];
-                let cur = plane[y * pw + i.min(pw - 1)];
-                let right = plane[y * pw + (i + 1).min(pw - 1)];
-                if x % 2 == 0 {
-                    ((3 * u16::from(cur) + u16::from(left) + 2) / 4) as u8
+                let row = (y / 2).min(ph - 1);
+                let near = plane[row * pw + x];
+                let far_row = if y % 2 == 0 {
+                    row.saturating_sub(1)
                 } else {
-                    ((3 * u16::from(cur) + u16::from(right) + 2) / 4) as u8
-                }
+                    (row + 1).min(ph - 1)
+                };
+                blend(near, plane[far_row * pw + x])
             };
+            mid[y * pw + x] = sample;
         }
     }
+    let chroma_w = w.div_ceil(hx).min(pw);
     for y in 0..h {
-        for x in 0..w {
-            out[y * w + x] = if vx == 1 {
-                tmp[y.min(ph - 1) * w + x]
-            } else {
-                let i = y / 2;
-                let up = tmp[i.saturating_sub(if y % 2 == 0 { 1 } else { 0 }).min(ph - 1) * w + x];
-                let cur = tmp[i.min(ph - 1) * w + x];
-                let down = tmp[(i + 1).min(ph - 1) * w + x];
-                if y % 2 == 0 {
-                    ((3 * u16::from(cur) + u16::from(up) + 2) / 4) as u8
-                } else {
-                    ((3 * u16::from(cur) + u16::from(down) + 2) / 4) as u8
-                }
-            };
+        let row = &mid[y * pw..y * pw + chroma_w];
+        let dest = &mut out[y * w..(y + 1) * w];
+        if hx == 1 {
+            for x in 0..w {
+                dest[x] = row[x.min(chroma_w - 1)];
+            }
+        } else {
+            upsample_h_row(row, dest);
         }
     }
 }

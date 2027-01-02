@@ -89,7 +89,9 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                 palette = data.to_vec();
             }
             b"tRNS" => trns = Some(data.to_vec()),
-            b"eXIf" => orientation = orientation_from_exif(data)?,
+            b"eXIf" => {
+                orientation = orientation_from_exif(data).ok().flatten();
+            }
             b"IDAT" => {
                 if header.is_none() {
                     return Err(malformed("IDAT before IHDR"));

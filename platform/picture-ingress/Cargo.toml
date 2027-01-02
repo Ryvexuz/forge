@@ -11,6 +11,8 @@ foundation = { path = "../../core/foundation" }
 
 [dev-dependencies]
 image = { workspace = true, features = ["bmp"] }
+# Dev-only encoder for 4:2:0, 4:2:2, restart, progressive and CMYK fixtures.
+jpeg-encoder = "=0.6.1"
 
 [[example]]
 name = "decode_bench"

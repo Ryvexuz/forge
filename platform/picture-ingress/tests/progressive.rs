@@ -226,13 +226,11 @@ fn progressive_grey_matches_baseline_tolerance() {
     }
     assert!(max <= 3, "progressive reconstruct delta {max}");
 
-    // Also decode with the image crate when it accepts the file.
-    if let Ok(theirs) = image::load_from_memory(&prog) {
-        let t = theirs.to_luma8();
-        let mut d = 0_u8;
-        for (a, b) in got.iter().zip(t.iter()) {
-            d = d.max(a.abs_diff(*b));
-        }
-        assert!(d <= 3, "progressive vs image crate delta {d}");
+    let theirs = image::load_from_memory(&prog).expect("image crate must decode progressive JPEG");
+    let t = theirs.to_luma8();
+    let mut d = 0_u8;
+    for (a, b) in got.iter().zip(t.iter()) {
+        d = d.max(a.abs_diff(*b));
     }
+    assert!(d <= 3, "progressive vs image crate delta {d}");
 }

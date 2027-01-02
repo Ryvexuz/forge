@@ -422,7 +422,7 @@ fn decode_picture(bytes: &[u8], format: ImageFormat) -> Option<DynamicImage> {
                     ImageFormat::Jpeg => picture_ingress::Format::Jpeg,
                     _ => picture_ingress::Format::Bmp,
                 },
-                &picture_ingress::Limits::standard(),
+                &picture_ingress::Limits::textures(),
                 false,
             )
             .ok()?;

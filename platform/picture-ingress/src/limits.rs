@@ -12,6 +12,18 @@ pub struct Limits {
 }
 
 impl Limits {
+    /// Bounds for model import and render textures. Large pictures that the
+    /// previous `image` loader accepted still fit; overflow and absurd sizes do not.
+    #[must_use]
+    pub const fn textures() -> Self {
+        Self {
+            max_width: 65_535,
+            max_height: 65_535,
+            max_pixels: 300_000_000,
+            max_bytes: 1 << 32,
+        }
+    }
+
     /// Bounds used by project-screen previews and ordinary imports.
     #[must_use]
     pub const fn standard() -> Self {

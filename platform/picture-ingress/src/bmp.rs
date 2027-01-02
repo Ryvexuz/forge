@@ -4,13 +4,33 @@ use crate::error::{Error, malformed, unsupported};
 use crate::limits::Limits;
 use crate::picture::{Color, Depth, Picture};
 
+fn slice(bytes: &[u8], at: usize, len: usize) -> Result<&[u8], Error> {
+    bytes
+        .get(at..at.saturating_add(len))
+        .ok_or_else(|| malformed("BMP header truncated"))
+}
+
+fn le_u16(bytes: &[u8], at: usize) -> Result<u16, Error> {
+    let b = slice(bytes, at, 2)?;
+    Ok(u16::from_le_bytes([b[0], b[1]]))
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Result<u32, Error> {
+    let b = slice(bytes, at, 4)?;
+    Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+fn le_i32(bytes: &[u8], at: usize) -> Result<i32, Error> {
+    Ok(le_u32(bytes, at)? as i32)
+}
+
 /// Decode a BMP file into 8-bit RGB or RGBA.
 pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Picture, Error> {
     if bytes.len() < 14 + 12 || &bytes[..2] != b"BM" {
         return Err(malformed("missing BMP signature"));
     }
-    let pixel_off = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-    let dib = u32::from_le_bytes(bytes[14..18].try_into().unwrap());
+    let pixel_off = le_u32(bytes, 10)? as usize;
+    let dib = le_u32(bytes, 14)?;
     if dib < 12 {
         return Err(malformed("BMP DIB header too small"));
     }
@@ -19,42 +39,36 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Picture, Error> {
     }
 
     let (width, height_raw, planes, bpp, compression, clr_used, masks, header_len) = if dib == 12 {
-        let w = u16::from_le_bytes(bytes[18..20].try_into().unwrap()) as i32;
-        let h = u16::from_le_bytes(bytes[20..22].try_into().unwrap()) as i32;
-        let planes = u16::from_le_bytes(bytes[22..24].try_into().unwrap());
-        let bpp = u16::from_le_bytes(bytes[24..26].try_into().unwrap());
+        let w = le_u16(bytes, 18)? as i32;
+        let h = le_u16(bytes, 20)? as i32;
+        let planes = le_u16(bytes, 22)?;
+        let bpp = le_u16(bytes, 24)?;
         (w, h, planes, bpp, 0_u32, 0_u32, None, 12_usize)
     } else {
         if dib < 40 {
             return Err(unsupported(format!("BMP DIB header size {dib}")));
         }
-        let w = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
-        let h = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
-        let planes = u16::from_le_bytes(bytes[26..28].try_into().unwrap());
-        let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
-        let compression = u32::from_le_bytes(bytes[30..34].try_into().unwrap());
-        let clr_used = u32::from_le_bytes(bytes[46..50].try_into().unwrap());
+        let w = le_i32(bytes, 18)?;
+        let h = le_i32(bytes, 22)?;
+        let planes = le_u16(bytes, 26)?;
+        let bpp = le_u16(bytes, 28)?;
+        let compression = le_u32(bytes, 30)?;
+        let clr_used = le_u32(bytes, 46)?;
         let masks = if compression == 3 || compression == 6 {
             let (r, g, b, a) = if dib >= 52 {
                 (
-                    u32::from_le_bytes(bytes[54..58].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[58..62].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[62..66].try_into().unwrap()),
-                    if dib >= 56 {
-                        u32::from_le_bytes(bytes[66..70].try_into().unwrap())
-                    } else {
-                        0
-                    },
-                )
-            } else if pixel_off >= 14 + 40 + 12 {
-                (
-                    u32::from_le_bytes(bytes[54..58].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[58..62].try_into().unwrap()),
-                    u32::from_le_bytes(bytes[62..66].try_into().unwrap()),
-                    0,
+                    le_u32(bytes, 54)?,
+                    le_u32(bytes, 58)?,
+                    le_u32(bytes, 62)?,
+                    if dib >= 56 { le_u32(bytes, 66)? } else { 0 },
                 )
             } else {
-                return Err(malformed("BMP bitfields masks missing"));
+                (
+                    le_u32(bytes, 54).map_err(|_| malformed("BMP bitfields masks missing"))?,
+                    le_u32(bytes, 58).map_err(|_| malformed("BMP bitfields masks missing"))?,
+                    le_u32(bytes, 62).map_err(|_| malformed("BMP bitfields masks missing"))?,
+                    0,
+                )
             };
             Some((r, g, b, a))
         } else {
@@ -85,7 +99,9 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Picture, Error> {
         return Err(malformed("BMP height must be non-zero"));
     }
 
-    let has_alpha = matches!(bpp, 32) || masks.is_some_and(|m| m.3 != 0);
+    // Match the image crate: 32-bit BI_RGB drops the fourth byte and stays RGB.
+    // Alpha is kept only when a bitfield mask names it.
+    let has_alpha = masks.is_some_and(|m| m.3 != 0);
     let color = if has_alpha { Color::Rgba } else { Color::Rgb };
     limits.check(width, height, color.channels())?;
 
@@ -127,13 +143,13 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<Picture, Error> {
         (4, 2) => decode_rle4(pixels, w, h, &palette, top_down, &mut rgba)?,
         (16, 0) => decode_rgb16(pixels, w, h, top_down, 0x7c00, 0x03e0, 0x001f, &mut rgba)?,
         (16, 3) => {
-            let (r, g, b, _) = masks.unwrap();
+            let (r, g, b, _) = masks.ok_or_else(|| malformed("BMP bitfields masks missing"))?;
             decode_rgb16(pixels, w, h, top_down, r, g, b, &mut rgba)?;
         }
         (24, 0) => decode_rgb24(pixels, w, h, top_down, &mut rgba)?,
         (32, 0) => decode_rgb32(pixels, w, h, top_down, false, &mut rgba)?,
         (32, 3) => {
-            let (r, g, b, a) = masks.unwrap();
+            let (r, g, b, a) = masks.ok_or_else(|| malformed("BMP bitfields masks missing"))?;
             decode_bitfields32(pixels, w, h, top_down, r, g, b, a, &mut rgba)?;
         }
         _ => {
@@ -169,11 +185,16 @@ fn decode_indexed(
 ) -> Result<(), Error> {
     let row_bits = w * bpp as usize;
     let stride = row_bits.div_ceil(32) * 4;
-    if pixels.len() < stride * h {
+    let need = stride
+        .checked_mul(h)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    if pixels.len() < need {
         return Err(malformed("BMP pixel data truncated"));
     }
     for y in 0..h {
-        let row = &pixels[y * stride..y * stride + stride];
+        let row = pixels
+            .get(y * stride..y * stride + stride)
+            .ok_or_else(|| malformed("BMP pixel data truncated"))?;
         let dy = row_dst(y, h, top_down);
         for x in 0..w {
             let idx = match bpp {
@@ -365,11 +386,16 @@ fn decode_rgb24(
     rgba: &mut [u8],
 ) -> Result<(), Error> {
     let stride = (w * 3).div_ceil(4) * 4;
-    if pixels.len() < stride * h {
+    let need = stride
+        .checked_mul(h)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    if pixels.len() < need {
         return Err(malformed("BMP pixel data truncated"));
     }
     for y in 0..h {
-        let row = &pixels[y * stride..];
+        let row = pixels
+            .get(y * stride..y * stride + w * 3)
+            .ok_or_else(|| malformed("BMP pixel data truncated"))?;
         let dy = row_dst(y, h, top_down);
         for x in 0..w {
             let at = (dy * w + x) * 4;
@@ -390,33 +416,27 @@ fn decode_rgb32(
     use_alpha: bool,
     rgba: &mut [u8],
 ) -> Result<(), Error> {
-    let stride = w * 4;
-    if pixels.len() < stride * h {
+    let stride = w
+        .checked_mul(4)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    let need = stride
+        .checked_mul(h)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    if pixels.len() < need {
         return Err(malformed("BMP pixel data truncated"));
     }
-    // Match image crate: 32-bit BI_RGB is RGBA when any alpha is non-zero, else RGB with alpha 255.
-    let mut any_alpha = false;
-    if !use_alpha {
-        for px in pixels[..stride * h].chunks_exact(4) {
-            if px[3] != 0 {
-                any_alpha = true;
-                break;
-            }
-        }
-    }
+    let _ = use_alpha;
     for y in 0..h {
-        let row = &pixels[y * stride..];
+        let row = pixels
+            .get(y * stride..y * stride + stride)
+            .ok_or_else(|| malformed("BMP pixel data truncated"))?;
         let dy = row_dst(y, h, top_down);
         for x in 0..w {
             let at = (dy * w + x) * 4;
             rgba[at] = row[x * 4 + 2];
             rgba[at + 1] = row[x * 4 + 1];
             rgba[at + 2] = row[x * 4];
-            rgba[at + 3] = if use_alpha || any_alpha {
-                row[x * 4 + 3]
-            } else {
-                255
-            };
+            rgba[at + 3] = 255;
         }
     }
     Ok(())
@@ -452,7 +472,10 @@ fn decode_rgb16(
     rgba: &mut [u8],
 ) -> Result<(), Error> {
     let stride = (w * 2).div_ceil(4) * 4;
-    if pixels.len() < stride * h {
+    let need = stride
+        .checked_mul(h)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    if pixels.len() < need {
         return Err(malformed("BMP pixel data truncated"));
     }
     let (rs, rb) = mask_shift(rm);
@@ -485,7 +508,10 @@ fn decode_bitfields32(
     rgba: &mut [u8],
 ) -> Result<(), Error> {
     let stride = w * 4;
-    if pixels.len() < stride * h {
+    let need = stride
+        .checked_mul(h)
+        .ok_or_else(|| malformed("BMP pixel data size overflow"))?;
+    if pixels.len() < need {
         return Err(malformed("BMP pixel data truncated"));
     }
     let (rs, rb) = mask_shift(rm);
@@ -493,7 +519,9 @@ fn decode_bitfields32(
     let (bs, bb) = mask_shift(bm);
     let (as_, ab) = mask_shift(am);
     for y in 0..h {
-        let row = &pixels[y * stride..];
+        let row = pixels
+            .get(y * stride..y * stride + stride)
+            .ok_or_else(|| malformed("BMP pixel data truncated"))?;
         let dy = row_dst(y, h, top_down);
         for x in 0..w {
             let v = u32::from_le_bytes(row[x * 4..x * 4 + 4].try_into().unwrap());
