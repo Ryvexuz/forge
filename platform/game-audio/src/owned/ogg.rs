@@ -215,10 +215,8 @@ impl OggReader {
         }
 
         let continued = flags & 0x01 != 0;
-        if continued && self.partial.is_empty() && flags & 0x02 == 0 {
-            // A continued packet with nothing to continue: skip the leftover.
-            // Still consume segments so the page stays aligned.
-        }
+        // The tail of a packet whose start was never read, as after a seek.
+        let mut skipping = continued && self.partial.is_empty();
         if !continued {
             self.partial.clear();
         }
@@ -227,6 +225,11 @@ impl OggReader {
         let mut at = 0usize;
         for &seg in &segs {
             let n = usize::from(seg);
+            if skipping {
+                at += n;
+                skipping = seg == 255;
+                continue;
+            }
             self.partial.extend_from_slice(&body[at..at + n]);
             at += n;
             if seg < 255 {
@@ -250,5 +253,41 @@ impl OggReader {
         packets.reverse();
         self.pending = packets;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(flags: u8, seq: u32, segs: &[u8]) -> Vec<u8> {
+        let mut page = b"OggS\0".to_vec();
+        page.push(flags);
+        page.extend_from_slice(&u64::MAX.to_le_bytes());
+        page.extend_from_slice(&1u32.to_le_bytes());
+        page.extend_from_slice(&seq.to_le_bytes());
+        page.extend_from_slice(&[0; 4]);
+        page.push(segs.len() as u8);
+        page.extend_from_slice(segs);
+        for &n in segs {
+            page.extend(std::iter::repeat_n(n, usize::from(n)));
+        }
+        let crc = crc32_ogg(&page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        page
+    }
+
+    #[test]
+    fn orphaned_continuation_is_not_a_packet() {
+        let path =
+            std::env::temp_dir().join(format!("game_audio_ogg_orphan_{}", std::process::id()));
+        // The orphan tail runs over two pages before a whole packet starts.
+        let mut bytes = page(0x01, 7, &[255]);
+        bytes.extend(page(0x01, 8, &[5, 3]));
+        std::fs::write(&path, bytes).unwrap();
+        let mut ogg = OggReader::open(File::open(&path).unwrap()).unwrap();
+        assert_eq!(ogg.next_packet().unwrap().unwrap().data, [3, 3, 3]);
+        assert!(ogg.next_packet().unwrap().is_none());
+        std::fs::remove_file(&path).unwrap();
     }
 }

@@ -21,7 +21,6 @@ fn unsupported(msg: &str) -> AudioError {
 
 #[derive(Clone, Debug)]
 struct StreamInfo {
-    min_block: u16,
     max_block: u16,
     sample_rate: u32,
     channels: u16,
@@ -203,8 +202,11 @@ impl FlacReader {
     fn seek_offset(&self, frame: u64) -> u64 {
         let mut best = self.audio_start;
         for p in &self.seeks {
-            if p.sample <= frame && p.offset != u64::MAX {
-                best = self.audio_start + p.offset;
+            if p.sample <= frame
+                && p.offset != u64::MAX
+                && let Some(offset) = self.audio_start.checked_add(p.offset)
+            {
+                best = offset;
             }
         }
         best
@@ -296,7 +298,6 @@ fn parse_streaminfo(body: &[u8]) -> Result<StreamInfo, AudioError> {
     if body.len() < 34 {
         return Err(damaged("FLAC STREAMINFO is truncated"));
     }
-    let min_block = u16::from_be_bytes([body[0], body[1]]);
     let max_block = u16::from_be_bytes([body[2], body[3]]);
     let sample_rate =
         (u32::from(body[10]) << 12) | (u32::from(body[11]) << 4) | (u32::from(body[12]) >> 4);
@@ -312,7 +313,6 @@ fn parse_streaminfo(body: &[u8]) -> Result<StreamInfo, AudioError> {
         return Err(damaged("FLAC STREAMINFO has no rate or channels"));
     }
     Ok(StreamInfo {
-        min_block,
         max_block,
         sample_rate,
         channels,
@@ -338,7 +338,7 @@ fn parse_seektable(body: &[u8]) -> Result<Vec<SeekPoint>, AudioError> {
 
 struct FrameHeader {
     header_len: usize,
-    block_size: u16,
+    block_size: u32,
     channels: u16,
     bits: u16,
     assignment: u8,
@@ -366,10 +366,10 @@ fn parse_frame_header(data: &[u8], info: &StreamInfo) -> Result<FrameHeader, Aud
     let block_size = match bs_code {
         0 => return Err(damaged("FLAC block size is reserved")),
         1 => 192,
-        2..=5 => 576u16 << (bs_code - 2),
-        6 => (bits.read(8)? as u16) + 1,
-        7 => (bits.read(16)? as u16) + 1,
-        8..=15 => 256u16 << (bs_code - 8),
+        2..=5 => 576u32 << (bs_code - 2),
+        6 => bits.read(8)? + 1,
+        7 => bits.read(16)? + 1,
+        8..=15 => 256u32 << (bs_code - 8),
         _ => unreachable!(),
     };
     let sample_rate = match sr_code {
@@ -425,8 +425,9 @@ fn parse_frame_header(data: &[u8], info: &StreamInfo) -> Result<FrameHeader, Aud
     let first_sample = if variable {
         number
     } else {
-        let stride = if info.min_block == info.max_block && info.min_block > 0 {
-            u64::from(info.min_block)
+        // The last block may be short, so count in the stream's block size.
+        let stride = if info.max_block > 0 {
+            u64::from(info.max_block)
         } else {
             u64::from(block_size)
         };
@@ -481,7 +482,7 @@ fn decode_frame_body(
     let mut bits = MsbBits::new(data);
     bits.skip(hdr.header_len * 8)?;
     let ch = usize::from(hdr.channels);
-    let n = usize::from(hdr.block_size);
+    let n = hdr.block_size as usize;
     let mut planes = vec![vec![0i32; n]; ch];
     for (c, plane) in planes.iter_mut().enumerate() {
         let bps = channel_bits(hdr, c);
@@ -547,7 +548,7 @@ fn decode_subframe(bits: &mut MsbBits<'_>, out: &mut [i32], bps: u16) -> Result<
     if bits.read(1)? == 1 {
         wasted = bits.read_unary()? + 1;
     }
-    if wasted >= u32::from(bps) {
+    if wasted >= u32::from(bps).min(32) {
         return Err(damaged("FLAC wasted bits exceed the sample size"));
     }
     let bps = bps - wasted as u16;
@@ -755,11 +756,11 @@ fn undo_channel_coding(planes: &mut [Vec<i32>], assignment: u8) {
         10 => {
             // mid, side -> left, right
             for i in 0..planes[0].len() {
-                let mut mid = planes[0][i];
-                let side = planes[1][i];
-                mid = (mid << 1) | (side & 1);
-                planes[0][i] = mid.wrapping_add(side) >> 1;
-                planes[1][i] = mid.wrapping_sub(side) >> 1;
+                // Doubling the mid needs more than 32 bits for wide streams.
+                let side = i64::from(planes[1][i]);
+                let mid = (i64::from(planes[0][i]) << 1) | (side & 1);
+                planes[0][i] = ((mid + side) >> 1) as i32;
+                planes[1][i] = ((mid - side) >> 1) as i32;
             }
         }
         _ => {}
@@ -800,5 +801,61 @@ mod tests {
         while reader.read(&mut all).unwrap() > 0 {}
         assert_eq!(all.len(), 96_123 * 2);
         assert!(all.iter().all(|s| s.is_finite()));
+    }
+
+    fn stereo_info() -> StreamInfo {
+        StreamInfo {
+            max_block: 4096,
+            sample_rate: 48_000,
+            channels: 2,
+            bits: 16,
+            total_samples: 0,
+        }
+    }
+
+    fn header(bs_code: u8, number: u8, size: &[u8]) -> Vec<u8> {
+        let mut data = vec![0xff, 0xf8, bs_code << 4, 0x10, number];
+        data.extend_from_slice(size);
+        data.push(crc8_flac(&data));
+        data
+    }
+
+    #[test]
+    fn largest_block_size_does_not_overflow() {
+        let hdr = parse_frame_header(&header(7, 0, &[0xff, 0xff]), &stereo_info()).unwrap();
+        assert_eq!(hdr.block_size, 65_536);
+    }
+
+    #[test]
+    fn short_final_block_keeps_its_position() {
+        let hdr = parse_frame_header(&header(6, 3, &[99]), &stereo_info()).unwrap();
+        assert_eq!(hdr.block_size, 100);
+        assert_eq!(hdr.first_sample, 3 * 4096);
+    }
+
+    #[test]
+    fn overflowing_seek_point_is_ignored() {
+        let file = File::open(fixture("tune.flac")).unwrap();
+        let mut reader = FlacReader::open(file, &AudioLimits::for_memory()).unwrap();
+        reader.seeks = vec![SeekPoint {
+            sample: 0,
+            offset: u64::MAX - 1,
+        }];
+        assert_eq!(reader.seek_offset(0), reader.audio_start);
+    }
+
+    #[test]
+    fn thirty_two_wasted_bits_are_refused() {
+        // Constant subframe, wasted-bits flag, then 31 zeros and a one.
+        let data = [0x01, 0x00, 0x00, 0x00, 0x01, 0x80];
+        let mut out = [0i32; 4];
+        assert!(decode_subframe(&mut MsbBits::new(&data), &mut out, 33).is_err());
+    }
+
+    #[test]
+    fn mid_side_keeps_full_scale_samples() {
+        let mut planes = vec![vec![i32::MAX - 1], vec![2]];
+        undo_channel_coding(&mut planes, 10);
+        assert_eq!(planes, [[i32::MAX], [i32::MAX - 2]]);
     }
 }

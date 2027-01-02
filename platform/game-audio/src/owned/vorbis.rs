@@ -34,6 +34,10 @@ const SPEAKERS: [&[usize]; 8] = [
     &[0, 2, 1, 7, 5, 6, 3, 4],
 ];
 
+/// Most codebook entries, summed over every codebook, and most lookup values
+/// in one codebook. Encoders in use stay far below this.
+const MAX_CODEBOOK_VALUES: usize = 1 << 21;
+
 struct HuffNode {
     child: [Option<usize>; 2],
     entry: Option<u32>,
@@ -499,6 +503,11 @@ impl VorbisReader {
                 planar[c][i] = a + b;
             }
         }
+        if planar.iter().flatten().any(|s| !s.is_finite()) {
+            self.pending.clear();
+            self.pending_at = 0;
+            return Err(damaged("a Vorbis sample is not finite"));
+        }
         self.prev = time.to_vec();
         self.prev_block = Some(block);
         self.pending.clear();
@@ -569,8 +578,9 @@ fn parse_setup(
     let mut bits = LsbBits::new(&data[7..]);
     let book_count = bits.read(8)? as usize + 1;
     let mut books = Vec::with_capacity(book_count);
+    let mut entry_budget = MAX_CODEBOOK_VALUES;
     for _ in 0..book_count {
-        books.push(parse_codebook(&mut bits)?);
+        books.push(parse_codebook(&mut bits, &mut entry_budget)?);
     }
     let time_count = bits.read(6)? as usize + 1;
     for _ in 0..time_count {
@@ -645,7 +655,10 @@ fn parse_setup(
     })
 }
 
-fn parse_codebook(bits: &mut LsbBits<'_>) -> Result<Codebook, AudioError> {
+fn parse_codebook(
+    bits: &mut LsbBits<'_>,
+    entry_budget: &mut usize,
+) -> Result<Codebook, AudioError> {
     let sync = bits.read(8)? | (bits.read(8)? << 8) | (bits.read(8)? << 16);
     if sync != 0x564342 {
         return Err(damaged("Vorbis codebook sync is wrong"));
@@ -655,6 +668,9 @@ fn parse_codebook(bits: &mut LsbBits<'_>) -> Result<Codebook, AudioError> {
     if dimensions == 0 || entries == 0 || entries > 1_000_000 {
         return Err(damaged("Vorbis codebook size is invalid"));
     }
+    *entry_budget = entry_budget
+        .checked_sub(entries)
+        .ok_or_else(|| damaged("Vorbis codebooks are too large"))?;
     let ordered = bits.read(1)? != 0;
     let mut lengths = vec![0u8; entries];
     if !ordered {
@@ -714,13 +730,24 @@ fn parse_codebook(bits: &mut LsbBits<'_>) -> Result<Codebook, AudioError> {
     if lookup_type > 0 {
         min_value = float32_unpack(bits.read(32)?);
         delta_value = float32_unpack(bits.read(32)?);
+        if !min_value.is_finite() || !delta_value.is_finite() {
+            return Err(damaged("Vorbis codebook values are not finite"));
+        }
         let value_bits = bits.read(4)? + 1;
         sequence_p = bits.read(1)? != 0;
         lookup_values = if lookup_type == 1 {
             lookup1_values(entries, dimensions)
         } else {
-            entries * dimensions
+            entries
+                .checked_mul(dimensions)
+                .ok_or_else(|| damaged("Vorbis codebook lookup is too large"))?
         };
+        // Check before reserving: a failed allocation aborts the process.
+        if lookup_values > MAX_CODEBOOK_VALUES
+            || lookup_values > bits.bits_left() / value_bits as usize
+        {
+            return Err(damaged("Vorbis codebook lookup is too large"));
+        }
         multiplicands.reserve(lookup_values);
         for _ in 0..lookup_values {
             multiplicands.push(bits.read(value_bits)?);
@@ -739,56 +766,76 @@ fn parse_codebook(bits: &mut LsbBits<'_>) -> Result<Codebook, AudioError> {
     })
 }
 
+/// Assigns codewords in entry order, each the lowest one still free (Vorbis I
+/// section 3.2.1). `marker[len]` is the next free codeword of that length.
 fn build_huffman(lengths: &[u8]) -> Result<Vec<HuffNode>, AudioError> {
     let mut tree = vec![HuffNode {
         child: [None, None],
         entry: None,
     }];
+    let mut marker = [0u64; 33];
+    let mut used = 0usize;
     for (entry, &len) in lengths.iter().enumerate() {
         if len == 0 {
             continue;
         }
+        let len = usize::from(len);
         if len > 32 {
             return Err(damaged("Vorbis codeword is longer than 32 bits"));
         }
-        if !insert_huffman(&mut tree, 0, len, entry as u32)? {
+        let mut code = marker[len];
+        if code >> len != 0 {
             return Err(damaged("Vorbis Huffman tree is overspecified"));
         }
+        used += 1;
+        insert_huffman(&mut tree, code, len, entry as u32);
+        // Claim the codeword in this length and every shorter one.
+        for j in (1..=len).rev() {
+            if marker[j] & 1 != 0 {
+                if j == 1 {
+                    marker[1] += 1;
+                } else {
+                    marker[j] = marker[j - 1] << 1;
+                }
+                break;
+            }
+            marker[j] += 1;
+        }
+        // Move longer lengths out from under the claimed codeword.
+        for j in len + 1..33 {
+            if marker[j] >> 1 != code {
+                break;
+            }
+            code = marker[j];
+            marker[j] = marker[j - 1] << 1;
+        }
+    }
+    // A lone entry of length 1 is the one incomplete tree that is allowed.
+    let lone = used == 1 && marker[2] == 2;
+    if used > 0 && !lone && (1..33).any(|len| marker[len] & ((1u64 << len) - 1) != 0) {
+        return Err(damaged("Vorbis Huffman tree is underspecified"));
     }
     Ok(tree)
 }
 
-fn insert_huffman(
-    tree: &mut Vec<HuffNode>,
-    node: usize,
-    remaining: u8,
-    entry: u32,
-) -> Result<bool, AudioError> {
-    if tree[node].entry.is_some() {
-        return Ok(false);
+fn insert_huffman(tree: &mut Vec<HuffNode>, code: u64, len: usize, entry: u32) {
+    let mut node = 0usize;
+    for shift in (0..len).rev() {
+        let bit = ((code >> shift) & 1) as usize;
+        node = match tree[node].child[bit] {
+            Some(child) => child,
+            None => {
+                let child = tree.len();
+                tree.push(HuffNode {
+                    child: [None, None],
+                    entry: None,
+                });
+                tree[node].child[bit] = Some(child);
+                child
+            }
+        };
     }
-    if remaining == 0 {
-        if tree[node].child[0].is_some() || tree[node].child[1].is_some() {
-            return Ok(false);
-        }
-        tree[node].entry = Some(entry);
-        return Ok(true);
-    }
-    for bit in 0..2 {
-        if tree[node].child[bit].is_none() {
-            let idx = tree.len();
-            tree.push(HuffNode {
-                child: [None, None],
-                entry: None,
-            });
-            tree[node].child[bit] = Some(idx);
-        }
-        let child = tree[node].child[bit].unwrap();
-        if insert_huffman(tree, child, remaining - 1, entry)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    tree[node].entry = Some(entry);
 }
 
 fn float32_unpack(x: u32) -> f32 {
@@ -801,28 +848,21 @@ fn float32_unpack(x: u32) -> f32 {
     (mantissa as f32) * 2.0f32.powi(exponent - 788)
 }
 
+/// Largest `r` with `r^dimensions <= entries`.
 fn lookup1_values(entries: usize, dimensions: usize) -> usize {
-    let mut r = 1usize;
-    loop {
-        let mut acc = 1usize;
-        let mut overflow = false;
-        for _ in 0..dimensions {
-            acc = match acc.checked_mul(r + 1) {
-                Some(v) => v,
-                None => {
-                    overflow = true;
-                    break;
-                }
-            };
-        }
-        if overflow || acc > entries {
-            return r;
-        }
-        r += 1;
-        if r > entries + 1 {
-            return r;
-        }
+    let fits = |r: usize| {
+        r.checked_pow(dimensions as u32)
+            .is_some_and(|v| v <= entries)
+    };
+    // The float root is within one of the answer; settle it with integers.
+    let mut r = (entries as f64).powf(1.0 / dimensions as f64) as usize;
+    while r > 1 && !fits(r) {
+        r -= 1;
     }
+    while fits(r + 1) {
+        r += 1;
+    }
+    r.max(1)
 }
 
 fn parse_floor0(bits: &mut LsbBits<'_>, books: usize) -> Result<(), AudioError> {
@@ -1242,7 +1282,7 @@ fn decode_residue(
         let begin = residue.begin.min(actual);
         let end = residue.end.min(actual);
         let mut flat = vec![0.0f32; actual];
-        decode_residue_one(residue, books, bits, begin, end, &mut flat)?;
+        decode_residue_vectors(residue, books, bits, begin, end, &mut [flat.as_mut_slice()])?;
         for i in 0..half {
             for j in 0..ch {
                 out[bundle[j]][i] = flat[i * ch + j];
@@ -1250,37 +1290,34 @@ fn decode_residue(
         }
         return Ok(());
     }
-    for (j, &channel) in bundle.iter().enumerate() {
-        if do_not[j] {
-            continue;
-        }
-        let begin = residue.begin.min(half);
-        let end = residue.end.min(half);
-        decode_residue_channel(residue, books, bits, begin, end, &mut out[channel])?;
-    }
-    Ok(())
+    // The bundle is in channel order, so this keeps the order of the bitstream.
+    let mut vectors: Vec<&mut [f32]> = out
+        .iter_mut()
+        .enumerate()
+        .filter(|(c, _)| {
+            bundle
+                .iter()
+                .zip(do_not)
+                .any(|(&b, &skip)| b == *c && !skip)
+        })
+        .map(|(_, v)| v.as_mut_slice())
+        .collect();
+    let begin = residue.begin.min(half);
+    let end = residue.end.min(half);
+    decode_residue_vectors(residue, books, bits, begin, end, &mut vectors)
 }
 
-fn decode_residue_one(
+/// Decodes the vectors together: every pass and partition visits each of them
+/// before moving on (Vorbis I section 8.6.2). End of packet ends the residue.
+fn decode_residue_vectors(
     residue: &Residue,
     books: &[Codebook],
     bits: &mut LsbBits<'_>,
     begin: usize,
     end: usize,
-    flat: &mut [f32],
+    vectors: &mut [&mut [f32]],
 ) -> Result<(), AudioError> {
-    decode_residue_channel(residue, books, bits, begin, end, flat)
-}
-
-fn decode_residue_channel(
-    residue: &Residue,
-    books: &[Codebook],
-    bits: &mut LsbBits<'_>,
-    begin: usize,
-    end: usize,
-    vec: &mut [f32],
-) -> Result<(), AudioError> {
-    if end <= begin {
+    if end <= begin || vectors.is_empty() {
         return Ok(());
     }
     let classbook = &books[residue.classbook];
@@ -1290,41 +1327,45 @@ fn decode_residue_channel(
     if partitions == 0 {
         return Ok(());
     }
-    let mut classifications = vec![0usize; partitions];
+    let mut classifications = vec![vec![0usize; partitions]; vectors.len()];
+    let mut tmp = Vec::new();
     for pass in 0..8 {
         let mut partition_count = 0usize;
         while partition_count < partitions {
             if pass == 0 {
-                let temp = match classbook.decode_scalar(bits) {
-                    Ok(v) => v,
-                    Err(_) => return Ok(()),
-                };
-                let mut t = temp;
-                for i in (0..words).rev() {
-                    if partition_count + i < partitions {
-                        classifications[partition_count + i] =
-                            (t as usize) % residue.classifications;
+                for classes in &mut classifications {
+                    let mut t = match classbook.decode_scalar(bits) {
+                        Ok(v) if !bits.eop => v,
+                        _ => return Ok(()),
+                    };
+                    for i in (0..words).rev() {
+                        if partition_count + i < partitions {
+                            classes[partition_count + i] = (t as usize) % residue.classifications;
+                        }
+                        t /= residue.classifications as u32;
                     }
-                    t /= residue.classifications as u32;
                 }
             }
             for _ in 0..words {
                 if partition_count >= partitions {
                     break;
                 }
-                let vqclass = classifications[partition_count];
-                let vqbook = residue.books[vqclass][pass];
-                if vqbook >= 0 {
-                    let book = &books[vqbook as usize];
-                    let offset = begin + partition_count * residue.partition_size;
-                    decode_partition(
-                        residue.kind,
-                        book,
-                        bits,
-                        vec,
-                        offset,
-                        residue.partition_size,
-                    )?;
+                let offset = begin + partition_count * residue.partition_size;
+                for (vec, classes) in vectors.iter_mut().zip(&classifications) {
+                    let vqbook = residue.books[classes[partition_count]][pass];
+                    if vqbook >= 0
+                        && !decode_partition(
+                            residue.kind,
+                            &books[vqbook as usize],
+                            bits,
+                            vec,
+                            offset,
+                            residue.partition_size,
+                            &mut tmp,
+                        )
+                    {
+                        return Ok(());
+                    }
                 }
                 partition_count += 1;
             }
@@ -1333,6 +1374,7 @@ fn decode_residue_channel(
     Ok(())
 }
 
+/// Adds one partition into `vec`. Returns `false` when the packet has run out.
 fn decode_partition(
     kind: u16,
     book: &Codebook,
@@ -1340,14 +1382,15 @@ fn decode_partition(
     vec: &mut [f32],
     offset: usize,
     n: usize,
-) -> Result<(), AudioError> {
+    tmp: &mut Vec<f32>,
+) -> bool {
     let dim = book.dimensions.max(1);
-    let mut tmp = vec![0.0f32; dim];
+    tmp.resize(dim, 0.0);
     if kind == 0 {
         let step = n / dim;
         for i in 0..step {
-            if book.decode_vq(bits, &mut tmp).is_err() {
-                return Ok(());
+            if book.decode_vq(bits, tmp).is_err() || bits.eop {
+                return false;
             }
             for j in 0..dim {
                 let at = offset + i + j * step;
@@ -1359,8 +1402,8 @@ fn decode_partition(
     } else {
         let mut i = 0usize;
         while i < n {
-            if book.decode_vq(bits, &mut tmp).is_err() {
-                return Ok(());
+            if book.decode_vq(bits, tmp).is_err() || bits.eop {
+                return false;
             }
             for j in 0..dim {
                 if i >= n {
@@ -1374,7 +1417,7 @@ fn decode_partition(
             }
         }
     }
-    Ok(())
+    true
 }
 
 fn inverse_couple_channels(residue: &mut [Vec<f32>], mag: usize, ang: usize) {
@@ -1479,5 +1522,169 @@ mod tests {
         while reader.read(&mut all).unwrap() > 0 {}
         assert!(!all.is_empty());
         assert!(all.iter().all(|s| s.is_finite()));
+    }
+
+    /// Packs `(value, width)` fields least-significant bit first.
+    fn pack(fields: &[(u32, u32)]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        let mut at = 0usize;
+        for &(value, width) in fields {
+            for i in 0..width {
+                if at.is_multiple_of(8) {
+                    bytes.push(0u8);
+                }
+                bytes[at / 8] |= (((value >> i) & 1) as u8) << (at % 8);
+                at += 1;
+            }
+        }
+        bytes
+    }
+
+    fn parse(fields: &[(u32, u32)]) -> Result<Codebook, AudioError> {
+        let bytes = pack(fields);
+        let mut budget = MAX_CODEBOOK_VALUES;
+        parse_codebook(&mut LsbBits::new(&bytes), &mut budget)
+    }
+
+    #[test]
+    fn oversized_lookup_is_refused_before_allocating() {
+        // 65,536 ordered entries of length 16 with 65,535 dimensions.
+        let huge = [
+            (0x564342, 24),
+            (65_535, 16),
+            (65_536, 24),
+            (1, 1),
+            (15, 5),
+            (65_536, 17),
+            (2, 4),
+            (0, 32),
+            (0, 32),
+            (15, 4),
+            (0, 1),
+        ];
+        assert!(parse(&huge).is_err());
+        // Under the hard cap, but the packet holds none of the values.
+        let short = [
+            (0x564342, 24),
+            (65_535, 16),
+            (2, 24),
+            (0, 1),
+            (0, 1),
+            (0, 5),
+            (0, 5),
+            (2, 4),
+            (0, 32),
+            (0, 32),
+            (15, 4),
+            (0, 1),
+        ];
+        assert!(parse(&short).is_err());
+    }
+
+    #[test]
+    fn non_finite_codebook_values_are_refused() {
+        let book = |min: u32| {
+            [
+                (0x564342, 24),
+                (1, 16),
+                (2, 24),
+                (0, 1),
+                (0, 1),
+                (0, 5),
+                (0, 5),
+                (2, 4),
+                (min, 32),
+                (0, 32),
+                (0, 4),
+                (0, 1),
+                (0, 2),
+            ]
+        };
+        assert!(parse(&book(0)).is_ok());
+        assert!(parse(&book((1023 << 21) | 1)).is_err());
+    }
+
+    #[test]
+    fn lookup1_values_is_the_integer_root() {
+        for (entries, dimensions, root) in [
+            (1, 1, 1),
+            (8, 3, 2),
+            (26, 3, 2),
+            (27, 3, 3),
+            (1_000_000, 1, 1_000_000),
+            (1_000_000, 2, 1_000),
+            (1_000_000, 65_535, 1),
+        ] {
+            assert_eq!(lookup1_values(entries, dimensions), root);
+        }
+    }
+
+    #[test]
+    fn huffman_tree_must_be_exactly_full() {
+        assert!(build_huffman(&[1, 1, 1]).is_err());
+        assert!(build_huffman(&[2, 2]).is_err());
+        assert!(build_huffman(&[1]).is_ok());
+        assert!(build_huffman(&[0, 0]).is_ok());
+        // A quadratic build would not finish on this many entries.
+        let tree = build_huffman(&vec![18u8; 1 << 18]).unwrap();
+        assert_eq!(tree.len(), (1 << 19) - 1);
+    }
+
+    #[test]
+    fn non_finite_samples_are_refused() {
+        let file = File::open(fixture("tune_vorbis.ogg")).unwrap();
+        let mut reader = VorbisReader::open(file, &AudioLimits::for_memory()).unwrap();
+        let time = vec![vec![f32::NAN; 256]; 2];
+        assert_eq!(reader.emit_overlap(&time, 256, false).unwrap(), 0);
+        assert!(reader.emit_overlap(&time, 256, false).is_err());
+        assert!(reader.pending.is_empty());
+    }
+
+    #[test]
+    fn residue_1_interleaves_channels_within_a_partition() {
+        let book = |lookup_type: u8, multiplicands: Vec<u32>| Codebook {
+            dimensions: 1,
+            tree: build_huffman(&[1, 1]).unwrap(),
+            single: None,
+            lookup_type,
+            min_value: 0.0,
+            delta_value: 1.0,
+            sequence_p: false,
+            lookup_values: multiplicands.len(),
+            multiplicands,
+        };
+        let books = [book(0, Vec::new()), book(2, vec![1, 2])];
+        let residue = Residue {
+            kind: 1,
+            begin: 0,
+            end: 2,
+            partition_size: 1,
+            classifications: 1,
+            classbook: 0,
+            books: vec![[1, -1, -1, -1, -1, -1, -1, -1]],
+        };
+        // Per partition: a class word per channel, then a value per channel.
+        let bytes = pack(&[
+            (0, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (0, 1),
+            (0, 1),
+            (1, 1),
+            (0, 1),
+        ]);
+        let mut out = vec![vec![0.0f32; 2]; 2];
+        decode_residue(
+            &residue,
+            &books,
+            &mut LsbBits::new(&bytes),
+            2,
+            &[false, false],
+            &[0, 1],
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [[1.0, 2.0], [2.0, 1.0]]);
     }
 }
