@@ -89,7 +89,7 @@ jobs:
           set -euo pipefail
           cd "$BS_WS"
           # Platform-neutral CLAP headers, fetched by Forge's own pinned-hash fetcher.
-          python3.14 -I -B projects/forge/scripts/native_deps.py --root projects/forge --manifest projects/forge/native/manifest.toml fetch clap
+          ( cd projects/forge && python3.14 -I -B scripts/native_deps.py fetch clap )
           mkdir -p shared/native
           cp -a projects/forge/shared/native/clap-1.2.11 shared/native/
           # Pixar's Kitchen_set (openusd-fixtures) is under a personal, non-commercial EULA and is
