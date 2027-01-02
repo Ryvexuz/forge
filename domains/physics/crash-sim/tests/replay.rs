@@ -5,6 +5,9 @@ use crash_sim::vec3::Vec3;
 use crash_sim::{Config, Sim};
 use std::process::Command;
 
+mod staged_ffprobe;
+use staged_ffprobe::staged_ffprobe;
+
 fn cam(eye: Vec3) -> Camera {
     Camera::new(eye, Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), 64, 64, 60.0).unwrap()
 }
@@ -55,6 +58,7 @@ fn a_cube_fall_records_and_reloads() {
 
 #[test]
 fn ffmpeg_exports_an_h264_mp4_of_the_replay() {
+    let ffprobe = staged_ffprobe();
     let camera = cam(Vec3::new(0.0, 0.0, 5.0));
     let point = Vec3::new(1.0, 0.0, 0.0);
     let frame = camera.render(&[point]).unwrap();
@@ -65,7 +69,7 @@ fn ffmpeg_exports_an_h264_mp4_of_the_replay() {
 
     let path = std::env::temp_dir().join(format!("crash-sim-replay-{}.mp4", std::process::id()));
     std::fs::write(&path, &mp4).unwrap();
-    let probe = Command::new("ffprobe")
+    let probe = Command::new(&ffprobe)
         .args([
             "-v",
             "error",
@@ -78,7 +82,7 @@ fn ffmpeg_exports_an_h264_mp4_of_the_replay() {
             path.to_str().unwrap(),
         ])
         .output()
-        .expect("ffprobe");
+        .expect("run the staged ffprobe");
     let _ = std::fs::remove_file(&path);
     assert!(
         probe.status.success(),

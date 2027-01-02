@@ -29,11 +29,10 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
-      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+      # FFmpeg comes only from the pinned LGPL package in native/manifest.toml, never from a package manager.
+      - name: zstd fallback (pinned Chocolatey version)
         shell: pwsh
         run: |
-          choco install ffmpeg --version=9.1.0 -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
           if ($tarVer -notmatch 'zstd') {
             choco install zstandard --version=1.6.0.20261206 -y --no-progress
@@ -58,9 +57,10 @@ jobs:
         uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: ${{ github.workspace }}/shared/native
-          key: native-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/scripts/native_deps.py') }}
+          # v2: older caches hold Pixar's Kitchen_set, which must not be cached. Do not restore from them.
+          key: native-v2-${{ runner.os }}-${{ hashFiles('projects/forge/native/manifest.toml', 'projects/forge/scripts/native_deps.py') }}
           restore-keys: |
-            native-${{ runner.os }}-
+            native-v2-${{ runner.os }}-
       - name: Cache Cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

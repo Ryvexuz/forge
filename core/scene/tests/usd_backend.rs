@@ -378,6 +378,57 @@ fn kitchen_set_loads_via_unified_usd_backend() {
     assert!(scene.metrics.composition_errors.is_empty());
 }
 
+fn original_stage_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("original_stage")
+}
+
+#[test]
+fn original_atelier_stage_loads_via_unified_usd_backend() {
+    let stage_dir = original_stage_dir();
+    let stage_path = stage_dir.join("atelier_stage.usda");
+    let instanced_path = stage_dir.join("atelier_stage_instanced.usda");
+    let missing_ref_path = stage_dir.join("atelier_stage_missing_ref.usda");
+
+    let scene =
+        load_render_scene(&stage_path, &UsdLoadOptions::default()).expect("load atelier_stage");
+    assert_eq!(scene.prims.len(), 5372);
+    assert_eq!(scene.meshes.len(), 2188);
+    assert_eq!(scene.total_vertex_count(), 102_154);
+    assert_eq!(scene.total_triangle_count(), 98_124);
+    assert_eq!(scene.materials.len(), 1248);
+    assert!(scene.metrics.composition_errors.is_empty());
+
+    let inst_scene = load_render_scene(&instanced_path, &UsdLoadOptions::default())
+        .expect("load atelier_stage_instanced");
+    assert_eq!(inst_scene.prims.len(), 5372);
+    assert_eq!(inst_scene.meshes.len(), 2188);
+    assert_eq!(inst_scene.total_vertex_count(), 102_154);
+    assert_eq!(inst_scene.total_triangle_count(), 98_124);
+    assert_eq!(inst_scene.materials.len(), 1248);
+    assert!(inst_scene.metrics.composition_errors.is_empty());
+
+    let missing_scene = load_render_scene(&missing_ref_path, &UsdLoadOptions::default())
+        .expect("load atelier_stage_missing_ref");
+    assert_eq!(missing_scene.prims.len(), 5373);
+    assert_eq!(missing_scene.meshes.len(), 2188);
+    assert!(
+        !missing_scene.metrics.composition_errors.is_empty(),
+        "missing reference must populate metrics.composition_errors"
+    );
+    assert!(
+        missing_scene
+            .metrics
+            .composition_errors
+            .iter()
+            .any(|e| e.contains("deliberately_missing_asset.usda")),
+        "unexpected composition_errors: {:?}",
+        missing_scene.metrics.composition_errors
+    );
+}
+
 #[test]
 fn usd_backend_selector_policy_and_fallback_work_cleanly() {
     let fixtures_dir =
@@ -445,6 +496,73 @@ fn usd_backend_selector_policy_and_fallback_work_cleanly() {
     assert_eq!(loaded.backend, UsdBackendKind::PureRust);
     assert!(dec.fallback_used);
     assert_eq!(loaded.prims.len(), 2742);
+}
+
+#[test]
+fn original_atelier_usd_backend_selector_policy_and_fallback_work_cleanly() {
+    let stage_path = original_stage_dir().join("atelier_stage.usda");
+
+    // 1. Default hints on small/standard stage -> PureRust (even if PixarNative is provisioned)
+    let selector_default = UsdBackendSelector::default();
+    let d_default = selector_default.select(Some(&stage_path), &UsdWorkloadHints::default());
+    assert_eq!(d_default.chosen, UsdBackendKind::PureRust);
+    assert!(!d_default.fallback_used);
+    assert!(d_default.capability_notice.is_none());
+
+    // 2. When PixarNative is NOT provisioned, requesting Hydra/MaterialX/large stage falls back cleanly to PureRust
+    let missing_dll = nonexistent_bridge_path();
+    let unprovisioned_selector = UsdBackendSelector::with_native_backend(
+        UsdSelectionPolicy::default(),
+        PixarNativeUsdBackend::from_dll_path(missing_dll, true),
+    );
+    for hints in [
+        UsdWorkloadHints {
+            requires_materialx: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            requires_hydra: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            requires_plugin_discovery: true,
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            estimated_prim_count: Some(50_000),
+            ..Default::default()
+        },
+        UsdWorkloadHints {
+            stage_file_bytes: Some(64 * 1024 * 1024),
+            ..Default::default()
+        },
+    ] {
+        let dec = unprovisioned_selector.select(Some(&stage_path), &hints);
+        assert_eq!(dec.chosen, UsdBackendKind::PureRust, "dec={dec:?}");
+        assert!(!dec.native_provisioned);
+        assert!(dec.fallback_used);
+        let notice = dec
+            .capability_notice
+            .as_deref()
+            .expect("fallback must emit capability notice");
+        assert!(notice.contains("openusd-native"), "notice={notice}");
+    }
+
+    // End-to-end load through unprovisioned selector falls back cleanly to PureRust
+    let (loaded, dec) = unprovisioned_selector
+        .load_render_scene(
+            &stage_path,
+            &UsdLoadOptions::default(),
+            &UsdWorkloadHints {
+                requires_materialx: true,
+                ..Default::default()
+            },
+        )
+        .expect("fallback load succeeds");
+    assert_eq!(loaded.backend, UsdBackendKind::PureRust);
+    assert!(dec.fallback_used);
+    assert_eq!(loaded.prims.len(), 5372);
+    assert_eq!(loaded.meshes.len(), 2188);
 }
 
 #[test]
@@ -537,6 +655,191 @@ fn pixar_native_live_load_and_auto_selector_match_pure_rust_parity() {
     assert!(
         max_xform_diff <= 5.2e-13,
         "Kitchen_set world_transform_f64 parity diff {max_xform_diff:e} > 5.2e-13"
+    );
+}
+
+#[test]
+fn original_atelier_pixar_native_live_load_and_auto_selector_match_pure_rust_parity() {
+    let native = PixarNativeUsdBackend::new(true);
+    let caps = native.capabilities();
+    if !caps.available && std::env::var_os("CI").is_some() {
+        // Optional `openusd-native` is not staged in default CI runs.
+        return;
+    }
+    assert!(
+        caps.available,
+        "PixarNativeUsdBackend must be provisioned locally (`openusd-native` + build_bridge.py); got: {:?}",
+        caps.backend_version
+    );
+    assert!(caps.supports_materialx);
+    assert!(caps.supports_hydra);
+    assert!(caps.supports_plugin_discovery);
+
+    let stage_dir = original_stage_dir();
+    let stage_path = stage_dir.join("atelier_stage.usda");
+    let instanced_path = stage_dir.join("atelier_stage_instanced.usda");
+    let missing_ref_path = stage_dir.join("atelier_stage_missing_ref.usda");
+
+    // 1. Auto-selector picks PureRust for default hints, PixarNative for MaterialX/Hydra/size thresholds
+    let selector = UsdBackendSelector::default();
+    let d_plain = selector.select(Some(&stage_path), &UsdWorkloadHints::default());
+    assert_eq!(d_plain.chosen, UsdBackendKind::PureRust);
+    assert!(d_plain.native_provisioned);
+
+    let (nat_stage, d_mtlx) = load_render_scene_auto(
+        &stage_path,
+        &UsdLoadOptions::default(),
+        &UsdSelectionPolicy::default(),
+        &UsdWorkloadHints {
+            requires_materialx: true,
+            ..Default::default()
+        },
+    )
+    .expect("auto-selected PixarNative load atelier_stage");
+    assert_eq!(d_mtlx.chosen, UsdBackendKind::PixarNative);
+    assert!(!d_mtlx.fallback_used);
+    assert!(d_mtlx.capability_notice.is_none());
+    assert_eq!(nat_stage.backend, UsdBackendKind::PixarNative);
+
+    let d_hydra = selector.select(
+        Some(&stage_path),
+        &UsdWorkloadHints {
+            requires_hydra: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(d_hydra.chosen, UsdBackendKind::PixarNative);
+
+    let d_prims = selector.select(
+        Some(&stage_path),
+        &UsdWorkloadHints {
+            estimated_prim_count: Some(30_000),
+            ..Default::default()
+        },
+    );
+    assert_eq!(d_prims.chosen, UsdBackendKind::PixarNative);
+
+    // 2. Compare PureRust vs PixarNative parity on uninstanced and instanced stages
+    let pure_rust = PureRustUsdBackend::new(true);
+    let rust_stage = pure_rust
+        .load_render_scene(&stage_path, &UsdLoadOptions::default())
+        .expect("PureRust load atelier_stage");
+    assert_eq!(nat_stage.prims.len(), 5372);
+    assert_eq!(nat_stage.meshes.len(), 2188);
+    assert_eq!(nat_stage.prims.len(), rust_stage.prims.len());
+    assert_eq!(nat_stage.meshes.len(), rust_stage.meshes.len());
+    assert_eq!(
+        nat_stage.total_vertex_count(),
+        rust_stage.total_vertex_count()
+    );
+    assert_eq!(
+        nat_stage.total_triangle_count(),
+        rust_stage.total_triangle_count()
+    );
+    assert!(
+        nat_stage.metrics.composition_errors.is_empty(),
+        "nat_stage composition_errors: {:?}",
+        nat_stage.metrics.composition_errors
+    );
+
+    let mut max_xform_diff = 0.0_f64;
+    for (rp, np) in rust_stage.prims.iter().zip(nat_stage.prims.iter()) {
+        assert_eq!(rp.path, np.path);
+        for r in 0..4 {
+            for c in 0..4 {
+                max_xform_diff = max_xform_diff
+                    .max((rp.world_transform_f64[r][c] - np.world_transform_f64[r][c]).abs());
+            }
+        }
+    }
+    assert!(
+        max_xform_diff <= 5.2e-13,
+        "atelier_stage world_transform_f64 parity diff {max_xform_diff:e} > 5.2e-13"
+    );
+
+    for (rm, nm) in rust_stage.meshes.iter().zip(nat_stage.meshes.iter()) {
+        assert_eq!(rm.path, nm.path);
+        assert_eq!(
+            rm.material_path, nm.material_path,
+            "material binding parity mismatch at {}",
+            rm.path
+        );
+    }
+
+    // 3. Instanced stage parity (proxies enabled and disabled)
+    let nat_inst = native
+        .load_render_scene(&instanced_path, &UsdLoadOptions::default())
+        .expect("PixarNative load atelier_stage_instanced");
+    let rust_inst = pure_rust
+        .load_render_scene(&instanced_path, &UsdLoadOptions::default())
+        .expect("PureRust load atelier_stage_instanced");
+    assert_eq!(nat_inst.prims.len(), 5372);
+    assert_eq!(nat_inst.meshes.len(), 2188);
+    assert_eq!(nat_inst.prims.len(), rust_inst.prims.len());
+    assert_eq!(nat_inst.meshes.len(), rust_inst.meshes.len());
+    assert_eq!(
+        nat_inst.total_triangle_count(),
+        rust_inst.total_triangle_count()
+    );
+    assert!(nat_inst.metrics.composition_errors.is_empty());
+
+    let mut max_inst_diff = 0.0_f64;
+    for (rp, np) in rust_inst.prims.iter().zip(nat_inst.prims.iter()) {
+        assert_eq!(rp.path, np.path);
+        for r in 0..4 {
+            for c in 0..4 {
+                max_inst_diff = max_inst_diff
+                    .max((rp.world_transform_f64[r][c] - np.world_transform_f64[r][c]).abs());
+            }
+        }
+    }
+    assert!(
+        max_inst_diff <= 5.2e-13,
+        "atelier_stage_instanced world_transform_f64 parity diff {max_inst_diff:e} > 5.2e-13"
+    );
+
+    let no_proxy_opts = UsdLoadOptions {
+        traverse_instance_proxies: false,
+        ..Default::default()
+    };
+    let nat_no_proxies = native
+        .load_render_scene(&instanced_path, &no_proxy_opts)
+        .expect("PixarNative load instanced without proxies");
+    let rust_no_proxies = pure_rust
+        .load_render_scene(&instanced_path, &no_proxy_opts)
+        .expect("PureRust load instanced without proxies");
+    assert_eq!(nat_no_proxies.prims.len(), 348);
+    assert_eq!(nat_no_proxies.meshes.len(), 0);
+    assert_eq!(nat_no_proxies.prims.len(), rust_no_proxies.prims.len());
+    assert_eq!(nat_no_proxies.meshes.len(), rust_no_proxies.meshes.len());
+
+    // 4. Deliberately missing reference parity: both backends load valid prims and report errors
+    let nat_missing = native
+        .load_render_scene(&missing_ref_path, &UsdLoadOptions::default())
+        .expect("PixarNative load atelier_stage_missing_ref");
+    let rust_missing = pure_rust
+        .load_render_scene(&missing_ref_path, &UsdLoadOptions::default())
+        .expect("PureRust load atelier_stage_missing_ref");
+    assert_eq!(nat_missing.prims.len(), 5373);
+    assert_eq!(nat_missing.meshes.len(), 2188);
+    assert_eq!(nat_missing.prims.len(), rust_missing.prims.len());
+    assert_eq!(nat_missing.meshes.len(), rust_missing.meshes.len());
+    assert!(
+        !nat_missing.metrics.composition_errors.is_empty(),
+        "PixarNative must report composition error for missing reference"
+    );
+    assert!(
+        !rust_missing.metrics.composition_errors.is_empty(),
+        "PureRust must report composition error for missing reference"
+    );
+    assert!(
+        nat_missing
+            .metrics
+            .composition_errors
+            .iter()
+            .any(|e| e.contains("deliberately_missing_asset.usda")),
+        "PixarNative composition_errors: {:?}",
+        nat_missing.metrics.composition_errors
     );
 }
 
@@ -1058,6 +1361,163 @@ fn linux_kitchen_set_openusd_native_export_reimport_roundtrip_parity() {
         );
 
         // Mesh topology and vertex coordinate parity across all 1788 re-imported meshes.
+        let mut max_pos_diff = 0.0_f32;
+        for (rm, nm) in rust_re.meshes.iter().zip(nat_re.meshes.iter()) {
+            assert_eq!(rm.path, nm.path, ".{ext} mesh path mismatch");
+            assert_eq!(rm.points.len(), nm.points.len(), ".{ext} mesh points len");
+            assert_eq!(
+                rm.triangle_indices, nm.triangle_indices,
+                ".{ext} mesh triangle indices mismatch at {}",
+                rm.path
+            );
+            for (rp, np) in rm.points.iter().zip(nm.points.iter()) {
+                for axis in 0..3 {
+                    max_pos_diff = max_pos_diff.max((rp[axis] - np[axis]).abs());
+                }
+            }
+        }
+        assert!(
+            max_pos_diff <= 1e-5,
+            ".{ext} re-import mesh vertex parity diff {max_pos_diff:e} > 1e-5"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_original_atelier_openusd_native_export_reimport_roundtrip_parity() {
+    use scene::openusd_bridge::export_scene;
+
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let native = PixarNativeUsdBackend::new(true);
+    let caps = native.capabilities();
+    if !caps.available && std::env::var_os("CI").is_some() {
+        eprintln!(
+            "skipping linux_original_atelier_openusd_native_export_reimport_roundtrip_parity: openusd-native is not staged in CI"
+        );
+        return;
+    }
+    assert!(
+        caps.available,
+        "PixarNativeUsdBackend must be provisioned locally on Linux; got: {}",
+        caps.backend_version
+    );
+
+    let stage_path = original_stage_dir().join("atelier_stage.usda");
+
+    let opts = UsdLoadOptions::default();
+    let nat_orig = native
+        .load_render_scene(&stage_path, &opts)
+        .expect("PixarNative load atelier_stage.usda");
+    assert_eq!(nat_orig.backend, UsdBackendKind::PixarNative);
+    assert_eq!(nat_orig.prims.len(), 5372);
+    assert_eq!(nat_orig.meshes.len(), 2188);
+    assert_eq!(nat_orig.total_vertex_count(), 102_154);
+    assert_eq!(nat_orig.total_triangle_count(), 98_124);
+    assert!(
+        nat_orig.metrics.composition_errors.is_empty(),
+        "nat_orig composition_errors: {:?}",
+        nat_orig.metrics.composition_errors
+    );
+
+    let core_scene = nat_orig
+        .to_scene()
+        .expect("convert native atelier_stage to Scene");
+    assert_eq!(core_scene.hierarchy.nodes.len(), nat_orig.prims.len());
+    assert_eq!(core_scene.meshes.len(), nat_orig.meshes.len());
+
+    let tmp = CleanupDir(temp_test_dir("atelier_native_roundtrip"));
+    let pure_rust = PureRustUsdBackend::new(true);
+
+    for ext in ["usda", "usdc"] {
+        let exported_path = tmp.0.join(format!("atelier_roundtrip.{ext}"));
+        export_scene(&core_scene, &exported_path)
+            .unwrap_or_else(|e| panic!("export atelier_stage to .{ext}: {e}"));
+        let meta = fs::metadata(&exported_path).expect("stat exported stage");
+        assert!(meta.len() > 0, "exported .{ext} stage must be non-empty");
+
+        let nat_re = native
+            .load_render_scene(&exported_path, &opts)
+            .unwrap_or_else(|e| panic!("PixarNative re-import .{ext}: {e}"));
+        let rust_re = pure_rust
+            .load_render_scene(&exported_path, &opts)
+            .unwrap_or_else(|e| panic!("PureRust re-import .{ext}: {e}"));
+
+        assert_eq!(nat_re.backend, UsdBackendKind::PixarNative);
+        assert_eq!(rust_re.backend, UsdBackendKind::PureRust);
+        assert!(
+            nat_re.metrics.composition_errors.is_empty(),
+            ".{ext} native re-import composition_errors: {:?}",
+            nat_re.metrics.composition_errors
+        );
+        assert!(
+            rust_re.metrics.composition_errors.is_empty(),
+            ".{ext} pure-rust re-import composition_errors: {:?}",
+            rust_re.metrics.composition_errors
+        );
+
+        assert_eq!(
+            nat_re.prims.len(),
+            nat_orig.prims.len(),
+            ".{ext} prim count"
+        );
+        assert_eq!(
+            nat_re.meshes.len(),
+            nat_orig.meshes.len(),
+            ".{ext} mesh count"
+        );
+        assert_eq!(
+            nat_re.total_triangle_count(),
+            nat_orig.total_triangle_count(),
+            ".{ext} triangle count"
+        );
+        assert_eq!(
+            nat_re.total_vertex_count(),
+            nat_orig.total_vertex_count(),
+            ".{ext} vertex count"
+        );
+        assert_eq!(
+            rust_re.prims.len(),
+            nat_re.prims.len(),
+            ".{ext} rust vs native prims"
+        );
+        assert_eq!(
+            rust_re.meshes.len(),
+            nat_re.meshes.len(),
+            ".{ext} rust vs native meshes"
+        );
+        assert_eq!(
+            rust_re.total_triangle_count(),
+            nat_re.total_triangle_count(),
+            ".{ext} rust vs native tris"
+        );
+        assert_eq!(
+            rust_re.total_vertex_count(),
+            nat_re.total_vertex_count(),
+            ".{ext} rust vs native verts"
+        );
+
+        let mut max_xform_diff = 0.0_f64;
+        for (rp, np) in rust_re.prims.iter().zip(nat_re.prims.iter()) {
+            assert_eq!(rp.path, np.path, ".{ext} prim path order mismatch");
+            for r in 0..4 {
+                for c in 0..4 {
+                    max_xform_diff = max_xform_diff
+                        .max((rp.world_transform_f64[r][c] - np.world_transform_f64[r][c]).abs());
+                }
+            }
+        }
+        assert!(
+            max_xform_diff <= 1e-4,
+            ".{ext} re-import world_transform_f64 parity diff {max_xform_diff:e} > 1e-4"
+        );
+
         let mut max_pos_diff = 0.0_f32;
         for (rm, nm) in rust_re.meshes.iter().zip(nat_re.meshes.iter()) {
             assert_eq!(rm.path, nm.path, ".{ext} mesh path mismatch");

@@ -144,6 +144,53 @@ impl Surface<'_> {
         out
     }
 
+    /// The same job as [`Self::coarser`], using the owned quadric simplifier.
+    ///
+    /// Runtime LOD still defaults to `meshopt` until the differential harness shows parity.
+    ///
+    /// # Panics
+    /// If an index has no vertex, or the lists of what vertices have differ in length.
+    #[must_use]
+    pub fn coarser_owned(&self, error: f32) -> Vec<u32> {
+        self.check();
+        let count = self.positions.len();
+        let extent = self.extent();
+        if self.indices.len() < 6 || extent <= 0.0 || !extent.is_finite() || error <= 0.0 {
+            return self.indices.to_vec();
+        }
+        let place = self.edge().max(PLACE * error);
+        let slid = self.length_of_uv() / place;
+        let mut weights = vec![TURN, TURN, TURN, slid, slid];
+        weights.resize(5 + self.more(), 1.0 / place);
+        let attributes = self.attributes();
+        let none;
+        let held = if self.held.is_empty() {
+            none = vec![false; count];
+            &none
+        } else {
+            self.held
+        };
+        let tris = self.indices.as_chunks::<3>().0;
+        let out = crate::simplify::simplify_owned_with_attributes(
+            self.positions,
+            tris,
+            crate::simplify::OwnedAttributes {
+                values: &attributes,
+                stride: weights.len(),
+                weights: &weights,
+                locked: held,
+            },
+            crate::simplify::OwnedSimplifyOptions {
+                target_tris: 0,
+                target_error: error,
+                lock_border: false,
+                prune: true,
+                error_absolute: true,
+            },
+        );
+        out.indices.into_iter().flatten().collect()
+    }
+
     /// # Panics
     /// If an index has no vertex, or the lists of what vertices have differ in length.
     pub(crate) fn check(&self) {

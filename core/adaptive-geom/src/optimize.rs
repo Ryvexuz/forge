@@ -222,6 +222,69 @@ pub fn simplify_qem(
     }
 }
 
+/// Owned Garland-Heckbert simplification with the same inputs as [`simplify_qem`].
+///
+/// Runtime callers still use [`simplify_qem`] until parity with `meshopt` is accepted.
+pub fn simplify_qem_owned(
+    positions: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    target_tris: usize,
+    target_error: f32,
+    lock_border: bool,
+) -> SimplifyOutput {
+    let out = crate::simplify::simplify_owned(
+        positions,
+        indices,
+        crate::simplify::OwnedSimplifyOptions {
+            target_tris,
+            target_error,
+            lock_border,
+            prune: false,
+            error_absolute: false,
+        },
+    );
+    SimplifyOutput {
+        indices: out.indices,
+        relative_error: out.error,
+    }
+}
+
+/// Owned locked simplification with the same inputs as [`simplify_qem_with_locks`].
+pub fn simplify_qem_with_locks_owned(
+    positions: &[[f32; 3]],
+    indices: &[[u32; 3]],
+    locked_vertices: &[bool],
+    target_tris: usize,
+    target_error: f32,
+    lock_border: bool,
+    prune_disconnected: bool,
+) -> SimplifyOutput {
+    assert_eq!(
+        locked_vertices.len(),
+        positions.len(),
+        "locked_vertices length must match positions length"
+    );
+    let out = crate::simplify::simplify_owned_with_attributes(
+        positions,
+        indices,
+        crate::simplify::OwnedAttributes {
+            locked: locked_vertices,
+            ..crate::simplify::OwnedAttributes::default()
+        },
+        crate::simplify::OwnedSimplifyOptions {
+            target_tris,
+            target_error,
+            lock_border,
+            prune: prune_disconnected,
+            error_absolute: false,
+        },
+    );
+    SimplifyOutput {
+        indices: out.indices,
+        relative_error: out.error,
+    }
+}
+
 /// Boundary-locked QEM simplification via `meshopt::simplify_with_locks`.
 pub fn simplify_qem_with_locks(
     positions: &[[f32; 3]],

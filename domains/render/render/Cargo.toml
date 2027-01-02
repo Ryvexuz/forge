@@ -14,7 +14,6 @@ window-input = { path = "../../../platform/window-input" }
 gltf = { workspace = true }
 picture-ingress = { path = "../../../platform/picture-ingress" }
 bytemuck = { workspace = true }
-pollster = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]

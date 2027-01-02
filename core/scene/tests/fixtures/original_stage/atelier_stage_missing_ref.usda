@@ -1,0 +1,20 @@
+#usda 1.0
+(
+    defaultPrim = "Atelier"
+    upAxis = "Y"
+    metersPerUnit = 1
+    subLayers = [
+        @./atelier_stage.usda@
+    ]
+)
+
+over "Atelier"
+{
+    def Xform "MissingReferenceProbe" (
+        prepend references = @./assets/deliberately_missing_asset.usda@</MissingAsset>
+    )
+    {
+        double3 xformOp:translate = (0, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

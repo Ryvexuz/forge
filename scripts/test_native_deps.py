@@ -92,5 +92,23 @@ required_paths = ["sound.dll"]
             self.packages("linux-x86_64", sha="nothex")
 
 
+class RestrictedFixtureTests(unittest.TestCase):
+    LICENSE = "Pixar-USD-Kitchen-Asset-EULA-NonCommercial"
+
+    def test_kitchen_set_is_optional_on_every_platform(self):
+        root = Path(__file__).parents[1]
+        for platform in ("windows-x86_64", "linux-x86_64"):
+            data = native.verify_manifest(root, target_platform=platform)
+            kitchen = next(pkg for pkg in data.packages if pkg.id == "openusd-fixtures")
+            self.assertEqual(kitchen.license, self.LICENSE)
+            self.assertTrue(kitchen.optional)
+
+    def test_restricted_test_data_must_be_optional_and_unlinked(self):
+        native.validate_license_and_linkage("kitchen", self.LICENSE, "header-only", optional=True)
+        for linkage, optional in (("header-only", False), ("dynamic-permissive", True)):
+            with self.assertRaisesRegex(native.NativeDepsError, "restricted test-data license"):
+                native.validate_license_and_linkage("kitchen", self.LICENSE, linkage, optional=optional)
+
+
 if __name__ == "__main__":
     unittest.main()

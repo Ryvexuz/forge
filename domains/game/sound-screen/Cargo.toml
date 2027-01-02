@@ -9,7 +9,6 @@ description = "The editor for sound banks as a panel of Studio: events, music an
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
-foundation = { path = "../../../core/foundation" }
 game-audio = { path = "../../../platform/game-audio" }
 game-runtime = { path = "../game-runtime" }
 live-link = { path = "../../../core/live-link" }

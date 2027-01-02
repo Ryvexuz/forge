@@ -78,6 +78,11 @@ LGPL_LICENSES = frozenset({
     "LGPL-3.0-or-later",
 })
 
+# Test data that is not open source. Allowed only for `optional = true` packages, so `fetch all` leaves it out.
+RESTRICTED_FIXTURE_LICENSES = frozenset({
+    "Pixar-USD-Kitchen-Asset-EULA-NonCommercial",
+})
+
 VALID_LINKAGES = frozenset({
     "header-only",
     "dynamic-lgpl",
@@ -267,7 +272,7 @@ def _is_permissive_license_expr(lic: str) -> bool:
     return len(tokens) > 1 and all(tok in PERMISSIVE_LICENSES for tok in tokens)
 
 
-def validate_license_and_linkage(pkg_id: str, lic: str, linkage: str) -> None:
+def validate_license_and_linkage(pkg_id: str, lic: str, linkage: str, *, optional: bool = False) -> None:
     """Enforce ADR 0003 / ADR 0005 license allow-list and dynamic-only LGPL rule."""
     if not isinstance(linkage, str) or linkage not in VALID_LINKAGES:
         raise NativeDepsError(
@@ -275,6 +280,14 @@ def validate_license_and_linkage(pkg_id: str, lic: str, linkage: str) -> None:
         )
     if not isinstance(lic, str) or not lic.strip():
         raise NativeDepsError(f"package {pkg_id!r}: missing license")
+
+    if lic in RESTRICTED_FIXTURE_LICENSES:
+        if not optional or linkage != "header-only":
+            raise NativeDepsError(
+                f"package {pkg_id!r}: restricted test-data license {lic!r} requires `optional = true` "
+                "and linkage = 'header-only'"
+            )
+        return
 
     upper = lic.upper()
     if lic in LGPL_LICENSES:
@@ -526,7 +539,7 @@ def _parse_target_spec(
 
     lic = target_entry.get("license", base_entry.get("license", ""))
     linkage = target_entry.get("linkage", base_entry.get("linkage", ""))
-    validate_license_and_linkage(qualified, lic, linkage)
+    validate_license_and_linkage(qualified, lic, linkage, optional=optional)
 
     kind = target_entry.get("kind", "archive")
     if not isinstance(kind, str) or kind not in VALID_KINDS:

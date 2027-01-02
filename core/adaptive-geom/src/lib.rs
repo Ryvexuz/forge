@@ -12,6 +12,7 @@ pub mod pieces;
 pub mod quant;
 pub mod scene;
 pub mod scenery;
+pub mod simplify;
 mod trig;
 pub mod voxel;
 
@@ -30,4 +31,8 @@ pub use quant::{
 };
 pub use scene::{DagInstance, DagMeshSlot, DagScene, InstancedCutSelection};
 pub use scenery::SceneryPropKind;
+pub use simplify::{
+    OwnedAttributes, OwnedSimplifyOptions, OwnedSimplifyOutput, sampled_hausdorff, simplify_owned,
+    simplify_owned_with_attributes,
+};
 pub use voxel::{VoxelBrickLod, VoxelGiGrid};

@@ -1,0 +1,2077 @@
+#usda 1.0
+(
+    defaultPrim = "Atelier"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+
+def Xform "Atelier"
+{
+    def Xform "Furnishings"
+    {
+        def Xform "Bay_01"
+        {
+            def Xform "Workbench_01" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7.8, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_02" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-6, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_03" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.2, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_04" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7.8, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_05" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-6, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_06" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.2, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Bay_02"
+        {
+            def Xform "Workbench_07" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.8, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_08" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (0, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_09" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.8, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_10" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.8, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_11" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (0, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_12" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.8, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Bay_03"
+        {
+            def Xform "Workbench_13" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.2, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_14" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (6, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_15" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (7.8, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_16" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.2, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_17" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (6, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_18" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7.8, 0, -2.2)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Bay_04"
+        {
+            def Xform "Workbench_19" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7.8, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_20" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-6, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_21" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.2, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_22" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7.8, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_23" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-6, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_24" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.2, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Bay_05"
+        {
+            def Xform "Workbench_25" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.8, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_26" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (0, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_27" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.8, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_28" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.8, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_29" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (0, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_30" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.8, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Bay_06"
+        {
+            def Xform "Workbench_31" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.2, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_32" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (6, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_33" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (7.8, 0, 1.8)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_34" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.2, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_35" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "Standard"
+                }
+            )
+            {
+                double3 xformOp:translate = (6, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Workbench_36" (
+                prepend references = @../assets/workbench.usda@</Workbench>
+                variants = {
+                    string benchTier = "HeavyDuty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7.8, 0, 3.8)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "DraftingStudio"
+        {
+            def Xform "DraftingTable_01" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-6.5, 0, -4.6)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_02" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-3.9, 0, -4.6)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_03" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-1.3, 0, -4.6)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_04" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (0.965926, 0, 0.258819, 0), (0, 1, 0, 0), (-0.258819, 0, 0.965926, 0), (1.3, 0, -4.6, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+            def Xform "DraftingTable_05" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (3.9, 0, -4.6)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_06" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (6.5, 0, -4.6)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_07" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-6.5, 0, -1.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_08" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (-3.9, 0, -1.55, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+            def Xform "DraftingTable_09" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-1.3, 0, -1.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_10" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (1.3, 0, -1.55)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_11" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (3.9, 0, -1.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_12" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (1, 0, 0, 0), (0, 1, 0, 0), (0, 0, 1, 0), (6.5, 0, -1.55, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+            def Xform "DraftingTable_13" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-6.5, 0, 1.5)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_14" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-3.9, 0, 1.5)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_15" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-1.3, 0, 1.5)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_16" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (0.965926, 0, -0.258819, 0), (0, 1, 0, 0), (0.258819, 0, 0.965926, 0), (1.3, 0, 1.5, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+            def Xform "DraftingTable_17" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (3.9, 0, 1.5)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_18" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (6.5, 0, 1.5)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_19" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-6.5, 0, 4.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_20" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (0.866025, 0, -0.5, 0), (0, 1, 0, 0), (0.5, 0, 0.866025, 0), (-3.9, 0, 4.55, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+            def Xform "DraftingTable_21" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (-1.3, 0, 4.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_22" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (1.3, 0, 4.55)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_23" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                double3 xformOp:translate = (3.9, 0, 4.55)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "DraftingTable_24" (
+                prepend references = @../assets/drafting_table.usda@</DraftingTable>
+            )
+            {
+                matrix4d xformOp:transform = ( (0.866025, 0, -0.5, 0), (0, 1, 0, 0), (0.5, 0, 0.866025, 0), (6.5, 0, 4.55, 1) )
+                uniform token[] xformOpOrder = ["xformOp:transform"]
+            }
+        }
+        def Xform "StorageAisles"
+        {
+            def Xform "StorageRack_01" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_02" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_03" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_04" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_05" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_06" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_07" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_08" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -5.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_09" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_10" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_11" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_12" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_13" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_14" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_15" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_16" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -1.75)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_17" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_18" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_19" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_20" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_21" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_22" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_23" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_24" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 1.7)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_25" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_26" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_27" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_28" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_29" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_30" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_31" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Loaded"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "StorageRack_32" (
+                prepend references = @../assets/storage_rack.usda@</StorageRack>
+                variants = {
+                    string rackLoad = "Empty"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 5.15)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "Seating"
+        {
+            def Xform "Stool_01" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-6.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_02" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-5.25, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 27, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_03" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 54, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_04" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-2.25, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 81, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_05" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-0.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 108, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_06" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (0.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 135, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_07" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (2.25, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 162, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_08" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (3.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 189, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_09" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (5.25, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 216, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_10" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (6.75, 0, -4.2)
+                float3 xformOp:rotateXYZ = (0, 243, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_11" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-6.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 270, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_12" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-5.25, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 297, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_13" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 324, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_14" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-2.25, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 351, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_15" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-0.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 18, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_16" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (0.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_17" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (2.25, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 72, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_18" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (3.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 99, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_19" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (5.25, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 126, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_20" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (6.75, 0, -1.4)
+                float3 xformOp:rotateXYZ = (0, 153, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_21" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-6.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_22" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-5.25, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 207, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_23" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 234, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_24" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-2.25, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 261, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_25" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-0.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 288, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_26" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (0.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 315, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_27" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (2.25, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 342, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_28" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (3.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 9, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_29" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (5.25, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 36, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_30" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (6.75, 0, 1.4)
+                float3 xformOp:rotateXYZ = (0, 63, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_31" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-6.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_32" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-5.25, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 117, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_33" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 144, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_34" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-2.25, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 171, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_35" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (-0.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 198, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_36" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (0.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 225, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_37" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (2.25, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 252, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_38" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (3.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 279, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_39" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (5.25, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 306, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Stool_40" (
+                prepend references = @../assets/workshop_stool.usda@</WorkshopStool>
+            )
+            {
+                double3 xformOp:translate = (6.75, 0, 4.2)
+                float3 xformOp:rotateXYZ = (0, 333, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "ToolWall"
+        {
+            def Xform "ToolCabinet_01" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-6.4, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_02" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-4.8, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_03" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-3.2, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_04" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-1.6, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_05" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (0, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_06" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (1.6, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_07" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (3.2, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_08" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (4.8, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_09" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (6.4, 0, -5.4)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_10" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-6.4, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_11" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-4.8, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_12" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-3.2, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_13" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (-1.6, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_14" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (0, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_15" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (1.6, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_16" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (3.2, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_17" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (4.8, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "ToolCabinet_18" (
+                prepend references = @../assets/tool_cabinet.usda@</ToolCabinet>
+            )
+            {
+                double3 xformOp:translate = (6.4, 0, 5.4)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "OverheadLighting"
+        {
+            def Xform "PendantLamp_01" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-6.25, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_02" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-6.25, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_03" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-6.25, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_04" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-6.25, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_05" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_06" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_07" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_08" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-3.75, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_09" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-1.25, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_10" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-1.25, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_11" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-1.25, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_12" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (-1.25, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_13" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (1.25, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_14" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (1.25, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_15" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (1.25, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_16" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (1.25, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_17" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (3.75, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_18" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (3.75, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_19" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (3.75, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_20" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (3.75, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_21" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (6.25, 3.75, -3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_22" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (6.25, 3.75, -1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_23" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (6.25, 3.75, 1.25)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "PendantLamp_24" (
+                prepend references = @../assets/pendant_lamp.usda@</PendantLamp>
+            )
+            {
+                double3 xformOp:translate = (6.25, 3.75, 3.75)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+        }
+        def Xform "SmithyRow"
+        {
+            def Xform "AnvilBlock_01" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-5.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_02" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-4.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_03" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-3.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_04" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-2.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_05" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-1.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_06" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (-0.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_07" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (0.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_08" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (1.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_09" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (2.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_10" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (3.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_11" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (4.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "AnvilBlock_12" (
+                prepend references = @../assets/anvil_block.usda@</AnvilBlock>
+            )
+            {
+                double3 xformOp:translate = (5.5, 0, 0)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "PartsBench"
+        {
+            def Xform "PartsTray_01" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5.75, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_02" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.7, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_03" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3.65, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_04" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-2.6, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_05" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.55, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 60, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_06" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-0.5, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 75, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_07" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (0.55, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_08" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.6, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_09" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (2.65, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_10" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (3.7, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_11" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.75, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 60, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_12" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (5.8, 0.905, -2.2)
+                float3 xformOp:rotateXYZ = (0, 75, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_13" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5.75, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_14" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Fasteners"
+                }
+            )
+            {
+                double3 xformOp:translate = (-4.7, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_15" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3.65, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_16" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (-2.6, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_17" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1.55, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 60, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_18" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (-0.5, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 75, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_19" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (0.55, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 0, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_20" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (1.6, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 15, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_21" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (2.65, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 30, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_22" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (3.7, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 45, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_23" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (4.75, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 60, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "PartsTray_24" (
+                prepend references = @../assets/parts_tray.usda@</PartsTray>
+                variants = {
+                    string trayContents = "Gears"
+                }
+            )
+            {
+                double3 xformOp:translate = (5.8, 0.905, 2.2)
+                float3 xformOp:rotateXYZ = (0, 75, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "ShowcaseGallery"
+        {
+            def Xform "DisplayPlinth_01" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-6.6, 0, -4.8)
+                float3 xformOp:scale = (1, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_02" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-5.4, 0, 4.8)
+                float3 xformOp:scale = (1, 1.05, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_03" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-4.2, 0, -4.8)
+                float3 xformOp:scale = (1, 1.1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_04" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 4.8)
+                float3 xformOp:scale = (1, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_05" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-1.8, 0, -4.8)
+                float3 xformOp:scale = (1, 1.05, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_06" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (-0.6, 0, 4.8)
+                float3 xformOp:scale = (1, 1.1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_07" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (0.6, 0, -4.8)
+                float3 xformOp:scale = (1, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_08" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (1.8, 0, 4.8)
+                float3 xformOp:scale = (1, 1.05, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_09" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (3, 0, -4.8)
+                float3 xformOp:scale = (1, 1.1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_10" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (4.2, 0, 4.8)
+                float3 xformOp:scale = (1, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_11" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (5.4, 0, -4.8)
+                float3 xformOp:scale = (1, 1.05, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "DisplayPlinth_12" (
+                prepend references = @../assets/display_plinth.usda@</DisplayPlinth>
+            )
+            {
+                double3 xformOp:translate = (6.6, 0, 4.8)
+                float3 xformOp:scale = (1, 1.1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+        }
+    }
+}
