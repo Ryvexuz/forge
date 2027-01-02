@@ -104,6 +104,51 @@ fn positive_buffer_grows_square() {
 }
 
 #[test]
+fn sloped_union_matches_expected_area() {
+    let a = MultiPolygon::from_polygon(
+        Polygon::from_exterior(&[[0.0, 0.0], [2.0, 0.5], [1.5, 2.0], [0.2, 1.5]]).unwrap(),
+    );
+    let b = MultiPolygon::from_polygon(
+        Polygon::from_exterior(&[[1.0, 0.0], [3.0, 0.2], [2.5, 2.2], [0.8, 1.8]]).unwrap(),
+    );
+    let u = union(&a, &b).expect("sloped union");
+    assert_area(u.area(), 4.80171742457808, 1e-6, "sloped union");
+    assert_eq!(u.polygons.len(), 1);
+}
+
+#[test]
+fn union_dissolves_overlapping_squares() {
+    let a = rect(0.0, 0.0, 2.0, 2.0);
+    let b = rect(1.0, 1.0, 3.0, 3.0);
+    let u = union(&a, &b).expect("union");
+    assert_eq!(u.polygons.len(), 1);
+    assert_area(u.area(), 7.0, 1e-6, "dissolved union");
+}
+
+#[test]
+fn negative_buffer_shrinks_square() {
+    let square = rect(0.0, 0.0, 2.0, 2.0);
+    let shrunk = buffer(&square, -0.25, BufferOptions::default()).expect("negative buffer");
+    assert_eq!(shrunk.polygons.len(), 1);
+    assert_area(shrunk.area(), 2.25, 1e-6, "negative buffer");
+}
+
+#[test]
+fn contains_rejects_empty_and_hole_cover() {
+    let outer = rect(0.0, 0.0, 4.0, 4.0);
+    assert!(!gis_core::overlay::contains(&outer, &MultiPolygon::empty()));
+    let mut shell =
+        Polygon::from_exterior(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]]).unwrap();
+    shell.holes.push(
+        gis_core::overlay::LinearRing::from_xy(&[[1.0, 1.0], [1.0, 3.0], [3.0, 3.0], [3.0, 1.0]])
+            .unwrap(),
+    );
+    let holed = MultiPolygon::from_polygon(shell);
+    let cover = rect(0.5, 0.5, 3.5, 3.5);
+    assert!(!gis_core::overlay::contains(&holed, &cover));
+}
+
+#[test]
 fn identical_intersection_preserves_area() {
     let a = rect(0.0, 0.0, 1.0, 1.0);
     let i = intersection(&a, &a).expect("self intersection");

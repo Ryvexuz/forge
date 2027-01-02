@@ -37,28 +37,13 @@ pub fn disjoint(a: &MultiPolygon, b: &MultiPolygon) -> bool {
 }
 
 pub fn contains(a: &MultiPolygon, b: &MultiPolygon) -> bool {
-    if b.is_empty() {
-        return true;
-    }
-    if a.is_empty() {
+    if a.is_empty() || b.is_empty() {
         return false;
     }
-    for poly in &b.polygons {
-        for ring in poly.rings() {
-            for &c in &ring.coords {
-                if !a.contains_point(c) && !a.on_boundary(c) {
-                    return false;
-                }
-            }
-        }
-        if let Some(sample) = super::geom::interior_point(poly)
-            && !a.contains_point(sample)
-            && !a.on_boundary(sample)
-        {
-            return false;
-        }
-    }
-    true
+    let Ok(leftover) = super::boolean::difference(b, a) else {
+        return false;
+    };
+    leftover.area() <= 1e-10 * b.area().max(1.0)
 }
 
 pub fn within(a: &MultiPolygon, b: &MultiPolygon) -> bool {

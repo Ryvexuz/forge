@@ -1,7 +1,7 @@
 //! Split overlay edges at every proper crossing, T-junction and overlap.
 
 use super::geom::Coord;
-use super::predicates::{self, SegmentHit, dist2, on_segment, points_equal};
+use super::predicates::{self, SegmentHit, dist, dist2, points_equal};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Edge {
@@ -27,33 +27,40 @@ pub fn node_edges(edges: &[Edge]) -> Vec<Edge> {
                     splits[i].push(end);
                     splits[j].push(start);
                     splits[j].push(end);
-                    splits[i].push(edges[j].a);
-                    splits[i].push(edges[j].b);
-                    splits[j].push(edges[i].a);
-                    splits[j].push(edges[i].b);
+                    if predicates::on_segment(edges[i].a, edges[i].b, edges[j].a) {
+                        splits[i].push(edges[j].a);
+                    }
+                    if predicates::on_segment(edges[i].a, edges[i].b, edges[j].b) {
+                        splits[i].push(edges[j].b);
+                    }
+                    if predicates::on_segment(edges[j].a, edges[j].b, edges[i].a) {
+                        splits[j].push(edges[i].a);
+                    }
+                    if predicates::on_segment(edges[j].a, edges[j].b, edges[i].b) {
+                        splits[j].push(edges[i].b);
+                    }
                 }
             }
         }
     }
 
-    let snap = snap_tolerance(edges);
+    let tol = snap_tolerance(edges);
+    let mut universe = Vec::new();
+    for pts in &splits {
+        universe.extend(pts.iter().copied());
+    }
+    let reps = cluster_representatives(&universe, tol);
+
     let mut noded = Vec::new();
-    for (edge, mut pts) in edges.iter().zip(splits) {
-        pts.retain(|p| {
-            on_segment(edge.a, edge.b, *p) || points_equal(*p, edge.a) || points_equal(*p, edge.b)
-        });
-        for p in &mut pts {
-            if !points_equal(*p, edge.a) && !points_equal(*p, edge.b) {
-                *p = snap_coord(*p, snap);
-            }
-        }
+    for (edge, pts) in edges.iter().zip(splits) {
+        let mut pts: Vec<Coord> = pts.into_iter().map(|p| canonical(p, &reps, tol)).collect();
         pts.sort_by(|p, q| {
             dist2(edge.a, *p)
                 .total_cmp(&dist2(edge.a, *q))
                 .then(p.x.total_cmp(&q.x))
                 .then(p.y.total_cmp(&q.y))
         });
-        pts.dedup_by(|a, b| points_equal(*a, *b) || dist2(*a, *b) <= snap * snap);
+        pts.dedup_by(|a, b| points_equal(*a, *b) || dist(*a, *b) <= tol);
         for pair in pts.windows(2) {
             if !points_equal(pair[0], pair[1]) {
                 noded.push(Edge {
@@ -79,9 +86,19 @@ fn snap_tolerance(edges: &[Edge]) -> f64 {
     (scale * 1e-12).max(1e-15)
 }
 
-fn snap_coord(p: Coord, snap: f64) -> Coord {
-    Coord {
-        x: (p.x / snap).round() * snap,
-        y: (p.y / snap).round() * snap,
+fn cluster_representatives(pts: &[Coord], tol: f64) -> Vec<Coord> {
+    let mut reps: Vec<Coord> = Vec::new();
+    for &p in pts {
+        if !reps.iter().any(|&r| dist(r, p) <= tol) {
+            reps.push(p);
+        }
     }
+    reps
+}
+
+fn canonical(p: Coord, reps: &[Coord], tol: f64) -> Coord {
+    reps.iter()
+        .copied()
+        .find(|&r| dist(r, p) <= tol)
+        .unwrap_or(p)
 }

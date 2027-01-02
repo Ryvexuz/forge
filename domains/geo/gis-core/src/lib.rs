@@ -29,8 +29,8 @@ pub use osm::{OsmDataset, OsmNode, OsmWay};
 pub use overlay::{
     BooleanOp, BufferOptions, CapStyle, Coord as OverlayCoord, JoinStyle, LinearRing, MultiPolygon,
     OverlayError, Polygon as OverlayPolygon, Validity, area as overlay_area, buffer, contains,
-    difference, intersection, intersects, is_valid, make_valid, overlay as overlay_boolean,
-    symmetric_difference, union,
+    difference, disjoint, intersection, intersects, is_valid, make_valid, overlaps,
+    overlay as overlay_boolean, symmetric_difference, touches, union, within,
 };
 pub use proj::{
     Crs, LonLat, MercatorPoint, TileCoord, UtmCoord, haversine_distance_m, lonlat_to_tile,

@@ -88,7 +88,161 @@ pub fn overlay(
         }
     }
 
-    Ok(MultiPolygon { polygons: kept })
+    Ok(dissolve_polygons(kept))
+}
+
+fn dissolve_polygons(polys: Vec<Polygon>) -> MultiPolygon {
+    if polys.is_empty() {
+        return MultiPolygon::empty();
+    }
+    if polys.len() == 1 {
+        return MultiPolygon { polygons: polys };
+    }
+
+    let mut directed: HashMap<(VKey, VKey), (Coord, Coord, i32)> = HashMap::new();
+    for poly in &polys {
+        for ring in poly.rings() {
+            let pts = ring.closed_coords();
+            for pair in pts.windows(2) {
+                if points_equal(pair[0], pair[1]) {
+                    continue;
+                }
+                let key = (vkey(pair[0]), vkey(pair[1]));
+                directed
+                    .entry(key)
+                    .and_modify(|e| e.2 += 1)
+                    .or_insert((pair[0], pair[1], 1));
+            }
+        }
+    }
+
+    let mut boundary = Vec::new();
+    for ((ka, kb), (a, b, count)) in &directed {
+        let reverse = directed.get(&(*kb, *ka)).map(|e| e.2).unwrap_or(0);
+        let remain = count - reverse;
+        for _ in 0..remain.max(0) {
+            boundary.push((*a, *b));
+        }
+    }
+    if boundary.is_empty() {
+        return MultiPolygon::empty();
+    }
+
+    let mut adj: HashMap<VKey, Vec<Coord>> = HashMap::new();
+    for &(a, b) in &boundary {
+        adj.entry(vkey(a)).or_default().push(b);
+    }
+    for outs in adj.values_mut() {
+        outs.sort_by(|p, q| p.x.total_cmp(&q.x).then(p.y.total_cmp(&q.y)));
+    }
+
+    let mut used = HashMap::new();
+    for &(a, b) in &boundary {
+        used.insert((vkey(a), vkey(b)), false);
+    }
+
+    let mut rings = Vec::new();
+    for &(start_a, start_b) in &boundary {
+        if used
+            .get(&(vkey(start_a), vkey(start_b)))
+            .copied()
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let mut ring = vec![start_a];
+        let mut cur = start_a;
+        let mut nxt = start_b;
+        let mut guard = 0;
+        loop {
+            guard += 1;
+            if guard > boundary.len() + 4 {
+                break;
+            }
+            used.insert((vkey(cur), vkey(nxt)), true);
+            ring.push(nxt);
+            if points_equal(nxt, start_a) {
+                break;
+            }
+            let Some(candidates) = adj.get(&vkey(nxt)) else {
+                break;
+            };
+            let mut chosen = None;
+            // Prefer the unused outgoing edge that continues the walk.
+            for &cand in candidates {
+                if !used.get(&(vkey(nxt), vkey(cand))).copied().unwrap_or(true) {
+                    chosen = Some(cand);
+                    break;
+                }
+            }
+            let Some(next) = chosen else {
+                break;
+            };
+            cur = nxt;
+            nxt = next;
+        }
+        if ring.len() >= 4 {
+            rings.push(ring);
+        }
+    }
+    nest_oriented_rings(rings)
+}
+
+fn nest_oriented_rings(rings: Vec<Vec<Coord>>) -> MultiPolygon {
+    let mut exteriors = Vec::new();
+    let mut holes = Vec::new();
+    for ring in rings {
+        let area = signed_area_coords(&ring);
+        if area.abs() <= 1e-18 {
+            continue;
+        }
+        if area > 0.0 {
+            exteriors.push(Polygon {
+                exterior: LinearRing {
+                    coords: close_ring(ring),
+                },
+                holes: Vec::new(),
+            });
+        } else {
+            holes.push(LinearRing {
+                coords: close_ring(ring),
+            });
+        }
+    }
+    exteriors.sort_by(|a, b| b.area().total_cmp(&a.area()));
+    for hole in holes {
+        let sample = hole.open_coords().first().copied();
+        let Some(sample) = sample else {
+            continue;
+        };
+        // Use a point just inside the hole ring.
+        let hole_poly = Polygon {
+            exterior: hole.ensure_ccw(),
+            holes: Vec::new(),
+        };
+        let probe = interior_point(&hole_poly).unwrap_or(sample);
+        let hole_area = hole_poly.area();
+        for exterior in exteriors.iter_mut().rev() {
+            if exterior.exterior.signed_area().abs() + 1e-12 < hole_area {
+                continue;
+            }
+            let shell = MultiPolygon::from_polygon(Polygon {
+                exterior: exterior.exterior.clone(),
+                holes: Vec::new(),
+            });
+            let ring_inside = hole
+                .open_coords()
+                .iter()
+                .all(|&c| shell.contains_point(c) || shell.on_boundary(c));
+            if ring_inside && (shell.contains_point(probe) || shell.on_boundary(probe)) {
+                exterior.holes.push(hole.ensure_cw());
+                break;
+            }
+        }
+    }
+    MultiPolygon {
+        polygons: exteriors,
+    }
 }
 
 fn nest_cycles(faces: Vec<Vec<Coord>>) -> Vec<Polygon> {
@@ -98,6 +252,7 @@ fn nest_cycles(faces: Vec<Vec<Coord>>) -> Vec<Polygon> {
             continue;
         }
         let area = signed_area_coords(&face);
+        // Clockwise walks from the arrangement are the unbounded face.
         if area <= 1e-18 {
             continue;
         }
@@ -137,38 +292,35 @@ fn nest_cycles(faces: Vec<Vec<Coord>>) -> Vec<Polygon> {
 }
 
 fn sample_in_polygon(poly: &Polygon) -> Option<Coord> {
+    let mp = MultiPolygon::from_polygon(poly.clone());
+    let mut candidates = Vec::new();
     if let Some(p) = interior_point(poly) {
-        let mp = MultiPolygon::from_polygon(poly.clone());
-        if mp.contains_point(p) && !mp.on_boundary(p) {
-            return Some(p);
-        }
+        candidates.push(p);
     }
-    interior_point(&Polygon {
+    if let Some(p) = interior_point(&Polygon {
         exterior: poly.exterior.clone(),
         holes: Vec::new(),
-    })
-    .and_then(|p| {
-        let mp = MultiPolygon::from_polygon(poly.clone());
-        if mp.contains_point(p) {
-            Some(p)
-        } else {
-            // Fall back to a point just inside an exterior edge, skipping holes.
-            for pair in poly.exterior.closed_coords().windows(2) {
-                let mid = Coord::new((pair[0].x + pair[1].x) * 0.5, (pair[0].y + pair[1].y) * 0.5);
-                let dx = pair[1].x - pair[0].x;
-                let dy = pair[1].y - pair[0].y;
-                let len = dx.hypot(dy);
-                if len == 0.0 {
-                    continue;
-                }
-                let cand = Coord::new(mid.x - dy / len * 1e-6 * len, mid.y + dx / len * 1e-6 * len);
-                if mp.contains_point(cand) {
-                    return Some(cand);
-                }
-            }
-            None
+    }) {
+        candidates.push(p);
+    }
+    for pair in poly.exterior.closed_coords().windows(2) {
+        let mid = Coord::new((pair[0].x + pair[1].x) * 0.5, (pair[0].y + pair[1].y) * 0.5);
+        let dx = pair[1].x - pair[0].x;
+        let dy = pair[1].y - pair[0].y;
+        let len = dx.hypot(dy);
+        if len == 0.0 {
+            continue;
         }
-    })
+        for scale in [1e-6, 1e-4, 1e-3, 1e-2, 5e-2] {
+            candidates.push(Coord::new(
+                mid.x - dy / len * scale * len,
+                mid.y + dx / len * scale * len,
+            ));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|&p| mp.contains_point(p) && !mp.on_boundary(p))
 }
 
 fn collect_edges(geom: &MultiPolygon, source: u8, out: &mut Vec<Edge>) {

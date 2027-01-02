@@ -145,9 +145,22 @@ fn offset_ring(
         let outward = -distance;
         let p0 = Coord::new(cur.x + n0.x * outward, cur.y + n0.y * outward);
         let p1 = Coord::new(cur.x + n1.x * outward, cur.y + n1.y * outward);
+        if distance < 0.0 {
+            // Inward offsets meet at the intersection of adjacent offset lines.
+            // Round joins do not arc around the original convex corner.
+            if let Some(m) = mitre_point(prev, cur, next, distance, 1.0e9) {
+                if out.last().copied() != Some(m) {
+                    out.push(m);
+                }
+            } else if out.last().copied() != Some(p0) {
+                out.push(p0);
+                out.push(p1);
+            }
+            continue;
+        }
         match options.join {
             JoinStyle::Round => {
-                append_round_join(&mut out, cur, p0, p1, distance.abs(), segs, distance > 0.0);
+                append_round_join(&mut out, cur, p0, p1, distance.abs(), segs, true);
             }
             JoinStyle::Bevel => {
                 if out.last().copied() != Some(p0) {
@@ -182,7 +195,20 @@ fn offset_ring(
         return Ok(MultiPolygon::empty());
     }
     // Offset rings can self-intersect; repair with make_valid / unary union of the ring.
-    super::validity::make_valid(&MultiPolygon::from_polygon(poly))
+    let repaired = super::validity::make_valid(&MultiPolygon::from_polygon(poly))?;
+    if distance < 0.0 {
+        let original = MultiPolygon::from_polygon(Polygon {
+            exterior: ring_ccw_copy(&ccw),
+            holes: Vec::new(),
+        });
+        super::boolean::intersection(&original, &repaired)
+    } else {
+        Ok(repaired)
+    }
+}
+
+fn ring_ccw_copy(ring: &LinearRing) -> LinearRing {
+    ring.ensure_ccw()
 }
 
 fn left_normal(a: Coord, b: Coord) -> Option<Coord> {
