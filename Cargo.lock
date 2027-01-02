@@ -787,7 +787,6 @@ version = "0.1.0"
 dependencies = [
  "crash-sim-core",
  "foundation",
- "libm",
  "mediaio",
 ]
 
@@ -2513,7 +2512,6 @@ name = "mind-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
- "foundation",
  "live-link",
  "minds",
  "studio-ui",
@@ -3787,7 +3785,6 @@ dependencies = [
  "gltf",
  "gpu",
  "image",
- "pollster 0.4.0",
  "wgpu",
  "window-input",
 ]
@@ -4081,7 +4078,6 @@ dependencies = [
  "bytemuck",
  "gpu",
  "mesh-kernel",
- "pollster 0.4.0",
  "procedural-geometry",
  "scene",
  "wgpu",
@@ -4313,7 +4309,6 @@ name = "sound-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
- "foundation",
  "game-audio",
  "game-runtime",
  "live-link",
@@ -4444,7 +4439,6 @@ name = "studio-render"
 version = "0.1.0"
 dependencies = [
  "color 0.1.0",
- "foundation",
  "gpu",
  "mediaio",
  "mesh-kernel",
