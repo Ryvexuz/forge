@@ -57,7 +57,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential cmake ninja-build pkg-config \
-            nasm perl patch bzip2 xz-utils zstd libssl-dev python3.14 python3.14-venv || {
+            nasm perl patch bzip2 xz-utils zstd libssl-dev python3.14 python3.14-venv \
+            libegl1 libgl1 libx11-6 libxext6 libxcursor1 libxfixes3 libxi6 libxrandr2 libxrender1 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1 libxkbcommon0 libpipewire-0.3-0t64 libpulse0 libasound2t64 || {
             # Ubuntu 24.04 images ship Python 3.12; fall back to the deadsnakes build only if 3.14 is absent.
             sudo add-apt-repository -y ppa:deadsnakes/ppa && sudo apt-get update && sudo apt-get install -y python3.14
           }
