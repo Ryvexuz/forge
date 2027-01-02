@@ -184,7 +184,7 @@ fn jpeg_420_422_restart_and_progressive_match() {
         ),
         (
             "restart",
-            encode_subsampled(SamplingFactor::R_4_2_0, Some(4), false),
+            encode_subsampled(SamplingFactor::R_4_2_0, Some(1), false),
         ),
         (
             "progressive",
@@ -289,7 +289,7 @@ fn format_guess_and_named_decode() {
 }
 
 #[test]
-fn exif_orientation_is_available_and_optional() {
+fn exif_orientation_is_a_no_op_without_exif() {
     let rgb = image::RgbImage::from_fn(4, 2, |x, y| image::Rgb([x as u8 * 40, y as u8 * 80, 7]));
     let jpeg = encode_jpeg(&rgb.into());
     let plain = decode(&jpeg, &limits(), false).unwrap();

@@ -1,7 +1,6 @@
 //! zlib (RFC 1950) wrapping DEFLATE (RFC 1951).
 
 use crate::error::{Error, malformed};
-use foundation::hash::adler32;
 
 struct Bits<'a> {
     data: &'a [u8],
@@ -152,10 +151,10 @@ fn inflate_block(
 ) -> Result<(), Error> {
     loop {
         let sym = lit.decode(bits)?;
+        if out.len() >= max_out {
+            return Ok(());
+        }
         if sym < 256 {
-            if out.len() >= max_out {
-                return Err(malformed("inflated data exceeds limit"));
-            }
             out.push(sym as u8);
         } else if sym == 256 {
             return Ok(());
@@ -174,10 +173,7 @@ fn inflate_block(
             if dist_n == 0 || dist_n > out.len() {
                 return Err(malformed("distance past start of output"));
             }
-            if out.len() + len > max_out {
-                return Err(malformed("inflated data exceeds limit"));
-            }
-            for _ in 0..len {
+            for _ in 0..len.min(max_out - out.len()) {
                 let b = out[out.len() - dist_n];
                 out.push(b);
             }
@@ -242,7 +238,9 @@ fn dynamic_trees(bits: &mut Bits<'_>) -> Result<(Huff, Huff), Error> {
     Ok((lit, dist))
 }
 
-/// Inflate a zlib stream. `max_out` caps decompressed size against bombs.
+/// Inflate a zlib stream, stopping once `max_out` bytes are out. Further data,
+/// the Adler-32 checksum and anything after the stream are ignored, as the old
+/// PNG decoder ignored them.
 pub fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
     if input.len() < 6 {
         return Err(malformed("zlib stream too short"));
@@ -258,9 +256,7 @@ pub fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
     if flg & 0x20 != 0 {
         return Err(malformed("zlib preset dictionary is not supported"));
     }
-    let deflate = &input[2..input.len() - 4];
-    let expect = u32::from_be_bytes(input[input.len() - 4..].try_into().unwrap());
-    let mut bits = Bits::new(deflate);
+    let mut bits = Bits::new(&input[2..]);
     let mut out = Vec::new();
     loop {
         let last = bits.take(1)?;
@@ -273,10 +269,7 @@ pub fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
                 if len ^ 0xffff != nlen {
                     return Err(malformed("stored block length check failed"));
                 }
-                if out.len() + len > max_out {
-                    return Err(malformed("inflated data exceeds limit"));
-                }
-                for _ in 0..len {
+                for _ in 0..len.min(max_out - out.len()) {
                     out.push(bits.take(8)? as u8);
                 }
             }
@@ -287,12 +280,9 @@ pub fn zlib_inflate(input: &[u8], max_out: usize) -> Result<Vec<u8>, Error> {
             }
             _ => return Err(malformed("invalid deflate block type")),
         }
-        if last == 1 {
+        if last == 1 || out.len() >= max_out {
             break;
         }
-    }
-    if adler32(&out) != expect {
-        return Err(malformed("zlib Adler-32 checksum mismatch"));
     }
     Ok(out)
 }

@@ -52,6 +52,12 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
         crc_in.extend_from_slice(&kind);
         crc_in.extend_from_slice(data);
         if crc32(&crc_in) != expect {
+            // As the old decoder did, skip a damaged ancillary chunk and refuse
+            // a damaged critical one.
+            if kind[0] & 0x20 != 0 {
+                pos = end;
+                continue;
+            }
             return Err(malformed(format!(
                 "CRC mismatch in chunk {}",
                 String::from_utf8_lossy(&kind)
@@ -131,7 +137,9 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
     let out_bpp = planned_bpp(&header, trns.as_deref());
     limits.check(header.width, header.height, out_bpp)?;
     let inflated_cap = inflated_size(&header, channels_raw)?;
-    if inflated_cap > limits.max_bytes {
+    // Each scanline also carries a filter byte, at most two per row with Adam7.
+    let filter_bytes = (header.height as usize).saturating_mul(2).saturating_add(7);
+    if inflated_cap > limits.max_bytes.saturating_add(filter_bytes) {
         return Err(crate::error::limit("PNG inflated size exceeds limit"));
     }
 
@@ -661,17 +669,20 @@ fn expand(
                 } else {
                     native[src] as usize
                 };
-                if idx * 3 + 2 >= palette.len() {
-                    return Err(malformed("PNG palette index out of range"));
-                }
-                let r = palette[idx * 3];
-                let g = palette[idx * 3 + 1];
-                let b = palette[idx * 3 + 2];
+                // An index past the palette is opaque black.
+                let (r, g, b) = match palette.get(idx * 3..idx * 3 + 3) {
+                    Some(c) => (c[0], c[1], c[2]),
+                    None => (0, 0, 0),
+                };
                 if out_color == Color::Rgba {
                     data[i * 4] = r;
                     data[i * 4 + 1] = g;
                     data[i * 4 + 2] = b;
-                    data[i * 4 + 3] = trns.and_then(|t| t.get(idx).copied()).unwrap_or(255);
+                    // A tRNS longer than the palette is ignored as a whole.
+                    data[i * 4 + 3] = trns
+                        .filter(|t| t.len() <= palette.len() / 3)
+                        .and_then(|t| t.get(idx).copied())
+                        .unwrap_or(255);
                 } else {
                     data[i * 3] = r;
                     data[i * 3 + 1] = g;

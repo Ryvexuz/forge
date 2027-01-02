@@ -12,15 +12,15 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// Bounds for model import and render textures. Large pictures that the
-    /// previous `image` loader accepted still fit; overflow and absurd sizes do not.
+    /// Bounds for model import and render textures. As with the previous `image`
+    /// loader, the limit is 512 MiB of decoded pixels.
     #[must_use]
     pub const fn textures() -> Self {
         Self {
             max_width: 65_535,
             max_height: 65_535,
-            max_pixels: 300_000_000,
-            max_bytes: 1 << 32,
+            max_pixels: 1 << 29,
+            max_bytes: 1 << 29,
         }
     }
 

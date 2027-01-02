@@ -106,15 +106,14 @@ impl<'a> Bits<'a> {
                     self.pos += 1;
                     self.buf = (self.buf << 8) | 0xff;
                     self.n += 8;
-                } else if m == 0xff {
-                    // A fill byte. Consume it so a run of 0xFF cannot stall the reader.
-                    self.pos += 1;
-                } else {
+                } else if m != 0xff {
                     self.pos -= 1;
                     self.hit_marker = true;
                     self.buf <<= 8;
                     self.n += 8;
                 }
+                // Otherwise the 0xFF just read is a fill byte. The next one may
+                // begin a marker, so it is left for the next pass.
             } else {
                 self.buf = (self.buf << 8) | u32::from(b);
                 self.n += 8;
@@ -156,10 +155,6 @@ impl<'a> Bits<'a> {
         let vt = 1 << (s - 1);
         if v < vt { Ok(v - (1 << s) + 1) } else { Ok(v) }
     }
-
-    fn unread_pos(&self) -> usize {
-        self.pos.saturating_sub((self.n / 8) as usize)
-    }
 }
 
 #[derive(Clone)]
@@ -174,6 +169,34 @@ struct Comp {
     blocks_x: usize,
     blocks_y: usize,
     coeffs: Vec<i16>,
+}
+
+/// Colour space named by an Adobe APP14 marker.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Adobe {
+    Absent,
+    Cmyk,
+    /// Transform 1. Before the frame header a four-component file still reads
+    /// as CMYK, because the frame header then replaces YCbCr with CMYK.
+    YCbCr {
+        after_sof: bool,
+    },
+    Ycck,
+}
+
+fn parse_adobe(payload: &[u8], after_sof: bool) -> Result<Option<Adobe>, Error> {
+    if payload.len() < 12 {
+        return Err(malformed("JPEG APP14 segment too short"));
+    }
+    if !payload.starts_with(b"Adobe") {
+        return Ok(None);
+    }
+    match payload[11] {
+        0 => Ok(Some(Adobe::Cmyk)),
+        1 => Ok(Some(Adobe::YCbCr { after_sof })),
+        2 => Ok(Some(Adobe::Ycck)),
+        other => Err(malformed(format!("JPEG unknown Adobe transform {other}"))),
+    }
 }
 
 /// Decode JPEG to 8-bit grey or RGB. Returns EXIF orientation when present.
@@ -191,7 +214,7 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
     let mut progressive = false;
     let mut restart = 0_u16;
     let mut orientation = None;
-    let mut adobe = None;
+    let mut adobe = Adobe::Absent;
     let mut seen_sof = false;
 
     loop {
@@ -242,15 +265,18 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                 let ss = bytes[pos + 3 + ns * 2];
                 let se = bytes[pos + 4 + ns * 2];
                 let ahal = bytes[pos + 5 + ns * 2];
+                // Baseline scans ignore these, so only their range is checked,
+                // as the old decoder did.
+                if ss > 63 || se > 63 || (ahal >> 4) > 13 || (ahal & 0x0f) > 13 {
+                    return Err(malformed("JPEG scan parameters"));
+                }
                 if progressive {
-                    if ss > 63 || se > 63 || ss > se || (ahal >> 4) > 13 || (ahal & 0x0f) > 13 {
+                    if ss > se {
                         return Err(malformed("JPEG progressive scan parameters"));
                     }
                     if ss == 0 && se != 0 {
                         return Err(malformed("JPEG DC scan must have Se = 0"));
                     }
-                } else if ss != 0 || se != 63 || ahal != 0 {
-                    return Err(malformed("JPEG baseline scan parameters"));
                 }
                 pos += len;
                 pos = decode_scan(
@@ -308,8 +334,8 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                         orientation = Some(o);
                     }
                 }
-                if marker == 0xee && payload.starts_with(b"Adobe") && payload.len() >= 12 {
-                    adobe = Some(payload[11]);
+                if marker == 0xee {
+                    adobe = parse_adobe(payload, seen_sof)?.unwrap_or(adobe);
                 }
                 pos += len;
             }
@@ -376,7 +402,8 @@ fn parse_sof(
         let tq = bytes[pos + 10 + i * 3] as usize;
         let h = (hv >> 4) as usize;
         let v = (hv & 0x0f) as usize;
-        if h == 0 || v == 0 || h > 4 || v > 4 || tq > 3 {
+        // Factors of 3 are refused, as zune-jpeg refuses them.
+        if !h.is_power_of_two() || !v.is_power_of_two() || h > 4 || v > 4 || tq > 3 {
             return Err(malformed("JPEG invalid sampling or quant table"));
         }
         h_max = h_max.max(h);
@@ -605,7 +632,9 @@ fn decode_scan(
         }
     }
 
-    let mut p = bits.unread_pos();
+    // The reader never moves past a marker, so the next one is at or after
+    // `bits.pos`. Buffered bits may be zero padding and are not counted back.
+    let mut p = bits.pos;
     while p + 1 < bytes.len() {
         if bytes[p] == 0xff && bytes[p + 1] != 0x00 && bytes[p + 1] != 0xff {
             return Ok(p);
@@ -647,7 +676,7 @@ fn decode_block(
         if t > 15 {
             return Err(malformed("JPEG DC size"));
         }
-        comp.dc_pred += bits.receive_extend(t)?;
+        comp.dc_pred = comp.dc_pred.wrapping_add(bits.receive_extend(t)?);
         comp.coeffs[base] = comp.dc_pred as i16;
         let mut k = 1;
         while k < 64 {
@@ -684,9 +713,8 @@ fn decode_block(
             if t > 15 {
                 return Err(malformed("JPEG DC size"));
             }
-            comp.dc_pred = comp.dc_pred.saturating_add(bits.receive_extend(t)?);
-            let shifted = comp.dc_pred.checked_shl(u32::from(al)).unwrap_or(0);
-            comp.coeffs[base] = shifted.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+            comp.dc_pred = comp.dc_pred.wrapping_add(bits.receive_extend(t)?);
+            comp.coeffs[base] = (comp.dc_pred as i16).wrapping_mul(1_i16 << al);
         } else if bits.take(1)? == 1 {
             comp.coeffs[base] |= 1i16.checked_shl(u32::from(al)).unwrap_or(0);
         }
@@ -836,7 +864,7 @@ fn render(
     qt: &[[u16; 64]; 4],
     width: u32,
     height: u32,
-    adobe: Option<u8>,
+    adobe: Adobe,
 ) -> Result<Picture, Error> {
     let w = width as usize;
     let h = height as usize;
@@ -875,8 +903,9 @@ fn render(
     if comps.len() == 1 {
         return Picture::new(width, height, Color::Grey, Depth::U8, planes.remove(0));
     }
-    if comps.len() == 4 {
-        return cmyk_to_rgb(&planes, width, height, adobe);
+    // Adobe transform 1 after the frame header means YCbCr, and K is ignored.
+    if comps.len() == 4 && adobe != (Adobe::YCbCr { after_sof: true }) {
+        return cmyk_to_rgb(&planes, width, height, adobe == Adobe::Ycck);
     }
     if comps.len() < 3 {
         return Err(unsupported("JPEG with two components"));
@@ -886,7 +915,7 @@ fn render(
     let cb = &planes[1];
     let cr = &planes[2];
     let mut rgb = vec![0_u8; w * h * 3];
-    let rgb_direct = adobe == Some(0) || comps[0].id == b'R';
+    let rgb_direct = comps.len() == 3 && (adobe == Adobe::Cmyk || comps[0].id == b'R');
     for i in 0..w * h {
         let (r, g, b) = if rgb_direct {
             (y[i], cb[i], cr[i])
@@ -905,15 +934,9 @@ fn blinn_8x8(a: u8, b: u8) -> u8 {
     ((t + (t >> 8)) >> 8) as u8
 }
 
-fn cmyk_to_rgb(
-    planes: &[Vec<u8>],
-    width: u32,
-    height: u32,
-    adobe: Option<u8>,
-) -> Result<Picture, Error> {
+fn cmyk_to_rgb(planes: &[Vec<u8>], width: u32, height: u32, ycck: bool) -> Result<Picture, Error> {
     let n = (width as usize) * (height as usize);
     let mut rgb = vec![0_u8; n * 3];
-    let ycck = adobe != Some(0);
     for i in 0..n {
         let (c, m, y, k) = if ycck {
             let (r, g, b) = ycbcr(planes[0][i], planes[1][i], planes[2][i]);
@@ -940,6 +963,9 @@ fn ycbcr(y: u8, cb: u8, cr: u8) -> (u8, u8, u8) {
     (r, g, b)
 }
 
+/// Expands one component plane to the picture size. `pw` and `ph` are the
+/// padded plane dimensions: as in zune-jpeg, the filters run over the whole
+/// padded plane and the result is cropped afterwards.
 fn upsample(
     plane: &[u8],
     pw: usize,
@@ -953,107 +979,57 @@ fn upsample(
 ) -> Vec<u8> {
     let hx = h_max / hs;
     let vx = v_max / vs;
-    if hx == 1 && vx == 1 {
-        let mut out = vec![0_u8; w * h];
+    let mut out = vec![0_u8; w * h];
+    if hx > 2 || vx > 2 {
         for y in 0..h {
-            let sy = y.min(ph - 1);
+            let sy = (y / vx).min(ph - 1);
             for x in 0..w {
-                out[y * w + x] = plane[sy * pw + x.min(pw - 1)];
+                out[y * w + x] = plane[sy * pw + (x / hx).min(pw - 1)];
             }
         }
         return out;
     }
-    // Nearest-neighbour is within JPEG tolerance for most files; fancy upsample for 2x.
-    let mut out = vec![0_u8; w * h];
+    // Triangle filter: vertical first, then horizontal.
+    let mut mid = vec![0_u8; pw];
+    let mut wide = vec![0_u8; pw * hx];
     for y in 0..h {
-        for x in 0..w {
-            let sx = (x / hx).min(pw.saturating_sub(1));
-            let sy = (y / vx).min(ph.saturating_sub(1));
-            out[y * w + x] = plane[sy * pw + sx];
+        let row = (y / vx).min(ph - 1);
+        let far_row = if vx == 1 {
+            row
+        } else if y % 2 == 0 {
+            row.saturating_sub(1)
+        } else {
+            (row + 1).min(ph - 1)
+        };
+        for x in 0..pw {
+            mid[x] = blend(plane[row * pw + x], plane[far_row * pw + x]);
         }
-    }
-    if hx == 2 || vx == 2 {
-        fancy_upsample(plane, pw, ph, w, h, hx, vx, &mut out);
+        if hx == 1 {
+            wide.copy_from_slice(&mid);
+        } else {
+            upsample_h_row(&mid, &mut wide);
+        }
+        out[y * w..(y + 1) * w].copy_from_slice(&wide[..w]);
     }
     out
 }
 
-fn blend(a: u8, b: u8) -> u8 {
-    ((3 * u16::from(a) + u16::from(b) + 2) >> 2) as u8
+fn blend(near: u8, far: u8) -> u8 {
+    ((3 * u16::from(near) + u16::from(far) + 2) >> 2) as u8
 }
 
+/// Doubles a row of at least two samples. The second-to-last output weights the
+/// second-to-last input, as zune-jpeg does.
 fn upsample_h_row(input: &[u8], output: &mut [u8]) {
     let n = input.len();
-    let out_w = output.len();
-    if n == 0 || out_w == 0 {
-        return;
-    }
-    if n == 1 || out_w == 1 {
-        output[0] = input[0];
-        return;
-    }
     output[0] = input[0];
-    if out_w > 1 {
-        output[1] = blend(input[0], input[1.min(n - 1)]);
-    }
-    let pairs = out_w / 2;
-    for i in 1..pairs.saturating_sub(1) {
-        if i + 1 >= n {
-            break;
-        }
+    output[1] = blend(input[0], input[1]);
+    for i in 1..n - 1 {
         output[i * 2] = blend(input[i], input[i - 1]);
-        if i * 2 + 1 < out_w {
-            output[i * 2 + 1] = blend(input[i], input[i + 1]);
-        }
+        output[i * 2 + 1] = blend(input[i], input[i + 1]);
     }
-    if out_w >= 2 {
-        let last = n - 1;
-        output[out_w - 2] = blend(input[last - 1], input[last]);
-        output[out_w - 1] = input[last];
-    }
-}
-
-fn fancy_upsample(
-    plane: &[u8],
-    pw: usize,
-    ph: usize,
-    w: usize,
-    h: usize,
-    hx: usize,
-    vx: usize,
-    out: &mut [u8],
-) {
-    // Match the image crate's JPEG upsampler: vertical filter first, then horizontal.
-    let mut mid = vec![0_u8; pw * h];
-    for y in 0..h {
-        for x in 0..pw {
-            let sample = if vx == 1 {
-                plane[y.min(ph - 1) * pw + x]
-            } else {
-                let row = (y / 2).min(ph - 1);
-                let near = plane[row * pw + x];
-                let far_row = if y % 2 == 0 {
-                    row.saturating_sub(1)
-                } else {
-                    (row + 1).min(ph - 1)
-                };
-                blend(near, plane[far_row * pw + x])
-            };
-            mid[y * pw + x] = sample;
-        }
-    }
-    let chroma_w = w.div_ceil(hx).min(pw);
-    for y in 0..h {
-        let row = &mid[y * pw..y * pw + chroma_w];
-        let dest = &mut out[y * w..(y + 1) * w];
-        if hx == 1 {
-            for x in 0..w {
-                dest[x] = row[x.min(chroma_w - 1)];
-            }
-        } else {
-            upsample_h_row(row, dest);
-        }
-    }
+    output[n * 2 - 2] = blend(input[n - 2], input[n - 1]);
+    output[n * 2 - 1] = input[n - 1];
 }
 
 fn idct(block: &mut [f32; 64]) {

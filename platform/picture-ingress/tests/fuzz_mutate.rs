@@ -46,6 +46,18 @@ fn fuzz_jpeg_mutations() {
 }
 
 #[test]
+fn fuzz_progressive_jpeg_mutations() {
+    mutate_loop(
+        picture_ingress::Format::Jpeg,
+        include_bytes!("fixtures/progressive_420_37x23.jpg"),
+    );
+    mutate_loop(
+        picture_ingress::Format::Jpeg,
+        include_bytes!("fixtures/progressive_422_restart_43x19.jpg"),
+    );
+}
+
+#[test]
 fn fuzz_bmp_mutations() {
     let img = image::RgbImage::from_fn(10, 6, |x, y| image::Rgb([x as u8 * 10, y as u8 * 10, 7]));
     let mut bytes = Vec::new();

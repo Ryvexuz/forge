@@ -574,6 +574,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decoded_pictures_match_the_image_crate() {
+        let rgba = image::RgbaImage::from_fn(9, 7, |x, y| {
+            image::Rgba([x as u8 * 25, y as u8 * 35, 90, x as u8 * 28])
+        });
+        let all: DynamicImage = rgba.into();
+        for (image, format) in [
+            (all.clone(), ImageFormat::Png),
+            (all.to_luma8().into(), ImageFormat::Png),
+            (all.to_luma_alpha16().into(), ImageFormat::Png),
+            (all.to_rgb16().into(), ImageFormat::Png),
+            (all.to_rgb8().into(), ImageFormat::Bmp),
+            (all.clone(), ImageFormat::Bmp),
+            (all.to_rgb8().into(), ImageFormat::Jpeg),
+            (all.to_luma8().into(), ImageFormat::Jpeg),
+        ] {
+            let mut bytes = Vec::new();
+            image
+                .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+                .unwrap();
+            let old = image::load_from_memory_with_format(&bytes, format).unwrap();
+            let new = decode_picture(&bytes, format).expect("owned decode");
+            assert_eq!(new.color(), old.color(), "{format:?}");
+            assert_eq!((new.width(), new.height()), (old.width(), old.height()));
+            let tol = if format == ImageFormat::Jpeg { 4 } else { 0 };
+            assert_eq!(new.as_bytes().len(), old.as_bytes().len());
+            assert!(
+                new.as_bytes()
+                    .iter()
+                    .zip(old.as_bytes())
+                    .all(|(a, b)| a.abs_diff(*b) <= tol),
+                "{format:?} {:?}",
+                old.color()
+            );
+        }
+    }
+
+    #[test]
     fn green_that_points_down_is_noticed() {
         let heights = image::GrayImage::from_fn(128, 128, |x, y| {
             let (x, y) = (f64::from(x) * 0.12, f64::from(y) * 0.09);
