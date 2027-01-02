@@ -141,7 +141,7 @@ jobs:
           cargo nextest list --archive-file "$env:RUNNER_TEMP\forge-tests.tar.zst" --message-format json | Out-File -Encoding utf8 "$env:RUNNER_TEMP\nextest-list.json"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Upload test archive, native SDKs and inventory
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: forge-windows-tests
           path: |
@@ -181,7 +181,7 @@ jobs:
           "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Download test archive and native SDKs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: forge-windows-tests
           path: ${{ runner.temp }}\forge-windows-tests
@@ -228,7 +228,7 @@ jobs:
           exit $rc
       - name: Upload shard results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: shard-${{ matrix.shard }}
           path: ${{ runner.temp }}\shard.jsonl
@@ -252,7 +252,7 @@ jobs:
           "FORGE_SCRATCH_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\build").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
       - name: Download native SDKs
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: forge-windows-tests
           path: ${{ runner.temp }}\forge-windows-tests
@@ -283,7 +283,7 @@ jobs:
         with:
           path: projects/forge
       - name: Download shard results and inventory
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           path: ${{ runner.temp }}\results
       - name: Aggregate
