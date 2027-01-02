@@ -2,7 +2,7 @@
 use adaptive_geom::optimize::{
     simplify_qem, simplify_qem_owned, simplify_qem_with_locks, simplify_qem_with_locks_owned,
 };
-use adaptive_geom::{sampled_hausdorff, SourceMesh, Surface};
+use adaptive_geom::{SourceMesh, Surface, sampled_hausdorff};
 
 const RATIOS: [f32; 4] = [0.5, 0.25, 0.1, 0.05];
 
@@ -286,30 +286,32 @@ fn owned_coarser_respects_error_and_holds() {
 }
 
 #[test]
-fn uv_seam_cube_keeps_split_corners() {
-    // Two quads sharing an edge, with different UVs on each side of the seam.
-    let positions = vec![
-        [0.0, 0.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [1.0, 1.0, 0.0],
-        [0.0, 1.0, 0.0],
-        [1.0, 0.0, 0.0],
-        [2.0, 0.0, 0.0],
-        [2.0, 1.0, 0.0],
-        [1.0, 1.0, 0.0],
-    ];
-    let normals = vec![[0.0, 0.0, 1.0]; 8];
-    let uvs = vec![
-        [0.0, 0.0],
-        [0.5, 0.0],
-        [0.5, 1.0],
-        [0.0, 1.0],
-        [0.5, 0.0],
-        [1.0, 0.0],
-        [1.0, 1.0],
-        [0.5, 1.0],
-    ];
-    let indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+fn uv_seam_sheet_keeps_split_corners() {
+    // Two subdivided sheets meeting at x = 1, where u is 0.5 on one side and 0.8 on the other.
+    const N: u32 = 8;
+    const SEAM_U: [f32; 2] = [0.5, 0.8];
+    let (mut indices, mut positions, mut uvs) = (vec![], vec![], vec![]);
+    for (side, u_scale) in [0.5_f32, 0.2].into_iter().enumerate() {
+        let base = positions.len() as u32;
+        for j in 0..=N {
+            for i in 0..=N {
+                let (x, y) = (i as f32 / N as f32, j as f32 / N as f32);
+                positions.push([side as f32 + x, y, 0.0]);
+                let u = if side == 0 {
+                    u_scale * x
+                } else {
+                    SEAM_U[1] + u_scale * x
+                };
+                uvs.push([u, y]);
+                if i < N && j < N {
+                    let a = base + j * (N + 1) + i;
+                    let b = a + N + 1;
+                    indices.extend([a, a + 1, b, a + 1, b + 1, b]);
+                }
+            }
+        }
+    }
+    let normals = vec![[0.0, 0.0, 1.0]; positions.len()];
     let surface = Surface {
         indices: &indices,
         positions: &positions,
@@ -318,26 +320,37 @@ fn uv_seam_cube_keeps_split_corners() {
         more: &[],
         held: &[],
     };
-    let ours = surface.coarser_owned(0.001);
-    let theirs = surface.coarser(0.001);
-    // A seam vertex pair at x=1 must not be welded into one UV.
-    let seam_uvs = |idx: &[u32]| {
-        let mut set = Vec::new();
-        for &i in idx {
-            if (positions[i as usize][0] - 1.0).abs() < 1e-6 {
-                set.push(uvs[i as usize]);
+    let ours = surface.coarser_owned(0.05);
+    let theirs = surface.coarser(0.05);
+    for (name, out) in [("owned", &ours), ("meshopt", &theirs)] {
+        assert!(out.len() < indices.len(), "{name} did not simplify");
+        // Every seam position still in use, as (y, u values seen there).
+        let mut seam = std::collections::BTreeMap::<u32, Vec<f32>>::new();
+        for &i in out {
+            let p = positions[i as usize];
+            if p[0] == 1.0 {
+                seam.entry(p[1].to_bits())
+                    .or_default()
+                    .push(uvs[i as usize][0]);
             }
         }
-        set.sort_by(|a, b| a[0].total_cmp(&b[0]));
-        set.dedup();
-        set
-    };
-    assert!(
-        seam_uvs(&ours).len() >= 2,
-        "owned coarser welded the UV seam: {:?}",
-        seam_uvs(&ours)
-    );
-    assert!(seam_uvs(&theirs).len() >= 2);
+        for end in [0.0_f32, 1.0] {
+            assert!(
+                seam.contains_key(&end.to_bits()),
+                "{name} lost the seam end at y = {end}"
+            );
+        }
+        for (y, us) in &mut seam {
+            us.sort_by(f32::total_cmp);
+            us.dedup();
+            assert_eq!(
+                us.as_slice(),
+                SEAM_U,
+                "{name} welded the UV seam at y = {}",
+                f32::from_bits(*y)
+            );
+        }
+    }
 }
 
 #[test]

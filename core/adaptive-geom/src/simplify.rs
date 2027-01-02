@@ -176,6 +176,8 @@ struct Engine<'a> {
     extent: f32,
     error_limit: f32,
     tris: Vec<[u32; 3]>,
+    /// First usable input triangle, returned if every face collapses.
+    first_valid_tri: Option<[u32; 3]>,
     live_tri: Vec<bool>,
     live_count: usize,
     place_of: Vec<u32>,
@@ -226,6 +228,7 @@ impl<'a> Engine<'a> {
             options,
             extent: aabb_extent(positions).max(1.0e-12),
             error_limit: 0.0,
+            first_valid_tri: tris.first().copied(),
             tris,
             live_tri,
             live_count,
@@ -308,7 +311,7 @@ impl<'a> Engine<'a> {
             out.push(mapped);
         }
         if out.is_empty()
-            && let Some(&tri) = self.tris.first()
+            && let Some(tri) = self.first_valid_tri
         {
             out.push(tri);
         }
@@ -576,31 +579,31 @@ impl<'a> Engine<'a> {
         if !self.collapse_is_safe(from, to, &mapping) {
             return false;
         }
+        // Work out the new faces first, so that a refused collapse leaves nothing changed.
+        let rewritten: Vec<(usize, [u32; 3])> = self.place_tris[from as usize]
+            .iter()
+            .map(|&ti| ti as usize)
+            .filter(|&ti| self.live_tri[ti])
+            .map(|ti| {
+                let mapped = self.tris[ti].map(|v| self.mapped_vertex(v, &mapping));
+                (ti, mapped)
+            })
+            .collect();
+        let killed = rewritten.iter().filter(|(_, t)| degenerate(*t)).count();
+        if killed == 0 {
+            return false;
+        }
         for &(src, dst) in &mapping {
             let src = self.resolve_mut(src);
             let dst = self.resolve_mut(dst);
             self.remap[src as usize] = dst;
         }
-        let mut killed = 0usize;
-        let incident = self.place_tris[from as usize].clone();
-        for ti in incident {
-            let ti = ti as usize;
-            if !self.live_tri[ti] {
-                continue;
-            }
-            let mapped = self.tris[ti].map(|v| self.resolve(v));
-            self.tris[ti] = mapped;
-            if mapped[0] == mapped[1] || mapped[1] == mapped[2] || mapped[2] == mapped[0] {
+        for (ti, mapped) in rewritten {
+            if degenerate(mapped) {
                 self.live_tri[ti] = false;
-                killed += 1;
+            } else {
+                self.tris[ti] = mapped;
             }
-        }
-        if killed == 0 {
-            // Nothing changed; undo remap.
-            for &(src, _) in &mapping {
-                self.remap[src as usize] = src;
-            }
-            return false;
         }
         self.live_count -= killed;
         self.live_place[from as usize] = false;
@@ -668,23 +671,63 @@ impl<'a> Engine<'a> {
         Some(mapping)
     }
 
+    fn mapped_vertex(&self, v: u32, mapping: &[(u32, u32)]) -> u32 {
+        let live = self.resolve(v);
+        mapping
+            .iter()
+            .find(|(s, _)| *s == live)
+            .map_or(live, |(_, d)| *d)
+    }
+
+    fn face_places(&self, ti: u32) -> [u32; 3] {
+        self.tris[ti as usize].map(|v| self.place_of[self.resolve(v) as usize])
+    }
+
+    /// Whether every locked place that loses a face to this collapse still has one.
+    fn locked_places_stay_used(&self, from: u32, to: u32) -> bool {
+        let dies = |places: [u32; 3]| places.contains(&from) && places.contains(&to);
+        let stays = |ti: &u32| self.live_tri[*ti as usize] && !dies(self.face_places(*ti));
+        for &ti in &self.place_tris[from as usize] {
+            if !self.live_tri[ti as usize] || !dies(self.face_places(ti)) {
+                continue;
+            }
+            for p in self.face_places(ti) {
+                if p == from || !self.locked_place[p as usize] {
+                    continue;
+                }
+                // Faces of `from` that survive move onto `to`.
+                let kept = self.place_tris[p as usize].iter().any(stays)
+                    || (p == to && self.place_tris[from as usize].iter().any(stays));
+                if !kept {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     fn collapse_is_safe(&self, from: u32, to: u32, mapping: &[(u32, u32)]) -> bool {
-        let map_vertex = |v: u32| -> u32 {
-            let live = self.resolve(v);
-            mapping
-                .iter()
-                .find(|(s, _)| *s == live)
-                .map(|(_, d)| *d)
-                .unwrap_or(live)
-        };
-        let mut seen_new = Vec::new();
+        if !self.locked_places_stay_used(from, to) {
+            return false;
+        }
+        // Faces already at `to` that the collapse leaves alone. No rewritten face may land on one.
+        let mut seen_new: Vec<[u32; 3]> = self.place_tris[to as usize]
+            .iter()
+            .filter(|&&ti| self.live_tri[ti as usize])
+            .map(|&ti| self.face_places(ti))
+            .filter(|places| !places.contains(&from))
+            .map(|mut places| {
+                places.sort_unstable();
+                places
+            })
+            .collect();
         for &ti in &self.place_tris[from as usize] {
             if !self.live_tri[ti as usize] {
                 continue;
             }
             let old = self.tris[ti as usize].map(|v| self.resolve(v));
-            let new = old.map(map_vertex);
-            if new[0] == new[1] || new[1] == new[2] || new[2] == new[0] {
+            let new = old.map(|v| self.mapped_vertex(v, mapping));
+            if degenerate(new) {
                 continue;
             }
             let p_old = old.map(|v| self.positions[v as usize]);
@@ -705,8 +748,8 @@ impl<'a> Engine<'a> {
                     return false;
                 }
             }
-            // Duplicate face check among rewritten triangles.
-            let mut key = new;
+            // Duplicate face check, against untouched faces and rewritten ones.
+            let mut key = new.map(|v| self.place_of[v as usize]);
             key.sort_unstable();
             if seen_new.contains(&key) {
                 return false;
@@ -788,11 +831,18 @@ impl<'a> Engine<'a> {
         }
         let mut extent_of: FxHashMap<u32, ([f32; 3], [f32; 3])> =
             FxHashMap::with_capacity_and_hasher(32, Default::default());
+        let mut locked_roots = Vec::new();
         for (ti, tri) in self.tris.iter().enumerate() {
             if !self.live_tri[ti] {
                 continue;
             }
             let root = find(&mut parent, self.place_of[self.resolve(tri[0]) as usize]);
+            if tri
+                .iter()
+                .any(|&v| self.locked_place[self.place_of[self.resolve(v) as usize] as usize])
+            {
+                locked_roots.push(root);
+            }
             let entry = extent_of
                 .entry(root)
                 .or_insert(([f32::MAX; 3], [f32::MIN; 3]));
@@ -813,7 +863,8 @@ impl<'a> Engine<'a> {
         for root in roots {
             let (lo, hi) = extent_of[&root];
             let ext = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f32::max);
-            if ext < limit {
+            // Locked vertices are shared with other surfaces; dropping them opens gaps.
+            if ext < limit && !locked_roots.contains(&root) {
                 drop_root.push(root);
             }
         }
@@ -940,6 +991,10 @@ fn attr_delta(attributes: OwnedAttributes<'_>, a: usize, b: usize) -> f32 {
         sum += d * d;
     }
     sum.sqrt()
+}
+
+fn degenerate(t: [u32; 3]) -> bool {
+    t[0] == t[1] || t[1] == t[2] || t[2] == t[0]
 }
 
 fn triangle_area2(p: [[f32; 3]; 3]) -> f32 {
@@ -1122,5 +1177,112 @@ mod tests {
                 assert!(used.contains(&(i as u32)), "lost border vertex {i}");
             }
         }
+    }
+
+    fn collapse_all(target_error: f32) -> OwnedSimplifyOptions {
+        OwnedSimplifyOptions {
+            target_tris: 0,
+            target_error,
+            ..OwnedSimplifyOptions::default()
+        }
+    }
+
+    #[test]
+    fn full_collapse_fallback_is_not_degenerate() {
+        let (positions, indices) = grid(1);
+        let out = simplify_owned(&positions, &indices, collapse_all(100.0));
+        assert!(!out.indices.is_empty());
+        for &t in &out.indices {
+            assert!(!degenerate(t), "degenerate triangle {t:?}");
+        }
+    }
+
+    #[test]
+    fn closed_shell_does_not_fold_onto_itself() {
+        let positions = [
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ];
+        let indices = [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]];
+        let out = simplify_owned(&positions, &indices, collapse_all(100.0));
+        let mut faces = out.indices.clone();
+        for face in &mut faces {
+            face.sort_unstable();
+        }
+        faces.sort_unstable();
+        faces.dedup();
+        assert_eq!(
+            out.indices.len(),
+            4,
+            "tetrahedron folded: {:?}",
+            out.indices
+        );
+        assert_eq!(faces.len(), 4, "coincident faces: {:?}", out.indices);
+    }
+
+    /// A large triangle, then two small ones far from it. Vertex 3 belongs to the first small one.
+    fn islands() -> ([[f32; 3]; 9], [[u32; 3]; 3]) {
+        let positions = [
+            [0.0, 0.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [0.0, 10.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [20.1, 0.0, 0.0],
+            [20.0, 0.1, 0.0],
+            [30.0, 0.0, 0.0],
+            [30.1, 0.0, 0.0],
+            [30.0, 0.1, 0.0],
+        ];
+        (positions, [[0, 1, 2], [3, 4, 5], [6, 7, 8]])
+    }
+
+    #[test]
+    fn prune_keeps_components_with_locked_vertices() {
+        let (positions, indices) = islands();
+        let mut locked = [false; 9];
+        locked[3] = true;
+        let out = simplify_owned_with_attributes(
+            &positions,
+            &indices,
+            OwnedAttributes {
+                locked: &locked,
+                ..OwnedAttributes::default()
+            },
+            OwnedSimplifyOptions {
+                // No collapses, so that only pruning acts.
+                target_tris: indices.len(),
+                target_error: 1.0,
+                prune: true,
+                error_absolute: true,
+                ..OwnedSimplifyOptions::default()
+            },
+        );
+        assert_eq!(out.indices, vec![[0, 1, 2], [3, 4, 5]]);
+    }
+
+    #[test]
+    fn collapses_keep_a_face_on_locked_vertices() {
+        let (positions, indices) = islands();
+        let mut locked = [false; 9];
+        locked[3] = true;
+        let out = simplify_owned_with_attributes(
+            &positions,
+            &indices,
+            OwnedAttributes {
+                locked: &locked,
+                ..OwnedAttributes::default()
+            },
+            OwnedSimplifyOptions {
+                prune: true,
+                ..collapse_all(100.0)
+            },
+        );
+        assert!(
+            out.indices.iter().flatten().any(|&v| v == 3),
+            "locked vertex lost: {:?}",
+            out.indices
+        );
     }
 }
