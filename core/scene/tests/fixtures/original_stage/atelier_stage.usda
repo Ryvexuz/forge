@@ -1,0 +1,12 @@
+#usda 1.0
+(
+    defaultPrim = "Atelier"
+    upAxis = "Y"
+    metersPerUnit = 1
+    subLayers = [
+        @./layers/overrides.usda@,
+        @./layers/furnishings.usda@,
+        @./layers/architecture.usda@,
+        @./layers/materials.usda@
+    ]
+)

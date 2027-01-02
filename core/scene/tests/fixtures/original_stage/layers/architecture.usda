@@ -1,0 +1,891 @@
+#usda 1.0
+(
+    defaultPrim = "Atelier"
+    upAxis = "Y"
+    metersPerUnit = 1
+)
+
+def Xform "Atelier"
+{
+    def Xform "Architecture"
+    {
+        def Xform "FloorGrid"
+        {
+            def Xform "Tile_01" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_02" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_03" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_04" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_05" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_06" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_07" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_08" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_09" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_10" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_11" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_12" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_13" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_14" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_15" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_16" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_17" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_18" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_19" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_20" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_21" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_22" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_23" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_24" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_25" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_26" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_27" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_28" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_29" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_30" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_31" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_32" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_33" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_34" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_35" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_36" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_37" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_38" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_39" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_40" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_41" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_42" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_43" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_44" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_45" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_46" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_47" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Concrete"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 3)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Tile_48" (
+                prepend references = @../assets/floor_tile.usda@</FloorTile>
+                variants = {
+                    string tileFinish = "Slate"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 5)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+        }
+        def Xform "WallsNorth"
+        {
+            def Xform "Wall_01" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_02" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_03" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_04" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_05" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_06" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_07" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+            def Xform "Wall_08" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, -6)
+                uniform token[] xformOpOrder = ["xformOp:translate"]
+            }
+        }
+        def Xform "WallsSouth"
+        {
+            def Xform "Wall_09" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-7, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_10" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-5, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_11" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-3, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_12" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-1, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_13" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (1, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_14" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (3, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_15" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (5, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_16" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (7, 0, 6)
+                float3 xformOp:rotateXYZ = (0, 180, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "WallsWest"
+        {
+            def Xform "Wall_17" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, -5)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_18" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, -3)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_19" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, -1)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_20" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, 1)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_21" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, 3)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_22" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (-8, 0, 5)
+                float3 xformOp:rotateXYZ = (0, 90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "WallsEast"
+        {
+            def Xform "Wall_23" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, -5)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_24" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, -3)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_25" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, -1)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_26" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, 1)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_27" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Windowed"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, 3)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+            def Xform "Wall_28" (
+                prepend references = @../assets/wall_module.usda@</WallModule>
+                variants = {
+                    string wallStyle = "Solid"
+                }
+            )
+            {
+                double3 xformOp:translate = (8, 0, 5)
+                float3 xformOp:rotateXYZ = (0, -90, 0)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+            }
+        }
+        def Xform "RoofStructure"
+        {
+            def Xform "Truss_01" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, -4.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_02" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, -3.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_03" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, -2.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_04" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, -1.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_05" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, -0.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_06" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, 0.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_07" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, 1.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_08" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, 2.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_09" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, 3.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+            def Xform "Truss_10" (
+                prepend references = @../assets/roof_truss.usda@</RoofTruss>
+            )
+            {
+                double3 xformOp:translate = (0, 3.8, 4.5)
+                float3 xformOp:scale = (1.35, 1, 1)
+                uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+            }
+        }
+    }
+}
