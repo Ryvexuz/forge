@@ -406,7 +406,7 @@ w0 = pathlib.Path("/home/theobeast/.cache/bs-native-wave0")
 for pkg in mf["packages"]:
     t = pkg.get("targets", {}).get("linux-x86_64")
     if t:
-        d = sdk / t.get("install_prefix", f"{pkg['id']}-{t.get(\"version\", pkg[\"version\"])}-linux-x86_64")
+        d = sdk / t.get("install_prefix", f"{pkg['id']}-{t.get('version', pkg['version'])}-linux-x86_64")
         lfs = t.get("license_files", pkg.get("license_files", []))
     elif pkg['id'] == "sdl3":
         d, lfs = sdk / "sdl3-3.4.22-linux-x86_64", pkg.get("license_files", [])
