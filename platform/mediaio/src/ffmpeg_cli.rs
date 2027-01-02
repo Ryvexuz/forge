@@ -56,20 +56,8 @@ fn resolve_ffmpeg_root_dir() -> Result<PathBuf, FfmpegCliError> {
 /// Validates raw `ffmpeg -version` or `ffprobe -version` stdout text for pinned `9.1` / `n9.1`
 /// version and zero-GPL/nonfree policy.
 pub fn validate_ffmpeg_version_output(stdout: &str) -> Result<String, FfmpegCliError> {
-    let first_line = stdout.lines().next().unwrap_or("").trim();
-    let raw_version = first_line.split_whitespace().nth(2).unwrap_or("unknown");
-    let normalized = raw_version.strip_prefix('n').unwrap_or(raw_version);
-    if !normalized.starts_with(EXPECTED_MAJOR_MINOR) {
-        return Err(FfmpegCliError::MissingLibrary(format!(
-            "ffmpeg version '{raw_version}' does not match pinned {EXPECTED_MAJOR_MINOR} / n{EXPECTED_MAJOR_MINOR}"
-        )));
-    }
-    if stdout.contains("--enable-gpl") || stdout.contains("--enable-nonfree") {
-        return Err(FfmpegCliError::MissingLibrary(
-            "refusing ffmpeg binary built with --enable-gpl or --enable-nonfree".into(),
-        ));
-    }
-    Ok(normalized.to_string())
+    foundation::native::validate_ffmpeg_version_output(stdout)
+        .map_err(|e| FfmpegCliError::MissingLibrary(e.to_string()))
 }
 
 fn resolve_tool_in_root(
