@@ -66,6 +66,25 @@ def main():
             for case, info in suite['testcases'].items():
                 expected[f'{prefix}${case}'] = bool(info.get('ignored'))
 
+    # Windows CI never downloads Pixar's Kitchen_set. #269 added a Forge Atelier
+    # counterpart for each legacy test; require those counterparts instead.
+    atelier = {
+        'scene::openusd_bridge$kitchen_set_and_instanced_full_composition':
+            'scene::openusd_bridge$original_atelier_stage_and_instanced_full_composition',
+        'scene::usd_backend$kitchen_set_loads_via_unified_usd_backend':
+            'scene::usd_backend$original_atelier_stage_loads_via_unified_usd_backend',
+        'scene::usd_backend$usd_backend_selector_policy_and_fallback_work_cleanly':
+            'scene::usd_backend$original_atelier_usd_backend_selector_policy_and_fallback_work_cleanly',
+        'scene::usd_backend$pixar_native_live_load_and_auto_selector_match_pure_rust_parity':
+            'scene::usd_backend$original_atelier_pixar_native_live_load_and_auto_selector_match_pure_rust_parity',
+    }
+    for legacy, replacement in atelier.items():
+        if legacy in expected:
+            del expected[legacy]
+            print(f'Kitchen_set test excluded from Windows CI: {legacy}')
+            if replacement not in expected or expected[replacement]:
+                problems.append(f'missing runnable Forge Atelier replacement: {replacement}')
+
     seen = {}
     failed = []
     ignored_events = []

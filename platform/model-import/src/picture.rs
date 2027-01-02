@@ -459,8 +459,10 @@ fn picture_to_dynamic(picture: picture_ingress::Picture) -> Option<DynamicImage>
 
 fn u16s(bytes: &[u8]) -> Vec<u16> {
     bytes
-        .chunks_exact(2)
-        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_ne_bytes(c))
         .collect()
 }
 

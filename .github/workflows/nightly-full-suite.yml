@@ -26,7 +26,14 @@ jobs:
     name: Build once and archive tests
     runs-on: windows-latest
     timeout-minutes: 120
+    outputs:
+      transfer-id: ${{ steps.transfer.outputs.id }}
     steps:
+      - name: Identify caches shared by this run
+        id: transfer
+        shell: pwsh
+        run: |
+          "id=$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: projects/forge
@@ -92,6 +99,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml status --strict
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check Kitchen_set is absent and use Forge Atelier
+        shell: bash
+        run: |
+          # Pixar's Kitchen_set (openusd-fixtures) is restricted and is never fetched, cached or uploaded here.
+          # Scene tests use the original Forge Atelier fixture committed in core/scene/tests/fixtures/original_stage.
+          test ! -e "$GITHUB_WORKSPACE/shared/native/openusd-fixtures"
+          test ! -e "$GITHUB_WORKSPACE/projects/forge/shared/native/openusd-fixtures"
+          test -f "$GITHUB_WORKSPACE/projects/forge/core/scene/tests/fixtures/original_stage/atelier_stage.usda"
       # Bridge builders and debugger tests can add files outside the SDK receipts.
       - name: Cache verified SDKs before building bridges
         if: steps.native-cache.outputs.cache-hit != 'true'
@@ -99,13 +114,6 @@ jobs:
         with:
           path: ${{ github.workspace }}/shared/native
           key: ${{ steps.native-cache.outputs.cache-primary-key }}
-      # Pixar's Kitchen_set is licensed for personal, non-commercial USD testing only. The OpenUSD
-      # suites need it, so fetch it by name after the cache is saved. It must never be cached or uploaded.
-      - name: Fetch OpenUSD test scene (not cached)
-        shell: pwsh
-        run: |
-          python -I projects/forge/scripts/native_deps.py --root "$env:GITHUB_WORKSPACE" --manifest projects/forge/native/manifest.toml fetch openusd-fixtures
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       # The crash-sim tests run `ffprobe` from PATH. Give them the pinned LGPL build.
       - name: Put the pinned LGPL FFmpeg tools on PATH
         shell: pwsh
@@ -128,6 +136,31 @@ jobs:
         run: |
           python -I projects/forge/core/scene/native/build_bridge.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Restore Cargo dependencies
+        id: cargo-deps
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: windows-cargo-deps-v1-${{ hashFiles('projects/forge/Cargo.lock') }}
+      - name: Fetch Cargo dependencies online
+        working-directory: projects/forge
+        run: cargo fetch --locked
+      - name: Save Cargo dependencies
+        if: steps.cargo-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: windows-cargo-deps-v1-${{ hashFiles('projects/forge/Cargo.lock') }}
       - name: Build
         working-directory: projects/forge
         run: cargo build --locked --workspace --all-targets
@@ -177,26 +210,44 @@ jobs:
           }
           @{ runs = $runs } | ConvertTo-Json -Depth 4 | Out-File -Encoding utf8 "$env:RUNNER_TEMP\harness-results.json"
           if ($failed) { exit 1 }
-      - name: Upload test archive, native SDKs and inventory
+      - name: Guard before caching or uploading
         if: always()
+        id: upload-guard
+        shell: bash
+        run: |
+          test ! -e "$GITHUB_WORKSPACE/shared/native/openusd-fixtures"
+          test ! -e "$GITHUB_WORKSPACE/projects/forge/shared/native/openusd-fixtures"
+          if [ -d "$GITHUB_WORKSPACE/shared/native" ] && [ -n "$(find "$GITHUB_WORKSPACE/shared/native" -iname 'Kitchen_set*' -print -quit)" ]; then
+            echo "::error::Kitchen_set files found in shared/native"
+            exit 1
+          fi
+          if [ -f "$RUNNER_TEMP/forge-tests.tar.zst" ]; then
+            mkdir -p "$RUNNER_TEMP/forge-test-archive"
+            mv "$RUNNER_TEMP/forge-tests.tar.zst" "$RUNNER_TEMP/forge-test-archive/forge-tests.tar.zst"
+            echo "archive=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Cache test archive for the shards
+        if: always() && steps.upload-guard.outcome == 'success' && steps.upload-guard.outputs.archive == 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/forge-test-archive
+          key: windows-tests-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload inventory and test metadata
+        if: always() && steps.upload-guard.outcome == 'success'
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: forge-windows-tests
           path: |
-            ${{ runner.temp }}\forge-tests.tar.zst
-            ${{ runner.temp }}\native-inventory.json
-            ${{ runner.temp }}\nextest-list.json
-            ${{ runner.temp }}\harness-results.json
+            ${{ runner.temp }}/native-inventory.json
+            ${{ runner.temp }}/nextest-list.json
+            ${{ runner.temp }}/harness-results.json
           retention-days: 3
-          compression-level: 0
-      - name: Upload staged native SDKs and bridges
-        if: always()
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
+      - name: Cache staged native SDKs and bridges
+        if: always() && steps.upload-guard.outcome == 'success'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          name: forge-windows-native
-          path: ${{ github.workspace }}\shared\native
-          retention-days: 3
-          if-no-files-found: error
+          path: ${{ github.workspace }}/shared/native
+          key: windows-native-run-${{ github.run_id }}-${{ github.run_attempt }}
 
   test:
     name: Test shard ${{ matrix.shard }}/${{ strategy.job-total }}
@@ -215,11 +266,9 @@ jobs:
         run: |
           git config --global user.name "ci"
           git config --global user.email "ci@example.invalid"
-      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+      - name: zstd fallback (pinned Chocolatey version)
         shell: pwsh
         run: |
-          choco install ffmpeg --version=9.1.0 -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
           if ($tarVer -notmatch 'zstd') {
             choco install zstandard --version=1.6.0.20261206 -y --no-progress
@@ -237,21 +286,30 @@ jobs:
           "FORGE_NATIVE_ROOT=$nativeRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FORGE_SCRATCH_DIR=$scratch" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$targetDir" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Download test archive
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Restore test archive
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          name: forge-windows-tests
-          path: ${{ runner.temp }}\forge-windows-tests
-      - name: Download staged native SDKs and bridges
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+          path: ${{ runner.temp }}/forge-test-archive
+          key: windows-tests-${{ needs.build.outputs.transfer-id }}
+          fail-on-cache-miss: true
+      - name: Restore staged native SDKs and bridges
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          name: forge-windows-native
-          path: ${{ github.workspace }}\shared\native
-      - name: Check the native SDKs arrived
+          path: ${{ github.workspace }}/shared/native
+          key: windows-native-run-${{ needs.build.outputs.transfer-id }}
+          fail-on-cache-miss: true
+      - name: Put the pinned LGPL FFmpeg tools on PATH
         shell: pwsh
         run: |
-          if (-not (Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" -ErrorAction SilentlyContinue)) { throw "native SDK artifact is empty" }
-          Get-ChildItem "$env:GITHUB_WORKSPACE\shared\native" | Select-Object Name
+          $ffmpegBin = "$env:FORGE_NATIVE_ROOT\ffmpeg-lgpl-9.1\bin"
+          if (-not (Test-Path "$ffmpegBin\ffmpeg.exe")) { throw "ffmpeg.exe is missing from $ffmpegBin" }
+          if (-not (Test-Path "$ffmpegBin\ffprobe.exe")) { throw "ffprobe.exe is missing from $ffmpegBin" }
+          echo $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Check Kitchen_set is absent
+        shell: bash
+        run: |
+          test ! -e "$GITHUB_WORKSPACE/shared/native/openusd-fixtures"
+          test ! -e "$GITHUB_WORKSPACE/projects/forge/shared/native/openusd-fixtures"
       - name: Restore Cargo registry and target for tests that build helper binaries
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -259,6 +317,31 @@ jobs:
           prefix-key: win-build-test
           shared-key: win-full-suite
           save-if: false
+      - name: Restore Cargo dependencies
+        id: cargo-deps
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: windows-cargo-deps-v1-${{ hashFiles('projects/forge/Cargo.lock') }}
+      - name: Fetch Cargo dependencies online
+        working-directory: projects/forge
+        run: cargo fetch --locked
+      - name: Save Cargo dependencies
+        if: steps.cargo-deps.outputs.cache-hit != 'true' && matrix.shard == 1
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: windows-cargo-deps-v1-${{ hashFiles('projects/forge/Cargo.lock') }}
       - name: Install pinned cargo-nextest
         shell: pwsh
         run: |
@@ -274,7 +357,7 @@ jobs:
         working-directory: projects/forge
         shell: pwsh
         run: |
-          $archive = Get-ChildItem -Recurse "$env:RUNNER_TEMP\forge-windows-tests" -Filter forge-tests.tar.zst | Select-Object -First 1
+          $archive = Get-ChildItem -Recurse "$env:RUNNER_TEMP\forge-test-archive" -Filter forge-tests.tar.zst | Select-Object -First 1
           if (-not $archive) { throw "test archive missing" }
           $extract = "$env:RUNNER_TEMP\extract"
           New-Item -ItemType Directory -Force -Path $extract | Out-Null
@@ -289,8 +372,10 @@ jobs:
           # cargo build --offline, so a parallel test cannot relink an exe in use.
           cargo build --locked --offline -p game-runtime --bin broadsword-game -p agent-model --bin forge-model -p game-editor --bin habit-player
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The four legacy tests need Pixar's Kitchen_set. Their Forge Atelier counterparts run instead.
+          $atelierOnly = 'not ((binary(openusd_bridge) & test(=kitchen_set_and_instanced_full_composition)) | (binary(usd_backend) & (test(=kitchen_set_loads_via_unified_usd_backend) | test(=usd_backend_selector_policy_and_fallback_work_cleanly) | test(=pixar_native_live_load_and_auto_selector_match_pure_rust_parity))))'
           # JSON lines go to the shard report; a readable summary goes to the log.
-          cargo nextest run --archive-file $archive.FullName --extract-to $extract --extract-overwrite --workspace-remap (Get-Location).Path --partition "hash:${{ matrix.shard }}/$env:SHARD_COUNT" --no-fail-fast --message-format libtest-json-plus > "$env:RUNNER_TEMP\shard.jsonl"
+          cargo nextest run -E $atelierOnly --archive-file $archive.FullName --extract-to $extract --extract-overwrite --workspace-remap (Get-Location).Path --partition "hash:${{ matrix.shard }}/$env:SHARD_COUNT" --no-fail-fast --message-format libtest-json-plus > "$env:RUNNER_TEMP\shard.jsonl"
           $rc = $LASTEXITCODE
           Get-Content "$env:RUNNER_TEMP\shard.jsonl" | ForEach-Object {
             try { $o = $_ | ConvertFrom-Json } catch { Write-Host $_; return }
@@ -301,8 +386,15 @@ jobs:
             }
           }
           exit $rc
-      - name: Upload shard results
+      - name: Guard before uploading shard results
         if: always()
+        id: shard-upload-guard
+        shell: bash
+        run: |
+          test ! -e "$GITHUB_WORKSPACE/shared/native/openusd-fixtures"
+          test ! -e "$GITHUB_WORKSPACE/projects/forge/shared/native/openusd-fixtures"
+      - name: Upload shard results
+        if: always() && steps.shard-upload-guard.outcome == 'success'
         uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # v4.6.1
         with:
           name: shard-${{ matrix.shard }}
@@ -318,11 +410,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: projects/forge
-      - name: FFmpeg & zstd fallback (pinned Chocolatey versions)
+      - name: zstd fallback (pinned Chocolatey version)
         shell: pwsh
         run: |
-          choco install ffmpeg --version=9.1.0 -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tarVer = (& "$env:SystemRoot\System32\tar.exe" --version 2>&1 | Out-String)
           if ($tarVer -notmatch 'zstd') {
             choco install zstandard --version=1.6.0.20261206 -y --no-progress
@@ -337,11 +427,24 @@ jobs:
           "FORGE_NATIVE_ROOT=$((Resolve-Path "$env:GITHUB_WORKSPACE\shared\native").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "FORGE_SCRATCH_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\scratch").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
           "CARGO_TARGET_DIR=$((Resolve-Path "$env:GITHUB_WORKSPACE\build").Path)" | Out-File -FilePath $env:GITHUB_ENV -Append
-      - name: Download staged native SDKs and bridges
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - name: Restore staged native SDKs and bridges
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
-          name: forge-windows-native
-          path: ${{ github.workspace }}\shared\native
+          path: ${{ github.workspace }}/shared/native
+          key: windows-native-run-${{ needs.build.outputs.transfer-id }}
+          fail-on-cache-miss: true
+      - name: Put the pinned LGPL FFmpeg tools on PATH
+        shell: pwsh
+        run: |
+          $ffmpegBin = "$env:FORGE_NATIVE_ROOT\ffmpeg-lgpl-9.1\bin"
+          if (-not (Test-Path "$ffmpegBin\ffmpeg.exe")) { throw "ffmpeg.exe is missing from $ffmpegBin" }
+          if (-not (Test-Path "$ffmpegBin\ffprobe.exe")) { throw "ffprobe.exe is missing from $ffmpegBin" }
+          echo $ffmpegBin | Out-File -FilePath $env:GITHUB_PATH -Append
+      - name: Check Kitchen_set is absent
+        shell: bash
+        run: |
+          test ! -e "$GITHUB_WORKSPACE/shared/native/openusd-fixtures"
+          test ! -e "$GITHUB_WORKSPACE/projects/forge/shared/native/openusd-fixtures"
       - name: Restore Cargo target
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -349,6 +452,20 @@ jobs:
           prefix-key: win-build-test
           shared-key: win-full-suite
           save-if: false
+      - name: Restore Cargo dependencies
+        id: cargo-deps
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+          key: windows-cargo-deps-v1-${{ hashFiles('projects/forge/Cargo.lock') }}
+      - name: Fetch Cargo dependencies online
+        working-directory: projects/forge
+        run: cargo fetch --locked
       - name: Doctests
         working-directory: projects/forge
         run: cargo test --locked --workspace --doc

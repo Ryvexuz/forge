@@ -91,7 +91,7 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
                 });
             }
             b"PLTE" => {
-                if data.is_empty() || data.len() % 3 != 0 || data.len() > 768 {
+                if data.is_empty() || !data.len().is_multiple_of(3) || data.len() > 768 {
                     return Err(malformed("bad PLTE"));
                 }
                 palette = data.to_vec();
@@ -153,6 +153,14 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
         )));
     }
 
+    let format = PassFormat {
+        bits_pp,
+        bpp_filter,
+        bit_depth: header.bit_depth,
+        channels: channels_raw,
+        sample_bytes,
+        full_width: header.width as usize,
+    };
     let mut native =
         vec![
             0_u8;
@@ -162,19 +170,16 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
         decode_pass(
             &raw,
             0,
-            header.width as usize,
-            header.height as usize,
-            bits_pp,
-            bpp_filter,
-            header.bit_depth,
-            channels_raw,
-            sample_bytes,
+            &format,
+            PassLayout {
+                width: header.width as usize,
+                height: header.height as usize,
+                x0: 0,
+                y0: 0,
+                dx: 1,
+                dy: 1,
+            },
             &mut native,
-            header.width as usize,
-            0,
-            0,
-            1,
-            1,
         )?;
     } else {
         let mut offset = 0;
@@ -201,19 +206,16 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
             decode_pass(
                 &raw[offset..offset + pass_len],
                 0,
-                pw,
-                ph,
-                bits_pp,
-                bpp_filter,
-                header.bit_depth,
-                channels_raw,
-                sample_bytes,
+                &format,
+                PassLayout {
+                    width: pw,
+                    height: ph,
+                    x0,
+                    y0,
+                    dx,
+                    dy,
+                },
                 &mut native,
-                header.width as usize,
-                x0,
-                y0,
-                dx,
-                dy,
             )?;
             offset += pass_len;
         }
@@ -346,23 +348,47 @@ fn paeth(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_pass(
-    raw: &[u8],
-    mut offset: usize,
-    width: usize,
-    height: usize,
+struct PassFormat {
     bits_pp: usize,
     bpp_filter: usize,
     bit_depth: u8,
     channels: usize,
     sample_bytes: usize,
-    native: &mut [u8],
     full_width: usize,
+}
+
+struct PassLayout {
+    width: usize,
+    height: usize,
     x0: usize,
     y0: usize,
     dx: usize,
     dy: usize,
+}
+
+fn decode_pass(
+    raw: &[u8],
+    mut offset: usize,
+    format: &PassFormat,
+    pass: PassLayout,
+    native: &mut [u8],
 ) -> Result<(), Error> {
+    let &PassFormat {
+        bits_pp,
+        bpp_filter,
+        bit_depth,
+        channels,
+        sample_bytes,
+        full_width,
+    } = format;
+    let PassLayout {
+        width,
+        height,
+        x0,
+        y0,
+        dx,
+        dy,
+    } = pass;
     let row_bytes = (width * bits_pp).div_ceil(8);
     let mut prev = vec![0_u8; row_bytes];
     let mut cur = vec![0_u8; row_bytes];
@@ -426,7 +452,7 @@ fn read_sample(row: &[u8], index: usize, bit_depth: u8) -> u16 {
         8 => u16::from(row[index]),
         4 => {
             let b = row[index / 2];
-            let shift = if index % 2 == 0 { 4 } else { 0 };
+            let shift = if index.is_multiple_of(2) { 4 } else { 0 };
             u16::from((b >> shift) & 0x0f)
         }
         2 => {
@@ -500,8 +526,10 @@ fn expand(
         let ch = out_color.channels();
         let mut data = vec![0_u8; n * ch * 2];
         let key = trns.map(|t| {
-            t.chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            t.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| u16::from_be_bytes(c))
                 .collect::<Vec<_>>()
         });
         for i in 0..n {
@@ -559,19 +587,17 @@ fn expand(
         6 => Color::Rgba,
         _ => return Err(malformed("bad color type")),
     };
-    if header.color_type == 0 {
-        if let Some(trns) = trns {
-            if trns.len() == 2 {
-                out_color = Color::GreyAlpha;
-            }
-        }
+    if header.color_type == 0
+        && let Some(trns) = trns
+        && trns.len() == 2
+    {
+        out_color = Color::GreyAlpha;
     }
-    if header.color_type == 2 {
-        if let Some(trns) = trns {
-            if trns.len() == 6 {
-                out_color = Color::Rgba;
-            }
-        }
+    if header.color_type == 2
+        && let Some(trns) = trns
+        && trns.len() == 6
+    {
+        out_color = Color::Rgba;
     }
     let ch = out_color.channels();
     let mut data = vec![0_u8; n * ch];

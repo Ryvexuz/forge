@@ -55,7 +55,7 @@ fn jpeg_ff_fill_and_bad_progressive_do_not_hang() {
     let mut jpeg = vec![
         0xff, 0xd8, 0xff, 0xc2, 0x00, 0x0b, 8, 0, 8, 0, 8, 1, 1, 0x11, 0,
     ];
-    jpeg.extend(std::iter::repeat(0xff).take(64));
+    jpeg.extend(std::iter::repeat_n(0xff, 64));
     jpeg.extend_from_slice(&[0xff, 0xd9]);
     finishes(&jpeg, Format::Jpeg);
 
