@@ -1222,7 +1222,7 @@ impl std::fmt::Display for FfmpegVersionError {
 impl std::error::Error for FfmpegVersionError {}
 
 /// Validates raw `ffmpeg -version` or `ffprobe -version` stdout for the pinned 9.1 release and
-/// the zero-GPL/nonfree policy. `uilds report `9.1`, `9.1.x`, `n9.1` or `n9.1-<suffix>`;
+/// the zero-GPL/nonfree policy. Builds report `9.1`, `9.1.x`, `n9.1` or `n9.1-<suffix>`;
 /// `9.10` and `9.11` are other releases and are rejected. Returns the version without a leading `n`.
 pub fn validate_ffmpeg_version_output(stdout: &str) -> Result<String, FfmpegVersionError> {
     let first_line = stdout.lines().next().unwrap_or("").trim();
