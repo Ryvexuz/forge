@@ -271,6 +271,10 @@ jobs:
           if (-not (Test-Path "$extract\target")) { throw "archive extraction did not produce target/" }
           New-Item -ItemType Directory -Force -Path "$env:CARGO_TARGET_DIR" | Out-Null
           Copy-Item -Recurse -Force "$extract\target\*" "$env:CARGO_TARGET_DIR\"
+          # Refresh Cargo fingerprints for binaries that tests rebuild with
+          # cargo build --offline, so a parallel test cannot relink an exe in use.
+          cargo build --locked --offline -p game-runtime --bin broadsword-game -p agent-model --bin forge-model -p game-editor --bin habit-player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # JSON lines go to the shard report; a readable summary goes to the log.
           cargo nextest run --archive-file $archive.FullName --extract-to $extract --extract-overwrite --workspace-remap (Get-Location).Path --partition "hash:${{ matrix.shard }}/$env:SHARD_COUNT" --no-fail-fast --message-format libtest-json-plus > "$env:RUNNER_TEMP\shard.jsonl"
           $rc = $LASTEXITCODE
