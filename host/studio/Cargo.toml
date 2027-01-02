@@ -48,7 +48,6 @@ effect-screen = { path = "../../domains/game/effect-screen" }
 game-audio = { path = "../../platform/game-audio" }
 game-ui = { path = "../../platform/game-ui" }
 graph-screen = { path = "../../domains/game/graph-screen" }
-mediaio = { path = "../../platform/mediaio" }
 menu-screen = { path = "../../domains/game/menu-screen" }
 mind-screen = { path = "../../domains/game/mind-screen" }
 png = { workspace = true }

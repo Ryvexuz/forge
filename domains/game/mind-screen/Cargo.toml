@@ -9,7 +9,6 @@ description = "The editor for what characters do and when as a panel of Studio: 
 
 [dependencies]
 asset-db = { path = "../../../core/asset-db" }
-foundation = { path = "../../../core/foundation" }
 live-link = { path = "../../../core/live-link" }
 minds = { path = "../../../platform/minds" }
 studio-ui = { path = "../../../platform/ui" }
