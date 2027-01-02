@@ -398,7 +398,7 @@ for p in sorted(glob.glob("/home/theobeast/.local/share/broadsword-sdk/*/build-r
 '
 
 # 2. Cross-check native/manifest.toml license_files and required_paths on disk
-python3 -c '
+python3 - <<'PY'
 import pathlib, tomllib
 mf = tomllib.loads(pathlib.Path("native/manifest.toml").read_text())
 sdk = pathlib.Path("/home/theobeast/.local/share/broadsword-sdk")
@@ -414,7 +414,7 @@ for pkg in mf["packages"]:
         d, lfs = w0 / pathlib.Path(pkg["rel_dir"]).name, pkg.get("license_files", [])
     missing = [lf for lf in lfs if not (d / lf).exists()]
     print(pkg['id'], "dir=", d, "missing_license_files=", missing)
-'
+PY
 
 # 3. FFmpeg version, build flags, license, codecs, encoders, and ELF dependencies
 FF=/home/theobeast/.local/share/broadsword-sdk/ffmpeg-lgpl-9.1-linux-x86_64
