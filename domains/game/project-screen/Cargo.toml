@@ -18,6 +18,7 @@ game-script = { path = "../../../platform/game-script" }
 game-ui = { path = "../../../platform/game-ui" }
 gpu = { path = "../../../platform/gpu" }
 image = { workspace = true, features = ["bmp", "tga"] }
+picture-ingress = { path = "../../../platform/picture-ingress" }
 live-link = { path = "../../../core/live-link" }
 mediaio = { path = "../../../platform/mediaio" }
 model-import = { path = "../../../platform/model-import" }

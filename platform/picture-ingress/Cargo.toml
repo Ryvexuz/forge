@@ -1,0 +1,32 @@
+[package]
+name = "picture-ingress"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+description = "Owned PNG, JPEG and BMP decoding for Forge image ingress"
+
+[dependencies]
+foundation = { path = "../../core/foundation" }
+
+[dev-dependencies]
+image = { workspace = true, features = ["bmp"] }
+
+[[example]]
+name = "decode_bench"
+path = "examples/decode_bench.rs"
+
+[[bin]]
+name = "fuzz_png"
+path = "fuzz/png.rs"
+
+[[bin]]
+name = "fuzz_jpeg"
+path = "fuzz/jpeg.rs"
+
+[[bin]]
+name = "fuzz_bmp"
+path = "fuzz/bmp.rs"
+
+[lints]
+workspace = true

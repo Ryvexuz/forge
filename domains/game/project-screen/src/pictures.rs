@@ -103,7 +103,7 @@ pub fn small(path: &Path, edge: usize) -> Result<Small, String> {
         d if d.starts_with(&[0x76, 0x2f, 0x31, 0x01]) => {
             exr(&decode_exr(d, &LIMITS).map_err(|e| e.to_string())?, edge)
         }
-        d if d.starts_with(b"BM") => other(d, ImageFormat::Bmp, edge),
+        d if d.starts_with(b"BM") => bmp(d, edge),
         d if d.starts_with(b"DDS ") => match blocks::dds(d) {
             Some(stored) => blocky(&stored?, d, edge),
             None => dds(d, edge).unwrap_or_else(|| Err("the file is damaged".to_owned())),
@@ -241,6 +241,19 @@ fn plain(image: &Image, edge: usize) -> Result<Small, String> {
     Ok(shrink.finish(false))
 }
 
+fn bmp(data: &[u8], edge: usize) -> Result<Small, String> {
+    let limits = picture_ingress::Limits {
+        max_width: LIMITS.max_width,
+        max_height: LIMITS.max_height,
+        max_pixels: LIMITS.max_pixels,
+        max_bytes: LIMITS.max_bytes,
+    };
+    let picture =
+        picture_ingress::decode_format(data, picture_ingress::Format::Bmp, &limits, false)
+            .map_err(|e| e.to_string())?;
+    Ok(even(&picture.to_rgba8(), picture.width as usize, edge))
+}
+
 fn other(data: &[u8], format: ImageFormat, edge: usize) -> Result<Small, String> {
     let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
     let mut limits = image::Limits::default();
@@ -319,7 +332,26 @@ fn half(bits: u16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::half;
+    use super::{half, small};
+
+    #[test]
+    fn bmp_preview_reads_without_the_image_crate() {
+        let img = image::RgbImage::from_pixel(8, 6, image::Rgb([30, 180, 40]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Bmp,
+            )
+            .unwrap();
+        let path =
+            std::env::temp_dir().join(format!("project-screen-bmp-{}.bmp", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let preview = small(&path, 8).expect("bmp preview");
+        let _ = std::fs::remove_file(&path);
+        assert!(!preview.rgba.is_empty());
+        assert!(preview.size[0] > 0 && preview.size[1] > 0);
+    }
 
     #[test]
     fn half_numbers() {

@@ -102,8 +102,7 @@ impl Pictures {
             // Such files do not say at their start what they are.
             let named = ImageFormat::from_path(&shown).ok();
             let format = image::guess_format(&bytes).ok().or(named);
-            let image =
-                format.and_then(|format| image::load_from_memory_with_format(&bytes, format).ok());
+            let image = format.and_then(|format| decode_picture(&bytes, format));
             let (Some(format), Some(image)) = (format, image) else {
                 self.unread.insert(shown);
                 return None;
@@ -411,6 +410,58 @@ fn is_for_pictures(folder: &Path) -> bool {
     ["tex", "map", "image", "picture", "material"]
         .iter()
         .any(|part| name.contains(part))
+}
+
+fn decode_picture(bytes: &[u8], format: ImageFormat) -> Option<DynamicImage> {
+    match format {
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Bmp => {
+            let picture = picture_ingress::decode_format(
+                bytes,
+                match format {
+                    ImageFormat::Png => picture_ingress::Format::Png,
+                    ImageFormat::Jpeg => picture_ingress::Format::Jpeg,
+                    _ => picture_ingress::Format::Bmp,
+                },
+                &picture_ingress::Limits::standard(),
+                false,
+            )
+            .ok()?;
+            picture_to_dynamic(picture)
+        }
+        _ => image::load_from_memory_with_format(bytes, format).ok(),
+    }
+}
+
+fn picture_to_dynamic(picture: picture_ingress::Picture) -> Option<DynamicImage> {
+    use picture_ingress::{Color, Depth};
+    let (w, h) = (picture.width, picture.height);
+    match (picture.color, picture.depth) {
+        (Color::Grey, Depth::U8) => image::GrayImage::from_raw(w, h, picture.data).map(Into::into),
+        (Color::GreyAlpha, Depth::U8) => {
+            image::GrayAlphaImage::from_raw(w, h, picture.data).map(Into::into)
+        }
+        (Color::Rgb, Depth::U8) => image::RgbImage::from_raw(w, h, picture.data).map(Into::into),
+        (Color::Rgba, Depth::U8) => image::RgbaImage::from_raw(w, h, picture.data).map(Into::into),
+        (Color::Grey, Depth::U16) => {
+            image::ImageBuffer::from_raw(w, h, u16s(&picture.data)).map(DynamicImage::ImageLuma16)
+        }
+        (Color::GreyAlpha, Depth::U16) => {
+            image::ImageBuffer::from_raw(w, h, u16s(&picture.data)).map(DynamicImage::ImageLumaA16)
+        }
+        (Color::Rgb, Depth::U16) => {
+            image::ImageBuffer::from_raw(w, h, u16s(&picture.data)).map(DynamicImage::ImageRgb16)
+        }
+        (Color::Rgba, Depth::U16) => {
+            image::ImageBuffer::from_raw(w, h, u16s(&picture.data)).map(DynamicImage::ImageRgba16)
+        }
+    }
+}
+
+fn u16s(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_ne_bytes([c[0], c[1]]))
+        .collect()
 }
 
 fn encoded(image: &DynamicImage, exact: bool) -> Option<(Vec<u8>, &'static str)> {
