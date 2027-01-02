@@ -14,7 +14,6 @@ procedural-geometry = { path = "../procedural-geometry" }
 scene = { path = "../../../core/scene", default-features = false }
 gpu = { path = "../../../platform/gpu" }
 bytemuck = { workspace = true }
-pollster = { workspace = true }
 wgpu = { workspace = true }
 
 [dev-dependencies]

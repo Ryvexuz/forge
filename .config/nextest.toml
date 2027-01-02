@@ -1,3 +1,9 @@
+# CI archive extras: example binaries and cdylibs that tests load from the target dir.
+[profile.default.archive]
+include = [
+  { path = "debug/examples", relative-to = "target" },
+]
+
 # CI profile for the Linux join workflow (.github/workflows/linux-join.yml).
 # The three tests the Wave 0 Linux triage found flaky under parallel load get retries.
 # Nothing is skipped.

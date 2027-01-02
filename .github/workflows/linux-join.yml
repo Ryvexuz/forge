@@ -93,15 +93,19 @@ jobs:
           # Platform-neutral CLAP headers, fetched by Forge's own pinned-hash fetcher.
           ( cd projects/forge && python3.14 -I -B scripts/native_deps.py fetch clap )
           mkdir -p shared/native
-          cp -a projects/forge/shared/native/clap-1.2.11 shared/native/
+          # Move, so stage_linux_native.py can stage CLAP back into the destination.
+          mv projects/forge/shared/native/clap-1.2.11 shared/native/
           # Pixar's Kitchen_set (openusd-fixtures) is under a personal, non-commercial EULA and is
           # never fetched or cached here. PR #269 added the original Forge Atelier fixture instead.
           native/build/build-all.sh --only tools,zlib,xz,expat,ffmpeg-lgpl,opencolorio,oidn,occt,proj-gdal,openusd-native,lldb-dap,sdl3 -j 4
           # --native-root, not --forge: forge.toml names shared/native/sdl3-3.4.22, which the
           # manifest only lists for Windows, so --forge refuses. Stage the SDKs, then build the
           # three Linux C-ABI bridges with Forge's own builders, as --forge would.
+          # Explicit package list: never stage Pixar's restricted openusd-fixtures.
           python3.14 -I -B scripts/stage_linux_native.py --native-root projects/forge/shared/native \
-            --manifest projects/forge/native/manifest.toml --neutral-source shared/native
+            --manifest projects/forge/native/manifest.toml --neutral-source shared/native \
+            --package ffmpeg-lgpl --package clap --package lldb-dap --package opencolorio \
+            --package occt --package proj-gdal --package openusd-native --package oidn
           ( cd projects/forge
             python3.14 -I -B platform/color/native/build_bridge.py --output-dir shared/native/bridges/opencolorio
             python3.14 -I -B domains/cad/brep-kernel/native/build_bridge.py --output-dir shared/native/bridges/occt
@@ -132,6 +136,15 @@ jobs:
           "$llvm/bin/lldb-dap" --version
           "$llvm/bin/clang" --version | head -1
           "$llvm/bin/ld.lld" --version
+      - name: Refuse restricted USD fixture before caching native SDKs
+        run: |
+          set -euo pipefail
+          find shared/native -maxdepth 2 \( -iname '*Kitchen_set*' -o -iname 'openusd-fixtures' \) -print > "$RUNNER_TEMP/restricted.list"
+          if [ -s "$RUNNER_TEMP/restricted.list" ]; then
+            cat "$RUNNER_TEMP/restricted.list"
+            echo "::error::Native root contains the restricted OpenUSD fixture"
+            exit 1
+          fi
       - name: Save staged native SDKs
         if: steps.native-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
@@ -161,6 +174,11 @@ jobs:
           cargo nextest --version
           cargo nextest archive --locked --workspace --all-targets --archive-file "$RUNNER_TEMP/forge-tests.tar.zst"
           cargo nextest list --workspace --all-targets --message-format json > "$RUNNER_TEMP/nextest-list.json" || true
+          tar --zstd -tf "$RUNNER_TEMP/forge-tests.tar.zst" > "$RUNNER_TEMP/forge-tests.list"
+          if grep -Ei 'Kitchen_set|openusd-fixtures' "$RUNNER_TEMP/forge-tests.list"; then
+            echo "::error::Test archive contains the restricted OpenUSD fixture"
+            exit 1
+          fi
           ls -lh "$RUNNER_TEMP/forge-tests.tar.zst"
           df -h / | tail -1
       # Only the test archive goes in an artifact. The native SDKs stay in actions/cache,

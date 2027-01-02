@@ -6,8 +6,8 @@
 
 use render::pbr::shade;
 use render::{
-    diff_srgb, load_gltf, AntiAlias, Camera, Framebuffer, ImageLight, PbrLight, PbrObject,
-    PbrScene, Renderer, Vec3,
+    AntiAlias, Camera, Framebuffer, ImageLight, PbrLight, PbrObject, PbrScene, Renderer, Vec3,
+    diff_srgb, load_gltf,
 };
 use std::path::PathBuf;
 
@@ -23,11 +23,12 @@ fn fixture(parts: &[&str]) -> Vec<u8> {
 }
 
 fn rgb_pixels(bytes: &[u8]) -> (u32, u32, Vec<u32>) {
-    let img = image::load_from_memory(bytes).expect("the screenshot is a real image");
+    let img = picture_ingress::decode(bytes, &picture_ingress::Limits::standard(), false)
+        .expect("the screenshot is a real image");
     let rgb = img.to_rgb8();
-    let (w, h) = rgb.dimensions();
+    let (w, h) = (img.width, img.height);
     let mut px = Vec::with_capacity((w * h) as usize);
-    for p in rgb.pixels() {
+    for p in rgb.chunks_exact(3) {
         px.push(((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32);
     }
     (w, h, px)

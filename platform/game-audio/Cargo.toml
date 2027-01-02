@@ -9,9 +9,15 @@ description = "Real-time lock-free 3D game audio mixer, asset decoder, disk stre
 audio-device = { path = "../audio-device" }
 mediaio = { path = "../mediaio" }
 # 0.6.1 mixes up the speakers of 5.1 Vorbis files; this is what comes after it.
+# Kept as the comparison provider and as the default MP3 path until legal review.
 symphonia = { git = "https://github.com/pdeljanov/Symphonia", rev = "a0fded45fa47152393f544ce1a65fa56c9b3a46a", default-features = false, features = ["ape", "flac", "id3v1", "id3v2", "mp3", "ogg", "opt-simd", "vorbis"] }
 rustfft = { workspace = true }
 rusty-opus = "1.2.2"
+
+[features]
+# In-house MP3 decode. Off by default: MPEG audio needs legal review before shipping.
+# The default MP3 path stays on Symphonia until that review and until parity is shown.
+owned-mp3 = []
 
 [lints]
 workspace = true

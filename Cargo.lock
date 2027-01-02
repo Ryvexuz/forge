@@ -406,12 +406,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
-name = "base64"
-version = "0.13.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e1b586273c5702936fe7b7d6896644d8be71e6314cfe09d3167c95f712589e8"
-
-[[package]]
 name = "basisu"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -787,7 +781,6 @@ version = "0.1.0"
 dependencies = [
  "crash-sim-core",
  "foundation",
- "libm",
  "mediaio",
 ]
 
@@ -1884,13 +1877,10 @@ version = "1.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3ce1918195723ce6ac74e80542c5a96a40c2b26162c1957a5cd70799b8cacf7"
 dependencies = [
- "base64",
  "byteorder",
  "gltf-json",
- "image",
  "lazy_static",
  "serde_json",
- "urlencoding",
 ]
 
 [[package]]
@@ -2513,7 +2503,6 @@ name = "mind-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
- "foundation",
  "live-link",
  "minds",
  "studio-ui",
@@ -2580,6 +2569,7 @@ name = "model-import"
 version = "0.1.0"
 dependencies = [
  "image",
+ "picture-ingress",
  "scene",
  "serde_json",
  "ufbx",
@@ -3268,6 +3258,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "picture-ingress"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+ "image",
+ "jpeg-encoder",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3470,6 +3469,7 @@ dependencies = [
  "mediaio",
  "model-import",
  "picture-blocks",
+ "picture-ingress",
  "preview-stage",
  "studio-ui",
  "threads",
@@ -3787,7 +3787,7 @@ dependencies = [
  "gltf",
  "gpu",
  "image",
- "pollster 0.4.0",
+ "picture-ingress",
  "wgpu",
  "window-input",
 ]
@@ -4081,7 +4081,6 @@ dependencies = [
  "bytemuck",
  "gpu",
  "mesh-kernel",
- "pollster 0.4.0",
  "procedural-geometry",
  "scene",
  "wgpu",
@@ -4313,7 +4312,6 @@ name = "sound-screen"
 version = "0.1.0"
 dependencies = [
  "asset-db",
- "foundation",
  "game-audio",
  "game-runtime",
  "live-link",
@@ -4444,7 +4442,6 @@ name = "studio-render"
 version = "0.1.0"
 dependencies = [
  "color 0.1.0",
- "foundation",
  "gpu",
  "mediaio",
  "mesh-kernel",
@@ -5024,12 +5021,6 @@ name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
-
-[[package]]
-name = "urlencoding"
-version = "2.1.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "daf8dba3b7eb870caf1ddeed7bc9d2a049f3cfdfae7cb521b087cc33ae4c49da"
 
 [[package]]
 name = "uuid"

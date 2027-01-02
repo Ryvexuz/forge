@@ -103,7 +103,7 @@ pub fn small(path: &Path, edge: usize) -> Result<Small, String> {
         d if d.starts_with(&[0x76, 0x2f, 0x31, 0x01]) => {
             exr(&decode_exr(d, &LIMITS).map_err(|e| e.to_string())?, edge)
         }
-        d if d.starts_with(b"BM") => other(d, ImageFormat::Bmp, edge),
+        d if d.starts_with(b"BM") => bmp(d, edge),
         d if d.starts_with(b"DDS ") => match blocks::dds(d) {
             Some(stored) => blocky(&stored?, d, edge),
             None => dds(d, edge).unwrap_or_else(|| Err("the file is damaged".to_owned())),
@@ -241,6 +241,19 @@ fn plain(image: &Image, edge: usize) -> Result<Small, String> {
     Ok(shrink.finish(false))
 }
 
+fn bmp(data: &[u8], edge: usize) -> Result<Small, String> {
+    let limits = picture_ingress::Limits {
+        max_width: LIMITS.max_width,
+        max_height: LIMITS.max_height,
+        max_pixels: LIMITS.max_pixels,
+        max_bytes: LIMITS.max_bytes,
+    };
+    let picture =
+        picture_ingress::decode_format(data, picture_ingress::Format::Bmp, &limits, false)
+            .map_err(|e| e.to_string())?;
+    Ok(even(&picture.to_rgba8(), picture.width as usize, edge))
+}
+
 fn other(data: &[u8], format: ImageFormat, edge: usize) -> Result<Small, String> {
     let mut reader = image::ImageReader::with_format(Cursor::new(data), format);
     let mut limits = image::Limits::default();
@@ -319,7 +332,40 @@ fn half(bits: u16) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use super::half;
+    use super::{ImageFormat, half, other, small};
+
+    #[test]
+    fn bmp_preview_reads_without_the_image_crate() {
+        let img = image::RgbImage::from_pixel(8, 6, image::Rgb([30, 180, 40]));
+        let mut bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Bmp,
+            )
+            .unwrap();
+        // A 3x2 16-bit picture too, where the rounding of five bits shows.
+        let mut words = b"BM".to_vec();
+        for value in [70_u32, 0, 54, 40, 3, 2] {
+            words.extend_from_slice(&value.to_le_bytes());
+        }
+        words.extend_from_slice(&[1, 0, 16, 0]);
+        words.resize(54, 0);
+        for pixel in [0x0c63_u16, 0x1ce7, 0x35ad, 0, 0x7c00, 0x03e0, 0x001f, 0] {
+            words.extend_from_slice(&pixel.to_le_bytes());
+        }
+
+        let path =
+            std::env::temp_dir().join(format!("project-screen-bmp-{}.bmp", std::process::id()));
+        for bytes in [bytes, words] {
+            std::fs::write(&path, &bytes).unwrap();
+            let preview = small(&path, 8).expect("bmp preview");
+            let old = other(&bytes, ImageFormat::Bmp, 8).expect("old preview");
+            assert_eq!(preview.size, old.size);
+            assert_eq!(preview.rgba, old.rgba);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn half_numbers() {

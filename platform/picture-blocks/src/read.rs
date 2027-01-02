@@ -262,8 +262,8 @@ impl Bits {
 }
 
 const SHARE2: [u16; 4] = [0, 21, 43, 64];
-const SHARE3: [u16; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
-const SHARE4: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+pub(crate) const SHARE3: [u16; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+pub(crate) const SHARE4: [u16; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
 
 #[inline]
 fn share_table(bits: u32) -> &'static [u16] {
@@ -384,7 +384,7 @@ fn bc7(block: u128) -> [[u8; 4]; 16] {
 }
 
 /// How two areas lie in a block: a bit for each pixel.
-const TWO: [u16; 64] = [
+pub(crate) const TWO: [u16; 64] = [
     0xcccc, 0x8888, 0xeeee, 0xecc8, 0xc880, 0xfeec, 0xfec8, 0xec80, 0xc800, 0xffec, 0xfe80, 0xe800,
     0xffe8, 0xff00, 0xfff0, 0xf000, 0xf710, 0x008e, 0x7100, 0x08ce, 0x008c, 0x7310, 0x3100, 0x8cce,
     0x088c, 0x3110, 0x6666, 0x366c, 0x17e8, 0x0ff0, 0x718e, 0x399c, 0xaaaa, 0xf0f0, 0x5a5a, 0x33cc,
@@ -462,7 +462,7 @@ const THREE: [u32; 64] = [
 ];
 
 /// The first pixel of the second of two areas, as far as the bits are concerned.
-const TWO_SECOND: [u8; 64] = [
+pub(crate) const TWO_SECOND: [u8; 64] = [
     15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8,
     2, 2, 8, 8, 2, 2, 15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2,
     2, 15, 15, 15, 15, 15, 2, 2, 15,

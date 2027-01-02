@@ -9,15 +9,15 @@ description = "Broadsword's renderer: a software rasterizer (Lambert and metalli
 foundation = { path = "../../../core/foundation" }
 gpu = { path = "../../../platform/gpu" }
 window-input = { path = "../../../platform/window-input" }
-# glTF 2.0 JSON/GLB, buffers and PNG/JPEG textures. MIT OR Apache-2.0. Replaces a hand-written
-# parser for graphics v2. The Lambert path does not call it. Pinned in Cargo.lock.
-# image is pinned below 0.25.6: later 0.25 releases need Rust 1.85+ (edition 2024) and this
-# toolchain is 1.83. 0.25.2 still decodes the PNG and JPEG glTF textures.
+# glTF 2.0 JSON/GLB and buffers. MIT OR Apache-2.0. PNG and JPEG textures are decoded by
+# picture-ingress. The Lambert path does not call gltf. Pinned in Cargo.lock.
 gltf = { workspace = true }
-image = { workspace = true }
+picture-ingress = { path = "../../../platform/picture-ingress" }
 bytemuck = { workspace = true }
-pollster = { workspace = true }
 wgpu = { workspace = true }
+
+[dev-dependencies]
+image = { workspace = true }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
