@@ -53,7 +53,7 @@ fn fuzz_progressive_jpeg_mutations() {
     );
     mutate_loop(
         picture_ingress::Format::Jpeg,
-        include_bytes!("fixtures/progressive_422_restart_43x19.jpg"),
+        include_bytes!("fixtures/progressive_422_restart1_43x19.jpg"),
     );
 }
 

@@ -52,16 +52,18 @@ pub fn decode(bytes: &[u8], limits: &Limits) -> Result<(Picture, Option<u16>), E
         crc_in.extend_from_slice(&kind);
         crc_in.extend_from_slice(data);
         if crc32(&crc_in) != expect {
-            // As the old decoder did, skip a damaged ancillary chunk and refuse
-            // a damaged critical one.
-            if kind[0] & 0x20 != 0 {
+            // As the old decoder did, refuse a damaged critical chunk and skip a
+            // damaged ancillary one, except tRNS, which it read before the CRC.
+            if kind[0] & 0x20 == 0 {
+                return Err(malformed(format!(
+                    "CRC mismatch in chunk {}",
+                    String::from_utf8_lossy(&kind)
+                )));
+            }
+            if kind != *b"tRNS" {
                 pos = end;
                 continue;
             }
-            return Err(malformed(format!(
-                "CRC mismatch in chunk {}",
-                String::from_utf8_lossy(&kind)
-            )));
         }
         pos = end;
         match &kind {

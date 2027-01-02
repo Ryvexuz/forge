@@ -6,7 +6,11 @@ use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use picture_ingress::{Color, Limits, Picture, decode};
 
 const PROGRESSIVE_420: &[u8] = include_bytes!("fixtures/progressive_420_37x23.jpg");
-const PROGRESSIVE_422_RESTART: &[u8] = include_bytes!("fixtures/progressive_422_restart_43x19.jpg");
+// The same pixels with a restart marker every four MCUs, and every MCU.
+const PROGRESSIVE_422_RESTART: &[u8] =
+    include_bytes!("fixtures/progressive_422_restart4_43x19.jpg");
+const PROGRESSIVE_422_RESTART_EVERY_MCU: &[u8] =
+    include_bytes!("fixtures/progressive_422_restart1_43x19.jpg");
 
 fn ours(bytes: &[u8]) -> Picture {
     decode(bytes, &Limits::standard(), false).expect("owned decode")
@@ -113,6 +117,14 @@ fn jpeg_progressive_refinement_scans() {
     assert_same(PROGRESSIVE_420, 4);
     assert!(find(PROGRESSIVE_422_RESTART, 0xd0).is_some());
     assert_same(PROGRESSIVE_422_RESTART, 4);
+    // zune-jpeg 0.4.21, under `image`, wants a restart marker after a scan's last
+    // MCU when the interval divides the MCU count, so it cannot be the reference
+    // here. The interval does not change the pixels.
+    assert!(find(PROGRESSIVE_422_RESTART_EVERY_MCU, 0xd0).is_some());
+    assert_eq!(
+        ours(PROGRESSIVE_422_RESTART_EVERY_MCU),
+        ours(PROGRESSIVE_422_RESTART)
+    );
 }
 
 /// Puts `count` fill bytes before every marker `wanted` picks after the first scan starts.
@@ -152,6 +164,10 @@ fn jpeg_fill_bytes_before_markers() {
             (
                 PROGRESSIVE_422_RESTART,
                 with_fill(PROGRESSIVE_422_RESTART, count, |m| m != 0x00),
+            ),
+            (
+                PROGRESSIVE_422_RESTART_EVERY_MCU,
+                with_fill(PROGRESSIVE_422_RESTART_EVERY_MCU, count, |m| m != 0x00),
             ),
         ] {
             assert_eq!(ours(&filled), ours(plain), "{count} fill bytes");
@@ -325,10 +341,10 @@ fn png_damaged_ancillary_chunks_are_skipped() {
     let text = png(0, &[damaged(b"tEXt", b"a\0b")], &zlib(&GREY_ROWS));
     assert_same(&text, 0);
 
-    // A damaged tRNS is not applied.
+    // The png crate under `image` reads tRNS before checking its CRC.
     let trns = png(0, &[damaged(b"tRNS", &[0, 20])], &zlib(&GREY_ROWS));
     assert_same(&trns, 0);
-    assert_eq!(ours(&trns).color, Color::Grey);
+    assert_eq!(ours(&trns).color, Color::GreyAlpha);
 
     let mut critical = png(0, &[], &zlib(&GREY_ROWS));
     let iend = critical.len() - 12;
